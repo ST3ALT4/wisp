@@ -1,0 +1,563 @@
+//! Inference backend abstractions, local HTTP/UDS transport, and zero-copy stream helpers.
+
+pub mod llamacpp;
+pub mod local_http;
+pub mod ollama;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use tokio::sync::mpsc;
+use wisp_proto::{
+    BackendKind, InferenceStats, ModelClass, ModelProfile, ReasoningEffort, SamplingParams,
+};
+
+use crate::error::CoreError;
+
+/// Maximum buffered line length allowed while parsing streaming HTTP responses (1 MiB).
+pub const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
+
+/// Structured function/tool call emitted by an inference backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Correlation ID assigned by the backend or synthesized from call index.
+    pub id: String,
+    /// Tool function name.
+    pub name: String,
+    /// JSON-encoded arguments string.
+    pub arguments: String,
+}
+
+/// Single chat message passed to an inference backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    /// Role name (`system`, `user`, `assistant`, `tool`).
+    pub role: String,
+    /// Message text content.
+    pub content: String,
+    /// Optional chain-of-thought reasoning trace preserved during multi-step tool loops.
+    pub reasoning_content: Option<String>,
+    /// Matching `ToolCall::id` when `role == "tool"`.
+    pub tool_call_id: Option<String>,
+    /// Assistant tool calls requested in this message.
+    pub tool_calls: Vec<ToolCall>,
+}
+
+impl ChatMessage {
+    /// Construct a plain `system` message.
+    #[must_use]
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// Construct a plain `user` message.
+    #[must_use]
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// Construct an `assistant` message with optional reasoning and tool calls.
+    #[must_use]
+    pub fn assistant(
+        content: impl Into<String>,
+        reasoning_content: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    ) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+            reasoning_content,
+            tool_call_id: None,
+            tool_calls,
+        }
+    }
+
+    /// Construct a `tool` result message linked to `tool_call_id`.
+    #[must_use]
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".to_string(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_call_id: Some(tool_call_id.into()),
+            tool_calls: Vec::new(),
+        }
+    }
+}
+
+/// Parameters controlling a streaming chat completion request.
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    /// Model identifier to invoke.
+    pub model: String,
+    /// Ordered chat messages (system prefix first for KV-cache reuse), shared to avoid cloning.
+    pub messages: Arc<[ChatMessage]>,
+    /// Context window (`num_ctx`) computed by the adaptive governor.
+    pub num_ctx: u32,
+    /// CPU inference thread count computed by the adaptive governor.
+    pub num_thread: usize,
+    /// Optional keep-alive duration (e.g., `"5m"` or `"0"` to unload).
+    pub keep_alive: Option<String>,
+    /// Optional `llama-server` KV slot ID (e.g., `Some(0)` to pin Slot 0).
+    pub id_slot: Option<i32>,
+    /// Whether to reuse cached KV prompt prefix across turns.
+    pub cache_prompt: bool,
+    /// Dynamic reasoning effort (`off`, `low`, `high`) if supported by the model.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Preserve thinking traces inside an active multi-step tool loop.
+    pub preserve_thinking: bool,
+    /// Paired sampling configuration.
+    pub sampling: SamplingParams,
+    /// Optional OpenAI-compatible JSON tool schemas (shared `Arc` avoids per-turn clones).
+    pub tools: Arc<Vec<serde_json::Value>>,
+    /// Optional pre-serialized JSON array of `tools` (`RawValue`) for zero-overhead serialization.
+    pub tools_raw_json: Option<Arc<RawValue>>,
+    /// Optional tool choice constraint.
+    pub tool_choice: Option<serde_json::Value>,
+    /// Optional OpenAI-compatible `response_format` (`json_schema`).
+    pub response_format: Option<serde_json::Value>,
+    /// Optional raw GBNF grammar string for `llama-server`.
+    pub grammar: Option<String>,
+    /// Optional stop sequences to cut generation immediately after structured outputs.
+    pub stop: Vec<String>,
+}
+
+/// Pre-serialize a slice of JSON tool schemas into a cached [`RawValue`].
+#[must_use]
+pub fn pre_serialize_tools(tools: &[serde_json::Value]) -> Option<Arc<RawValue>> {
+    if tools.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(tools).ok()?;
+    let raw: Box<RawValue> = RawValue::from_string(json).ok()?;
+    Some(Arc::from(raw))
+}
+
+/// Event emitted on a bounded inference stream.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    /// Incremental reasoning/thinking UTF-8 delta.
+    ReasoningDelta(String),
+    /// Incremental generated UTF-8 answer delta.
+    Delta(String),
+    /// Incremental tool call delta emitted while arguments stream.
+    ToolCallDelta {
+        /// Tool call index within the completion choice.
+        index: usize,
+        /// Tool call ID if announced in this chunk.
+        id: Option<String>,
+        /// Function name if announced in this chunk.
+        name: Option<String>,
+        /// Incremental JSON argument fragment.
+        arguments_delta: String,
+    },
+    /// Complete assembled tool calls emitted when generation finishes tool-calling.
+    ToolCallsReady(Vec<ToolCall>),
+    /// Terminal completion telemetry emitted once generation ends.
+    Done(InferenceStats),
+}
+
+/// Assembled output collected from a streaming inference turn.
+#[derive(Debug, Clone, Default)]
+pub struct CollectedTurn {
+    /// Concatenated answer text.
+    pub text: String,
+    /// Concatenated reasoning trace.
+    pub reasoning: String,
+    /// Assembled tool calls emitted during the turn.
+    pub tool_calls: Vec<ToolCall>,
+    /// Completion telemetry if reported by the backend.
+    pub stats: Option<InferenceStats>,
+}
+
+/// Incremental text chunk forwarded to callers by [`collect_stream_events`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollectedDelta {
+    /// Incremental reasoning/thinking UTF-8 chunk.
+    Reasoning(String),
+    /// Incremental assistant answer UTF-8 chunk.
+    Token(String),
+}
+
+/// Drain an inference stream, invoking a callback for deltas while assembling [`CollectedTurn`].
+pub async fn collect_stream_events<F>(
+    mut rx: mpsc::Receiver<Result<StreamEvent, CoreError>>,
+    mut on_delta: F,
+) -> Result<CollectedTurn, CoreError>
+where
+    F: FnMut(CollectedDelta) -> Result<(), CoreError>,
+{
+    let mut out = CollectedTurn::default();
+    while let Some(item) = rx.recv().await {
+        match item? {
+            StreamEvent::ReasoningDelta(r) => {
+                out.reasoning.push_str(&r);
+                on_delta(CollectedDelta::Reasoning(r))?;
+            }
+            StreamEvent::Delta(t) => {
+                out.text.push_str(&t);
+                on_delta(CollectedDelta::Token(t))?;
+            }
+            StreamEvent::ToolCallDelta { .. } => {}
+            StreamEvent::ToolCallsReady(calls) => {
+                out.tool_calls = calls;
+            }
+            StreamEvent::Done(stats) => {
+                out.stats = Some(stats);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Provider abstraction across local CPU inference servers.
+#[async_trait]
+pub trait InferenceProvider: Send + Sync {
+    /// Backend kind identifier.
+    fn kind(&self) -> BackendKind;
+
+    /// Base endpoint URL or URI.
+    fn base_url(&self) -> &str;
+
+    /// Probe the backend and return normalized metadata for all available models.
+    async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError>;
+
+    /// Start a streaming chat completion and return a bounded receiver of deltas + stats.
+    async fn stream_chat(
+        &self,
+        req: ChatRequest,
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError>;
+
+    /// Run a non-streaming or 1-token warm-up request to fault mmap'd pages and KV prefix.
+    async fn warmup(&self, _req: ChatRequest) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Best-effort hint to erase a specific KV slot (e.g., Slot 0 under memory pressure).
+    async fn erase_slot(&self, _slot_id: i32) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Best-effort hint to unload a previously resident model when swapping tiers on low RAM.
+    async fn unload_model(&self, _model: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+/// Parse parameter strings like `"4B"`, `"1.5B"`, `"500M"` into billions of parameters.
+#[must_use]
+pub fn parse_param_billions(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix('b') {
+        return num.trim().parse::<f32>().ok().filter(|v| *v > 0.0);
+    }
+    if let Some(num) = lower.strip_suffix('m') {
+        return num
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| *v > 0.0)
+            .map(|m| m / 1000.0);
+    }
+    None
+}
+
+/// Estimate parameter count in billions from a model name tag or fallback weight size in bytes.
+#[must_use]
+pub fn estimate_params_billions(name: &str, size_bytes: u64) -> f32 {
+    for part in name.split(&[':', '-', '_', '/'][..]) {
+        if let Some(b) = parse_param_billions(part) {
+            return b;
+        }
+    }
+    // Q4 weights occupy roughly ~650-750 MiB per billion parameters.
+    let size_mib = (size_bytes / (1024 * 1024)).max(256) as f32;
+    (size_mib / 700.0).max(0.5)
+}
+
+/// Scan complete `\n`-terminated UTF-8 lines in-place without allocating per-line buffers,
+/// draining consumed bytes once at the end.
+pub fn for_each_complete_line<F>(
+    buf: &mut Vec<u8>,
+    max_line_bytes: usize,
+    mut on_line: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(&str) -> Result<(), CoreError>,
+{
+    let mut start = 0usize;
+    let res = (|| -> Result<(), CoreError> {
+        while let Some(rel_nl) = buf[start..].iter().position(|&b| b == b'\n') {
+            let nl_idx = start + rel_nl;
+            if nl_idx - start > max_line_bytes {
+                return Err(CoreError::Inference(format!(
+                    "streaming response line exceeded {max_line_bytes} bytes"
+                )));
+            }
+            let end = if nl_idx > start && buf[nl_idx - 1] == b'\r' {
+                nl_idx - 1
+            } else {
+                nl_idx
+            };
+            let text = std::str::from_utf8(&buf[start..end])
+                .map_err(|e| CoreError::Inference(format!("invalid UTF-8 in stream line: {e}")))?;
+            on_line(text)?;
+            start = nl_idx + 1;
+        }
+        if buf.len() - start > max_line_bytes {
+            return Err(CoreError::Inference(format!(
+                "streaming response line exceeded {max_line_bytes} bytes"
+            )));
+        }
+        Ok(())
+    })();
+
+    if start > 0 {
+        buf.drain(..start);
+    }
+    res
+}
+
+/// Scripted single turn emitted by [`MockProvider`].
+#[derive(Debug, Clone)]
+pub struct MockTurn {
+    /// Reasoning deltas emitted before answer/tool calls.
+    pub reasoning_chunks: Vec<String>,
+    /// Text answer chunks emitted during the turn.
+    pub chunks: Vec<String>,
+    /// Tool calls emitted during the turn.
+    pub tool_calls: Vec<ToolCall>,
+    /// Reported prompt token count.
+    pub prompt_tokens: u32,
+    /// Reported cached prefix token count.
+    pub cache_hit_tokens: Option<u32>,
+}
+
+impl Default for MockTurn {
+    fn default() -> Self {
+        Self {
+            reasoning_chunks: Vec::new(),
+            chunks: Vec::new(),
+            tool_calls: Vec::new(),
+            prompt_tokens: 64,
+            cache_hit_tokens: Some(48),
+        }
+    }
+}
+
+/// Deterministic in-memory provider used for unit, daemon integration, and replay tests.
+#[derive(Debug, Clone)]
+pub struct MockProvider {
+    models: Vec<ModelProfile>,
+    fallback_chunks: Vec<String>,
+    scripted_turns: Arc<Mutex<VecDeque<MockTurn>>>,
+    requests: Arc<Mutex<Vec<ChatRequest>>>,
+}
+
+impl MockProvider {
+    /// Create a mock provider yielding fixed models and token chunks.
+    #[must_use]
+    pub fn new(models: Vec<ModelProfile>, chunks: Vec<String>) -> Self {
+        Self {
+            models,
+            fallback_chunks: chunks,
+            scripted_turns: Arc::new(Mutex::new(VecDeque::new())),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Create a scripted mock provider yielding a sequence of [`MockTurn`] responses.
+    #[must_use]
+    pub fn scripted(models: Vec<ModelProfile>, turns: Vec<MockTurn>) -> Self {
+        Self {
+            models,
+            fallback_chunks: Vec::new(),
+            scripted_turns: Arc::new(Mutex::new(turns.into())),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Create a sensible default mock provider with one `Micro` and one `Small` model.
+    #[must_use]
+    pub fn sample(chunks: Vec<String>) -> Self {
+        let models = vec![
+            ModelProfile {
+                name: "mock-fast:0.6b".to_string(),
+                backend: BackendKind::Mock,
+                param_billions: 0.6,
+                quantization: Some("Q4_K_M".to_string()),
+                size_mib: 480,
+                max_ctx_trained: Some(32768),
+                class: ModelClass::Micro,
+                supports_tools: true,
+            },
+            ModelProfile {
+                name: "mock-think:4b".to_string(),
+                backend: BackendKind::Mock,
+                param_billions: 4.0,
+                quantization: Some("Q4_K_M".to_string()),
+                size_mib: 3200,
+                max_ctx_trained: Some(32768),
+                class: ModelClass::Small,
+                supports_tools: true,
+            },
+        ];
+        Self::new(models, chunks)
+    }
+
+    /// Inspect recorded requests received by this mock provider.
+    pub fn recorded_requests(&self) -> Result<Vec<ChatRequest>, CoreError> {
+        let guard = self
+            .requests
+            .lock()
+            .map_err(|_| CoreError::Internal("mock request mutex poisoned".to_string()))?;
+        Ok(guard.clone())
+    }
+}
+
+#[async_trait]
+impl InferenceProvider for MockProvider {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Mock
+    }
+
+    fn base_url(&self) -> &str {
+        "mock://localhost"
+    }
+
+    async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError> {
+        Ok(self.models.clone())
+    }
+
+    async fn stream_chat(
+        &self,
+        req: ChatRequest,
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError> {
+        {
+            let mut guard = self
+                .requests
+                .lock()
+                .map_err(|_| CoreError::Internal("mock request mutex poisoned".to_string()))?;
+            guard.push(req.clone());
+        }
+
+        let turn = {
+            let mut queue = self
+                .scripted_turns
+                .lock()
+                .map_err(|_| CoreError::Internal("mock turns mutex poisoned".to_string()))?;
+            queue.pop_front().unwrap_or_else(|| MockTurn {
+                chunks: self.fallback_chunks.clone(),
+                ..MockTurn::default()
+            })
+        };
+
+        let (tx, rx) = mpsc::channel(32);
+        let model = req.model;
+        tokio::spawn(async move {
+            let decode_tokens = (turn.chunks.len() + turn.reasoning_chunks.len()) as u32;
+            for r in turn.reasoning_chunks {
+                if tx.send(Ok(StreamEvent::ReasoningDelta(r))).await.is_err() {
+                    return;
+                }
+            }
+            for chunk in turn.chunks {
+                if tx.send(Ok(StreamEvent::Delta(chunk))).await.is_err() {
+                    return;
+                }
+            }
+            if !turn.tool_calls.is_empty() {
+                for (idx, tc) in turn.tool_calls.iter().enumerate() {
+                    let _ = tx
+                        .send(Ok(StreamEvent::ToolCallDelta {
+                            index: idx,
+                            id: Some(tc.id.clone()),
+                            name: Some(tc.name.clone()),
+                            arguments_delta: tc.arguments.clone(),
+                        }))
+                        .await;
+                }
+                if tx
+                    .send(Ok(StreamEvent::ToolCallsReady(turn.tool_calls)))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let stats = InferenceStats {
+                model,
+                backend: BackendKind::Mock,
+                ttft_ms: 5,
+                prompt_tokens: turn.prompt_tokens,
+                prompt_eval_ms: 10,
+                decode_tokens,
+                decode_ms: 20,
+                cache_hit_tokens: turn.cache_hit_tokens,
+            };
+            let _ = tx.send(Ok(StreamEvent::Done(stats))).await;
+        });
+
+        Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn param_parsing_and_estimation_handles_variants() {
+        assert_eq!(parse_param_billions("4B"), Some(4.0));
+        assert_eq!(parse_param_billions("1.5b"), Some(1.5));
+        assert_eq!(parse_param_billions("500M"), Some(0.5));
+        assert_eq!(parse_param_billions("unknown"), None);
+
+        assert!((estimate_params_billions("qwen3.5:4b-q4_K_M", 0) - 4.0).abs() < 0.01);
+        assert!((estimate_params_billions("custom-model", 1_400 * 1024 * 1024) - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn in_place_line_scanner_handles_partial_chunks_and_caps_size() -> Result<(), CoreError> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"{\"a\":1}\r\n{\"b\":");
+        let mut seen = Vec::new();
+        for_each_complete_line(&mut buf, 1024, |line| {
+            seen.push(line.to_string());
+            Ok(())
+        })?;
+        assert_eq!(seen, vec!["{\"a\":1}"]);
+
+        buf.extend_from_slice(b"2}\n");
+        for_each_complete_line(&mut buf, 1024, |line| {
+            seen.push(line.to_string());
+            Ok(())
+        })?;
+        assert_eq!(seen, vec!["{\"a\":1}", "{\"b\":2}"]);
+        assert!(buf.is_empty());
+
+        buf.extend_from_slice(b"0123456789");
+        let err = for_each_complete_line(&mut buf, 5, |_| Ok(()));
+        assert!(err.is_err());
+        Ok(())
+    }
+}

@@ -1,0 +1,74 @@
+//! Structured error types for `wisp-core`.
+
+use thiserror::Error;
+use wisp_ide::IdeError;
+use wisp_lua::LuaRuntimeError;
+use wisp_proto::ProtoError;
+
+/// Unified error type returned by `wisp-core` subsystems.
+#[derive(Debug, Error)]
+pub enum CoreError {
+    /// Invalid configuration or runtime environment.
+    #[error("configuration error: {0}")]
+    Config(String),
+
+    /// Inference backend error or malformed stream frame.
+    #[error("inference error: {0}")]
+    Inference(String),
+
+    /// No usable models were found on the configured backend.
+    #[error("no local models available; pull or start a model in your inference backend")]
+    NoModelsAvailable,
+
+    /// HTTP or local socket transport failure communicating with a local backend.
+    #[error("backend transport error: {0}")]
+    Http(String),
+
+    /// Wire protocol serialization or framing error.
+    #[error("protocol error: {0}")]
+    Protocol(#[from] ProtoError),
+
+    /// JSON encoding/decoding error.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// Filesystem or socket I/O error.
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Daemon socket could not be reached or started.
+    #[error("daemon unavailable: {0}")]
+    DaemonUnavailable(String),
+
+    /// Internal synchronization lock or bounded channel closed unexpectedly.
+    #[error("internal channel or lock error: {0}")]
+    Internal(String),
+
+    /// Sandboxed Lua extension or custom harness error.
+    #[error("lua extension error: {0}")]
+    Lua(#[from] LuaRuntimeError),
+
+    /// IDE RPC adapter error (`wisp-ide` / `wisp-nvim`).
+    #[error("IDE adapter error: {0}")]
+    Ide(#[from] IdeError),
+}
+
+impl CoreError {
+    /// Return a stable machine-readable error code for RPC error frames.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Config(_) => "config_error",
+            Self::Inference(_) => "inference_error",
+            Self::NoModelsAvailable => "no_models_available",
+            Self::Http(_) => "backend_http_error",
+            Self::Protocol(_) => "protocol_error",
+            Self::Json(_) => "json_error",
+            Self::Io(_) => "io_error",
+            Self::DaemonUnavailable(_) => "daemon_unavailable",
+            Self::Internal(_) => "internal_error",
+            Self::Lua(_) => "lua_error",
+            Self::Ide(_) => "ide_error",
+        }
+    }
+}

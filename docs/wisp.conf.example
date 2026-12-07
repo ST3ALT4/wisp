@@ -1,0 +1,152 @@
+# ~/.config/wisp/wisp.conf — complete user-editable configuration for wisp
+# Static settings parse natively in pure safe Rust (< 0.1 ms, zero Lua spawn cost).
+# Optional or disabled settings are commented out (#) with concrete examples.
+
+# --- Machine Workload & OS Headroom ---
+# Options: daily_driver (reserves OS/Neovim cores & safe RAM), pure_ai (all cores/RAM), eco
+machine_profile = daily_driver
+
+# Physical cores strictly reserved for OS, desktop compositor, Neovim, and LSP (auto|0|1|2)
+# Example (dedicated inference box): os_reserved_cores = 0
+# os_reserved_cores = auto
+
+# Minimum MemAvailable reserve in MiB before trimming KV/context (auto|integer)
+# Example (protect ~8 GiB Linux page cache on 32 GiB RAM): min_avail_ram_mib = 2560
+# min_avail_ram_mib = auto
+
+# Trigger memory pressure trimming if swap usage exceeds this MiB ceiling (0 = strict no-swap)
+max_swap_used_mib = 512
+
+# --- Backend & Endpoints ---
+# Active inference backend: llama_cpp | ollama | mock
+backend = llama_cpp
+
+# Primary Think server endpoint (supports http://127.0.0.1:8080 or unix:///tmp/llama.sock)
+llamacpp_url = http://127.0.0.1:8080
+
+# Optional co-resident 0.5B-1B Fast sidecar URL for triage, compaction, and leaf tasks
+# Example: fast_llamacpp_url = http://127.0.0.1:8081
+# fast_llamacpp_url = http://127.0.0.1:8081
+
+# Fallback Ollama endpoint when backend = ollama
+# ollama_url = http://127.0.0.1:11434
+
+# --- Agent & KV Cache Behavior ---
+# Default model tier when --tier is omitted: think | fast
+default_tier = think
+
+# Startup warm-up mode: prefix (pre-warm Slot 0 + mmap pages) | ping (1-tok) | off
+warmup = prefix
+
+# Pinned KV cache slot ID for primary agent loop (0 avoids slot thrashing)
+primary_slot = 0
+
+# Subagent CPU scheduling when Fast sidecar is active: reserved_core | serialized
+subagent_mode = reserved_core
+
+# Optional explicit model name overrides
+# fast_model = qwen-0.6b-q4_k_m
+# think_model = Qwen4-35B-A3B-UD-IQ4_XS
+
+# Optional explicit hardware/context overrides (leave commented for sysprobe auto-tuning)
+# threads = 5
+# num_ctx = 12288
+# harness_cpus = 6,7,8,9,10
+# compaction_trigger_tokens = 9000
+
+# Optional custom Lua harness name or path run by default in `wisp run`
+# Example: default_harness = quick_ask
+# default_harness = quick_ask
+
+# Optional static system prompt customization (keeps Slot 0 KV prefix byte-identical)
+# system_prompt = You are wisp, a concise Rust & Neovim coding agent.
+# system_prompt_append = Prefer zero-copy idioms and minimal SEARCH/REPLACE diffs.
+
+# Optional explicit Neovim RPC socket path (auto-detected from $NVIM when inside Neovim)
+# nvim_socket = /run/user/1000/nvim.1234.0
+# max_steps = 8
+# auto_approve = false
+
+[orchestrator]
+# Orchestration topology: auto | single_model | orchestrator
+mode = auto
+# Child model/server lifeline after completion: free_immediately | idle_ttl | wait_for_user
+child_lifeline = free_immediately
+# Idle grace period in seconds when child_lifeline = idle_ttl
+# idle_ttl_secs = 30
+# KV slot ID pinned for child tasks
+# child_slot = 0
+# Auto-spawn and manage [fast_llama] server process on demand (reaped per child_lifeline)
+# spawn_child_server = false
+
+[tools]
+# Optional tool count or allow/denylist overrides
+# max_tools = 6
+# enabled = read_file, grep_search, edit_file, run_command
+# disabled = run_command
+command_timeout_secs = 30
+
+[verify]
+# Post-edit verification pipeline
+auto_verify = true
+lsp_diagnostics = true
+# Example (auto-run compiler/check after edits): command = cargo check --quiet
+# command = cargo check --quiet
+timeout_secs = 30
+
+[ide]
+# Active IDE bridge adapter (`wisp-ide`): auto | nvim | none
+adapter = auto
+# socket = /run/user/1000/nvim.1234.0
+max_diagnostics = 15
+interactive_approval = true
+
+[llama]
+# Primary Think llama-server executable and GGUF path (used by `wisp server-cmd` & `wisp server start`)
+bin = llama-server
+# model = /path/to/Qwen4-35B-A3B-UD-IQ4_XS.gguf
+host = 127.0.0.1
+port = 8080
+ctx_size = auto
+threads = auto
+parallel = 1
+flash_attn = true
+cache_type_k = q8_0
+cache_type_v = q8_0
+batch_size = 512
+ubatch_size = 256
+# Enable --lazy-mode on for SSD-mmap'd n-gram tables (e.g., Qwen4 Engram)
+# lazy_mode = true
+# Arbitrary extra llama-server flags (e.g., speculative decoding, jinja templates)
+# extra_args = --jinja --spec-type ngram-simple --draft-max 4
+# Automatically launch llama-server on `wisp server start` or when unreachable
+# auto_start = false
+
+[fast_llama]
+# Optional 0.5B-1B Fast sidecar llama-server (setting `model` enables fast_llamacpp_url automatically)
+bin = llama-server
+# model = /path/to/qwen-0.6b-q4_k_m.gguf
+host = 127.0.0.1
+port = 8081
+ctx_size = 2048
+threads = auto
+parallel = 1
+flash_attn = true
+cache_type_k = q8_0
+cache_type_v = q8_0
+batch_size = 256
+ubatch_size = 128
+# lazy_mode = false
+# extra_args = --jinja
+# auto_start = false
+
+[lua]
+# Enable ~/.config/wisp/init.lua & trusted .wisp/init.lua (spawns luajit only if scripts exist)
+enabled = true
+# Custom path to init.lua (default: ~/.config/wisp/init.lua)
+# init = ~/.config/wisp/init.lua
+# Sandbox capabilities granted to Lua tools/harnesses (fs_read, fs_write, shell, net, ide_rpc, nvim_rpc, infer)
+# Example (full automation): capabilities = fs_read, fs_write, shell, ide_rpc, infer
+# capabilities = fs_read, ide_rpc, infer
+# max_instructions = 250000
+# max_memory_kib = 16384

@@ -1,0 +1,78 @@
+# `wisp` Architecture & Implementation Design
+
+> **Core Thesis:** Local CPU agent harnesses fail when they hardcode model names, over-subscribe memory bandwidth/OS RAM, blow the KV cache on tool outputs, or block fast CLI calls on Tokio runtime initialization. `wisp` keeps core execution loops in Rust, adapts live to host hardware + `MachineProfile`, delegates optional extensibility to sandboxed out-of-process LuaJIT, and decouples IDE control behind `wisp-ide`.
+
+---
+
+## 1. Six-Crate Workspace Layout
+
+```
+crates/
+├── wisp-proto/     # Pure DTOs, UDS NDJSON frames, AgentEvent, MachineProfile, MAX_RPC_LINE_BYTES
+├── wisp-ide/       # Editor-agnostic IdeBridge trait, IdeCapabilities, IdeError
+├── wisp-nvim/      # Neovim Msgpack-RPC bridge implementing wisp_ide::IdeBridge
+├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, Host SDK RPC
+├── wisp-core/      # sysprobe, AdaptiveProfile, hyper-backed LocalHttpClient, Orchestrator, ChildLifecycleManager,
+│                   # PrefixManager/ContextBudgeter, ToolExecutor, EventStore, UDS DaemonRuntime
+└── wisp-cli/       # Fast `wisp` binary entrypoint, sync UDS client, terminal-width UI renderer, daemon auto-spawner
+```
+
+### Runtime Architecture
+
+```mermaid
+flowchart LR
+    User["Terminal / Neovim (wisp.nvim)"] -->|"Sync NDJSON UDS"| Daemon["wispd DaemonRuntime (wisp-core)"]
+    Daemon -->|"IdeBridge (wisp-ide)"| Nvim["Neovim Msgpack-RPC (wisp-nvim)"]
+    Daemon -->|"Bitmask Hooks / SDK Stdio"| Lua["Sandboxed /usr/bin/luajit (wisp-lua)"]
+    Daemon -->|"Keep-Alive HTTP/1.1 (hyper LocalHttpClient)"| Primary["llama-server / Ollama (Think Slot 0)"]
+    Daemon -->|"ChildLifecycleManager"| Sidecar["Fast Sidecar / Role Server (Child Slot)"]
+    Daemon -->|"Append-only Logs"| Store["Plain-Text Store (index.tsv + *.log)"]
+```
+
+---
+
+## 2. Adaptive Hardware Governor (`sysprobe` + `MachineProfile`)
+
+At daemon startup and before each session turn, `wisp-core::sysprobe` computes an [`AdaptiveProfile`](../crates/wisp-proto/src/lib.rs):
+1. **CPU Topology & OS Headroom:** Probes physical/logical core counts and L3 cache groups. Under `MachineProfile::DailyDriver` and `Eco`, reserves physical cores for desktop responsiveness and pins `wisp` + tool/build subprocesses onto reserved non-inference cores with optional OS `nice`. `MachineProfile::PureAi` opens all physical cores and inference headroom.
+2. **Memory & Swap Ceiling:** Reads live `/proc/meminfo` (`MemAvailable`, `SwapTotal - SwapFree`). Scales `max_num_ctx`, residency policy (`CoResident`, `SwapOnTierChange`, `SingleModelOnly`), and enforces background RAM/swap watchdog checks.
+3. **Model Footprint Inspection:** Queries `/v1/models` and `/props` (on `llama-server`) or `/api/tags` + `/api/show` (on `Ollama`), preferring tool-capable models cleanly when running `wisp run`.
+
+---
+
+## 3. Inference Transport (`hyper` `LocalHttpClient`), KV Cache & Tool Compaction
+
+- **Battle-Tested Lightweight HTTP/1.1 & UDS:** `crates/wisp-core/src/inference/local_http.rs` wraps `hyper` (`1.x`) + `hyper-util` (`client-legacy`, `http1`, `tokio`) + `http-body-util`, keeping TLS and HTTP/2 compiled out while delegating HTTP/1.1 framing, keep-alive pooling (`60s` idle pool, `30s` TCP keepalive, `TCP_NODELAY`), chunked trailers, and `unix://` domain socket transport (`UnixConnector`) to `hyper`. Connects over `5s` with `8s` discovery timeouts to tolerate remote Tailscale hosts cleanly.
+- **KV Prefix Caching:** `PrefixManager` separates the immutable prefix (`system` prompt + pre-serialized `tools_raw_json` + initial user message) pinned to `id_slot = 0` from dynamic git/LSP diagnostics suffixes injected on the newest turn.
+- **Bounded Tool Outputs:** `ContextBudgeter` and `truncate_tool_output` preserve head + tail diagnostics within `8 KiB` bounds across built-in tools (`read_file`, `edit_file`, `write_file`, `glob_files`, `grep`, `run_command`), IDE snapshots, and post-edit `verify.command` failure output.
+
+---
+
+## 4. Orchestrator, Child Lifelines & Layered Configuration
+
+1. **Layered Configuration (`config.rs` + `conf.rs` + `lua_bridge.rs`):**
+   - Built-in adaptive defaults -> `$XDG_CONFIG_HOME/wisp/wisp.conf` -> `~/.config/wisp/init.lua` (`wisp.setup`) -> workspace `$PWD/.wisp/init.lua` (SHA-256 trust gated) -> CLI flags.
+   - `wisp reload` hot-reloads `wisp.conf`, refreshes Lua hooks/harnesses/tools, clears caches, and rebuilds active backend/sidecar HTTP providers live when backend kind or endpoint URLs change.
+2. **Orchestration Modes & `ChildLifecycleManager`:**
+   - `OrchestrationMode::{Auto, SingleModel, Orchestrator}` lets users run a single primary model or coordinate fast/named worker roles.
+   - `ChildLifecycleManager` enforces `FreeImmediately` (unload/kill immediately after step), `IdleTtl` (keep warm up to `idle_ttl_secs`), or `WaitForUser` (`wisp child status` / `wisp child release` or RAM-pressure eviction).
+
+---
+
+## 5. Sandbox, IPC & Session Storage Invariants
+
+- **LuaJIT Sandboxing:** Runs `/usr/bin/luajit` (falling back to `lua`) out-of-process with a `16 MiB` (`16384 KiB`) memory limit (`max_memory_kib`), stripped dangerous globals (`os.execute`, `io`, `debug`), instruction-count hook aborting runaway scripts (`max_instructions = 250000`), and O(1) bitmask hook gating.
+- **Bounded Framing & Responsive CLI Rendering:** The CLI client uses synchronous `StdUnixStream` + capped `BufReader` (`MAX_RPC_LINE_BYTES`) and formats output via `crates/wisp-cli/src/ui.rs` (`terminal_size` + `unicode-width` + `anstyle`, respecting `COLUMNS`, `NO_COLOR`, `--color`, and raw `stdout` token streaming); the daemon uses `LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES)` and bounded `tokio::sync::mpsc` / `Semaphore` channels.
+- **Plain-Text Transcripts:** Sessions persist under `$XDG_DATA_HOME/wisp/sessions/` in human-inspectable `index.tsv` and `<session_id>.log` files, guarded against path traversal.
+
+---
+
+## 6. Build Status & Related Guides
+
+All core workspace crates (`wisp-proto`, `wisp-ide`, `wisp-nvim`, `wisp-lua`, `wisp-core`, `wisp-cli`) and the Neovim Lua plugin (`lua/wisp`, `plugin/wisp.lua`) are implemented and tested offline with deterministic mocks.
+
+- [User & Quick-Start Guide](../README.md)
+- [Configuration & Tailscale Guide](CONFIGURATION.md)
+- [CLI Reference](CLI_REFERENCE.md)
+- [LuaJIT & Neovim Guide](LUA_AND_NEOVIM.md)
+- [Benchmarks & SLOs](BENCHMARKS.md)
