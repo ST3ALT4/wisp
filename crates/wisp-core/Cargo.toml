@@ -30,7 +30,6 @@ tracing.workspace = true
 uuid.workspace = true
 wisp-ide.workspace = true
 wisp-lua.workspace = true
-wisp-nvim.workspace = true
 wisp-proto.workspace = true
 
 [dev-dependencies]

@@ -31,7 +31,7 @@ fn resolve_llama_command(
     config: &WispConfig,
     fast: bool,
     model_override: Option<String>,
-) -> Result<(String, Vec<String>, String, u16)> {
+) -> Result<(String, Vec<String>, String)> {
     let host = probe_host_for_config(config);
     let profile = compute_adaptive_profile(&host, &[], config, None);
     let mut server_cfg = if fast {
@@ -58,8 +58,9 @@ fn resolve_llama_command(
         )
     };
 
+    let endpoint = server_cfg.endpoint_url();
     let (prog, args) = build_llama_server_argv(&server_cfg, &cpus, default_threads, default_ctx)?;
-    Ok((prog, args, server_cfg.host, server_cfg.port))
+    Ok((prog, args, endpoint))
 }
 
 /// Print the `taskset`-pinned `llama-server` launch command derived from `wisp.conf` and `sysprobe`.
@@ -68,7 +69,7 @@ pub(crate) fn cmd_server_cmd(
     model_override: Option<String>,
     fast: bool,
 ) -> Result<()> {
-    let (prog, args, _, _) = resolve_llama_command(config, fast, model_override)?;
+    let (prog, args, _) = resolve_llama_command(config, fast, model_override)?;
     println!("{}", format_launch_command(&prog, &args));
     Ok(())
 }
@@ -77,7 +78,7 @@ pub(crate) fn cmd_server_cmd(
 pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction) -> Result<()> {
     match action {
         ServerAction::Start { fast } => {
-            let (prog, args, host, port) = resolve_llama_command(config, fast, None)?;
+            let (prog, args, endpoint) = resolve_llama_command(config, fast, None)?;
             let child = Command::new(&prog)
                 .args(&args)
                 .stdin(Stdio::null())
@@ -92,11 +93,10 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction) -> Result<()
             }
             fs::write(&pid_file, child.id().to_string())?;
             println!(
-                "started {} (pid={}, endpoint=http://{}:{})",
+                "started {} (pid={}, endpoint={})",
                 if fast { "fast_llama" } else { "llama" },
                 child.id(),
-                host,
-                port
+                endpoint
             );
         }
         ServerAction::Stop { fast } => {

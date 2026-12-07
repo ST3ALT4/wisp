@@ -59,11 +59,9 @@ subagent_mode = reserved_core
 # default_harness = quick_ask
 
 # Optional static system prompt customization (keeps Slot 0 KV prefix byte-identical)
-# system_prompt = You are wisp, a concise Rust & Neovim coding agent.
+# system_prompt = You are wisp, a concise Rust coding agent.
 # system_prompt_append = Prefer zero-copy idioms and minimal SEARCH/REPLACE diffs.
 
-# Optional explicit Neovim RPC socket path (auto-detected from $NVIM when inside Neovim)
-# nvim_socket = /run/user/1000/nvim.1234.0
 # max_steps = 8
 # auto_approve = false
 
@@ -79,34 +77,15 @@ child_lifeline = free_immediately
 # Auto-spawn and manage [fast_llama] server process on demand (reaped per child_lifeline)
 # spawn_child_server = false
 
-[tools]
-# Optional tool count or allow/denylist overrides
-# max_tools = 6
-# enabled = read_file, grep_search, edit_file, run_command
-# disabled = run_command
-command_timeout_secs = 30
-
-[verify]
-# Post-edit verification pipeline
-auto_verify = true
-lsp_diagnostics = true
-# Example (auto-run compiler/check after edits): command = cargo check --quiet
-# command = cargo check --quiet
-timeout_secs = 30
-
-[ide]
-# Active IDE bridge adapter (`wisp-ide`): auto | nvim | none
-adapter = auto
-# socket = /run/user/1000/nvim.1234.0
-max_diagnostics = 15
-interactive_approval = true
+# Note: Tools, verify, and IDE settings are configured via Lua (`~/.config/wisp/init.lua` -> `wisp.setup({...})`).
 
 [llama]
 # Primary Think llama-server executable and GGUF path (used by `wisp server-cmd` & `wisp server start`)
 bin = llama-server
 # model = /path/to/Qwen4-35B-A3B-UD-IQ4_XS.gguf
-host = 127.0.0.1
-port = 8080
+# Defaults to a Unix Domain Socket on Linux ($XDG_RUNTIME_DIR/wisp-llama.sock); set host = 127.0.0.1 for TCP.
+# host = /run/user/1000/wisp-llama.sock
+# port = 8080
 ctx_size = auto
 threads = auto
 parallel = 1
@@ -126,8 +105,9 @@ ubatch_size = 256
 # Optional 0.5B-1B Fast sidecar llama-server (setting `model` enables fast_llamacpp_url automatically)
 bin = llama-server
 # model = /path/to/qwen-0.6b-q4_k_m.gguf
-host = 127.0.0.1
-port = 8081
+# Defaults to a Unix Domain Socket on Linux ($XDG_RUNTIME_DIR/wisp-fast-llama.sock); set host = 127.0.0.1 for TCP.
+# host = /run/user/1000/wisp-fast-llama.sock
+# port = 8081
 ctx_size = 2048
 threads = auto
 parallel = 1
@@ -145,7 +125,7 @@ ubatch_size = 128
 enabled = true
 # Custom path to init.lua (default: ~/.config/wisp/init.lua)
 # init = ~/.config/wisp/init.lua
-# Sandbox capabilities granted to Lua tools/harnesses (fs_read, fs_write, shell, net, ide_rpc, nvim_rpc, infer)
+# Sandbox capabilities granted to Lua tools/harnesses (fs_read, fs_write, shell, net, ide_rpc, infer)
 # Example (full automation): capabilities = fs_read, fs_write, shell, ide_rpc, infer
 # capabilities = fs_read, ide_rpc, infer
 # max_instructions = 250000

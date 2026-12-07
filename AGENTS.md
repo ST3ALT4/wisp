@@ -7,19 +7,18 @@ Guidelines for AI coding agents working in the **wisp** (*CPU-First Extensible A
 `wisp` is a **Rust**-based client-server agent harness built around:
 1. **Universal CPU & Model Adaptation:** Probe host CPU topology, live available RAM, and backend model footprints at runtime (`sysprobe` + `AdaptiveProfile`). Never hardcode thread counts, RAM sizes, or model names in runtime logic.
 2. **CPU & Memory Discipline:** Fast client startup (`< 10 ms` target), minimal daemon RSS (`< 25 MiB` idle target), zero unnecessary cloning in streaming hot paths, and bounded concurrency (`tokio::sync` channels/semaphores).
-3. **LuaJIT Extensibility & Neovim Integration:** Keep core hot paths (agent loop, context packing, streaming, RPC, I/O) in Rust; expose clean, capability-sandboxed LuaJIT (`mlua`) hooks and `wisp.nvim` Msgpack-RPC interfaces.
+3. **LuaJIT Extensibility & Universal IDE Bridge:** Keep core hot paths (agent loop, context packing, streaming, RPC, I/O) in Rust; expose clean, capability-sandboxed LuaJIT (`mlua`) hooks, Lua-driven configuration (`wisp.setup`), and an editor-agnostic `wisp-ide` bridge (with IDE LSP queries and compact dev-env tools).
 4. **Deterministic Transcripts & Safety:** Emit structured `AgentEvent` records to the plain-text session store (`index.tsv` + `<id>.log`) for inspection/replay, and gate edits/shells behind explicit boundaries.
 
 ---
 
 ## Workspace Structure
 
-Organize code strictly within the 6-crate workspace:
+Organize code strictly within the 5-crate workspace:
 - `crates/wisp-proto`: Pure serializable DTOs, wire protocol, telemetry, and error codes (no heavy runtime/network deps).
-- `crates/wisp-ide`: Editor-agnostic `IdeBridge` trait, capability flags, and error types decoupling core loops from specific IDEs.
-- `crates/wisp-core`: `sysprobe`, `AdaptiveProfile` governor, inference providers (`Ollama`, `llama-server`, `MockProvider`), plain-text session store, UDS daemon, orchestrator, child lifecycle manager, and diff-first tool/verify subsystems.
+- `crates/wisp-ide`: Editor-agnostic `IdeBridge` trait, `LspQuery` contract, capability flags, and error types decoupling core loops from specific IDEs.
+- `crates/wisp-core`: `sysprobe`, `AdaptiveProfile` governor, inference providers (`Ollama`, `llama-server`, `MockProvider`), plain-text session store, UDS daemon, orchestrator, child lifecycle manager, and diff-first/dev-env tool & verify subsystems.
 - `crates/wisp-lua`: Sandboxed LuaJIT worker, bitmask-gated lifecycle hooks, custom roles/tools/harnesses, and Host SDK bridge.
-- `crates/wisp-nvim`: Neovim Msgpack-RPC context and diff proposal bridge implementing `wisp_ide::IdeBridge`.
 - `crates/wisp-cli`: Single `wisp` binary entrypoint, CLI parser, daemon auto-spawner, and future `ratatui` TUI.
 
 ---

@@ -1,8 +1,8 @@
 //! Editor-agnostic IDE bridge traits decoupling `wisp-core` from concrete editors.
 //!
-//! Built-in implementations start with `wisp-nvim` (`NvimRpcClient`), while future IDEs
-//! (e.g., VS Code, Zed, Helix, Emacs) can implement [`IdeBridge`] without changing core
-//! agent, tool, or verification logic.
+//! External IDEs (e.g., Neovim, VS Code, Zed, Helix, Emacs) can implement [`IdeBridge`]
+//! to expose buffer snapshots, diff review, interactive approvals, and IDE LSP queries
+//! without changing core agent, tool, or verification logic.
 
 use async_trait::async_trait;
 use thiserror::Error;
@@ -27,10 +27,40 @@ pub enum IdeError {
     Unsupported(String),
 }
 
-/// Abstract asynchronous interface implemented by IDE adapters (starting with `wisp-nvim`).
+/// Supported compact LSP query operations routed through the connected IDE's LSP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspQueryKind {
+    /// Return bounded workspace or file diagnostics.
+    Diagnostics,
+    /// Resolve symbol definition locations.
+    Definition,
+    /// Find symbol reference locations.
+    References,
+    /// Fetch hover type/doc summary at a cursor position.
+    Hover,
+    /// List document symbols in a file.
+    Symbols,
+}
+
+/// Compact LSP query request routed through [`IdeBridge::lsp_query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspQuery {
+    /// Query kind.
+    pub action: LspQueryKind,
+    /// Optional workspace-relative or absolute file path.
+    pub path: Option<String>,
+    /// Optional 1-based line number.
+    pub line: Option<u32>,
+    /// Optional 1-based column number.
+    pub col: Option<u32>,
+    /// Maximum results to return.
+    pub max_results: usize,
+}
+
+/// Abstract asynchronous interface implemented by IDE adapters.
 #[async_trait]
 pub trait IdeBridge: Send + Sync {
-    /// Identifier of the active IDE adapter (e.g., `"nvim"`).
+    /// Identifier of the active IDE adapter (e.g., `"vscode"`, `"zed"`, `"nvim"`).
     fn ide_name(&self) -> &str;
 
     /// Feature flags declared by this adapter.
@@ -62,6 +92,14 @@ pub trait IdeBridge: Send + Sync {
     async fn reload_buffers(&mut self, files: &[String]) -> Result<(), IdeError> {
         let _ = files;
         Ok(())
+    }
+
+    /// Query the connected IDE's LSP (`diagnostics`, `definition`, `references`, `hover`, `symbols`).
+    async fn lsp_query(&mut self, query: &LspQuery) -> Result<String, IdeError> {
+        let _ = query;
+        Err(IdeError::Unsupported(
+            "LSP queries not supported by this IDE bridge".to_string(),
+        ))
     }
 }
 

@@ -16,9 +16,6 @@ use crate::error::CoreError;
 enum ConfSection {
     Root,
     Orchestrator,
-    Tools,
-    Verify,
-    Ide,
     Llama,
     FastLlama,
     Lua,
@@ -44,9 +41,6 @@ pub fn parse_wisp_conf(raw: &str, cfg: &mut WispConfig) -> Result<(), CoreError>
             section = match name.as_str() {
                 "" | "harness" | "wisp" | "general" => ConfSection::Root,
                 "orchestrator" | "child" => ConfSection::Orchestrator,
-                "tools" => ConfSection::Tools,
-                "verify" => ConfSection::Verify,
-                "ide" | "nvim" => ConfSection::Ide,
                 "llama" | "llama_cpp" | "think" => ConfSection::Llama,
                 "fast_llama" | "fast" => ConfSection::FastLlama,
                 "lua" => ConfSection::Lua,
@@ -72,9 +66,6 @@ pub fn parse_wisp_conf(raw: &str, cfg: &mut WispConfig) -> Result<(), CoreError>
         match section {
             ConfSection::Root => apply_root_key(cfg, &key, &val, line_no + 1)?,
             ConfSection::Orchestrator => apply_orchestrator_key(cfg, &key, &val, line_no + 1)?,
-            ConfSection::Tools => apply_tools_key(cfg, &key, &val, line_no + 1)?,
-            ConfSection::Verify => apply_verify_key(cfg, &key, &val, line_no + 1)?,
-            ConfSection::Ide => apply_ide_key(cfg, &key, &val, line_no + 1)?,
             ConfSection::Llama => apply_llama_key(&mut cfg.llama, &key, &val, line_no + 1)?,
             ConfSection::FastLlama => {
                 apply_llama_key(&mut cfg.fast_llama, &key, &val, line_no + 1)?
@@ -84,13 +75,10 @@ pub fn parse_wisp_conf(raw: &str, cfg: &mut WispConfig) -> Result<(), CoreError>
     }
 
     if !cfg.llamacpp_url_explicit {
-        cfg.llamacpp_url = format!("http://{}:{}", cfg.llama.host, cfg.llama.port);
+        cfg.llamacpp_url = cfg.llama.endpoint_url();
     }
     if cfg.fast_llamacpp_url.is_none() && cfg.fast_llama.model.is_some() {
-        cfg.fast_llamacpp_url = Some(format!(
-            "http://{}:{}",
-            cfg.fast_llama.host, cfg.fast_llama.port
-        ));
+        cfg.fast_llamacpp_url = Some(cfg.fast_llama.endpoint_url());
     }
 
     Ok(())
@@ -201,7 +189,6 @@ fn apply_root_key(
         "default_harness" => cfg.default_harness = non_empty(val),
         "system_prompt" => cfg.system_prompt_override = non_empty(val),
         "system_prompt_append" => cfg.system_prompt_append = non_empty(val),
-        "nvim_socket" => cfg.nvim_socket = non_empty(val),
         "max_steps" => {
             cfg.max_steps_default = val.parse::<u32>().map_err(|_| {
                 CoreError::Config(format!("wisp.conf line {line_no}: invalid max_steps"))
@@ -259,84 +246,6 @@ fn apply_orchestrator_key(
     Ok(())
 }
 
-fn apply_tools_key(
-    cfg: &mut WispConfig,
-    key: &str,
-    val: &str,
-    line_no: usize,
-) -> Result<(), CoreError> {
-    match key {
-        "max_tools" => cfg.tools.max_tools = parse_opt_usize(val, line_no)?,
-        "enabled" => cfg.tools.enabled = Some(parse_csv_list(val)),
-        "disabled" => cfg.tools.disabled = parse_csv_list(val),
-        "command_timeout_secs" => {
-            cfg.tools.command_timeout_secs = val.parse::<u64>().map_err(|_| {
-                CoreError::Config(format!(
-                    "wisp.conf line {line_no}: invalid command_timeout_secs"
-                ))
-            })?;
-        }
-        other => {
-            return Err(CoreError::Config(format!(
-                "wisp.conf line {line_no}: unknown [tools] key '{other}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn apply_verify_key(
-    cfg: &mut WispConfig,
-    key: &str,
-    val: &str,
-    line_no: usize,
-) -> Result<(), CoreError> {
-    match key {
-        "auto_verify" => cfg.verify.auto_verify = parse_bool(val, line_no)?,
-        "lsp_diagnostics" => cfg.verify.lsp_diagnostics = parse_bool(val, line_no)?,
-        "command" => cfg.verify.command = non_empty(val),
-        "timeout_secs" => {
-            cfg.verify.timeout_secs = val.parse::<u64>().map_err(|_| {
-                CoreError::Config(format!("wisp.conf line {line_no}: invalid timeout_secs"))
-            })?;
-        }
-        other => {
-            return Err(CoreError::Config(format!(
-                "wisp.conf line {line_no}: unknown [verify] key '{other}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn apply_ide_key(
-    cfg: &mut WispConfig,
-    key: &str,
-    val: &str,
-    line_no: usize,
-) -> Result<(), CoreError> {
-    match key {
-        "adapter" => {
-            if !val.trim().is_empty() {
-                cfg.ide.adapter = val.trim().to_ascii_lowercase();
-            }
-        }
-        "socket" => cfg.ide.socket = non_empty(val),
-        "max_diagnostics" => {
-            cfg.ide.max_diagnostics = val.parse::<usize>().map_err(|_| {
-                CoreError::Config(format!("wisp.conf line {line_no}: invalid max_diagnostics"))
-            })?;
-        }
-        "interactive_approval" => cfg.ide.interactive_approval = parse_bool(val, line_no)?,
-        other => {
-            return Err(CoreError::Config(format!(
-                "wisp.conf line {line_no}: unknown [ide] key '{other}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn parse_csv_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|s| s.trim().to_string())
@@ -366,6 +275,9 @@ fn apply_llama_key(
             llama.port = val.parse::<u16>().map_err(|_| {
                 CoreError::Config(format!("wisp.conf line {line_no}: invalid port"))
             })?;
+            if llama.host.starts_with('/') || llama.host.starts_with("unix://") {
+                llama.host = "127.0.0.1".to_string();
+            }
         }
         "ctx_size" | "num_ctx" => llama.ctx_size = parse_opt_u32(val, line_no)?,
         "threads" => llama.threads = parse_opt_usize(val, line_no)?,
@@ -504,6 +416,9 @@ fn parse_bool(val: &str, line_no: usize) -> Result<bool, CoreError> {
 /// Canonical example configuration template embedded directly from `docs/wisp.conf.example`.
 const DEFAULT_WISP_CONF_TEMPLATE: &str = include_str!("../../../docs/wisp.conf.example");
 
+/// Canonical starter Lua configuration embedded directly from `docs/init.lua.example`.
+const DEFAULT_INIT_LUA_TEMPLATE: &str = include_str!("../../../docs/init.lua.example");
+
 /// Render a complete, self-documented `wisp.conf` containing every supported setting.
 ///
 /// Active defaults are enabled; disabled/optional settings are commented out with examples.
@@ -515,73 +430,21 @@ pub fn render_default_conf() -> String {
 /// Render a commented starter `~/.config/wisp/init.lua` demonstrating customization and custom harnesses.
 #[must_use]
 pub fn render_default_init_lua() -> String {
-    "\
--- ~/.config/wisp/init.lua — complete LuaJIT customization, orchestrator policy & custom harness SDK
--- Loaded via a pure safe Rust /usr/bin/luajit worker pinned to harness_cpu_ids (0ns overhead for unhooked steps).
+    DEFAULT_INIT_LUA_TEMPLATE.to_string()
+}
 
-wisp.setup({
-  -- Machine profile & inference backend:
-  -- machine_profile = \"daily_driver\", -- daily_driver | pure_ai | eco
-  -- warmup = \"prefix\",
-  -- system_prompt_append = \"Keep diffs minimal and idiomatic.\",
-
-  -- Single-model vs orchestrator & child lifeline control:
-  -- orchestrator = {
-  --   mode = \"orchestrator\",             -- auto | single_model | orchestrator
-  --   child_lifeline = \"free_immediately\", -- free_immediately | idle_ttl | wait_for_user
-  --   idle_ttl_secs = 30,
-  --   spawn_child_server = false,
-  -- },
-
-  -- Tool, verify, IDE & sandbox overrides:
-  -- tools = { disabled = {}, command_timeout_secs = 30 },
-  -- verify = { auto_verify = true, lsp_diagnostics = true, command = \"cargo check --quiet\" },
-  -- ide = { adapter = \"auto\", interactive_approval = true },
-})
-
--- Customize routing, sampling, or switch dynamically to single_model:
--- wisp.on(\"on_route\", function(ctx)
---   if ctx.has_lsp_diagnostics then
---     return { role = \"think\", reasoning_effort = \"low\" }
---   end
--- end)
-
--- Dynamically decide child lifeline after child completes (`free`, `keep`, or `idle_ttl`):
--- wisp.on(\"on_child_done\", function(ev)
---   if ev.duration_ms > 5000 then
---     return { action = \"keep\" } -- wait_for_user if heavy task might follow up
---   end
---   return { action = \"free\" }   -- free RAM immediately
--- end)
-
--- Guard or modify tool calls:
--- wisp.on(\"pre_tool_call\", function(call)
---   if call.name == \"run_command\" and call.arguments.command:match(\"rm %-rf\") then
---     return { action = \"deny\", reason = \"blocked destructive shell command\" }
---   end
---   return { action = \"allow\" }
--- end)
-
--- Register a completely new custom harness (run via `wisp run --harness quick_ask ...`):
-wisp.register_harness(\"quick_ask\", {
-  description = \"Zero-thinking direct answer using Slot 0\",
-  run = function(ctx)
-    local res = wisp.infer({
-      role = \"think\",
-      id_slot = 0,
-      cache_prompt = true,
-      reasoning_effort = \"off\",
-      sampling = { temperature = 0.7, top_p = 0.80, top_k = 20, presence_penalty = 1.5, max_tokens = 512 },
-      messages = {
-        { role = \"system\", content = \"Answer concisely without filler.\" },
-        { role = \"user\", content = ctx.prompt },
-      },
-    })
-    return { text = res.text }
-  end,
-})
-"
-    .to_string()
+/// Create `path` from [`render_default_init_lua`] if it does not already exist; returns `true` when written.
+pub fn ensure_default_init_lua(path: &Path) -> Result<bool, CoreError> {
+    if path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, render_default_init_lua())?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -623,7 +486,7 @@ port = 8091
 
 [lua]
 enabled = true
-capabilities = fs_read, fs_write, nvim_rpc, infer
+capabilities = fs_read, fs_write, ide_rpc, infer
 "#;
         let mut cfg = WispConfig::from_env();
         parse_wisp_conf(raw, &mut cfg)?;
@@ -645,21 +508,6 @@ mode = single_model
 child_lifeline = wait_for_user
 child_slot = 1
 spawn_child_server = true
-
-[tools]
-max_tools = 3
-disabled = run_command
-command_timeout_secs = 15
-
-[verify]
-auto_verify = true
-command = "cargo test"
-timeout_secs = 60
-
-[ide]
-adapter = nvim
-max_diagnostics = 10
-interactive_approval = false
 "#;
         let mut s_cfg = WispConfig::from_env();
         parse_wisp_conf(sections_raw, &mut s_cfg)?;
@@ -673,11 +521,13 @@ interactive_approval = false
         );
         assert_eq!(s_cfg.orchestrator.child_slot, 1);
         assert!(s_cfg.orchestrator.spawn_child_server);
-        assert_eq!(s_cfg.tools.max_tools, Some(3));
-        assert_eq!(s_cfg.tools.disabled, vec!["run_command"]);
-        assert_eq!(s_cfg.verify.command.as_deref(), Some("cargo test"));
-        assert_eq!(s_cfg.ide.adapter, "nvim");
-        assert!(!s_cfg.ide.interactive_approval);
+
+        let dir = tempfile::TempDir::new()?;
+        let lua_path = dir.path().join("init.lua");
+        assert!(ensure_default_init_lua(&lua_path)?);
+        assert!(!ensure_default_init_lua(&lua_path)?);
+        let content = std::fs::read_to_string(&lua_path)?;
+        assert!(content.contains("wisp.setup"));
         Ok(())
     }
 }

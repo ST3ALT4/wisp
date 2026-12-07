@@ -410,7 +410,7 @@ async fn spawn_managed_fast_llama(
     let url = cfg
         .fast_llamacpp_url
         .clone()
-        .unwrap_or_else(|| format!("http://{}:{}", cfg.fast_llama.host, cfg.fast_llama.port));
+        .unwrap_or_else(|| cfg.fast_llama.endpoint_url());
     let provider = LlamaCppProvider::new(&url)?;
 
     let deadline = Instant::now() + Duration::from_secs(10);

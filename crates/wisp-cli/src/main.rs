@@ -18,7 +18,7 @@ use tokio::net::UnixStream as AsyncUnixStream;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
-use wisp_core::conf::{render_default_conf, render_default_init_lua};
+use wisp_core::conf::{ensure_default_init_lua, render_default_conf, render_default_init_lua};
 use wisp_core::config::{
     MAX_STDIN_CONTEXT_BYTES, WispConfig, default_conf_path, default_lua_init_path,
     default_trust_path,
@@ -118,10 +118,7 @@ enum Commands {
         /// Named Lua harness (`wisp.register_harness`) or standalone `.lua` script path.
         #[arg(long)]
         harness: Option<String>,
-        /// Path to Neovim RPC listen socket (`$NVIM`).
-        #[arg(long)]
-        nvim_socket: Option<String>,
-        /// Optional IDE socket path aliasing `--nvim-socket`.
+        /// Optional IDE RPC socket path.
         #[arg(long)]
         ide_socket: Option<String>,
         /// Orchestration mode override (`auto`, `single_model`, `orchestrator`).
@@ -286,7 +283,6 @@ struct RunCommandArgs {
     model: Option<String>,
     reasoning: Option<CliReasoning>,
     harness: Option<String>,
-    nvim_socket: Option<String>,
     ide_socket: Option<String>,
     mode: Option<CliOrchestrationMode>,
     child_lifeline: Option<CliChildLifeline>,
@@ -300,6 +296,13 @@ struct RunCommandArgs {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let mut config = WispConfig::load().context("failed loading wisp.conf configuration")?;
+    if config.lua_enabled {
+        let init_path = config
+            .lua_init_path
+            .clone()
+            .unwrap_or_else(default_lua_init_path);
+        let _ = ensure_default_init_lua(&init_path);
+    }
     let color_mode = if cli.json {
         CliColorMode::Never
     } else {
@@ -347,7 +350,6 @@ fn main() -> Result<()> {
             model,
             reasoning,
             harness,
-            nvim_socket,
             ide_socket,
             mode,
             child_lifeline,
@@ -364,7 +366,6 @@ fn main() -> Result<()> {
                 model,
                 reasoning,
                 harness,
-                nvim_socket,
                 ide_socket,
                 mode,
                 child_lifeline,
@@ -746,7 +747,6 @@ fn cmd_run(config: &WispConfig, opts: RunCommandArgs, out: &CliOutput) -> Result
         prompt,
         stdin_context: context,
         cwd,
-        nvim_socket: opts.nvim_socket.or_else(|| config.nvim_socket.clone()),
         ide_socket: opts.ide_socket.or_else(|| config.ide.socket.clone()),
         tier: opts.tier.map(ModelTier::from),
         model_override: opts.model,

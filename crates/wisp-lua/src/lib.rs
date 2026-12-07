@@ -128,9 +128,7 @@ pub enum Capability {
     Shell,
     /// Perform outbound HTTP/MCP network requests.
     Net,
-    /// Query or propose diffs over the Neovim RPC bridge (legacy alias for [`Capability::IdeRpc`]).
-    NvimRpc,
-    /// Interact with the active IDE bridge (`wisp-ide` / `wisp-nvim`).
+    /// Interact with the active IDE bridge (`wisp-ide`).
     IdeRpc,
     /// Invoke configured local inference backends and child lifelines (`wisp.infer`, `wisp.child`).
     Infer,
@@ -151,16 +149,10 @@ impl CapabilitySet {
         }
     }
 
-    /// Return `true` if `cap` is explicitly allowed (`NvimRpc` and `IdeRpc` interoperate seamlessly).
+    /// Return `true` if `cap` is explicitly allowed.
     #[must_use]
     pub fn allows(&self, cap: Capability) -> bool {
-        match cap {
-            Capability::NvimRpc | Capability::IdeRpc => {
-                self.granted.contains(&Capability::NvimRpc)
-                    || self.granted.contains(&Capability::IdeRpc)
-            }
-            other => self.granted.contains(&other),
-        }
+        self.granted.contains(&cap)
     }
 
     /// Return the number of granted capabilities.
@@ -205,7 +197,7 @@ impl Default for LuaRuntimeConfig {
             max_memory_kib: 16 * 1024,
             capabilities: CapabilitySet::from_iter_caps([
                 Capability::FsRead,
-                Capability::NvimRpc,
+                Capability::IdeRpc,
                 Capability::Infer,
             ]),
             harness_cpus: Vec::new(),
@@ -305,6 +297,11 @@ pub struct LuaToolsOverrides {
     pub disabled: Vec<String>,
     /// Default shell command timeout in seconds.
     pub command_timeout_secs: Option<u64>,
+    /// Directory/file names ignored by `find_files`.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_string_list")]
+    pub find_ignore: Option<Vec<String>>,
+    /// Unified context lines returned by `git_diff` (default 3).
+    pub git_diff_context: Option<u32>,
 }
 
 /// Verification pipeline overrides declared in `wisp.setup({ verify = ... })`.
@@ -323,9 +320,9 @@ pub struct LuaVerifyOverrides {
 /// IDE integration overrides declared in `wisp.setup({ ide = ... })`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LuaIdeOverrides {
-    /// Active IDE adapter (`"auto"`, `"nvim"`, `"none"`).
+    /// Active IDE adapter (`"auto"`, `"none"`).
     pub adapter: Option<String>,
-    /// Explicit IDE RPC socket (`$NVIM` / `--nvim-socket`).
+    /// Explicit IDE RPC socket (`--ide-socket`).
     pub socket: Option<String>,
     /// Maximum LSP diagnostics included per prompt turn.
     pub max_diagnostics: Option<usize>,
@@ -336,7 +333,7 @@ pub struct LuaIdeOverrides {
 /// Sandbox resource quota overrides declared in `wisp.setup({ sandbox = ... })`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LuaSandboxOverrides {
-    /// Granted sandbox capability names (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `nvim_rpc`, `infer`).
+    /// Granted sandbox capability names (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`).
     #[serde(default, deserialize_with = "deserialize_opt_lua_string_list")]
     pub capabilities: Option<Vec<String>>,
     /// Maximum Lua VM instructions per hook/tool call.
@@ -492,10 +489,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_sandbox_denies_shell_and_net_while_allowing_read_and_nvim() {
+    fn default_sandbox_denies_shell_and_net_while_allowing_read_and_ide() {
         let cfg = LuaRuntimeConfig::default();
         assert!(cfg.capabilities.allows(Capability::FsRead));
-        assert!(cfg.capabilities.allows(Capability::NvimRpc));
         assert!(cfg.capabilities.allows(Capability::IdeRpc));
         assert!(cfg.capabilities.allows(Capability::Infer));
         assert!(!cfg.capabilities.allows(Capability::Shell));
@@ -518,9 +514,9 @@ mod tests {
                     "triage": { "model": "qwen:0.6b", "lifeline": "free_immediately" }
                 }
             },
-            "tools": { "max_tools": 4, "disabled": {} },
+            "tools": { "max_tools": 4, "disabled": {}, "find_ignore": [".git", "target"] },
             "verify": { "auto_verify": true, "command": "cargo check" },
-            "ide": { "adapter": "nvim", "interactive_approval": true },
+            "ide": { "adapter": "auto", "interactive_approval": true },
             "sandbox": { "capabilities": ["fs_read", "ide_rpc", "infer"] }
         });
         let parsed: LuaConfigOverrides = serde_json::from_value(val)?;
@@ -540,7 +536,7 @@ mod tests {
         );
         assert_eq!(
             parsed.ide.as_ref().and_then(|i| i.adapter.as_deref()),
-            Some("nvim")
+            Some("auto")
         );
         Ok(())
     }

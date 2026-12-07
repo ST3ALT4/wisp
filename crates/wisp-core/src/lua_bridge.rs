@@ -93,7 +93,6 @@ fn parse_capability(raw: &str) -> Option<Capability> {
         "fs_write" | "write" => Some(Capability::FsWrite),
         "shell" => Some(Capability::Shell),
         "net" => Some(Capability::Net),
-        "nvim_rpc" | "nvim" => Some(Capability::NvimRpc),
         "ide_rpc" | "ide" => Some(Capability::IdeRpc),
         "infer" => Some(Capability::Infer),
         _ => None,
@@ -215,7 +214,7 @@ pub fn apply_lua_overrides(cfg: &mut WispConfig, over: &LuaConfigOverrides) {
     if let Some(ref l) = over.llama {
         apply_llama_overrides(&mut cfg.llama, l);
         if !cfg.llamacpp_url_explicit {
-            cfg.llamacpp_url = format!("http://{}:{}", cfg.llama.host, cfg.llama.port);
+            cfg.llamacpp_url = cfg.llama.endpoint_url();
         }
     }
     if let Some(ref fl) = over.fast_llama {
@@ -223,10 +222,7 @@ pub fn apply_lua_overrides(cfg: &mut WispConfig, over: &LuaConfigOverrides) {
         if cfg.fast_llamacpp_url.is_none()
             && (cfg.fast_llama.model.is_some() || fl.port.is_some() || fl.host.is_some())
         {
-            cfg.fast_llamacpp_url = Some(format!(
-                "http://{}:{}",
-                cfg.fast_llama.host, cfg.fast_llama.port
-            ));
+            cfg.fast_llamacpp_url = Some(cfg.fast_llama.endpoint_url());
         }
     }
     if let Some(ref orch) = over.orchestrator {
@@ -271,6 +267,12 @@ pub fn apply_lua_overrides(cfg: &mut WispConfig, over: &LuaConfigOverrides) {
             && secs > 0
         {
             cfg.tools.command_timeout_secs = secs;
+        }
+        if let Some(ref ignore) = tools.find_ignore {
+            cfg.tools.find_ignore = ignore.clone();
+        }
+        if let Some(ctx) = tools.git_diff_context {
+            cfg.tools.git_diff_context = ctx.min(20);
         }
     }
     if let Some(ref v) = over.verify {
@@ -363,6 +365,9 @@ fn apply_llama_overrides(dst: &mut LlamaServerConfig, src: &LlamaOverrides) {
     }
     if let Some(v) = src.port {
         dst.port = v;
+        if src.host.is_none() && (dst.host.starts_with('/') || dst.host.starts_with("unix://")) {
+            dst.host = "127.0.0.1".to_string();
+        }
     }
     if let Some(v) = src.ctx_size {
         dst.ctx_size = Some(v);
@@ -581,7 +586,7 @@ where
     })
 }
 
-/// Host SDK bridge servicing `wisp.infer`, `wisp.tool`, `wisp.ide`/`wisp.nvim`, `wisp.child`, and system primitives from Lua.
+/// Host SDK bridge servicing `wisp.infer`, `wisp.tool`, `wisp.ide`, `wisp.child`, and system primitives from Lua.
 pub struct CoreSdkBridge {
     /// Active session ID for streamed [`AgentEvent`]s.
     pub session_id: String,
@@ -627,10 +632,10 @@ impl HostSdkHandler for CoreSdkBridge {
         match method {
             "infer" => self.sdk_infer(params).await,
             "tool" => self.sdk_tool(params).await,
-            "ide_snapshot" | "nvim_snapshot" => self.sdk_ide_snapshot().await,
-            "ide_propose_diff" | "nvim_propose_diff" => self.sdk_ide_propose_diff(params).await,
-            "ide_approve" | "nvim_approve" => self.sdk_ide_approve(params).await,
-            "ide_reload" | "nvim_reload" => self.sdk_ide_reload(params).await,
+            "ide_snapshot" => self.sdk_ide_snapshot().await,
+            "ide_propose_diff" => self.sdk_ide_propose_diff(params).await,
+            "ide_approve" => self.sdk_ide_approve(params).await,
+            "ide_reload" => self.sdk_ide_reload(params).await,
             "child_run" => self.sdk_child_run(params).await,
             "child_release" => self.sdk_child_release(params).await,
             "child_status" => Ok(

@@ -409,7 +409,7 @@ pub struct IdeCapabilities {
 /// Editor-agnostic context snapshot extracted from the connected IDE.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct EditorSnapshot {
-    /// Connected IDE adapter name (e.g., `nvim`).
+    /// Connected IDE adapter name (e.g., `lsp`, `vscode`, `zed`).
     pub ide_name: String,
     /// Editor workspace directory.
     pub cwd: String,
@@ -657,9 +657,7 @@ pub struct RunRequest {
     pub stdin_context: Option<String>,
     /// Working directory where the request originated.
     pub cwd: String,
-    /// Optional Neovim RPC listen socket (`$NVIM` or `--nvim-socket`).
-    pub nvim_socket: Option<String>,
-    /// Optional generic IDE RPC socket overriding `nvim_socket` when set.
+    /// Optional generic IDE RPC socket path.
     #[serde(default)]
     pub ide_socket: Option<String>,
     /// Optional explicit tier override (`fast` or `think`).
@@ -1120,7 +1118,7 @@ mod tests {
         }
 
         let snap = EditorSnapshot {
-            ide_name: "nvim".to_string(),
+            ide_name: "lsp".to_string(),
             cwd: "/tmp/repo".to_string(),
             active_file: Some("src/lib.rs".to_string()),
             language_id: Some("rust".to_string()),

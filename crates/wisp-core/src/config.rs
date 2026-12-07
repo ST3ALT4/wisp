@@ -63,13 +63,33 @@ pub struct LlamaServerConfig {
 }
 
 impl LlamaServerConfig {
+    /// Return the effective HTTP or Unix socket endpoint URL for this server configuration.
+    #[must_use]
+    pub fn endpoint_url(&self) -> String {
+        let host = self.host.trim();
+        if host.starts_with("unix://") || host.starts_with("http+unix://") {
+            host.to_string()
+        } else if host.starts_with('/') {
+            format!("unix://{host}")
+        } else {
+            format!("http://{host}:{}", self.port)
+        }
+    }
+
     /// Default configuration for the primary `Think` `llama-server`.
     #[must_use]
     pub fn primary_default() -> Self {
+        let host = if cfg!(target_os = "linux") {
+            default_llama_unix_socket("wisp-llama.sock")
+                .display()
+                .to_string()
+        } else {
+            "127.0.0.1".to_string()
+        };
         Self {
             bin: "llama-server".to_string(),
             model: None,
-            host: "127.0.0.1".to_string(),
+            host,
             port: 8080,
             ctx_size: None,
             threads: None,
@@ -88,10 +108,17 @@ impl LlamaServerConfig {
     /// Default configuration for an optional `0.5B-1B` `Fast` sidecar `llama-server`.
     #[must_use]
     pub fn fast_default() -> Self {
+        let host = if cfg!(target_os = "linux") {
+            default_llama_unix_socket("wisp-fast-llama.sock")
+                .display()
+                .to_string()
+        } else {
+            "127.0.0.1".to_string()
+        };
         Self {
             bin: "llama-server".to_string(),
             model: None,
-            host: "127.0.0.1".to_string(),
+            host,
             port: 8081,
             ctx_size: Some(2048),
             threads: None,
@@ -158,7 +185,7 @@ impl Default for OrchestratorConfig {
     }
 }
 
-/// Tool filtering and execution timeouts (`[tools]` / Lua `wisp.setup({ tools = ... })`).
+/// Tool filtering and execution timeouts (configured via Lua `wisp.setup({ tools = ... })`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPolicyConfig {
     /// Optional explicit cap on built-in tools exposed to the model.
@@ -169,6 +196,10 @@ pub struct ToolPolicyConfig {
     pub disabled: Vec<String>,
     /// Default shell command timeout in seconds.
     pub command_timeout_secs: u64,
+    /// Directory/file names ignored by `find_files`.
+    pub find_ignore: Vec<String>,
+    /// Unified context lines returned by `git_diff`.
+    pub git_diff_context: u32,
 }
 
 impl Default for ToolPolicyConfig {
@@ -178,11 +209,17 @@ impl Default for ToolPolicyConfig {
             enabled: None,
             disabled: Vec::new(),
             command_timeout_secs: 30,
+            find_ignore: vec![
+                ".git".to_string(),
+                "target".to_string(),
+                "node_modules".to_string(),
+            ],
+            git_diff_context: 3,
         }
     }
 }
 
-/// Post-edit verification pipeline configuration (`[verify]` / Lua).
+/// Post-edit verification pipeline configuration (configured via Lua `wisp.setup({ verify = ... })`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyConfig {
     /// Run verification automatically after file edits.
@@ -206,12 +243,12 @@ impl Default for VerifyConfig {
     }
 }
 
-/// Active IDE adapter configuration (`[ide]` / Lua, Neovim-first with extensible `wisp-ide`).
+/// Active IDE adapter configuration (configured via Lua `wisp.setup({ ide = ... })`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdeConfig {
-    /// Adapter selection (`auto`, `nvim`, `none`).
+    /// Adapter selection (`auto`, `none`).
     pub adapter: String,
-    /// Optional IDE socket path overriding `$NVIM`.
+    /// Optional generic IDE RPC socket path.
     pub socket: Option<String>,
     /// Maximum diagnostics captured per snapshot.
     pub max_diagnostics: usize,
@@ -275,8 +312,6 @@ pub struct WispConfig {
     pub max_swap_used_mib: u64,
     /// Optional token threshold triggering rolling history compaction (`WISP_COMPACT_AT_TOKENS`).
     pub compaction_trigger_tokens: Option<u32>,
-    /// Optional Neovim RPC listen socket (`NVIM` or `WISP_NVIM_SOCKET`).
-    pub nvim_socket: Option<String>,
     /// Optional default custom Lua harness name or path (`WISP_HARNESS`).
     pub default_harness: Option<String>,
     /// Optional full replacement for the static system prompt.
@@ -307,7 +342,7 @@ pub struct WispConfig {
     pub tools: ToolPolicyConfig,
     /// Post-edit verification pipeline settings.
     pub verify: VerifyConfig,
-    /// Connected IDE bridge preferences (`wisp-ide` / `wisp-nvim`).
+    /// Connected IDE bridge preferences (`wisp-ide`).
     pub ide: IdeConfig,
 }
 
@@ -318,15 +353,17 @@ impl Default for WispConfig {
 }
 
 impl WispConfig {
-    /// Baseline defaults (preferring `llama.cpp` at `127.0.0.1:8080` and `daily_driver` OS safety).
+    /// Baseline defaults (preferring `llama.cpp` over Unix socket on Linux and `daily_driver` OS safety).
     #[must_use]
     pub fn baseline() -> Self {
+        let llama = LlamaServerConfig::primary_default();
+        let llamacpp_url = llama.endpoint_url();
         Self {
             backend: BackendKind::LlamaCpp,
             machine_profile: MachineProfile::DailyDriver,
             os_reserved_cores: None,
             ollama_url: DEFAULT_OLLAMA_URL.to_string(),
-            llamacpp_url: DEFAULT_LLAMACPP_URL.to_string(),
+            llamacpp_url,
             llamacpp_url_explicit: false,
             fast_llamacpp_url: None,
             socket_path: default_socket_path(),
@@ -343,7 +380,6 @@ impl WispConfig {
             min_avail_ram_mib: None,
             max_swap_used_mib: DEFAULT_MAX_SWAP_USED_MIB,
             compaction_trigger_tokens: None,
-            nvim_socket: None,
             default_harness: None,
             system_prompt_override: None,
             system_prompt_append: None,
@@ -354,7 +390,7 @@ impl WispConfig {
             lua_max_memory_kib: 16 * 1024,
             max_steps_default: 8,
             auto_approve_default: false,
-            llama: LlamaServerConfig::primary_default(),
+            llama,
             fast_llama: LlamaServerConfig::fast_default(),
             orchestrator: OrchestratorConfig::default(),
             tools: ToolPolicyConfig::default(),
@@ -566,9 +602,6 @@ impl WispConfig {
         {
             self.compaction_trigger_tokens = Some(n);
         }
-        if let Some(v) = non_empty_env("WISP_NVIM_SOCKET").or_else(|| non_empty_env("NVIM")) {
-            self.nvim_socket = Some(v);
-        }
         if let Some(v) = non_empty_env("WISP_HARNESS") {
             self.default_harness = Some(v);
         }
@@ -741,8 +774,19 @@ fn normalize_http_url(raw: &str) -> String {
 }
 
 fn default_socket_path() -> PathBuf {
+    default_runtime_socket_path("wisp.sock", "wisp")
+}
+
+/// Default Unix Domain Socket path for managed `llama-server` instances on Linux.
+#[must_use]
+pub fn default_llama_unix_socket(file_name: &str) -> PathBuf {
+    let prefix = file_name.trim_end_matches(".sock");
+    default_runtime_socket_path(file_name, prefix)
+}
+
+fn default_runtime_socket_path(file_name: &str, fallback_prefix: &str) -> PathBuf {
     if let Some(runtime_dir) = dirs::runtime_dir() {
-        return runtime_dir.join("wisp.sock");
+        return runtime_dir.join(file_name);
     }
     let user = env::var("USER")
         .or_else(|_| env::var("LOGNAME"))
@@ -757,7 +801,7 @@ fn default_socket_path() -> PathBuf {
             }
         })
         .collect();
-    env::temp_dir().join(format!("wisp-{safe_user}.sock"))
+    env::temp_dir().join(format!("{fallback_prefix}-{safe_user}.sock"))
 }
 
 fn default_sessions_dir() -> PathBuf {

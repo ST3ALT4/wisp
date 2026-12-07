@@ -48,7 +48,7 @@ pub enum CoreError {
     #[error("lua extension error: {0}")]
     Lua(#[from] LuaRuntimeError),
 
-    /// IDE RPC adapter error (`wisp-ide` / `wisp-nvim`).
+    /// IDE RPC adapter error (`wisp-ide`).
     #[error("IDE adapter error: {0}")]
     Ide(#[from] IdeError),
 }

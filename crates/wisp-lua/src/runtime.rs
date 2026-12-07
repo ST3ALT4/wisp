@@ -47,7 +47,7 @@ pub struct LoadedLuaState {
 /// Host SDK callbacks exposed to Lua tools and custom harnesses (`wisp.infer`, `wisp.tool`, etc.).
 #[async_trait]
 pub trait HostSdkHandler: Send + Sync {
-    /// Handle one SDK RPC (`infer`, `tool`, `nvim_snapshot`, `nvim_propose_diff`, `truncate`, `estimate_tokens`, `ram_mib`, `cpus`, `erase_slot`, `emit`).
+    /// Handle one SDK RPC (`infer`, `tool`, `ide_snapshot`, `ide_propose_diff`, `truncate`, `estimate_tokens`, `ram_mib`, `cpus`, `erase_slot`, `emit`).
     async fn handle_sdk_call(&self, method: &str, params: Value) -> Result<Value, LuaRuntimeError>;
 }
 
@@ -372,8 +372,9 @@ fn required_capability_for_sdk(method: &str, params: &Value) -> Option<Capabilit
         "infer" | "erase_slot" | "child_run" | "child_release" | "models_unload" => {
             Some(Capability::Infer)
         }
-        "nvim_snapshot" | "nvim_propose_diff" | "nvim_approve" | "nvim_reload" | "ide_snapshot"
-        | "ide_propose_diff" | "ide_approve" | "ide_reload" => Some(Capability::IdeRpc),
+        "ide_snapshot" | "ide_propose_diff" | "ide_approve" | "ide_reload" => {
+            Some(Capability::IdeRpc)
+        }
         "verify_run" => Some(Capability::Shell),
         "tool" => match params.get("name").and_then(Value::as_str) {
             Some("edit_file") => Some(Capability::FsWrite),

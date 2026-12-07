@@ -259,7 +259,7 @@ where
             serde_json::json!({
                 "cwd": req.cwd,
                 "git_status": suffix.git_status,
-                "editor": suffix.nvim_snapshot,
+                "editor": suffix.editor_snapshot,
                 "diagnostics": suffix.diagnostics,
             }),
             sdk_bridge.as_ref(),

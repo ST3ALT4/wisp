@@ -4,16 +4,15 @@
 
 ---
 
-## 1. Six-Crate Workspace Layout
+## 1. Five-Crate Workspace Layout
 
 ```
 crates/
 ├── wisp-proto/     # Pure DTOs, UDS NDJSON frames, AgentEvent, MachineProfile, MAX_RPC_LINE_BYTES
-├── wisp-ide/       # Editor-agnostic IdeBridge trait, IdeCapabilities, IdeError
-├── wisp-nvim/      # Neovim Msgpack-RPC bridge implementing wisp_ide::IdeBridge
+├── wisp-ide/       # Editor-agnostic IdeBridge trait, LspQuery contract, IdeCapabilities, IdeError
 ├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, Host SDK RPC
 ├── wisp-core/      # sysprobe, AdaptiveProfile, hyper-backed LocalHttpClient, Orchestrator, ChildLifecycleManager,
-│                   # PrefixManager/ContextBudgeter, ToolExecutor, EventStore, UDS DaemonRuntime
+│                   # PrefixManager/ContextBudgeter, ToolExecutor (with dev-env tools), EventStore, UDS DaemonRuntime
 └── wisp-cli/       # Fast `wisp` binary entrypoint, sync UDS client, terminal-width UI renderer, daemon auto-spawner
 ```
 
@@ -21,8 +20,8 @@ crates/
 
 ```mermaid
 flowchart LR
-    User["Terminal / Neovim (wisp.nvim)"] -->|"Sync NDJSON UDS"| Daemon["wispd DaemonRuntime (wisp-core)"]
-    Daemon -->|"IdeBridge (wisp-ide)"| Nvim["Neovim Msgpack-RPC (wisp-nvim)"]
+    User["Terminal / External IDE"] -->|"Sync NDJSON UDS"| Daemon["wispd DaemonRuntime (wisp-core)"]
+    Daemon -->|"IdeBridge (wisp-ide)"| ExtIDE["External IDE Adapter (IDE LSP + Diff Review)"]
     Daemon -->|"Bitmask Hooks / SDK Stdio"| Lua["Sandboxed /usr/bin/luajit (wisp-lua)"]
     Daemon -->|"Keep-Alive HTTP/1.1 (hyper LocalHttpClient)"| Primary["llama-server / Ollama (Think Slot 0)"]
     Daemon -->|"ChildLifecycleManager"| Sidecar["Fast Sidecar / Role Server (Child Slot)"]
@@ -69,7 +68,7 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 ## 6. Build Status & Related Guides
 
-All core workspace crates (`wisp-proto`, `wisp-ide`, `wisp-nvim`, `wisp-lua`, `wisp-core`, `wisp-cli`) and the Neovim Lua plugin (`lua/wisp`, `plugin/wisp.lua`) are implemented and tested offline with deterministic mocks.
+All core workspace crates (`wisp-proto`, `wisp-ide`, `wisp-lua`, `wisp-core`, `wisp-cli`) are implemented and tested offline with deterministic mocks. External IDE adapters (such as `wisp-nvim`) live in separate repositories implementing `wisp_ide::IdeBridge`.
 
 - [User & Quick-Start Guide](../README.md)
 - [Configuration & Tailscale Guide](CONFIGURATION.md)

@@ -328,7 +328,6 @@ wisp = {
     end,
   },
   ide = ide_api,
-  nvim = ide_api,
   context = {
     truncate = function(text, head, tail, max_bytes)
       return host_rpc("truncate", {

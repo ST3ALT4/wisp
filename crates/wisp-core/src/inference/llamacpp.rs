@@ -114,20 +114,30 @@ pub fn build_llama_server_argv(
     let threads = cfg.threads.unwrap_or(default_threads).max(1);
     let ctx_size = cfg.ctx_size.unwrap_or(default_ctx).max(256);
 
+    let raw_host = cfg.host.trim();
+    let unix_sock = raw_host
+        .strip_prefix("unix://")
+        .or_else(|| raw_host.strip_prefix("http+unix://"))
+        .or_else(|| raw_host.starts_with('/').then_some(raw_host));
+
     let mut server_args = vec![
         "-m".to_string(),
         model.to_string(),
         "--host".to_string(),
-        cfg.host.clone(),
-        "--port".to_string(),
-        cfg.port.to_string(),
+        unix_sock.unwrap_or(raw_host).to_string(),
+    ];
+    if unix_sock.is_none() {
+        server_args.push("--port".to_string());
+        server_args.push(cfg.port.to_string());
+    }
+    server_args.extend([
         "-t".to_string(),
         threads.to_string(),
         "-c".to_string(),
         ctx_size.to_string(),
         "-np".to_string(),
         cfg.parallel.max(1).to_string(),
-    ];
+    ]);
     if cfg.flash_attn {
         server_args.push("-fa".to_string());
         server_args.push("on".to_string());
@@ -893,6 +903,18 @@ mod tests {
         assert!(rendered.contains("-ctk q8_0"));
         assert!(rendered.contains("--lazy-mode on"));
         assert!(rendered.contains("--jinja"));
+        if cfg!(target_os = "linux") {
+            assert!(!rendered.contains("--port"));
+            assert!(cfg.endpoint_url().starts_with("unix://"));
+        } else {
+            assert!(rendered.contains("--port 8080"));
+        }
+
+        let mut tcp_cfg = cfg;
+        tcp_cfg.host = "127.0.0.1".to_string();
+        let (_, tcp_args) = build_llama_server_argv(&tcp_cfg, &[], 4, 4096)?;
+        assert!(tcp_args.windows(2).any(|w| w == ["--port", "8080"]));
+        assert_eq!(tcp_cfg.endpoint_url(), "http://127.0.0.1:8080");
         Ok(())
     }
 }

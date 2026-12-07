@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::time::timeout;
-use wisp_ide::IdeBridge;
+use wisp_ide::{IdeBridge, LspQuery, LspQueryKind};
 use wisp_proto::{AdaptiveProfile, ConcurrencyGate, DiffHunk};
 
 use self::edit::{SearchReplaceBlock, apply_search_replace_text, write_file_atomic};
@@ -126,6 +126,66 @@ pub fn tool_schemas_filtered(
                 }
             }
         }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "find_files",
+                "description": "List workspace files (ignoring build/VCS dirs) without running shell commands.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "pattern": { "type": "string", "description": "Optional case-insensitive substring filter." },
+                        "max_results": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    }
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "lsp_query",
+                "description": "Query the connected IDE's LSP for diagnostics, definition, references, hover, or symbols.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["diagnostics", "definition", "references", "hover", "symbols"] },
+                        "path": { "type": "string" },
+                        "line": { "type": "integer", "minimum": 1 },
+                        "col": { "type": "integer", "minimum": 1 },
+                        "max_results": { "type": "integer", "minimum": 1, "maximum": 50 }
+                    }
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "git_status",
+                "description": "Show compact git branch and working tree status.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "short": { "type": "boolean" }
+                    }
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "git_diff",
+                "description": "Show compact unified git diff for unstaged or staged changes.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "staged": { "type": "boolean" }
+                    }
+                }
+            }
+        }),
     ];
     all.retain(|schema| {
         let name = schema["function"]["name"].as_str().unwrap_or("");
@@ -148,6 +208,10 @@ pub struct ToolPolicy {
     pub command_timeout_secs: u64,
     /// Prompt connected IDE interactively before destructive commands when `!auto_approve`.
     pub interactive_approval: bool,
+    /// Directory/file names ignored by `find_files`.
+    pub find_ignore: Vec<String>,
+    /// Unified context lines returned by `git_diff`.
+    pub git_diff_context: u32,
 }
 
 impl Default for ToolPolicy {
@@ -157,6 +221,12 @@ impl Default for ToolPolicy {
             disabled_tools: Vec::new(),
             command_timeout_secs: 30,
             interactive_approval: true,
+            find_ignore: vec![
+                ".git".to_string(),
+                "target".to_string(),
+                "node_modules".to_string(),
+            ],
+            git_diff_context: 3,
         }
     }
 }
@@ -183,6 +253,8 @@ pub fn build_tool_executor(
             disabled_tools: config.tools.disabled.clone(),
             command_timeout_secs: config.tools.command_timeout_secs,
             interactive_approval: config.ide.interactive_approval,
+            find_ignore: config.tools.find_ignore.clone(),
+            git_diff_context: config.tools.git_diff_context,
         },
     )
 }
@@ -200,6 +272,8 @@ pub struct ToolExecutor {
     disabled_tools: Vec<String>,
     command_timeout_secs: u64,
     interactive_approval: bool,
+    find_ignore: Vec<String>,
+    git_diff_context: u32,
 }
 
 impl ToolExecutor {
@@ -265,6 +339,8 @@ impl ToolExecutor {
             disabled_tools: policy.disabled_tools,
             command_timeout_secs: policy.command_timeout_secs.clamp(1, 300),
             interactive_approval: policy.interactive_approval,
+            find_ignore: policy.find_ignore,
+            git_diff_context: policy.git_diff_context.min(20),
         }
     }
 
@@ -296,6 +372,10 @@ impl ToolExecutor {
             "grep_search" => self.exec_grep(&call.arguments).await,
             "edit_file" => self.exec_edit_file(&call.arguments, ide).await,
             "run_command" => self.exec_command(&call.arguments, ide).await,
+            "find_files" => self.exec_find_files(&call.arguments),
+            "lsp_query" => self.exec_lsp_query(&call.arguments, ide).await,
+            "git_status" => self.exec_git_status(&call.arguments).await,
+            "git_diff" => self.exec_git_diff(&call.arguments).await,
             other => Err(CoreError::Inference(format!("unknown tool '{other}'"))),
         };
 
@@ -631,6 +711,231 @@ struct RunCommandArgs {
     timeout_secs: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct FindFilesArgs {
+    path: Option<String>,
+    pattern: Option<String>,
+    max_results: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LspQueryArgs {
+    action: String,
+    path: Option<String>,
+    line: Option<u32>,
+    col: Option<u32>,
+    max_results: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitStatusArgs {
+    short: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitDiffArgs {
+    path: Option<String>,
+    staged: Option<bool>,
+}
+
+impl ToolExecutor {
+    fn exec_find_files(&self, args_json: &str) -> Result<ToolExecutionOutcome, CoreError> {
+        let args: FindFilesArgs = if args_json.trim().is_empty() {
+            FindFilesArgs {
+                path: None,
+                pattern: None,
+                max_results: None,
+            }
+        } else {
+            serde_json::from_str(args_json)?
+        };
+        let target = args
+            .path
+            .as_deref()
+            .map(|p| self.resolve_workspace_path(p))
+            .unwrap_or_else(|| self.cwd.clone());
+        let max_results = args.max_results.unwrap_or(60).clamp(1, 200);
+        let needle = args
+            .pattern
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut files = Vec::new();
+        let mut stack = vec![target];
+        while let Some(dir) = stack.pop() {
+            if files.len() >= max_results {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && self.find_ignore.iter().any(|ig| ig == name)
+                {
+                    continue;
+                }
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    let rel = p
+                        .strip_prefix(&self.cwd)
+                        .map(|r| r.display().to_string())
+                        .unwrap_or_else(|_| p.display().to_string());
+                    if let Some(ref pat) = needle
+                        && !rel.to_ascii_lowercase().contains(pat)
+                    {
+                        continue;
+                    }
+                    files.push(rel);
+                    if files.len() >= max_results {
+                        break;
+                    }
+                }
+            }
+        }
+        files.sort();
+        let count = files.len();
+        let output = if files.is_empty() {
+            "[no files]".to_string()
+        } else {
+            files.join("\n")
+        };
+        Ok(ToolExecutionOutcome {
+            output,
+            truncated: false,
+            summary: format!("find_files ({count} files)"),
+            edit_info: None,
+        })
+    }
+
+    async fn exec_lsp_query(
+        &self,
+        args_json: &str,
+        ide: Option<&mut (dyn IdeBridge + 'static)>,
+    ) -> Result<ToolExecutionOutcome, CoreError> {
+        let args: LspQueryArgs = serde_json::from_str(args_json)?;
+        let action = match args.action.trim().to_ascii_lowercase().as_str() {
+            "diagnostics" => LspQueryKind::Diagnostics,
+            "definition" => LspQueryKind::Definition,
+            "references" => LspQueryKind::References,
+            "hover" => LspQueryKind::Hover,
+            "symbols" => LspQueryKind::Symbols,
+            other => {
+                return Err(CoreError::Inference(format!(
+                    "unknown lsp_query action '{other}'"
+                )));
+            }
+        };
+        let Some(bridge) = ide else {
+            return Ok(ToolExecutionOutcome {
+                output: "lsp unavailable: no active IDE bridge connected".to_string(),
+                truncated: false,
+                summary: format!("lsp_query {} (unavailable)", args.action),
+                edit_info: None,
+            });
+        };
+
+        let query = LspQuery {
+            action,
+            path: args.path,
+            line: args.line,
+            col: args.col,
+            max_results: args.max_results.unwrap_or(20).clamp(1, 50),
+        };
+        let output = match bridge.lsp_query(&query).await {
+            Ok(res) => res,
+            Err(err) => format!("lsp_query unavailable: {err}"),
+        };
+        Ok(ToolExecutionOutcome {
+            output,
+            truncated: false,
+            summary: format!("lsp_query {}", args.action),
+            edit_info: None,
+        })
+    }
+
+    async fn exec_git_status(&self, args_json: &str) -> Result<ToolExecutionOutcome, CoreError> {
+        let args: GitStatusArgs = if args_json.trim().is_empty() {
+            GitStatusArgs { short: Some(true) }
+        } else {
+            serde_json::from_str(args_json)?
+        };
+        let cmd_str = if args.short.unwrap_or(true) {
+            "git status --short --branch"
+        } else {
+            "git status"
+        };
+        let (_code, output) = run_bounded_shell(
+            &self.cwd,
+            cmd_str,
+            &self.harness_cpus,
+            self.nice_level,
+            self.max_build_jobs,
+            10,
+        )
+        .await?;
+        Ok(ToolExecutionOutcome {
+            output,
+            truncated: false,
+            summary: "git_status".to_string(),
+            edit_info: None,
+        })
+    }
+
+    async fn exec_git_diff(&self, args_json: &str) -> Result<ToolExecutionOutcome, CoreError> {
+        let args: GitDiffArgs = if args_json.trim().is_empty() {
+            GitDiffArgs {
+                path: None,
+                staged: None,
+            }
+        } else {
+            serde_json::from_str(args_json)?
+        };
+        let mut std_cmd = build_pinned_command_with_nice(
+            std::ffi::OsStr::new("git"),
+            &self.harness_cpus,
+            self.nice_level,
+        );
+        std_cmd
+            .arg("diff")
+            .arg(format!("--unified={}", self.git_diff_context));
+        if args.staged.unwrap_or(false) {
+            std_cmd.arg("--staged");
+        }
+        if let Some(ref path) = args.path {
+            std_cmd.arg("--").arg(path);
+        }
+        std_cmd
+            .current_dir(&self.cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut cmd = tokio::process::Command::from(std_cmd);
+        let out = timeout(Duration::from_secs(10), cmd.output())
+            .await
+            .map_err(|_| CoreError::Inference("git_diff timed out".to_string()))??;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let output = if stdout.trim().is_empty() && stderr.trim().is_empty() {
+            "[no diff]".to_string()
+        } else if stderr.trim().is_empty() {
+            stdout
+        } else {
+            format!("{stdout}\n--- stderr ---\n{stderr}")
+        };
+        Ok(ToolExecutionOutcome {
+            output,
+            truncated: false,
+            summary: "git_diff".to_string(),
+            edit_info: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -676,6 +981,49 @@ mod tests {
             .await;
         assert!(edit_res.output.contains("applied 1"));
         assert!(fs::read_to_string(&file)?.contains("println!(\"new\")"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dev_env_tools_find_files_and_lsp_fallback() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        fs::create_dir_all(dir.path().join("src"))?;
+        fs::create_dir_all(dir.path().join("target/debug"))?;
+        fs::write(dir.path().join("src/main.rs"), "fn main() {}\n")?;
+        fs::write(dir.path().join("target/debug/bin"), "ignored")?;
+
+        let exec = ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            ConcurrencyGate::ThrottledConcurrent,
+            true,
+        );
+
+        let found = exec
+            .execute(
+                &ToolCall {
+                    id: "f1".to_string(),
+                    name: "find_files".to_string(),
+                    arguments: "{}".to_string(),
+                },
+                None,
+            )
+            .await;
+        assert!(found.output.contains("src/main.rs"));
+        assert!(!found.output.contains("target/debug/bin"));
+
+        let lsp = exec
+            .execute(
+                &ToolCall {
+                    id: "l1".to_string(),
+                    name: "lsp_query".to_string(),
+                    arguments: r#"{"action":"diagnostics"}"#.to_string(),
+                },
+                None,
+            )
+            .await;
+        assert!(lsp.output.contains("unavailable"));
         Ok(())
     }
 }

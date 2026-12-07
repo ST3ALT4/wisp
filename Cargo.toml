@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/wisp-proto",
     "crates/wisp-ide",
-    "crates/wisp-nvim",
     "crates/wisp-lua",
     "crates/wisp-core",
     "crates/wisp-cli",
@@ -46,7 +45,6 @@ wisp-proto = { path = "crates/wisp-proto" }
 wisp-ide = { path = "crates/wisp-ide" }
 wisp-core = { path = "crates/wisp-core" }
 wisp-lua = { path = "crates/wisp-lua" }
-wisp-nvim = { path = "crates/wisp-nvim" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

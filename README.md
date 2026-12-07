@@ -10,7 +10,7 @@
 | :--- | :--- |
 | **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | `wisp.conf`, machine presets (`daily_driver` / `pure_ai` / `eco`), local `llama-server` / `Ollama`, remote Tailscale setup, orchestrator & child lifelines, and `WISP_*` env vars |
 | **[CLI Reference](docs/CLI_REFERENCE.md)** | Every `wisp` command (`doctor`, `ping`, `ask`, `run`, `child`, `server`, `sessions`, `reload`), `--color` / `--json` piping rules, built-in tools, and session logs |
-| **[LuaJIT & Neovim Guide](docs/LUA_AND_NEOVIM.md)** | `wisp.setup`, sandbox capabilities, `wisp trust`, lifecycle hooks (`on_route`, `pre_tool_call`, `on_child_done`), custom roles/tools/harnesses, Host SDK, and `wisp.nvim` |
+| **[LuaJIT & IDE Guide](docs/LUA_AND_NEOVIM.md)** | `wisp.setup`, sandbox capabilities, `wisp trust`, lifecycle hooks (`on_route`, `pre_tool_call`, `on_child_done`), custom roles/tools/harnesses, Host SDK, and `wisp-ide` |
 | **[System Architecture](docs/ARCHITECTURE.md)** | Six-crate layout, adaptive hardware governor, `hyper`-backed HTTP/1.1 + UDS client, KV prefix pinning, and IPC invariants |
 | **[Benchmarks & SLOs](docs/BENCHMARKS.md)** | Target latency/RSS SLOs, recorded per-turn telemetry fields, and offline verification methodology |
 | **[Example Config](docs/wisp.conf.example)** | Complete commented `wisp.conf` reference template |
@@ -26,7 +26,7 @@
   - [Ollama](https://ollama.com/)
 - **Optional:**
   - `luajit` (`/usr/bin/luajit` or `lua` on `PATH`) for Lua configuration scripts, hooks, custom tools, and harnesses
-  - Neovim (`nvim`) for live buffer diagnostics, interactive diff approvals (`on_diff_proposal`), and `:WispRun`
+  - External IDEs via [`wisp-ide`](crates/wisp-ide) (`IdeBridge`, IDE LSP queries, interactive diff approvals) and built-in dev-env tools (`find_files`, `git_status`, `git_diff`, `lsp_query`)
 
 ### Build & Install from Source
 
@@ -150,8 +150,7 @@ wisp sessions --limit 10   # Browse plain-text session history
 | Crate | Purpose |
 | :--- | :--- |
 | [`crates/wisp-proto`](crates/wisp-proto) | Pure DTOs, UDS NDJSON RPC protocol frames, telemetry structs, and error codes |
-| [`crates/wisp-ide`](crates/wisp-ide) | Editor-agnostic `IdeBridge` trait and capability flags |
-| [`crates/wisp-nvim`](crates/wisp-nvim) | Neovim Msgpack-RPC `IdeBridge` implementation + plugin (`lua/wisp`, `plugin/wisp.lua`) |
+| [`crates/wisp-ide`](crates/wisp-ide) | Editor-agnostic `IdeBridge` trait, `LspQuery` contract, and capability flags |
 | [`crates/wisp-lua`](crates/wisp-lua) | Out-of-process sandboxed `/usr/bin/luajit` worker, bitmask hooks, and SDK RPC bridge |
 | [`crates/wisp-core`](crates/wisp-core) | `sysprobe`, `AdaptiveProfile`, `hyper` HTTP/1.1 + UDS client, orchestrator, `ChildLifecycleManager`, tools/verify, plain-text store, and daemon |
 | [`crates/wisp-cli`](crates/wisp-cli) | `wisp` binary entrypoint, sync UDS client, daemon spawner, and adaptive terminal UI |

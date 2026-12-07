@@ -339,7 +339,7 @@ where
         sfx.diagnostics = Some(bounded);
     }
 
-    let suffix = if sfx.nvim_snapshot.is_some() || sfx.diagnostics.is_some() {
+    let suffix = if sfx.editor_snapshot.is_some() || sfx.diagnostics.is_some() {
         Some(sfx)
     } else {
         None
@@ -358,7 +358,7 @@ pub(super) fn build_suffix(
     snap: Option<&EditorSnapshot>,
     max_diagnostics: usize,
 ) -> DynamicSuffixContext {
-    let nvim_snapshot = snap.map(|s| {
+    let editor_snapshot = snap.map(|s| {
         let file = s.active_file.as_deref().unwrap_or("<unnamed>");
         let ft = s.language_id.as_deref().unwrap_or("-");
         let mut desc = format!(
@@ -392,7 +392,7 @@ pub(super) fn build_suffix(
     DynamicSuffixContext {
         cwd: Some(cwd.to_string()),
         git_status,
-        nvim_snapshot,
+        editor_snapshot,
         diagnostics,
     }
 }
