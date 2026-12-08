@@ -16,7 +16,7 @@ use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{
     AdaptiveProfile, AgentEvent, ChildLifelinePolicy, DelegationRole, InferenceStats,
-    MachineProfile, OrchestrationMode, RunRequest, SubagentSchedulingMode,
+    OrchestrationMode, RunRequest, SubagentSchedulingMode,
 };
 
 use self::verify::{
@@ -162,10 +162,7 @@ where
         .as_ref()
         .is_some_and(|s| !s.diagnostics.is_empty());
 
-    let nice_level = match config.machine_profile {
-        MachineProfile::PureAi => None,
-        MachineProfile::DailyDriver | MachineProfile::Eco => Some(10),
-    };
+    let nice_level = config.effective_nice_level();
     let git_status = collect_git_status(&req.cwd, harness_cpus, nice_level).await;
     let mut suffix = build_suffix(
         &req.cwd,
@@ -289,12 +286,13 @@ where
     let prefix = PrefixManager::new(system_prompt, tools, config.primary_slot);
     let mut budgeter = ContextBudgeter::new(profile.max_num_ctx, config.compaction_trigger_tokens);
 
-    let full_prompt = match req.stdin_context.as_deref() {
+    let raw_prompt = match req.stdin_context.as_deref() {
         Some(ctx) if !ctx.trim().is_empty() => {
             format!("{}\n\n```text\n{}\n```", req.prompt.trim(), ctx.trim_end())
         }
         _ => req.prompt.trim().to_string(),
     };
+    let full_prompt = config.prompt.format_user_prompt(&raw_prompt);
     let mut messages = prefix.build_initial_messages(&full_prompt, &suffix);
 
     if let Some(worker) = lua_worker.as_ref()
@@ -562,13 +560,16 @@ where
             cache_prompt: true,
             reasoning_effort: Some(assignment.decision.effort),
             preserve_thinking: true,
-            sampling: assignment.decision.sampling,
+            sampling: config
+                .sampling
+                .apply(assignment.decision.effort, assignment.decision.sampling),
             tools: prefix.tools_arc(),
             tools_raw_json: prefix.tools_raw_json(),
             tool_choice: None,
             response_format: None,
             grammar: None,
-            stop: Vec::new(),
+            stop: config.prompt.stop.clone(),
+            chat_template_kwargs: config.prompt.chat_template_kwargs.clone(),
         };
 
         let use_fast_sem = assignment.role == DelegationRole::FastWorker
@@ -1081,7 +1082,9 @@ wisp.register_harness("lua_editor", {
         };
         let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
-        let _ = worker.load_configured_scripts().await?;
+        let _ = worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
 
         let provider = Arc::new(MockProvider::sample(vec!["lua-ok".to_string()]));
         let req = RunRequest {
@@ -1165,7 +1168,9 @@ end)
         };
         let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
-        let state = worker.load_configured_scripts().await?;
+        let state = worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
         crate::lua_bridge::apply_lua_state(&mut cfg, &state);
         assert_eq!(cfg.orchestrator.mode, OrchestrationMode::Orchestrator);
         assert_eq!(

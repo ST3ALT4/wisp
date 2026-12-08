@@ -306,7 +306,7 @@ impl UiContext {
         let policy_summary = [
             format!(
                 "profile={} (os_cores={reserved_os})",
-                config.machine_profile
+                config.active_mode_name()
             ),
             format!("mode={}", config.orchestrator.mode),
             format!("lifeline={}", config.orchestrator.child_lifeline),

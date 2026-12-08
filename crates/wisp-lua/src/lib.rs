@@ -406,6 +406,121 @@ pub struct LuaConfigOverrides {
     pub ide: Option<LuaIdeOverrides>,
     /// Lua sandbox capability and quota overrides.
     pub sandbox: Option<LuaSandboxOverrides>,
+    /// Custom or overridden machine mode specs (`wisp.setup({ modes = ... })`).
+    #[serde(default)]
+    pub modes: BTreeMap<String, LuaModeSpec>,
+    /// Custom backend launch specification (`wisp.setup({ backend_exec = ... })`).
+    pub backend_exec: Option<LuaBackendExecOverrides>,
+    /// Prompt formatting, template kwargs, and stop overrides (`wisp.setup({ prompt = ... })`).
+    pub prompt: Option<LuaPromptOverrides>,
+    /// Per-reasoning-effort sampling overrides (`wisp.setup({ sampling = ... })`).
+    pub sampling: Option<LuaSamplingProfiles>,
+}
+
+/// Custom backend launch and readiness probe specification declared in Lua.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LuaBackendExecOverrides {
+    /// Executable command or path (e.g., `"llama-server"`, `"ollama"`, `"vllm"`).
+    pub cmd: Option<String>,
+    /// CLI arguments passed to `cmd`.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_string_list")]
+    pub args: Option<Vec<String>>,
+    /// Extra environment variables passed to the launched backend process.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional working directory for the launched backend process.
+    pub cwd: Option<String>,
+    /// Health probe path appended to `active_backend_url()` (default `"/health"`).
+    pub health_path: Option<String>,
+    /// Readiness probe timeout in seconds (default `20`).
+    pub ready_timeout_secs: Option<u64>,
+    /// Automatically start this backend on `wispd` startup when unreachable.
+    pub auto_start: Option<bool>,
+}
+
+/// Prompt formatting and backend template overrides declared in Lua.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LuaPromptOverrides {
+    /// Replacement static system prompt.
+    pub system: Option<String>,
+    /// Static addendum appended once to the system prompt.
+    pub append: Option<String>,
+    /// Optional prefix prepended to each user prompt turn.
+    pub user_prefix: Option<String>,
+    /// Optional suffix appended to each user prompt turn.
+    pub user_suffix: Option<String>,
+    /// Arbitrary `chat_template_kwargs` forwarded to `llama-server` (e.g., `enable_thinking`).
+    #[serde(default)]
+    pub chat_template_kwargs: BTreeMap<String, serde_json::Value>,
+    /// Default stop sequences passed to inference backends.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_string_list")]
+    pub stop: Option<Vec<String>>,
+}
+
+/// Sampling parameters overriding defaults for one [`ReasoningEffort`] tier.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LuaSamplingOverrides {
+    /// Sampling temperature.
+    pub temperature: Option<f32>,
+    /// Nucleus sampling `top_p`.
+    pub top_p: Option<f32>,
+    /// Top-K sampling cutoff.
+    pub top_k: Option<u32>,
+    /// Optional `min_p` threshold.
+    pub min_p: Option<f32>,
+    /// Presence penalty.
+    pub presence_penalty: Option<f32>,
+    /// Optional repetition penalty.
+    pub repeat_penalty: Option<f32>,
+    /// Maximum output tokens per generation turn.
+    pub max_tokens: Option<u32>,
+}
+
+/// Sampling overrides grouped by reasoning effort (`off`, `low`, `high`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LuaSamplingProfiles {
+    /// Overrides applied when `reasoning_effort == Off`.
+    pub off: Option<LuaSamplingOverrides>,
+    /// Overrides applied when `reasoning_effort == Low`.
+    pub low: Option<LuaSamplingOverrides>,
+    /// Overrides applied when `reasoning_effort == High`.
+    pub high: Option<LuaSamplingOverrides>,
+}
+
+/// Minimal raw numeric hardware snapshot exposed to Lua (`wisp.sys.info()`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct LuaSysInfo {
+    /// Physical CPU cores.
+    pub physical_cores: usize,
+    /// Logical CPU threads.
+    pub logical_cpus: usize,
+    /// Total installed RAM in MiB.
+    pub total_ram_mib: u64,
+    /// Currently available RAM in MiB.
+    pub available_ram_mib: u64,
+    /// Currently used swap space in MiB.
+    pub swap_used_mib: u64,
+    /// 1-minute system load average.
+    pub load_avg_1m: f32,
+}
+
+/// Declarative or dynamically computed machine mode policy (`wisp.register_mode`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LuaModeSpec {
+    /// Physical cores reserved for OS/desktop/editor.
+    pub os_reserved_cores: Option<usize>,
+    /// Minimum available RAM reserve (MiB) protecting OS and page cache.
+    pub min_avail_ram_mib: Option<u64>,
+    /// Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
+    pub max_ram_pct: Option<u64>,
+    /// Maximum inference threads cap for this mode.
+    pub max_threads: Option<usize>,
+    /// Maximum context window (`num_ctx`) cap for this mode.
+    pub max_ctx_cap: Option<u32>,
+    /// OS `nice` priority applied to tool/build child processes (`-20..=19`).
+    pub nice_level: Option<i8>,
+    /// Tokio daemon worker thread count (`1..=4`).
+    pub daemon_worker_threads: Option<usize>,
 }
 
 fn deserialize_lua_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>

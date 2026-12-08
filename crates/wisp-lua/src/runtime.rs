@@ -15,8 +15,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 use crate::{
-    Capability, CapabilitySet, HarnessDescriptor, HookEvent, LuaConfigOverrides, LuaRoleSpec,
-    LuaRuntimeConfig, LuaRuntimeError, LuaToolDescriptor, TrustRegistry,
+    Capability, CapabilitySet, HarnessDescriptor, HookEvent, LuaConfigOverrides, LuaModeSpec,
+    LuaRoleSpec, LuaRuntimeConfig, LuaRuntimeError, LuaSysInfo, LuaToolDescriptor, TrustRegistry,
 };
 
 /// Embedded pure-Lua runtime bootstrapper and Host SDK.
@@ -42,6 +42,8 @@ pub struct LoadedLuaState {
     pub harnesses: Vec<HarnessDescriptor>,
     /// Named custom child/subagent roles (`setup.orchestrator.roles` + `wisp.register_role`).
     pub roles: BTreeMap<String, LuaRoleSpec>,
+    /// Custom or overridden machine mode specs (`setup.modes` + `wisp.register_mode`).
+    pub modes: BTreeMap<String, LuaModeSpec>,
 }
 
 /// Host SDK callbacks exposed to Lua tools and custom harnesses (`wisp.infer`, `wisp.tool`, etc.).
@@ -123,9 +125,17 @@ impl LuaWorker {
 
     /// Discover and load configured user + trusted workspace Lua scripts.
     pub async fn load_configured_scripts(&self) -> Result<LoadedLuaState, LuaRuntimeError> {
-        let scripts = self.resolve_script_paths()?;
-        let mtimes = collect_script_mtimes(&scripts);
-        if scripts.is_empty() {
+        self.load_configured_scripts_with_sys(None).await
+    }
+
+    /// Discover and load configured Lua scripts with a live [`LuaSysInfo`] snapshot for `wisp.sys.info()` and `register_mode`.
+    pub async fn load_configured_scripts_with_sys(
+        &self,
+        sys_info: Option<LuaSysInfo>,
+    ) -> Result<LoadedLuaState, LuaRuntimeError> {
+        let resolved = self.resolve_script_paths()?;
+        let mtimes = collect_script_mtimes(&resolved.watched_paths);
+        if resolved.scripts.is_empty() {
             let empty = LoadedLuaState::default();
             self.hook_mask.store(0, Ordering::Relaxed);
             *self.loaded.lock().await = empty.clone();
@@ -135,7 +145,9 @@ impl LuaWorker {
 
         let req = serde_json::json!({
             "op": "load",
-            "scripts": scripts,
+            "scripts": resolved.scripts,
+            "package_paths": resolved.package_paths,
+            "sys_info": sys_info.unwrap_or_default(),
             "max_instructions": self.runtime_cfg.max_instructions_per_hook,
             "max_memory_kib": self.runtime_cfg.max_memory_kib,
         });
@@ -151,13 +163,21 @@ impl LuaWorker {
 
     /// Reload scripts only when their filesystem paths or modification times changed.
     pub async fn reload_if_changed(&self) -> Result<(LoadedLuaState, bool), LuaRuntimeError> {
-        let scripts = self.resolve_script_paths()?;
-        let mtimes = collect_script_mtimes(&scripts);
+        self.reload_if_changed_with_sys(None).await
+    }
+
+    /// Reload scripts when changed, passing a fresh [`LuaSysInfo`] snapshot if reloaded.
+    pub async fn reload_if_changed_with_sys(
+        &self,
+        sys_info: Option<LuaSysInfo>,
+    ) -> Result<(LoadedLuaState, bool), LuaRuntimeError> {
+        let resolved = self.resolve_script_paths()?;
+        let mtimes = collect_script_mtimes(&resolved.watched_paths);
         if *self.loaded_mtimes.lock().await == mtimes {
             let cached = self.loaded.lock().await.clone();
             return Ok((cached, false));
         }
-        let refreshed = self.load_configured_scripts().await?;
+        let refreshed = self.load_configured_scripts_with_sys(sys_info).await?;
         Ok((refreshed, true))
     }
 
@@ -248,26 +268,75 @@ impl LuaWorker {
         self.exec_worker_op(req, sdk).await
     }
 
-    fn resolve_script_paths(&self) -> Result<Vec<String>, LuaRuntimeError> {
+    fn resolve_script_paths(&self) -> Result<ResolvedLuaPaths, LuaRuntimeError> {
         let mut scripts = Vec::new();
-        if let Some(user_path) = &self.runtime_cfg.user_init_path
-            && user_path.is_file()
-        {
-            scripts.push(user_path.display().to_string());
-        }
-        if let Some(ws_path) = &self.runtime_cfg.workspace_init_path
-            && ws_path.is_file()
-        {
-            if let Some(trust_file) = &self.runtime_cfg.trust_path {
-                TrustRegistry::new(trust_file).verify_trusted(ws_path)?;
-            } else {
-                return Err(LuaRuntimeError::UntrustedWorkspaceScript(
-                    ws_path.display().to_string(),
-                ));
+        let mut package_paths = Vec::new();
+        let mut watched_paths = Vec::new();
+
+        if let Some(user_path) = &self.runtime_cfg.user_init_path {
+            if let Some(user_dir) = user_path.parent() {
+                let lua_dir = user_dir.join("lua");
+                package_paths.push(format!("{}/?.lua", user_dir.display()));
+                package_paths.push(format!("{}/?.lua", lua_dir.display()));
+                package_paths.push(format!("{}/?/init.lua", lua_dir.display()));
+                collect_lua_files_recursive(&lua_dir, &mut watched_paths);
+                if user_path.is_file() {
+                    let s = user_path.display().to_string();
+                    scripts.push(s.clone());
+                    watched_paths.push(s);
+                }
+                let mut dropins = collect_sorted_conf_d(&user_dir.join("conf.d"));
+                for p in dropins.drain(..) {
+                    let s = p.display().to_string();
+                    scripts.push(s.clone());
+                    watched_paths.push(s);
+                }
+            } else if user_path.is_file() {
+                let s = user_path.display().to_string();
+                scripts.push(s.clone());
+                watched_paths.push(s);
             }
-            scripts.push(ws_path.display().to_string());
         }
-        Ok(scripts)
+
+        if let Some(ws_path) = &self.runtime_cfg.workspace_init_path
+            && let Some(ws_dir) = ws_path.parent()
+        {
+            let mut ws_candidates = Vec::new();
+            if ws_path.is_file() {
+                ws_candidates.push(ws_path.clone());
+            }
+            ws_candidates.extend(collect_sorted_conf_d(&ws_dir.join("conf.d")));
+
+            if !ws_candidates.is_empty() {
+                let trust_file = self.runtime_cfg.trust_path.as_ref().ok_or_else(|| {
+                    LuaRuntimeError::UntrustedWorkspaceScript(
+                        ws_candidates[0].display().to_string(),
+                    )
+                })?;
+                let registry = TrustRegistry::new(trust_file);
+                for cand in &ws_candidates {
+                    registry.verify_trusted(cand)?;
+                    let s = cand.display().to_string();
+                    scripts.push(s.clone());
+                    watched_paths.push(s);
+                }
+                let ws_lua_dir = ws_dir.join("lua");
+                let mut ws_mods = Vec::new();
+                collect_lua_files_recursive(&ws_lua_dir, &mut ws_mods);
+                for m in &ws_mods {
+                    registry.verify_trusted(Path::new(m))?;
+                    watched_paths.push(m.clone());
+                }
+                package_paths.push(format!("{}/?.lua", ws_dir.display()));
+                package_paths.push(format!("{}/?.lua", ws_lua_dir.display()));
+                package_paths.push(format!("{}/?/init.lua", ws_lua_dir.display()));
+            }
+        }
+        Ok(ResolvedLuaPaths {
+            scripts,
+            package_paths,
+            watched_paths,
+        })
     }
 
     async fn exec_worker_op(
@@ -377,11 +446,45 @@ fn required_capability_for_sdk(method: &str, params: &Value) -> Option<Capabilit
         }
         "verify_run" => Some(Capability::Shell),
         "tool" => match params.get("name").and_then(Value::as_str) {
-            Some("edit_file") => Some(Capability::FsWrite),
+            Some("edit_file" | "write_file") => Some(Capability::FsWrite),
             Some("run_command") => Some(Capability::Shell),
             _ => Some(Capability::FsRead),
         },
         _ => None,
+    }
+}
+
+struct ResolvedLuaPaths {
+    scripts: Vec<String>,
+    package_paths: Vec<String>,
+    watched_paths: Vec<String>,
+}
+
+fn collect_sorted_conf_d(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("lua"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn collect_lua_files_recursive(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_lua_files_recursive(&p, out);
+        } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("lua") {
+            out.push(p.display().to_string());
+        }
     }
 }
 
@@ -550,6 +653,19 @@ fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRuntimeError> {
         }
     }
 
+    let mut modes = config.modes.clone();
+    if let Some(extra_modes) = val
+        .get("modes")
+        .cloned()
+        .map(serde_json::from_value::<BTreeMap<String, LuaModeSpec>>)
+        .transpose()
+        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua mode descriptor: {e}")))?
+    {
+        for (name, spec) in extra_modes {
+            modes.insert(name.to_ascii_lowercase(), spec);
+        }
+    }
+
     Ok(LoadedLuaState {
         config,
         hook_count,
@@ -557,6 +673,7 @@ fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRuntimeError> {
         tools,
         harnesses,
         roles,
+        modes,
     })
 }
 
@@ -587,6 +704,14 @@ mod tests {
                     }))
                 }
                 "ram_mib" => Ok(serde_json::json!(9800)),
+                "sys_info" => Ok(serde_json::json!({
+                    "physical_cores": 8,
+                    "logical_cpus": 16,
+                    "total_ram_mib": 16384,
+                    "available_ram_mib": 9800,
+                    "swap_used_mib": 0,
+                    "load_avg_1m": 0.5
+                })),
                 _ => Ok(serde_json::json!({})),
             }
         }
@@ -606,8 +731,18 @@ mod tests {
             r#"
 wisp.setup({
   warmup = "ping",
+  machine_profile = "gaming",
   llama = { port = 8095, lazy_mode = true, extra_args = { "--jinja" } }
 })
+
+wisp.register_mode("gaming", function(sys)
+  return {
+    os_reserved_cores = math.max(2, math.floor(sys.physical_cores / 2)),
+    min_avail_ram_mib = math.floor(sys.total_ram_mib / 4),
+    max_ram_pct = 50,
+    nice_level = 15,
+  }
+end)
 
 wisp.on("on_route", function(ctx)
   if ctx.prompt == "quick" then
@@ -643,7 +778,16 @@ wisp.register_harness("mini_custom", {
             ..LuaRuntimeConfig::default()
         };
         let worker = LuaWorker::new(cfg);
-        let state = worker.load_configured_scripts().await?;
+        let state = worker
+            .load_configured_scripts_with_sys(Some(LuaSysInfo {
+                physical_cores: 8,
+                logical_cpus: 16,
+                total_ram_mib: 16384,
+                available_ram_mib: 9800,
+                swap_used_mib: 0,
+                load_avg_1m: 0.5,
+            }))
+            .await?;
         assert_eq!(state.hook_count, 1);
         assert!(worker.has_hook(HookEvent::OnRoute));
         assert!(!worker.has_hook(HookEvent::OnChildDone));
@@ -652,6 +796,14 @@ wisp.register_harness("mini_custom", {
         assert_eq!(state.harnesses.len(), 1);
         assert_eq!(state.config.warmup.as_deref(), Some("ping"));
         assert_eq!(state.config.llama.as_ref().and_then(|l| l.port), Some(8095));
+        let gaming = state
+            .modes
+            .get("gaming")
+            .ok_or("expected gaming mode registered")?;
+        assert_eq!(gaming.os_reserved_cores, Some(4));
+        assert_eq!(gaming.min_avail_ram_mib, Some(4096));
+        assert_eq!(gaming.max_ram_pct, Some(50));
+        assert_eq!(gaming.nice_level, Some(15));
 
         let (_, changed) = worker.reload_if_changed().await?;
         assert!(!changed);
@@ -687,6 +839,125 @@ wisp.register_harness("mini_custom", {
             )
             .await?;
         assert_eq!(harness_out["text"], "reply:hello|ram=9800");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn modular_lua_require_conf_d_deep_merge_and_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if find_lua_binary().is_none() {
+            return Ok(());
+        }
+
+        let dir = TempDir::new()?;
+        let lua_dir = dir.path().join("lua");
+        let conf_d = dir.path().join("conf.d");
+        fs::create_dir_all(&lua_dir)?;
+        fs::create_dir_all(&conf_d)?;
+
+        let mod_file = lua_dir.join("backend_mod.lua");
+        fs::write(
+            &mod_file,
+            r#"
+return {
+  cmd = "llama-server",
+  args = { "--ctx-size", "4096" },
+  auto_start = true,
+}
+"#,
+        )?;
+        fs::write(
+            dir.path().join("init.lua"),
+            r#"
+local b = require("backend_mod")
+wisp.setup({
+  backend_exec = b,
+  tools = { command_timeout_secs = 45 },
+  prompt = {
+    user_prefix = "Task: ",
+    chat_template_kwargs = { enable_thinking = false },
+  },
+})
+"#,
+        )?;
+        fs::write(
+            conf_d.join("10_sampling.lua"),
+            r#"
+wisp.setup({
+  tools = { git_diff_context = 5 },
+  sampling = {
+    off = { temperature = 0.25, top_p = 0.9 },
+    high = { max_tokens = 2048 },
+  },
+})
+"#,
+        )?;
+
+        let worker = LuaWorker::new(LuaRuntimeConfig {
+            user_init_path: Some(dir.path().join("init.lua")),
+            capabilities: default_worker_capabilities(),
+            ..LuaRuntimeConfig::default()
+        });
+        let state = worker.load_configured_scripts().await?;
+        let tools = state.config.tools.as_ref().ok_or("missing tools")?;
+        assert_eq!(tools.command_timeout_secs, Some(45));
+        assert_eq!(tools.git_diff_context, Some(5));
+        assert_eq!(
+            state
+                .config
+                .backend_exec
+                .as_ref()
+                .and_then(|b| b.cmd.as_deref()),
+            Some("llama-server")
+        );
+        assert_eq!(
+            state
+                .config
+                .backend_exec
+                .as_ref()
+                .and_then(|b| b.auto_start),
+            Some(true)
+        );
+        assert_eq!(
+            state
+                .config
+                .prompt
+                .as_ref()
+                .and_then(|p| p.user_prefix.as_deref()),
+            Some("Task: ")
+        );
+        assert_eq!(
+            state
+                .config
+                .sampling
+                .as_ref()
+                .and_then(|s| s.off.as_ref())
+                .and_then(|o| o.temperature),
+            Some(0.25)
+        );
+
+        // Touching required module triggers reload detection.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(
+            &mod_file,
+            r#"
+return {
+  cmd = "ollama",
+  args = { "serve" },
+  auto_start = false,
+}
+"#,
+        )?;
+        let (reloaded, changed) = worker.reload_if_changed().await?;
+        assert!(changed);
+        assert_eq!(
+            reloaded
+                .config
+                .backend_exec
+                .as_ref()
+                .and_then(|b| b.cmd.as_deref()),
+            Some("ollama")
+        );
         Ok(())
     }
 }

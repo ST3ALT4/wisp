@@ -112,6 +112,21 @@ pub fn probe_host() -> HostCapabilities {
     probe_host_for_config(&WispConfig::baseline())
 }
 
+/// Collect minimal raw numeric hardware metrics for Lua `wisp.sys.info()`.
+#[must_use]
+pub fn collect_lua_sys_info() -> wisp_lua::LuaSysInfo {
+    let topo = static_topology();
+    let mem = probe_memory_snapshot();
+    wisp_lua::LuaSysInfo {
+        physical_cores: topo.physical_cores,
+        logical_cpus: topo.logical_cpus,
+        total_ram_mib: mem.total_mib.max(topo.total_ram_mib),
+        available_ram_mib: mem.available_mib,
+        swap_used_mib: mem.swap_used_mib,
+        load_avg_1m: fast_load_avg_1m(),
+    }
+}
+
 /// Probe live host capabilities tuned to `config.machine_profile` and `fast_llamacpp_url`.
 ///
 /// Static CPU topology and SIMD flags are cached once via `OnceLock`; only `/proc/meminfo`
@@ -259,12 +274,16 @@ pub fn compute_adaptive_profile(
             .then_with(|| a.name.cmp(&b.name))
     });
 
+    let mode_spec = config.active_mode_spec();
     let reserve_mib = config.effective_min_avail_ram_mib(host.total_ram_mib);
-    let pct_cap = match config.machine_profile {
-        MachineProfile::PureAi => 80,
-        MachineProfile::DailyDriver => 65,
-        MachineProfile::Eco => 55,
-    };
+    let pct_cap = mode_spec
+        .and_then(|m| m.max_ram_pct)
+        .map(|p| p.clamp(10, 95))
+        .unwrap_or(match config.machine_profile {
+            MachineProfile::PureAi => 80,
+            MachineProfile::DailyDriver => 65,
+            MachineProfile::Eco => 55,
+        });
     let pct_budget = (host.available_ram_mib * pct_cap) / 100;
     let abs_budget = host.available_ram_mib.saturating_sub(reserve_mib);
     let safe_model_budget_mib = pct_budget.min(abs_budget).max(512);
@@ -310,9 +329,12 @@ pub fn compute_adaptive_profile(
     } else {
         compute_inference_threads(host.preferred_inference_cores, config.machine_profile)
     };
+    let mode_capped_threads = mode_spec
+        .and_then(|m| m.max_threads)
+        .map_or(base_threads, |cap| base_threads.min(cap.max(1)));
     let inference_threads = config
         .inference_threads_override
-        .unwrap_or(base_threads)
+        .unwrap_or(mode_capped_threads)
         .max(1);
     if let Some(t) = config.inference_threads_override {
         notes.push(format!(
@@ -321,7 +343,8 @@ pub fn compute_adaptive_profile(
     } else {
         notes.push(format!(
             "profile={} | inference_threads={inference_threads} | os_reserved={:?} | subagent_threads={subagent_threads} ({subagent_mode})",
-            config.machine_profile, host.os_cpu_ids
+            config.active_mode_name(),
+            host.os_cpu_ids
         ));
     }
 
@@ -341,10 +364,16 @@ pub fn compute_adaptive_profile(
     }
 
     let host_ctx_cap = host_context_cap(host.available_ram_mib, config.machine_profile);
+    let mode_ctx_cap = mode_spec
+        .and_then(|m| m.max_ctx_cap)
+        .map_or(u32::MAX, |c| c.max(256));
     let trained_ctx_cap = active_model
         .and_then(|m| m.max_ctx_trained)
         .unwrap_or(u32::MAX);
-    let mut max_num_ctx = base_ctx_cap.min(host_ctx_cap).min(trained_ctx_cap);
+    let mut max_num_ctx = base_ctx_cap
+        .min(host_ctx_cap)
+        .min(mode_ctx_cap)
+        .min(trained_ctx_cap);
     if let Some(ctx_override) = config.num_ctx_override {
         max_num_ctx = ctx_override.min(trained_ctx_cap);
         notes.push(format!("max_num_ctx overridden to {max_num_ctx}"));
@@ -1104,5 +1133,47 @@ mod tests {
 
         let status = "Name:\twispd\nCpus_allowed:\t0fc0\nCpus_allowed_list:\t6-10\n";
         assert_eq!(parse_cpus_allowed_list(status), Some(vec![6, 7, 8, 9, 10]));
+    }
+
+    #[test]
+    fn custom_mode_spec_overrides_reserves_threads_and_ctx() {
+        let mut cfg = WispConfig::from_env();
+        cfg.active_mode = Some("gaming".to_string());
+        cfg.modes.insert(
+            "gaming".to_string(),
+            crate::config::ModeSpec {
+                os_reserved_cores: Some(4),
+                min_avail_ram_mib: Some(6144),
+                max_ram_pct: Some(50),
+                max_threads: Some(2),
+                max_ctx_cap: Some(2048),
+                nice_level: Some(15),
+                daemon_worker_threads: Some(1),
+            },
+        );
+        assert_eq!(cfg.active_mode_name(), "gaming");
+        assert_eq!(cfg.effective_os_reserved_cores(8), 4);
+        assert_eq!(cfg.effective_min_avail_ram_mib(16384), 6144);
+        assert_eq!(cfg.effective_nice_level(), Some(15));
+        assert_eq!(cfg.daemon_worker_threads(), 1);
+
+        let host = HostCapabilities {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            logical_cpus: 16,
+            physical_cores: 8,
+            preferred_inference_cores: 8,
+            compute_cpu_ids: vec![0, 1, 2, 3],
+            subagent_cpu_ids: Vec::new(),
+            harness_cpu_ids: vec![4, 5],
+            os_cpu_ids: vec![6, 7],
+            total_ram_mib: 16384,
+            available_ram_mib: 12288,
+            load_avg_1m: 0.4,
+            simd_features: vec!["avx2".to_string()],
+        };
+        let profile = compute_adaptive_profile(&host, &[], &cfg, None);
+        assert_eq!(profile.inference_threads, 2);
+        assert_eq!(profile.max_num_ctx, 2048);
     }
 }

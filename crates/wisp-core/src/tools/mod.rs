@@ -186,6 +186,21 @@ pub fn tool_schemas_filtered(
                 }
             }
         }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create a new file or overwrite an existing file atomically.",
+                "parameters": {
+                    "type": "object",
+                    "required": ["path", "content"],
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace-relative or absolute file path." },
+                        "content": { "type": "string", "description": "Full file contents to write." }
+                    }
+                }
+            }
+        }),
     ];
     all.retain(|schema| {
         let name = schema["function"]["name"].as_str().unwrap_or("");
@@ -371,6 +386,7 @@ impl ToolExecutor {
             "read_file" => self.exec_read_file(&call.arguments),
             "grep_search" => self.exec_grep(&call.arguments).await,
             "edit_file" => self.exec_edit_file(&call.arguments, ide).await,
+            "write_file" => self.exec_write_file(&call.arguments, ide).await,
             "run_command" => self.exec_command(&call.arguments, ide).await,
             "find_files" => self.exec_find_files(&call.arguments),
             "lsp_query" => self.exec_lsp_query(&call.arguments, ide).await,
@@ -497,34 +513,74 @@ impl ToolExecutor {
         let original = fs::read_to_string(&path)?;
         let (updated, hunks): (String, Vec<DiffHunk>) =
             apply_search_replace_text(&original, &args.blocks, &args.path)?;
-        let hunk_count = hunks.len();
+        self.apply_or_propose_file_change(&args.path, &path, &updated, &hunks, "edit_file", ide)
+            .await
+    }
 
+    async fn exec_write_file(
+        &self,
+        args_json: &str,
+        ide: Option<&mut (dyn IdeBridge + 'static)>,
+    ) -> Result<ToolExecutionOutcome, CoreError> {
+        let args: WriteFileArgs = serde_json::from_str(args_json)?;
+        let path = self.resolve_workspace_path(&args.path);
+        let old_lines = if path.is_file() {
+            fs::read_to_string(&path)
+                .map(|s| s.lines().map(ToString::to_string).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let hunks = vec![DiffHunk {
+            file: args.path.clone(),
+            start_line: 1,
+            old_lines,
+            new_lines: args.content.lines().map(ToString::to_string).collect(),
+            rationale: "write_file".to_string(),
+        }];
+        self.apply_or_propose_file_change(
+            &args.path,
+            &path,
+            &args.content,
+            &hunks,
+            "write_file",
+            ide,
+        )
+        .await
+    }
+
+    async fn apply_or_propose_file_change(
+        &self,
+        display_path: &str,
+        abs_path: &Path,
+        updated: &str,
+        hunks: &[DiffHunk],
+        tool_name: &str,
+        ide: Option<&mut (dyn IdeBridge + 'static)>,
+    ) -> Result<ToolExecutionOutcome, CoreError> {
+        let hunk_count = hunks.len();
         if let Some(bridge) = ide {
-            let abs_str = path.display().to_string();
+            let abs_str = abs_path.display().to_string();
             let ide_label = bridge.ide_name().to_string();
             if let Ok(true) = bridge
-                .propose_diff(&abs_str, &hunks, self.auto_approve)
+                .propose_diff(&abs_str, hunks, self.auto_approve)
                 .await
             {
                 return Ok(ToolExecutionOutcome {
-                    output: format!(
-                        "applied {hunk_count} SEARCH/REPLACE hunk(s) in {ide_label}: {}",
-                        args.path
-                    ),
+                    output: format!("applied {hunk_count} hunk(s) in {ide_label}: {display_path}"),
                     truncated: false,
-                    summary: format!("edited {} via {ide_label} ({hunk_count} hunks)", args.path),
-                    edit_info: Some((args.path, hunk_count, true)),
+                    summary: format!("updated {display_path} via {ide_label} ({hunk_count} hunks)"),
+                    edit_info: Some((display_path.to_string(), hunk_count, true)),
                 });
             }
             if !self.auto_approve {
                 return Ok(ToolExecutionOutcome {
                     output: format!(
-                        "proposed {hunk_count} hunk(s) in {ide_label} for {} (awaiting user acceptance)",
-                        args.path
+                        "proposed {hunk_count} hunk(s) in {ide_label} for {display_path} (awaiting user acceptance)"
                     ),
                     truncated: false,
-                    summary: format!("proposed {} ({hunk_count} hunks)", args.path),
-                    edit_info: Some((args.path, hunk_count, false)),
+                    summary: format!("proposed {display_path} ({hunk_count} hunks)"),
+                    edit_info: Some((display_path.to_string(), hunk_count, false)),
                 });
             }
         }
@@ -532,24 +588,20 @@ impl ToolExecutor {
         if !self.auto_approve {
             return Ok(ToolExecutionOutcome {
                 output: format!(
-                    "edit_file skipped (auto_approve=false and no interactive confirmation): {} ({hunk_count} hunks)",
-                    args.path
+                    "{tool_name} skipped (auto_approve=false and no interactive confirmation): {display_path} ({hunk_count} hunks)"
                 ),
                 truncated: false,
-                summary: format!("pending approval: {}", args.path),
-                edit_info: Some((args.path, hunk_count, false)),
+                summary: format!("pending approval: {display_path}"),
+                edit_info: Some((display_path.to_string(), hunk_count, false)),
             });
         }
 
-        let _ = write_file_atomic(&path, &updated)?;
+        let _ = write_file_atomic(abs_path, updated)?;
         Ok(ToolExecutionOutcome {
-            output: format!(
-                "applied {hunk_count} SEARCH/REPLACE hunk(s) to {}",
-                args.path
-            ),
+            output: format!("wrote {hunk_count} hunk(s) to {display_path}"),
             truncated: false,
-            summary: format!("edited {} ({hunk_count} hunks)", args.path),
-            edit_info: Some((args.path, hunk_count, true)),
+            summary: format!("wrote {display_path} ({hunk_count} hunks)"),
+            edit_info: Some((display_path.to_string(), hunk_count, true)),
         })
     }
 
@@ -736,6 +788,12 @@ struct GitStatusArgs {
 struct GitDiffArgs {
     path: Option<String>,
     staged: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WriteFileArgs {
+    path: String,
+    content: String,
 }
 
 impl ToolExecutor {
@@ -979,8 +1037,26 @@ mod tests {
                 None,
             )
             .await;
-        assert!(edit_res.output.contains("applied 1"));
+        assert!(edit_res.output.contains("wrote 1 hunk(s)"));
         assert!(fs::read_to_string(&file)?.contains("println!(\"new\")"));
+
+        let write_res = exec
+            .execute(
+                &ToolCall {
+                    id: "3".to_string(),
+                    name: "write_file".to_string(),
+                    arguments:
+                        r#"{"path":"created.rs","content":"pub fn ok() -> bool { true }\n"}"#
+                            .to_string(),
+                },
+                None,
+            )
+            .await;
+        assert!(write_res.output.contains("wrote 1 hunk(s)"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("created.rs"))?,
+            "pub fn ok() -> bool { true }\n"
+        );
         Ok(())
     }
 

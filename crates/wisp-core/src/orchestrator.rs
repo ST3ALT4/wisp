@@ -325,6 +325,7 @@ impl Orchestrator {
             response_format: None,
             grammar: Some(TRIAGE_GBNF_GRAMMAR.to_string()),
             stop: vec!["}".to_string()],
+            chat_template_kwargs: std::collections::BTreeMap::new(),
         };
 
         let raw = collect_text(fast_prov.as_ref(), req).await.ok()?;
@@ -395,6 +396,7 @@ impl Orchestrator {
             response_format: None,
             grammar: None,
             stop: Vec::new(),
+            chat_template_kwargs: std::collections::BTreeMap::new(),
         };
         collect_text(fast_prov.as_ref(), req).await
     }

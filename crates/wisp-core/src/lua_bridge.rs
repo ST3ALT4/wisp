@@ -20,8 +20,8 @@ use wisp_proto::{
 
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::{
-    LlamaServerConfig, RoleConfig, WispConfig, default_lua_init_path, default_trust_path,
-    parse_child_lifeline, parse_orchestration_mode,
+    LlamaServerConfig, ModeSpec, RoleConfig, SamplingOverride, WispConfig, default_lua_init_path,
+    default_trust_path, parse_child_lifeline, parse_orchestration_mode,
 };
 use crate::context::budget::truncate_tool_output;
 use crate::error::CoreError;
@@ -29,7 +29,7 @@ use crate::inference::{
     ChatMessage, ChatRequest, CollectedDelta, InferenceProvider, ToolCall, collect_stream_events,
     pre_serialize_tools,
 };
-use crate::sysprobe::fast_available_ram_mib;
+use crate::sysprobe::{collect_lua_sys_info, fast_available_ram_mib};
 use crate::tools::{ToolExecutor, build_tool_executor, run_bounded_shell, tool_schemas_filtered};
 
 /// Result returned from a custom Lua harness run.
@@ -99,8 +99,22 @@ fn parse_capability(raw: &str) -> Option<Capability> {
     }
 }
 
-/// Apply full loaded Lua state (`setup` config + `register_role`) onto [`WispConfig`].
+/// Apply full loaded Lua state (`setup` config + `register_role` + `register_mode`) onto [`WispConfig`].
 pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) {
+    for (name, spec) in &state.modes {
+        cfg.modes.insert(
+            name.to_ascii_lowercase(),
+            ModeSpec {
+                os_reserved_cores: spec.os_reserved_cores,
+                min_avail_ram_mib: spec.min_avail_ram_mib,
+                max_ram_pct: spec.max_ram_pct,
+                max_threads: spec.max_threads,
+                max_ctx_cap: spec.max_ctx_cap,
+                nice_level: spec.nice_level,
+                daemon_worker_threads: spec.daemon_worker_threads,
+            },
+        );
+    }
     apply_lua_overrides(cfg, &state.config);
     for (name, spec) in &state.roles {
         cfg.orchestrator
@@ -119,11 +133,24 @@ pub fn apply_lua_overrides(cfg: &mut WispConfig, over: &LuaConfigOverrides) {
         };
     }
     if let Some(ref mp) = over.machine_profile {
-        cfg.machine_profile = match mp.to_ascii_lowercase().as_str() {
-            "pure_ai" | "pure-ai" | "ai" => MachineProfile::PureAi,
-            "eco" | "low_power" => MachineProfile::Eco,
-            _ => MachineProfile::DailyDriver,
-        };
+        let norm = mp.to_ascii_lowercase();
+        match norm.as_str() {
+            "pure_ai" | "pure-ai" | "ai" => {
+                cfg.machine_profile = MachineProfile::PureAi;
+                cfg.active_mode = None;
+            }
+            "eco" | "low_power" => {
+                cfg.machine_profile = MachineProfile::Eco;
+                cfg.active_mode = None;
+            }
+            "daily_driver" | "daily-driver" | "desktop" => {
+                cfg.machine_profile = MachineProfile::DailyDriver;
+                cfg.active_mode = None;
+            }
+            other => {
+                cfg.active_mode = Some(other.to_string());
+            }
+        }
     }
     if let Some(os_cores) = over.os_reserved_cores {
         cfg.os_reserved_cores = Some(os_cores);
@@ -322,6 +349,92 @@ pub fn apply_lua_overrides(cfg: &mut WispConfig, over: &LuaConfigOverrides) {
             cfg.lua_max_memory_kib = mk;
         }
     }
+    if let Some(ref be) = over.backend_exec {
+        if let Some(ref cmd) = be.cmd
+            && !cmd.trim().is_empty()
+        {
+            cfg.backend_exec.cmd = Some(cmd.trim().to_string());
+        }
+        if let Some(ref args) = be.args {
+            cfg.backend_exec.args = args.clone();
+        }
+        for (k, v) in &be.env {
+            cfg.backend_exec.env.insert(k.clone(), v.clone());
+        }
+        if let Some(ref cwd) = be.cwd
+            && !cwd.trim().is_empty()
+        {
+            cfg.backend_exec.cwd = Some(cwd.trim().to_string());
+        }
+        if let Some(ref hp) = be.health_path
+            && !hp.trim().is_empty()
+        {
+            cfg.backend_exec.health_path = hp.trim().to_string();
+        }
+        if let Some(secs) = be.ready_timeout_secs
+            && secs > 0
+        {
+            cfg.backend_exec.ready_timeout_secs = secs;
+        }
+        if let Some(auto) = be.auto_start {
+            cfg.backend_exec.auto_start = auto;
+        }
+    }
+    if let Some(ref pr) = over.prompt {
+        if let Some(ref sys) = pr.system {
+            cfg.system_prompt_override = Some(sys.clone());
+        }
+        if let Some(ref app) = pr.append {
+            cfg.system_prompt_append = Some(app.clone());
+        }
+        if let Some(ref pre) = pr.user_prefix {
+            cfg.prompt.user_prefix = Some(pre.clone());
+        }
+        if let Some(ref suf) = pr.user_suffix {
+            cfg.prompt.user_suffix = Some(suf.clone());
+        }
+        for (k, v) in &pr.chat_template_kwargs {
+            cfg.prompt.chat_template_kwargs.insert(k.clone(), v.clone());
+        }
+        if let Some(ref stop) = pr.stop {
+            cfg.prompt.stop = stop.clone();
+        }
+    }
+    if let Some(ref samp) = over.sampling {
+        if let Some(ref off) = samp.off {
+            apply_sampling_override(&mut cfg.sampling.off, off);
+        }
+        if let Some(ref low) = samp.low {
+            apply_sampling_override(&mut cfg.sampling.low, low);
+        }
+        if let Some(ref high) = samp.high {
+            apply_sampling_override(&mut cfg.sampling.high, high);
+        }
+    }
+}
+
+fn apply_sampling_override(dst: &mut SamplingOverride, src: &wisp_lua::LuaSamplingOverrides) {
+    if let Some(v) = src.temperature {
+        dst.temperature = Some(v);
+    }
+    if let Some(v) = src.top_p {
+        dst.top_p = Some(v);
+    }
+    if let Some(v) = src.top_k {
+        dst.top_k = Some(v);
+    }
+    if let Some(v) = src.min_p {
+        dst.min_p = Some(v);
+    }
+    if let Some(v) = src.presence_penalty {
+        dst.presence_penalty = Some(v);
+    }
+    if let Some(v) = src.repeat_penalty {
+        dst.repeat_penalty = Some(v);
+    }
+    if let Some(v) = src.max_tokens {
+        dst.max_tokens = Some(v);
+    }
 }
 
 fn role_from_lua_spec(spec: &LuaRoleSpec) -> RoleConfig {
@@ -504,10 +617,7 @@ where
     } = req;
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
-    let nice_level = match config.machine_profile {
-        MachineProfile::PureAi => None,
-        MachineProfile::DailyDriver | MachineProfile::Eco => Some(10),
-    };
+    let nice_level = config.effective_nice_level();
     let executor = build_tool_executor(
         &run_req.cwd,
         config,
@@ -649,6 +759,7 @@ impl HostSdkHandler for CoreSdkBridge {
             "truncate" => Ok(self.sdk_truncate(params)),
             "estimate_tokens" => Ok(self.sdk_estimate_tokens(params)),
             "ram_mib" => Ok(serde_json::json!(fast_available_ram_mib())),
+            "sys_info" => Ok(serde_json::to_value(collect_lua_sys_info()).unwrap_or(Value::Null)),
             "cpus" => Ok(serde_json::json!({ "harness_cpus": self.harness_cpus })),
             "erase_slot" => {
                 let slot = params
@@ -790,7 +901,7 @@ impl CoreSdkBridge {
             .and_then(Value::as_str)
             .map(ToString::to_string);
         let response_format = params.get("response_format").cloned();
-        let stop = params
+        let stop: Vec<String> = params
             .get("stop")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -801,6 +912,11 @@ impl CoreSdkBridge {
             })
             .unwrap_or_default();
 
+        let stop = if stop.is_empty() {
+            self.config.prompt.stop.clone()
+        } else {
+            stop
+        };
         let req = ChatRequest {
             model,
             messages: Arc::from(messages),
@@ -820,6 +936,7 @@ impl CoreSdkBridge {
             response_format,
             grammar,
             stop,
+            chat_template_kwargs: self.config.prompt.chat_template_kwargs.clone(),
         };
 
         self.execute_stream_with_semaphore(provider, use_fast, req)
@@ -1172,7 +1289,8 @@ impl CoreSdkBridge {
                 .get("grammar")
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
-            stop: Vec::new(),
+            stop: self.config.prompt.stop.clone(),
+            chat_template_kwargs: self.config.prompt.chat_template_kwargs.clone(),
         };
 
         let infer_res = self

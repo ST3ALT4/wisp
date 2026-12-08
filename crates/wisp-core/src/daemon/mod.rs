@@ -25,6 +25,8 @@ use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
 use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
+use crate::inference::llamacpp::build_llama_server_argv;
+use crate::inference::local_http::LocalHttpClient;
 use crate::inference::{
     ChatMessage, ChatRequest, InferenceProvider, collect_stream_events, pre_serialize_tools,
 };
@@ -68,6 +70,17 @@ pub struct DaemonRuntime {
     inference_semaphore: Arc<Semaphore>,
     fast_semaphore: Arc<Semaphore>,
     active_model: Mutex<Option<String>>,
+    managed_primary: Mutex<Option<ManagedPrimaryServer>>,
+}
+
+struct ManagedPrimaryServer {
+    child: tokio::process::Child,
+}
+
+impl Drop for ManagedPrimaryServer {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
 }
 
 impl DaemonRuntime {
@@ -114,6 +127,7 @@ impl DaemonRuntime {
             inference_semaphore: Arc::new(Semaphore::new(1)),
             fast_semaphore: Arc::new(Semaphore::new(1)),
             active_model: Mutex::new(None),
+            managed_primary: Mutex::new(None),
         }
     }
 
@@ -172,7 +186,9 @@ impl DaemonRuntime {
         self.workspace_workers.lock().await.clear();
 
         let (hooks, tools, harnesses) = if let Some(worker) = &self.lua_worker {
-            let state = worker.load_configured_scripts().await?;
+            let state = worker
+                .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+                .await?;
             apply_lua_state(&mut next, &state);
             let harnesses = state.harnesses.into_iter().map(|h| h.name).collect();
             (state.hook_count, state.tools.len(), harnesses)
@@ -232,7 +248,9 @@ impl DaemonRuntime {
         let ws_init = cwd.join(".wisp").join("init.lua");
         if !ws_init.is_file() {
             if let Some(worker) = &self.lua_worker {
-                let (state, _) = worker.reload_if_changed().await?;
+                let (state, _) = worker
+                    .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+                    .await?;
                 apply_lua_state(cfg, &state);
                 return Ok(Some(Arc::clone(worker)));
             }
@@ -245,7 +263,9 @@ impl DaemonRuntime {
             if let Some((saved_mtime, cached)) = cache.get(cwd)
                 && *saved_mtime == mtime
             {
-                let (state, _) = cached.reload_if_changed().await?;
+                let (state, _) = cached
+                    .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+                    .await?;
                 apply_lua_state(cfg, &state);
                 return Ok(Some(Arc::clone(cached)));
             }
@@ -253,7 +273,9 @@ impl DaemonRuntime {
 
         let lua_cfg = build_lua_runtime_config(cfg, Some(cwd), harness_cpus, true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
-        let state = worker.load_configured_scripts().await?;
+        let state = worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
         apply_lua_state(cfg, &state);
 
         let mut cache = self.workspace_workers.lock().await;
@@ -358,7 +380,8 @@ impl DaemonRuntime {
             tool_choice: None,
             response_format: None,
             grammar: None,
-            stop: Vec::new(),
+            stop: cfg.prompt.stop.clone(),
+            chat_template_kwargs: cfg.prompt.chat_template_kwargs.clone(),
         };
         let provider = self.primary_provider().await;
         if let Err(err) = provider.warmup(req).await {
@@ -366,6 +389,102 @@ impl DaemonRuntime {
         } else {
             tracing::info!(mode = %cfg.warmup_mode, slot = cfg.primary_slot, "background warm-up completed");
         }
+    }
+
+    /// Spawn the primary backend process when `llama.auto_start` or `backend_exec.auto_start` is enabled and unreachable.
+    pub async fn ensure_primary_backend_started(&self) {
+        let cfg = self.config.read().await.clone();
+        if !(cfg.backend_exec.auto_start || cfg.llama.auto_start) {
+            return;
+        }
+        let endpoint = cfg.active_backend_url().to_string();
+        let health_path = if cfg.backend == wisp_proto::BackendKind::Ollama
+            && cfg.backend_exec.health_path == "/health"
+        {
+            "/api/tags".to_string()
+        } else {
+            cfg.backend_exec.health_path.clone()
+        };
+        if let Ok(http) = LocalHttpClient::new(&endpoint, Duration::from_secs(2))
+            && http
+                .get_bytes(&health_path, Duration::from_secs(2))
+                .await
+                .is_ok()
+        {
+            return;
+        }
+
+        let mut guard = self.managed_primary.lock().await;
+        if let Some(existing) = guard.as_mut()
+            && existing.child.try_wait().ok().flatten().is_none()
+        {
+            return;
+        }
+
+        let host = probe_host_for_config(&cfg);
+        let profile = compute_adaptive_profile(&host, &[], &cfg, None);
+        let launch = if let Some(cmd) = cfg.backend_exec.cmd.as_deref() {
+            Ok((cmd.to_string(), cfg.backend_exec.args.clone()))
+        } else if cfg.backend == wisp_proto::BackendKind::LlamaCpp && cfg.llama.model.is_some() {
+            build_llama_server_argv(
+                &cfg.llama,
+                &host.compute_cpu_ids,
+                profile.inference_threads.max(1),
+                profile.max_num_ctx,
+            )
+        } else {
+            return;
+        };
+
+        let (prog, args) = match launch {
+            Ok(spec) => spec,
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot auto-start primary backend");
+                return;
+            }
+        };
+
+        let mut cmd = tokio::process::Command::new(&prog);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(ref cwd) = cfg.backend_exec.cwd {
+            cmd.current_dir(cwd);
+        }
+        if !cfg.backend_exec.env.is_empty() {
+            cmd.envs(&cfg.backend_exec.env);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(program = %prog, error = %err, "failed spawning primary backend");
+                return;
+            }
+        };
+
+        let deadline =
+            Instant::now() + Duration::from_secs(cfg.backend_exec.ready_timeout_secs.clamp(1, 120));
+        if let Ok(http) = LocalHttpClient::new(&endpoint, Duration::from_secs(2)) {
+            while Instant::now() < deadline {
+                if let Ok(Some(status)) = child.try_wait() {
+                    tracing::warn!(program = %prog, %status, "auto-started backend exited early");
+                    return;
+                }
+                if http
+                    .get_bytes(&health_path, Duration::from_secs(2))
+                    .await
+                    .is_ok()
+                {
+                    tracing::info!(program = %prog, %endpoint, "auto-started primary backend ready");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        *guard = Some(ManagedPrimaryServer { child });
     }
 }
 
@@ -398,7 +517,9 @@ pub async fn serve_until_shutdown(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), CoreError> {
     if let Some(worker) = &runtime.lua_worker
-        && let Ok(state) = worker.load_configured_scripts().await
+        && let Ok(state) = worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await
     {
         let prev = runtime.config.read().await.clone();
         let mut next = prev.clone();
@@ -408,6 +529,8 @@ pub async fn serve_until_shutdown(
         }
         *runtime.config.write().await = next;
     }
+
+    runtime.ensure_primary_backend_started().await;
 
     if runtime.config.read().await.warmup_mode != WarmupMode::Off {
         let rt_warm = Arc::clone(&runtime);
@@ -805,13 +928,16 @@ async fn handle_ask(
         ResidencyPolicy::SwapOnTierChange | ResidencyPolicy::SingleModelOnly => "2m".to_string(),
     });
 
+    let sys_prompt = cfg.system_prompt_override.clone().unwrap_or_else(|| {
+        "You are wisp, a concise, accurate coding assistant. Answer directly without fluff."
+            .to_string()
+    });
+    let formatted_user = cfg.prompt.format_user_prompt(&full_prompt);
     let chat_req = ChatRequest {
         model,
         messages: Arc::from([
-            ChatMessage::system(
-                "You are wisp, a concise, accurate coding assistant. Answer directly without fluff.",
-            ),
-            ChatMessage::user(full_prompt),
+            ChatMessage::system(sys_prompt),
+            ChatMessage::user(formatted_user),
         ]),
         num_ctx: profile.max_num_ctx,
         num_thread: profile.inference_threads,
@@ -820,13 +946,14 @@ async fn handle_ask(
         cache_prompt: true,
         reasoning_effort: Some(route.effort),
         preserve_thinking: false,
-        sampling: route.sampling,
+        sampling: cfg.sampling.apply(route.effort, route.sampling),
         tools: Arc::new(Vec::new()),
         tools_raw_json: None,
         tool_choice: None,
         response_format: None,
         grammar: None,
-        stop: Vec::new(),
+        stop: cfg.prompt.stop.clone(),
+        chat_template_kwargs: cfg.prompt.chat_template_kwargs.clone(),
     };
 
     let rx = primary_provider.stream_chat(chat_req).await?;

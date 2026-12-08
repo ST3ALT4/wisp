@@ -2,6 +2,8 @@
 
 use wisp_proto::{ReasoningEffort, SamplingParams};
 
+use crate::config::SamplingProfilesConfig;
+
 use crate::inference::ChatMessage;
 
 /// Output of pre-flight turn classification.
@@ -146,7 +148,17 @@ impl TurnRouter {
 /// Return calibrated sampling parameters paired with a [`ReasoningEffort`] mode.
 #[must_use]
 pub fn sampling_for_effort(effort: ReasoningEffort, max_tokens: Option<u32>) -> SamplingParams {
-    match effort {
+    sampling_for_effort_with_config(effort, max_tokens, &SamplingProfilesConfig::default())
+}
+
+/// Return calibrated sampling parameters applying configured Lua [`SamplingProfilesConfig`] overrides.
+#[must_use]
+pub fn sampling_for_effort_with_config(
+    effort: ReasoningEffort,
+    max_tokens: Option<u32>,
+    profiles: &SamplingProfilesConfig,
+) -> SamplingParams {
+    let base = match effort {
         ReasoningEffort::Off => SamplingParams {
             temperature: 0.7,
             top_p: 0.80,
@@ -165,7 +177,8 @@ pub fn sampling_for_effort(effort: ReasoningEffort, max_tokens: Option<u32>) -> 
             repeat_penalty: None,
             max_tokens,
         },
-    }
+    };
+    profiles.apply(effort, base)
 }
 
 /// Strip `reasoning_content` from committed assistant history once a final answer is delivered.

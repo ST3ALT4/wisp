@@ -41,9 +41,39 @@ pub fn apply_search_replace_text(
 
         let (byte_start, byte_end) = find_unique_span(&current, &block.search, idx)?;
         let start_line = line_number_at_offset(&current, byte_start);
-        let matched_slice = &current[byte_start..byte_end];
-        let old_lines: Vec<String> = matched_slice.lines().map(ToString::to_string).collect();
-        let new_lines: Vec<String> = block.replace.lines().map(ToString::to_string).collect();
+
+        let mut next =
+            String::with_capacity(current.len() - (byte_end - byte_start) + block.replace.len());
+        next.push_str(&current[..byte_start]);
+        next.push_str(&block.replace);
+        next.push_str(&current[byte_end..]);
+
+        let line_start = current[..byte_start].rfind('\n').map_or(0, |p| p + 1);
+        let (old_line_end, new_line_end) = if current[byte_start..byte_end].ends_with('\n')
+            && (block.replace.ends_with('\n') || block.replace.is_empty())
+        {
+            (
+                byte_end - 1,
+                (byte_start + block.replace.len())
+                    .saturating_sub(usize::from(!block.replace.is_empty())),
+            )
+        } else {
+            let tail_nl = current[byte_end..]
+                .find('\n')
+                .unwrap_or(current.len() - byte_end);
+            (
+                byte_end + tail_nl,
+                byte_start + block.replace.len() + tail_nl,
+            )
+        };
+        let old_lines: Vec<String> = current[line_start..old_line_end]
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        let new_lines: Vec<String> = next[line_start..new_line_end]
+            .lines()
+            .map(ToString::to_string)
+            .collect();
 
         hunks.push(DiffHunk {
             file: file_path.to_string(),
@@ -52,12 +82,6 @@ pub fn apply_search_replace_text(
             new_lines,
             rationale: format!("SEARCH/REPLACE block #{}", idx + 1),
         });
-
-        let mut next =
-            String::with_capacity(current.len() - (byte_end - byte_start) + block.replace.len());
-        next.push_str(&current[..byte_start]);
-        next.push_str(&block.replace);
-        next.push_str(&current[byte_end..]);
         current = next;
     }
 
@@ -190,6 +214,17 @@ mod tests {
         assert!(updated.contains("let x = 42;"));
         assert_eq!(hunks.len(), 1);
         assert_eq!(hunks[0].start_line, 2);
+
+        let (_, inline_hunks) = apply_search_replace_text(
+            "fn f() {\n    let y = 2;\n}\n",
+            &[SearchReplaceBlock {
+                search: "let y = 2;".to_string(),
+                replace: "let y = 99;".to_string(),
+            }],
+            "inline.rs",
+        )?;
+        assert_eq!(inline_hunks[0].old_lines, vec!["    let y = 2;"]);
+        assert_eq!(inline_hunks[0].new_lines, vec!["    let y = 99;"]);
 
         let ambiguous = "let v = 1;\nlet v = 1;\n";
         let err = apply_search_replace_text(

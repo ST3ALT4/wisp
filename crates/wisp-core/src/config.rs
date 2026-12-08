@@ -135,6 +135,25 @@ impl LlamaServerConfig {
     }
 }
 
+/// Custom or overridden machine mode specification (configured via Lua `wisp.register_mode` / `wisp.setup({ modes = ... })`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModeSpec {
+    /// Physical cores reserved for OS/desktop/editor.
+    pub os_reserved_cores: Option<usize>,
+    /// Minimum available RAM reserve (MiB) protecting OS and page cache.
+    pub min_avail_ram_mib: Option<u64>,
+    /// Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
+    pub max_ram_pct: Option<u64>,
+    /// Maximum inference threads cap for this mode.
+    pub max_threads: Option<usize>,
+    /// Maximum context window (`num_ctx`) cap for this mode.
+    pub max_ctx_cap: Option<u32>,
+    /// OS `nice` priority applied to tool/build child processes (`-20..=19`).
+    pub nice_level: Option<i8>,
+    /// Tokio daemon worker thread count (`1..=4`).
+    pub daemon_worker_threads: Option<usize>,
+}
+
 /// Custom named role specification configurable via `wisp.setup({ orchestrator = { roles = ... } })` or `wisp.register_role`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RoleConfig {
@@ -243,6 +262,140 @@ impl Default for VerifyConfig {
     }
 }
 
+/// Custom backend launch and readiness probe configuration (Lua `wisp.setup({ backend_exec = ... })`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendExecConfig {
+    /// Executable command or path (e.g., `"llama-server"`, `"ollama"`, `"vllm"`).
+    pub cmd: Option<String>,
+    /// CLI arguments passed to `cmd`.
+    pub args: Vec<String>,
+    /// Extra environment variables passed to the launched backend process.
+    pub env: BTreeMap<String, String>,
+    /// Optional working directory for the launched backend process.
+    pub cwd: Option<String>,
+    /// Health check path appended to `active_backend_url()` (e.g., `"/health"` or `"/api/tags"`).
+    pub health_path: String,
+    /// Readiness probe timeout in seconds.
+    pub ready_timeout_secs: u64,
+    /// Automatically spawn the backend on `wispd` startup when unreachable.
+    pub auto_start: bool,
+}
+
+impl Default for BackendExecConfig {
+    fn default() -> Self {
+        Self {
+            cmd: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            health_path: "/health".to_string(),
+            ready_timeout_secs: 20,
+            auto_start: false,
+        }
+    }
+}
+
+/// Prompt formatting and backend template settings (Lua `wisp.setup({ prompt = ... })`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PromptConfig {
+    /// Optional prefix prepended to each user prompt turn.
+    pub user_prefix: Option<String>,
+    /// Optional suffix appended to each user prompt turn.
+    pub user_suffix: Option<String>,
+    /// Arbitrary `chat_template_kwargs` forwarded to `llama-server`.
+    pub chat_template_kwargs: BTreeMap<String, serde_json::Value>,
+    /// Default stop sequences passed to inference backends.
+    pub stop: Vec<String>,
+}
+
+impl PromptConfig {
+    /// Format `prompt` with configured `user_prefix` and `user_suffix`.
+    #[must_use]
+    pub fn format_user_prompt(&self, prompt: &str) -> String {
+        let mut out = String::new();
+        if let Some(prefix) = self.user_prefix.as_deref()
+            && !prefix.is_empty()
+        {
+            out.push_str(prefix);
+        }
+        out.push_str(prompt);
+        if let Some(suffix) = self.user_suffix.as_deref()
+            && !suffix.is_empty()
+        {
+            out.push_str(suffix);
+        }
+        out
+    }
+}
+
+/// Sampling overrides for a single reasoning effort tier.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SamplingOverride {
+    /// Sampling temperature.
+    pub temperature: Option<f32>,
+    /// Nucleus sampling `top_p`.
+    pub top_p: Option<f32>,
+    /// Top-K cutoff.
+    pub top_k: Option<u32>,
+    /// Optional `min_p` cutoff.
+    pub min_p: Option<f32>,
+    /// Presence penalty.
+    pub presence_penalty: Option<f32>,
+    /// Optional repetition penalty.
+    pub repeat_penalty: Option<f32>,
+    /// Maximum generated tokens per turn.
+    pub max_tokens: Option<u32>,
+}
+
+/// Per-reasoning-effort sampling overrides (Lua `wisp.setup({ sampling = ... })`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SamplingProfilesConfig {
+    /// Overrides for `ReasoningEffort::Off`.
+    pub off: SamplingOverride,
+    /// Overrides for `ReasoningEffort::Low`.
+    pub low: SamplingOverride,
+    /// Overrides for `ReasoningEffort::High`.
+    pub high: SamplingOverride,
+}
+
+impl SamplingProfilesConfig {
+    /// Apply configured overrides for `effort` onto a baseline [`wisp_proto::SamplingParams`].
+    #[must_use]
+    pub fn apply(
+        &self,
+        effort: ReasoningEffort,
+        mut base: wisp_proto::SamplingParams,
+    ) -> wisp_proto::SamplingParams {
+        let ov = match effort {
+            ReasoningEffort::Off => &self.off,
+            ReasoningEffort::Low => &self.low,
+            ReasoningEffort::High => &self.high,
+        };
+        if let Some(v) = ov.temperature {
+            base.temperature = v;
+        }
+        if let Some(v) = ov.top_p {
+            base.top_p = v;
+        }
+        if let Some(v) = ov.top_k {
+            base.top_k = v;
+        }
+        if let Some(v) = ov.min_p {
+            base.min_p = Some(v);
+        }
+        if let Some(v) = ov.presence_penalty {
+            base.presence_penalty = v;
+        }
+        if let Some(v) = ov.repeat_penalty {
+            base.repeat_penalty = Some(v);
+        }
+        if base.max_tokens.is_none() {
+            base.max_tokens = ov.max_tokens;
+        }
+        base
+    }
+}
+
 /// Active IDE adapter configuration (configured via Lua `wisp.setup({ ide = ... })`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdeConfig {
@@ -274,7 +427,11 @@ pub struct WispConfig {
     pub backend: BackendKind,
     /// Machine workload preset (`daily_driver`, `pure_ai`, `eco`).
     pub machine_profile: MachineProfile,
-    /// Optional explicit physical core reserve for OS/Neovim/LSP (`None` = auto from `machine_profile`).
+    /// Optional active custom/named mode key (`wisp.register_mode` / `WISP_PROFILE`).
+    pub active_mode: Option<String>,
+    /// Custom or overridden machine mode specifications populated from Lua.
+    pub modes: BTreeMap<String, ModeSpec>,
+    /// Optional explicit physical core reserve for OS/editor/LSP (`None` = auto from `machine_profile` or active mode).
     pub os_reserved_cores: Option<usize>,
     /// Base URL for the Ollama backend.
     pub ollama_url: String,
@@ -344,6 +501,12 @@ pub struct WispConfig {
     pub verify: VerifyConfig,
     /// Connected IDE bridge preferences (`wisp-ide`).
     pub ide: IdeConfig,
+    /// Custom backend launch and readiness probe specification.
+    pub backend_exec: BackendExecConfig,
+    /// Prompt formatting, template kwargs, and stop overrides.
+    pub prompt: PromptConfig,
+    /// Per-reasoning-effort sampling overrides.
+    pub sampling: SamplingProfilesConfig,
 }
 
 impl Default for WispConfig {
@@ -361,6 +524,8 @@ impl WispConfig {
         Self {
             backend: BackendKind::LlamaCpp,
             machine_profile: MachineProfile::DailyDriver,
+            active_mode: None,
+            modes: BTreeMap::new(),
             os_reserved_cores: None,
             ollama_url: DEFAULT_OLLAMA_URL.to_string(),
             llamacpp_url,
@@ -396,6 +561,9 @@ impl WispConfig {
             tools: ToolPolicyConfig::default(),
             verify: VerifyConfig::default(),
             ide: IdeConfig::default(),
+            backend_exec: BackendExecConfig::default(),
+            prompt: PromptConfig::default(),
+            sampling: SamplingProfilesConfig::default(),
         }
     }
 
@@ -421,11 +589,29 @@ impl WispConfig {
         Ok(cfg)
     }
 
-    /// Compute the number of physical cores reserved strictly for the OS/desktop/Neovim.
+    /// Return the canonical active mode name (`active_mode` if set, otherwise `machine_profile` slug).
+    #[must_use]
+    pub fn active_mode_name(&self) -> String {
+        self.active_mode
+            .clone()
+            .unwrap_or_else(|| self.machine_profile.to_string())
+    }
+
+    /// Return the Lua [`ModeSpec`] matching the active mode or built-in profile name, if registered.
+    #[must_use]
+    pub fn active_mode_spec(&self) -> Option<&ModeSpec> {
+        let key = self.active_mode_name().to_ascii_lowercase();
+        self.modes.get(&key)
+    }
+
+    /// Compute the number of physical cores reserved strictly for the OS/desktop/editor.
     #[must_use]
     pub fn effective_os_reserved_cores(&self, preferred_cores: usize) -> usize {
         if let Some(explicit) = self.os_reserved_cores {
             return explicit.min(preferred_cores.saturating_sub(1));
+        }
+        if let Some(mode_cores) = self.active_mode_spec().and_then(|m| m.os_reserved_cores) {
+            return mode_cores.min(preferred_cores.saturating_sub(1));
         }
         match self.machine_profile {
             MachineProfile::PureAi => 0,
@@ -447,6 +633,9 @@ impl WispConfig {
     pub fn effective_min_avail_ram_mib(&self, total_ram_mib: u64) -> u64 {
         if let Some(explicit) = self.min_avail_ram_mib {
             return explicit;
+        }
+        if let Some(mode_ram) = self.active_mode_spec().and_then(|m| m.min_avail_ram_mib) {
+            return mode_ram;
         }
         match self.machine_profile {
             MachineProfile::PureAi => 1024,
@@ -490,12 +679,34 @@ impl WispConfig {
         }
     }
 
-    /// Return Tokio daemon worker thread count matched to `machine_profile`.
+    /// Return Tokio daemon worker thread count matched to active mode or `machine_profile`.
     #[must_use]
-    pub const fn daemon_worker_threads(&self) -> usize {
+    pub fn daemon_worker_threads(&self) -> usize {
+        if let Some(n) = self
+            .active_mode_spec()
+            .and_then(|m| m.daemon_worker_threads)
+        {
+            return n.clamp(1, 4);
+        }
         match self.machine_profile {
             MachineProfile::PureAi => 2,
             MachineProfile::DailyDriver | MachineProfile::Eco => 1,
+        }
+    }
+
+    /// Return the OS `nice` priority for tool/build child processes.
+    #[must_use]
+    pub fn effective_nice_level(&self) -> Option<i8> {
+        if let Some(nice) = self.active_mode_spec().and_then(|m| m.nice_level) {
+            return if nice == 0 {
+                None
+            } else {
+                Some(nice.clamp(-20, 19))
+            };
+        }
+        match self.machine_profile {
+            MachineProfile::PureAi => None,
+            MachineProfile::DailyDriver | MachineProfile::Eco => Some(10),
         }
     }
 
@@ -509,11 +720,24 @@ impl WispConfig {
             };
         }
         if let Some(raw) = non_empty_env("WISP_PROFILE") {
-            self.machine_profile = match raw.to_ascii_lowercase().as_str() {
-                "pure_ai" | "pure-ai" | "ai" => MachineProfile::PureAi,
-                "eco" | "low_power" => MachineProfile::Eco,
-                _ => MachineProfile::DailyDriver,
-            };
+            let norm = raw.to_ascii_lowercase();
+            match norm.as_str() {
+                "pure_ai" | "pure-ai" | "ai" => {
+                    self.machine_profile = MachineProfile::PureAi;
+                    self.active_mode = None;
+                }
+                "eco" | "low_power" => {
+                    self.machine_profile = MachineProfile::Eco;
+                    self.active_mode = None;
+                }
+                "daily_driver" | "daily-driver" | "desktop" => {
+                    self.machine_profile = MachineProfile::DailyDriver;
+                    self.active_mode = None;
+                }
+                other => {
+                    self.active_mode = Some(other.to_string());
+                }
+            }
         }
         if let Some(raw) = non_empty_env("WISP_OS_CORES") {
             if raw.eq_ignore_ascii_case("auto") {

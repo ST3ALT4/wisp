@@ -4,7 +4,7 @@ pub mod llamacpp;
 pub mod local_http;
 pub mod ollama;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -135,6 +135,8 @@ pub struct ChatRequest {
     pub grammar: Option<String>,
     /// Optional stop sequences to cut generation immediately after structured outputs.
     pub stop: Vec<String>,
+    /// Optional extra `chat_template_kwargs` forwarded to `llama-server`.
+    pub chat_template_kwargs: BTreeMap<String, serde_json::Value>,
 }
 
 /// Pre-serialize a slice of JSON tool schemas into a cached [`RawValue`].

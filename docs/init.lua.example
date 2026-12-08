@@ -1,12 +1,14 @@
--- ~/.config/wisp/init.lua — canonical LuaJIT configuration, lifecycle hooks & custom harness SDK
--- Loaded via a sandboxed /usr/bin/luajit worker pinned to harness_cpu_ids (0ns overhead for unhooked steps).
+-- ~/.config/wisp/init.lua — canonical modular LuaJIT configuration, lifecycle hooks & custom harness SDK
+-- Modular config support:
+--   * Place `require`-able modules in `~/.config/wisp/lua/*.lua` (or `.wisp/lua/*.lua`)
+--   * Place auto-loaded drop-ins in `~/.config/wisp/conf.d/*.lua` (or trusted `.wisp/conf.d/*.lua`)
+--   * Multiple `wisp.setup({...})` calls deep-merge nested tables automatically.
 
 wisp.setup({
   -- Machine profile & inference backend:
   backend = "llama_cpp",            -- llama_cpp | ollama | mock
   machine_profile = "daily_driver", -- daily_driver | pure_ai | eco
   warmup = "prefix",
-  -- system_prompt_append = "Keep diffs minimal and idiomatic.",
 
   -- Primary llama-server (defaults to Unix Domain Socket on Linux: $XDG_RUNTIME_DIR/wisp-llama.sock):
   -- llama = {
@@ -16,6 +18,32 @@ wisp.setup({
   --   flash_attn = true,
   --   cache_type_k = "q8_0",
   --   cache_type_v = "q8_0",
+  --   auto_start = false,
+  -- },
+
+  -- Optional custom backend runner command (overrides llama-server auto_start command if set):
+  -- backend_exec = {
+  --   cmd = "llama-server",
+  --   args = { "-m", "/path/to/model.gguf", "--host", "/run/user/1000/wisp-llama.sock", "--jinja" },
+  --   health_path = "/health",
+  --   ready_timeout_secs = 20,
+  --   auto_start = false,
+  -- },
+
+  -- Prompt formatting, backend template kwargs, and stop sequences:
+  -- prompt = {
+  --   append = "Keep diffs minimal and idiomatic.",
+  --   user_prefix = "",
+  --   user_suffix = "",
+  --   chat_template_kwargs = { enable_thinking = true },
+  --   stop = {},
+  -- },
+
+  -- Sampling overrides per reasoning effort (`off`, `low`, `high`):
+  -- sampling = {
+  --   off = { temperature = 0.7, top_p = 0.80, top_k = 20, presence_penalty = 1.5 },
+  --   low = { temperature = 1.0, top_p = 0.95, top_k = 20, presence_penalty = 0.0 },
+  --   high = { temperature = 1.0, top_p = 0.95, top_k = 20, presence_penalty = 0.0 },
   -- },
 
   -- Orchestrator & child lifeline control:
@@ -49,6 +77,16 @@ wisp.setup({
     interactive_approval = true,
   },
 })
+
+-- Define custom or overridden machine modes using live raw sysinfo (cores, RAM, swap, load):
+-- wisp.register_mode("gaming", function(sys)
+--   return {
+--     os_reserved_cores = math.max(2, math.floor(sys.physical_cores / 2)),
+--     min_avail_ram_mib = math.max(4096, math.floor(sys.total_ram_mib * 0.25)),
+--     max_ram_pct = 50,
+--     nice_level = 15,
+--   }
+-- end)
 
 -- Customize routing, sampling, or switch dynamically to single_model:
 -- wisp.on("on_route", function(ctx)

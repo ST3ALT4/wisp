@@ -171,12 +171,21 @@ do
 end
 
 -- Host SDK & registry state
+local base_package_path = package.path
+local base_loaded = {}
+for k, _ in pairs(package.loaded) do
+  base_loaded[k] = true
+end
+
 local state = {
   config_overrides = {},
   hooks = {},
   tools = {},
   harnesses = {},
   roles = {},
+  modes = {},
+  sys_info = {},
+  in_load = false,
   next_rpc_id = 1,
   max_instructions = 250000,
   max_memory_kib = 16384,
@@ -245,13 +254,50 @@ local ide_api = {
   end,
 }
 
+local function deep_merge(dst, src)
+  for k, v in pairs(src) do
+    local dv = dst[k]
+    if type(dv) == "table" and type(v) == "table" and not is_array(dv) and not is_array(v) then
+      deep_merge(dv, v)
+    else
+      dst[k] = v
+    end
+  end
+end
+
 -- Public `wisp` Lua API exposed to init.lua and custom harnesses
 wisp = {
   json = json,
   setup = function(opts)
     if type(opts) ~= "table" then return end
     for k, v in pairs(opts) do
-      state.config_overrides[k] = v
+      if k == "modes" and type(v) == "table" then
+        local resolved_modes = state.config_overrides.modes or {}
+        local sys = state.in_load and state.sys_info or host_rpc("sys_info", {})
+        for mname, mspec in pairs(v) do
+          if type(mspec) == "function" then
+            local out = mspec(sys)
+            if type(out) == "table" then
+              if type(resolved_modes[mname]) == "table" then
+                deep_merge(resolved_modes[mname], out)
+              else
+                resolved_modes[mname] = out
+              end
+            end
+          elseif type(mspec) == "table" then
+            if type(resolved_modes[mname]) == "table" then
+              deep_merge(resolved_modes[mname], mspec)
+            else
+              resolved_modes[mname] = mspec
+            end
+          end
+        end
+        state.config_overrides.modes = resolved_modes
+      elseif type(state.config_overrides[k]) == "table" and type(v) == "table" and not is_array(state.config_overrides[k]) and not is_array(v) then
+        deep_merge(state.config_overrides[k], v)
+      else
+        state.config_overrides[k] = v
+      end
     end
     local sb = opts.sandbox
     if type(sb) == "table" then
@@ -291,6 +337,20 @@ wisp = {
       error("wisp.register_role(name, spec) requires name string and table")
     end
     state.roles[name] = spec
+  end,
+  register_mode = function(name, spec_or_fn)
+    if type(name) ~= "string" then
+      error("wisp.register_mode(name, spec_or_fn) requires string name")
+    end
+    local resolved = spec_or_fn
+    if type(spec_or_fn) == "function" then
+      local sys = state.in_load and state.sys_info or host_rpc("sys_info", {})
+      resolved = spec_or_fn(sys)
+    end
+    if type(resolved) ~= "table" then
+      error("wisp.register_mode(name, spec_or_fn) must resolve to a table")
+    end
+    state.modes[name] = resolved
   end,
   infer = function(opts)
     return host_rpc("infer", opts or {})
@@ -342,6 +402,12 @@ wisp = {
     end,
   },
   sys = {
+    info = function()
+      if state.in_load then
+        return state.sys_info
+      end
+      return host_rpc("sys_info", {})
+    end,
     ram_mib = function()
       return host_rpc("ram_mib", {})
     end,
@@ -398,6 +464,7 @@ local function list_metadata()
     tools = tools,
     harnesses = harnesses,
     roles = state.roles,
+    modes = state.modes,
   }
 end
 
@@ -409,11 +476,28 @@ local function handle_request(req)
     state.tools = {}
     state.harnesses = {}
     state.roles = {}
+    state.modes = {}
+    state.sys_info = req.sys_info or {}
+    state.in_load = true
     state.max_instructions = req.max_instructions or 250000
     state.max_memory_kib = req.max_memory_kib or 16384
-    for _, path in ipairs(req.scripts or {}) do
-      run_with_quota(true, load_script_file, path)
+    for k, _ in pairs(package.loaded) do
+      if not base_loaded[k] then
+        package.loaded[k] = nil
+      end
     end
+    if type(req.package_paths) == "table" and #req.package_paths > 0 then
+      package.path = table.concat(req.package_paths, ";") .. ";" .. base_package_path
+    else
+      package.path = base_package_path
+    end
+    local ok, err = pcall(function()
+      for _, path in ipairs(req.scripts or {}) do
+        run_with_quota(true, load_script_file, path)
+      end
+    end)
+    state.in_load = false
+    if not ok then error(err) end
     return list_metadata()
   elseif op == "call_hook" then
     local list = state.hooks[req.event]

@@ -4,7 +4,10 @@
 //! to expose buffer snapshots, diff review, interactive approvals, and IDE LSP queries
 //! without changing core agent, tool, or verification logic.
 
+pub mod socket;
+
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wisp_proto::{DiffHunk, EditorSnapshot, IdeCapabilities};
 
@@ -28,7 +31,8 @@ pub enum IdeError {
 }
 
 /// Supported compact LSP query operations routed through the connected IDE's LSP.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LspQueryKind {
     /// Return bounded workspace or file diagnostics.
     Diagnostics,
@@ -43,7 +47,7 @@ pub enum LspQueryKind {
 }
 
 /// Compact LSP query request routed through [`IdeBridge::lsp_query`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspQuery {
     /// Query kind.
     pub action: LspQueryKind,

@@ -391,10 +391,26 @@ fn build_llama_payload<'a>(
     stream: bool,
     max_tokens_override: Option<u32>,
 ) -> LlamaChatRequest<'a> {
-    let chat_template_kwargs = req.reasoning_effort.map(|effort| LlamaTemplateKwargs {
-        enable_thinking: effort != ReasoningEffort::Off,
-        preserve_thinking: req.preserve_thinking,
-    });
+    let chat_template_kwargs =
+        if req.reasoning_effort.is_none() && req.chat_template_kwargs.is_empty() {
+            None
+        } else {
+            let mut map = serde_json::Map::new();
+            if let Some(effort) = req.reasoning_effort {
+                map.insert(
+                    "enable_thinking".to_string(),
+                    serde_json::Value::Bool(effort != ReasoningEffort::Off),
+                );
+                map.insert(
+                    "preserve_thinking".to_string(),
+                    serde_json::Value::Bool(req.preserve_thinking),
+                );
+            }
+            for (k, v) in &req.chat_template_kwargs {
+                map.insert(k.clone(), v.clone());
+            }
+            Some(map)
+        };
 
     let tools_raw = req.tools_raw_json.as_deref();
     let tools_fallback: &'a [serde_json::Value] = if tools_raw.is_none() {
@@ -555,7 +571,7 @@ struct LlamaChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    chat_template_kwargs: Option<LlamaTemplateKwargs>,
+    chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     temperature: f32,
     top_p: f32,
     top_k: u32,
@@ -580,12 +596,6 @@ struct LlamaChatRequest<'a> {
     stop: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<LlamaStreamOptions>,
-}
-
-#[derive(Debug, Serialize)]
-struct LlamaTemplateKwargs {
-    enable_thinking: bool,
-    preserve_thinking: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -872,6 +882,7 @@ mod tests {
             response_format: None,
             grammar: Some("root ::= \"ok\"".to_string()),
             stop: vec!["</tool_call>".to_string()],
+            chat_template_kwargs: BTreeMap::new(),
         };
         let payload = build_llama_payload(&req, true, None);
         let json = serde_json::to_value(&payload)?;

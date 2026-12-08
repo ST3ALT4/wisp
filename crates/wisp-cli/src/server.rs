@@ -32,6 +32,17 @@ fn resolve_llama_command(
     fast: bool,
     model_override: Option<String>,
 ) -> Result<(String, Vec<String>, String)> {
+    if !fast
+        && model_override.is_none()
+        && let Some(cmd) = config.backend_exec.cmd.as_deref()
+    {
+        return Ok((
+            cmd.to_string(),
+            config.backend_exec.args.clone(),
+            config.active_backend_url().to_string(),
+        ));
+    }
+
     let host = probe_host_for_config(config);
     let profile = compute_adaptive_profile(&host, &[], config, None);
     let mut server_cfg = if fast {
@@ -79,11 +90,20 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction) -> Result<()
     match action {
         ServerAction::Start { fast } => {
             let (prog, args, endpoint) = resolve_llama_command(config, fast, None)?;
-            let child = Command::new(&prog)
-                .args(&args)
+            let mut cmd = Command::new(&prog);
+            cmd.args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::null());
+            if !fast {
+                if let Some(ref cwd) = config.backend_exec.cwd {
+                    cmd.current_dir(cwd);
+                }
+                if !config.backend_exec.env.is_empty() {
+                    cmd.envs(&config.backend_exec.env);
+                }
+            }
+            let child = cmd
                 .spawn()
                 .with_context(|| format!("failed spawning {prog}"))?;
 

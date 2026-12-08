@@ -174,7 +174,7 @@ enum Commands {
     },
     /// Hot-reload `wisp.conf` and Lua scripts inside the running `wispd` daemon.
     Reload,
-    /// List or search recorded plain-text sessions.
+    /// List, search, or inspect recorded plain-text sessions.
     Sessions {
         /// Optional substring search query.
         #[arg(long)]
@@ -182,6 +182,9 @@ enum Commands {
         /// Maximum number of sessions to display.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Show the chronological plain-text transcript for a specific session ID.
+        #[arg(long)]
+        show: Option<String>,
     },
 }
 
@@ -389,7 +392,11 @@ fn main() -> Result<()> {
         }
         Commands::Trust { path } => cmd_trust(&path),
         Commands::Reload => cmd_reload(&config, &out),
-        Commands::Sessions { search, limit } => cmd_sessions(&config, search, limit, &out),
+        Commands::Sessions {
+            search,
+            limit,
+            show,
+        } => cmd_sessions(&config, search, limit, show, &out),
     }
 }
 
@@ -414,7 +421,10 @@ async fn apply_user_lua_setup_async(config: &mut WispConfig) {
     }
     let lua_cfg = build_lua_runtime_config(config, None, &[], false);
     let worker = LuaWorker::new(lua_cfg);
-    if let Ok(state) = worker.load_configured_scripts().await {
+    if let Ok(state) = worker
+        .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))
+        .await
+    {
         apply_lua_state(config, &state);
     }
 }
@@ -921,9 +931,23 @@ fn cmd_sessions(
     config: &WispConfig,
     search: Option<String>,
     limit: usize,
+    show: Option<String>,
     out: &CliOutput,
 ) -> Result<()> {
     let store = EventStore::open(&config.db_path)?;
+    if let Some(session_id) = show {
+        let lines = store.load_session_lines(&session_id)?;
+        if out.as_json {
+            println!("{}", serde_json::to_string_pretty(&lines)?);
+        } else if lines.is_empty() {
+            println!("No transcript lines found for session '{session_id}'.");
+        } else {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        return Ok(());
+    }
     let sessions = store.list_sessions(search.as_deref(), limit)?;
     if out.as_json {
         println!("{}", serde_json::to_string_pretty(&sessions)?);
