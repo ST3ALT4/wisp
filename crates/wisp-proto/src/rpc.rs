@@ -36,8 +36,9 @@ pub struct AskRequest {
     pub prompt: String,
     /// Optional piped stdin context (e.g., git diff or compiler output).
     pub stdin_context: Option<String>,
-    /// Requested routing tier.
-    pub tier: ModelTier,
+    /// Optional explicit routing tier override (`fast` or `think`); falls back to `default_tier` when `None`.
+    #[serde(default)]
+    pub tier: Option<ModelTier>,
     /// Explicit model override bypassing tier routing.
     pub model_override: Option<String>,
     /// Working directory where the request originated.
@@ -310,7 +311,7 @@ pub enum RpcMethod {
     Ask(AskRequest),
     /// Execute a multi-turn, tool-using agent loop (`wisp run`).
     Run(RunRequest),
-    /// Hot-reload `wisp.conf` and Lua scripts inside the running daemon.
+    /// Hot-reload Lua scripts and configuration inside the running daemon.
     ReloadLua,
     /// List or search recorded sessions.
     ListSessions {
@@ -441,7 +442,7 @@ mod tests {
             RpcMethod::Ask(AskRequest {
                 prompt: "explain diff".to_string(),
                 stdin_context: Some("+fn main() {}".to_string()),
-                tier: ModelTier::Fast,
+                tier: Some(ModelTier::Fast),
                 model_override: None,
                 cwd: "/tmp/project".to_string(),
             }),

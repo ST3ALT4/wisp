@@ -1,4 +1,4 @@
-//! Script, module, `conf.d/*.lua`, and trust-verification path resolution.
+//! Script, `lua/*.lua` module, and trust-verification path resolution.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,11 +31,6 @@ pub(super) fn resolve_script_paths(
                 scripts.push(s.clone());
                 watched_paths.push(s);
             }
-            for p in collect_sorted_conf_d(&user_dir.join("conf.d")) {
-                let s = p.display().to_string();
-                scripts.push(s.clone());
-                watched_paths.push(s);
-            }
         } else if user_path.is_file() {
             let s = user_path.display().to_string();
             scripts.push(s.clone());
@@ -45,35 +40,27 @@ pub(super) fn resolve_script_paths(
 
     if let Some(ws_path) = &cfg.workspace_init_path
         && let Some(ws_dir) = ws_path.parent()
+        && ws_path.is_file()
     {
-        let mut ws_candidates = Vec::new();
-        if ws_path.is_file() {
-            ws_candidates.push(ws_path.clone());
-        }
-        ws_candidates.extend(collect_sorted_conf_d(&ws_dir.join("conf.d")));
+        let trust_file = cfg.trust_path.as_ref().ok_or_else(|| {
+            LuaRuntimeError::UntrustedWorkspaceScript(ws_path.display().to_string())
+        })?;
+        let registry = TrustRegistry::new(trust_file);
+        registry.verify_trusted(ws_path)?;
+        let s = ws_path.display().to_string();
+        scripts.push(s.clone());
+        watched_paths.push(s);
 
-        if !ws_candidates.is_empty() {
-            let trust_file = cfg.trust_path.as_ref().ok_or_else(|| {
-                LuaRuntimeError::UntrustedWorkspaceScript(ws_candidates[0].display().to_string())
-            })?;
-            let registry = TrustRegistry::new(trust_file);
-            for cand in &ws_candidates {
-                registry.verify_trusted(cand)?;
-                let s = cand.display().to_string();
-                scripts.push(s.clone());
-                watched_paths.push(s);
-            }
-            let ws_lua_dir = ws_dir.join("lua");
-            let mut ws_mods = Vec::new();
-            collect_lua_files_recursive(&ws_lua_dir, &mut ws_mods);
-            for m in &ws_mods {
-                registry.verify_trusted(Path::new(m))?;
-                watched_paths.push(m.clone());
-            }
-            package_paths.push(format!("{}/?.lua", ws_dir.display()));
-            package_paths.push(format!("{}/?.lua", ws_lua_dir.display()));
-            package_paths.push(format!("{}/?/init.lua", ws_lua_dir.display()));
+        let ws_lua_dir = ws_dir.join("lua");
+        let mut ws_mods = Vec::new();
+        collect_lua_files_recursive(&ws_lua_dir, &mut ws_mods);
+        for m in &ws_mods {
+            registry.verify_trusted(Path::new(m))?;
+            watched_paths.push(m.clone());
         }
+        package_paths.push(format!("{}/?.lua", ws_dir.display()));
+        package_paths.push(format!("{}/?.lua", ws_lua_dir.display()));
+        package_paths.push(format!("{}/?/init.lua", ws_lua_dir.display()));
     }
 
     Ok(ResolvedLuaPaths {
@@ -81,19 +68,6 @@ pub(super) fn resolve_script_paths(
         package_paths,
         watched_paths,
     })
-}
-
-pub(super) fn collect_sorted_conf_d(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("lua"))
-        .collect();
-    files.sort();
-    files
 }
 
 pub(super) fn collect_lua_files_recursive(dir: &Path, out: &mut Vec<String>) {

@@ -9,11 +9,10 @@
 `wisp` discovers and loads Lua scripts in deterministic order:
 
 1. **User configuration (`~/.config/wisp/`, or `$WISP_LUA_INIT`):**
-   - `~/.config/wisp/init.lua`
-   - Drop-in scripts in `~/.config/wisp/conf.d/*.lua` (sorted lexicographically)
-   - Modules imported via `require(...)` from `~/.config/wisp/` and `~/.config/wisp/lua/?.lua` (`?/init.lua`)
+   - `~/.config/wisp/init.lua` *(single minimal entrypoint)*
+   - Modules imported explicitly via `require(...)` from `~/.config/wisp/?.lua`, `~/.config/wisp/lua/?.lua`, and `~/.config/wisp/lua/?/init.lua`
 2. **Project-local scripts (`$PWD/.wisp/`):**
-   - `$PWD/.wisp/init.lua`, `$PWD/.wisp/conf.d/*.lua`, and `$PWD/.wisp/lua/**/*.lua` are **refused automatically** unless each script's SHA-256 digest matches `~/.local/share/wisp/trusted_scripts.tsv`:
+   - `$PWD/.wisp/init.lua` and `$PWD/.wisp/lua/**/*.lua` are **refused automatically** unless each script's SHA-256 digest matches `~/.local/share/wisp/trusted_scripts.tsv`:
      ```bash
      wisp trust .wisp/init.lua
      ```
@@ -22,7 +21,7 @@
 ### Sandbox & Reload Invariants
 - Scripts run inside a dedicated child LuaJIT process pinned to `harness_cpus`.
 - Dangerous OS/debug globals are removed (`os.execute`, `io`, `debug` access stripped before user scripts execute). `package.path` is restricted to configured `wisp` directories, and custom modules loaded via `require(...)` are cleared from `package.loaded` on reload.
-- `LuaWorker` tracks mtimes across `init.lua`, `conf.d/*.lua`, and `lua/**/*.lua`, so `wisp reload` picks up edits to required modules automatically.
+- `LuaWorker` tracks mtimes across `init.lua` and `lua/**/*.lua`, so `wisp reload` picks up edits to required modules automatically.
 - Each hook call is bounded by `max_memory_kib` (default `16384 KiB`) and `max_instructions` (`250000` VM instructions via `debug.sethook`).
 - Every host SDK call checks explicit `capabilities` (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`).
 - Hooks are tracked via a lock-free `u32` bitmask in `LuaWorker`, incurring **0 IPC calls** for unhooked events.
@@ -31,7 +30,7 @@
 
 ## 2. `wisp.setup({...})` Configuration Schema
 
-Settings declared inside `wisp.setup({...})` deep-merge across modular calls, override `wisp.conf`, and reload live via `wisp reload`:
+Keep `~/.config/wisp/init.lua` minimal (`backend`, `machine_profile`, `llama.model`) and move optional settings into `~/.config/wisp/lua/*.lua` loaded with `require(...)`. Settings declared inside `wisp.setup({...})` deep-merge across calls and reload live via `wisp reload`:
 
 ```lua
 wisp.setup({

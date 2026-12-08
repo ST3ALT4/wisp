@@ -518,17 +518,14 @@ wisp.register_harness("mini_custom", {
     }
 
     #[tokio::test]
-    async fn modular_lua_require_conf_d_deep_merge_and_reload()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn modular_lua_require_deep_merge_and_reload() -> Result<(), Box<dyn std::error::Error>> {
         if find_lua_binary().is_none() {
             return Ok(());
         }
 
         let dir = TempDir::new()?;
         let lua_dir = dir.path().join("lua");
-        let conf_d = dir.path().join("conf.d");
         fs::create_dir_all(&lua_dir)?;
-        fs::create_dir_all(&conf_d)?;
 
         let mod_file = lua_dir.join("backend_mod.lua");
         fs::write(
@@ -542,27 +539,28 @@ return {
 "#,
         )?;
         fs::write(
-            dir.path().join("init.lua"),
-            r#"
-local b = require("backend_mod")
-wisp.setup({
-  backend_exec = b,
-  tools = { command_timeout_secs = 45 },
-  prompt = {
-    user_prefix = "Task: ",
-    chat_template_kwargs = { enable_thinking = false },
-  },
-})
-"#,
-        )?;
-        fs::write(
-            conf_d.join("10_sampling.lua"),
+            lua_dir.join("sampling_mod.lua"),
             r#"
 wisp.setup({
   tools = { git_diff_context = 5 },
   sampling = {
     off = { temperature = 0.25, top_p = 0.9 },
     high = { max_tokens = 2048 },
+  },
+})
+"#,
+        )?;
+        fs::write(
+            dir.path().join("init.lua"),
+            r#"
+local b = require("backend_mod")
+require("sampling_mod")
+wisp.setup({
+  backend_exec = b,
+  tools = { command_timeout_secs = 45 },
+  prompt = {
+    user_prefix = "Task: ",
+    chat_template_kwargs = { enable_thinking = false },
   },
 })
 "#,

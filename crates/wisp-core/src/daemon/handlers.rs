@@ -100,7 +100,7 @@ pub(super) async fn handle_connection(
                     send_error(&mut framed, &req_id, &err).await?;
                 }
             }
-            RpcMethod::ReloadLua => match rt.reload_lua_and_conf().await {
+            RpcMethod::ReloadLua => match rt.reload_lua().await {
                 Ok((hooks, tools, harnesses)) => {
                     send_result(
                         &mut framed,
@@ -160,11 +160,12 @@ async fn handle_ask(
         return Err(CoreError::NoModelsAvailable);
     }
 
+    let tier = ask.tier.unwrap_or(cfg.default_tier);
     let profile = compute_adaptive_profile(&host, &models, &cfg, ask.model_override.as_deref());
     let model = ask
         .model_override
         .clone()
-        .or_else(|| match ask.tier {
+        .or_else(|| match tier {
             ModelTier::Fast => profile.selected_fast_model.clone(),
             ModelTier::Think => profile.selected_think_model.clone(),
         })
@@ -186,7 +187,7 @@ async fn handle_ask(
     let summary = SessionSummary {
         id: session_id.clone(),
         cwd: ask.cwd.clone(),
-        tier: ask.tier,
+        tier,
         model: model.clone(),
         title: derive_title(&ask.prompt),
         created_at: unix_epoch_secs(),
@@ -199,7 +200,7 @@ async fn handle_ask(
         ask.stdin_context.as_deref(),
         false,
         0,
-        if ask.tier == ModelTier::Fast {
+        if tier == ModelTier::Fast {
             Some(ReasoningEffort::Off)
         } else {
             None
@@ -321,7 +322,7 @@ async fn handle_run(
         .or_else(|| profile.selected_fast_model.clone());
 
     let session_id = Uuid::new_v4().to_string();
-    let tier = run_req.tier.unwrap_or(ModelTier::Think);
+    let tier = run_req.tier.unwrap_or(cfg.default_tier);
     let summary = SessionSummary {
         id: session_id.clone(),
         cwd: run_req.cwd.clone(),
@@ -350,7 +351,7 @@ async fn handle_run(
             fast_model,
             inference_semaphore: Arc::clone(&rt.inference_semaphore),
             fast_semaphore: Arc::clone(&rt.fast_semaphore),
-            lua_worker,
+            lua_worker: Some(lua_worker),
             child_manager: Some(Arc::clone(&rt.child_manager)),
         },
         move |ev| {

@@ -150,7 +150,6 @@ impl UiContext {
             format!("ide={}", config.ide.adapter),
             format!("slot={}", config.primary_slot),
             format!("warmup={}", config.warmup_mode),
-            format!("lua={}", if config.lua_enabled { "on" } else { "off" }),
             format!("reserve={} MiB", format_u64(eff_reserve)),
             format!("swap_cap={} MiB", format_u64(config.max_swap_used_mib)),
         ]

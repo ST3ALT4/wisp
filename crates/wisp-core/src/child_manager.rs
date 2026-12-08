@@ -1,7 +1,7 @@
 //! Orchestrator child model & managed subprocess lifecycle governor.
 //!
 //! Enforces configured [`ChildLifelinePolicy`] (`free_immediately`, `idle_ttl`, or `wait_for_user`),
-//! auto-spawning optional `[fast_llama]` child servers on demand and cleanly freeing KV slots,
+//! auto-spawning optional `fast_llama` child servers on demand and cleanly freeing KV slots,
 //! Ollama weights, and managed processes when released or under memory pressure.
 
 use std::collections::BTreeMap;

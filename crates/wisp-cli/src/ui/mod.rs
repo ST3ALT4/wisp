@@ -1,5 +1,6 @@
 //! Responsive, terminal-width-aware CLI formatting helpers for `wisp`.
 
+mod bootstrap;
 mod layout;
 mod stream;
 mod views;
@@ -7,6 +8,7 @@ mod views;
 use anstyle::{AnsiColor, Effects, Style};
 use clap::ValueEnum;
 
+pub(crate) use self::bootstrap::run_interactive_bootstrap;
 use self::layout::{detect_terminal_width, detect_unicode_support, resolve_stdout_stderr_color};
 
 #[cfg(test)]
@@ -359,13 +361,13 @@ mod tests {
         assert!(ascii.is_ascii());
 
         let paths = UiContext::with_dims(52, false, false).render_config_paths(&[(
-            "wisp.conf",
-            "/tmp/very-long-config-directory-prefix/wisp/wisp.conf".to_string(),
+            "init.lua",
+            "/tmp/very-long-config-directory-prefix/wisp/init.lua".to_string(),
         )]);
         for line in paths.lines() {
             assert!(display_width(line) <= 52);
         }
-        assert!(!paths.contains("wisp.conf/"));
+        assert!(!paths.contains("init.lua/"));
     }
 
     #[test]
@@ -376,15 +378,14 @@ mod tests {
                 socket: "/tmp/wisp.sock".to_string(),
             })?,
             serde_json::to_value(ConfigPathsReport {
-                wisp_conf: "a".to_string(),
-                init_lua: "b".to_string(),
-                trust: "c".to_string(),
-                sessions: "d".to_string(),
-                socket: "e".to_string(),
+                init_lua: "a".to_string(),
+                trust: "b".to_string(),
+                sessions: "c".to_string(),
+                socket: "d".to_string(),
             })?,
             serde_json::to_value(ConfigInitReport {
                 files: vec![ConfigFileInitStatus {
-                    name: "wisp.conf",
+                    name: "init.lua",
                     path: "a".to_string(),
                     status: "wrote",
                 }],

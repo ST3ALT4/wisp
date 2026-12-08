@@ -37,9 +37,6 @@ pub(crate) fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtim
 
 /// Load `init.lua` configuration overrides asynchronously into `config`.
 pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
-    if !config.lua_enabled {
-        return;
-    }
     let lua_cfg = build_lua_runtime_config(config, None, &[], false);
     let worker = LuaWorker::new(lua_cfg);
     if let Ok(state) = worker
@@ -52,9 +49,6 @@ pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
 
 /// Synchronously apply `init.lua` overrides for CLI commands that run without `wispd`.
 pub(crate) fn apply_user_lua_setup_for_cli(config: &mut WispConfig) -> Result<()> {
-    if !config.lua_enabled {
-        return Ok(());
-    }
     let rt = build_tokio_runtime(1)?;
     rt.block_on(apply_user_lua_setup_async(config));
     Ok(())
@@ -108,8 +102,10 @@ pub(crate) fn spawn_detached_daemon(config: &WispConfig) -> Result<()> {
         return Ok(());
     }
 
-    let host = probe_host_for_config(config);
-    let harness_cpus = resolve_harness_cpus(&host, config);
+    let mut effective_cfg = config.clone();
+    let _ = apply_user_lua_setup_for_cli(&mut effective_cfg);
+    let host = probe_host_for_config(&effective_cfg);
+    let harness_cpus = resolve_harness_cpus(&host, &effective_cfg);
     let exe = std::env::current_exe().context("cannot locate current wisp executable")?;
     let mut cmd: Command =
         wisp_core::sysprobe::build_pinned_command(exe.as_os_str(), &harness_cpus);

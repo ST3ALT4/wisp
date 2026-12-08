@@ -1,6 +1,7 @@
 //! Runtime configuration, `llama-server` launch specs, and XDG path resolution for `wisp`.
 
 mod env;
+mod lua_init;
 pub mod parsers;
 pub mod paths;
 pub mod types;
@@ -12,18 +13,16 @@ use wisp_proto::{
     BackendKind, MachineProfile, ModelTier, OrchestrationMode, SubagentSchedulingMode, WarmupMode,
 };
 
-use crate::conf::load_conf_file;
-use crate::error::CoreError;
-
+pub use lua_init::{
+    InitLuaBootstrapSpec, ensure_default_init_lua, render_default_init_lua, render_minimal_init_lua,
+};
 pub use parsers::{
     apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind,
     parse_backend_kind_strict, parse_child_lifeline, parse_cpu_list, parse_machine_profile_strict,
     parse_model_tier, parse_orchestration_mode, parse_reasoning_effort, parse_subagent_mode,
     parse_warmup_mode,
 };
-pub use paths::{
-    default_conf_path, default_llama_unix_socket, default_lua_init_path, default_trust_path,
-};
+pub use paths::{default_llama_unix_socket, default_lua_init_path, default_trust_path};
 pub use types::{
     BackendExecConfig, IdeConfig, LlamaServerConfig, ModeSpec, OrchestratorConfig, PromptConfig,
     RoleConfig, SamplingOverride, SamplingProfilesConfig, ToolPolicyConfig, VerifyConfig,
@@ -46,7 +45,7 @@ pub const DEFAULT_MAX_SWAP_USED_MIB: u64 = 512;
 /// Maximum stdin context bytes read by one-shot CLI requests (256 KiB).
 pub const MAX_STDIN_CONTEXT_BYTES: usize = 256 * 1024;
 
-/// Runtime configuration layered from defaults, `wisp.conf`, environment variables, and Lua.
+/// Runtime configuration layered from defaults, environment variables, and Lua.
 #[derive(Debug, Clone)]
 pub struct WispConfig {
     /// Active inference backend kind (defaults to `LlamaCpp`).
@@ -101,11 +100,9 @@ pub struct WispConfig {
     pub system_prompt_override: Option<String>,
     /// Optional static addendum appended once at session start to the immutable system prompt.
     pub system_prompt_append: Option<String>,
-    /// Enable LuaJIT customization layer when `init.lua` or custom harnesses exist.
-    pub lua_enabled: bool,
     /// Optional explicit path to user `init.lua` (`WISP_LUA_INIT`).
     pub lua_init_path: Option<PathBuf>,
-    /// Optional explicit capability list granted to Lua scripts (`[lua].capabilities` or `WISP_LUA_CAPS`).
+    /// Optional explicit capability list granted to Lua scripts (`sandbox.capabilities` or `WISP_LUA_CAPS`).
     pub lua_capabilities: Option<Vec<String>>,
     /// Maximum Lua VM instructions allowed per hook/tool execution.
     pub lua_max_instructions: u32,
@@ -174,7 +171,6 @@ impl WispConfig {
             default_harness: None,
             system_prompt_override: None,
             system_prompt_append: None,
-            lua_enabled: true,
             lua_init_path: None,
             lua_capabilities: None,
             lua_max_instructions: 250_000,
@@ -193,26 +189,12 @@ impl WispConfig {
         }
     }
 
-    /// Build deterministic configuration from defaults + environment variables (isolated from disk `wisp.conf`).
+    /// Build configuration from adaptive defaults and `WISP_*` environment variables.
     #[must_use]
     pub fn from_env() -> Self {
         let mut cfg = Self::baseline();
         cfg.apply_env_overrides();
         cfg
-    }
-
-    /// Load layered configuration: `defaults -> wisp.conf (if present) -> env overrides`.
-    pub fn load() -> Result<Self, CoreError> {
-        let mut cfg = Self::baseline();
-        let conf_path = std::env::var_os("WISP_CONF")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(default_conf_path);
-        if conf_path.is_file() {
-            load_conf_file(&conf_path, &mut cfg)?;
-        }
-        cfg.apply_env_overrides();
-        Ok(cfg)
     }
 
     /// Return the canonical active mode name (`active_mode` if set, otherwise `machine_profile` slug).

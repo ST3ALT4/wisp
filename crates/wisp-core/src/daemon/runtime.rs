@@ -57,7 +57,7 @@ pub struct DaemonRuntime {
     provider: RwLock<Arc<dyn InferenceProvider>>,
     fast_provider: RwLock<Option<Arc<dyn InferenceProvider>>>,
     pub(super) child_manager: Arc<ChildLifecycleManager>,
-    pub(super) lua_worker: Option<Arc<LuaWorker>>,
+    pub(super) lua_worker: Arc<LuaWorker>,
     workspace_workers: Mutex<WorkspaceWorkerCache>,
     model_cache: Mutex<ModelCache>,
     pub(super) store: EventStore,
@@ -91,14 +91,10 @@ impl DaemonRuntime {
         store: EventStore,
         socket_path: PathBuf,
     ) -> Self {
-        let lua_worker = if config.lua_enabled {
-            let host = probe_host_for_config(&config);
-            let harness_cpus = resolve_harness_cpus(&host, &config);
-            let lua_cfg = build_lua_runtime_config(&config, None, &harness_cpus, true);
-            Some(Arc::new(LuaWorker::new(lua_cfg)))
-        } else {
-            None
-        };
+        let host = probe_host_for_config(&config);
+        let harness_cpus = resolve_harness_cpus(&host, &config);
+        let lua_cfg = build_lua_runtime_config(&config, None, &harness_cpus, true);
+        let lua_worker = Arc::new(LuaWorker::new(lua_cfg));
         Self {
             config: RwLock::new(config),
             provider: RwLock::new(provider),
@@ -154,10 +150,10 @@ impl DaemonRuntime {
         &self.child_manager
     }
 
-    /// Load or hot-reload `wisp.conf` and configured Lua scripts, clearing caches and updating providers.
-    pub async fn reload_lua_and_conf(&self) -> Result<(usize, usize, Vec<String>), CoreError> {
+    /// Load or hot-reload Lua scripts and environment configuration, clearing caches and updating providers.
+    pub async fn reload_lua(&self) -> Result<(usize, usize, Vec<String>), CoreError> {
         let prev = self.config.read().await.clone();
-        let mut next = WispConfig::load().unwrap_or_else(|_| prev.clone());
+        let mut next = WispConfig::from_env();
         let defaults = WispConfig::default();
         if prev.lua_init_path.is_some() && next.lua_init_path.is_none() {
             next.lua_init_path = prev.lua_init_path.clone();
@@ -172,16 +168,14 @@ impl DaemonRuntime {
         *self.model_cache.lock().await = ModelCache::default();
         self.workspace_workers.lock().await.clear();
 
-        let (hooks, tools, harnesses) = if let Some(worker) = &self.lua_worker {
-            let state = worker
-                .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
-                .await?;
-            apply_lua_state(&mut next, &state);
-            let harnesses = state.harnesses.into_iter().map(|h| h.name).collect();
-            (state.hook_count, state.tools.len(), harnesses)
-        } else {
-            (0, 0, Vec::new())
-        };
+        let state = self
+            .lua_worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
+        apply_lua_state(&mut next, &state);
+        let hooks = state.hook_count;
+        let tools = state.tools.len();
+        let harnesses = state.harnesses.into_iter().map(|h| h.name).collect();
 
         self.rebuild_providers_if_changed(&prev, &next).await?;
         let backend_launch_changed =
@@ -242,20 +236,15 @@ impl DaemonRuntime {
         cwd: &Path,
         cfg: &mut WispConfig,
         harness_cpus: &[usize],
-    ) -> Result<Option<Arc<LuaWorker>>, CoreError> {
-        if !cfg.lua_enabled {
-            return Ok(None);
-        }
+    ) -> Result<Arc<LuaWorker>, CoreError> {
         let ws_init = cwd.join(".wisp").join("init.lua");
         if !ws_init.is_file() {
-            if let Some(worker) = &self.lua_worker {
-                let (state, _) = worker
-                    .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
-                    .await?;
-                apply_lua_state(cfg, &state);
-                return Ok(Some(Arc::clone(worker)));
-            }
-            return Ok(None);
+            let (state, _) = self
+                .lua_worker
+                .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+                .await?;
+            apply_lua_state(cfg, &state);
+            return Ok(Arc::clone(&self.lua_worker));
         }
 
         let mtime = fs::metadata(&ws_init).ok().and_then(|m| m.modified().ok());
@@ -268,7 +257,7 @@ impl DaemonRuntime {
                     .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
                     .await?;
                 apply_lua_state(cfg, &state);
-                return Ok(Some(Arc::clone(cached)));
+                return Ok(Arc::clone(cached));
             }
         }
 
@@ -281,7 +270,7 @@ impl DaemonRuntime {
 
         let mut cache = self.workspace_workers.lock().await;
         cache.insert(cwd.to_path_buf(), (mtime, Arc::clone(&worker)));
-        Ok(Some(worker))
+        Ok(worker)
     }
 
     /// Gather live hardware capabilities, backend models, and computed adaptive profile.

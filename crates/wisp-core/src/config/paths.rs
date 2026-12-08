@@ -3,15 +3,6 @@
 use std::env;
 use std::path::PathBuf;
 
-/// Default path to user-editable `wisp.conf` (`~/.config/wisp/wisp.conf`).
-#[must_use]
-pub fn default_conf_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(env::temp_dir)
-        .join("wisp")
-        .join("wisp.conf")
-}
-
 /// Default path to user `init.lua` (`~/.config/wisp/init.lua`).
 #[must_use]
 pub fn default_lua_init_path() -> PathBuf {

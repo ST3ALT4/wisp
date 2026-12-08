@@ -20,11 +20,12 @@ use wisp_core::{build_fast_provider, build_provider};
 use wisp_proto::{RpcMethod, RpcPayload, RpcRequest};
 
 use crate::client::{
-    build_tokio_runtime, connect_existing_sync, connect_or_spawn_sync, spawn_detached_daemon,
+    apply_user_lua_setup_for_cli, build_tokio_runtime, connect_existing_sync,
+    connect_or_spawn_sync, spawn_detached_daemon,
 };
 use crate::output::{CliOutput, DaemonDetachedReport, PingReport, ReloadReport};
 
-pub(crate) fn cmd_daemon(config: WispConfig, detach: bool, out: &CliOutput) -> Result<()> {
+pub(crate) fn cmd_daemon(mut config: WispConfig, detach: bool, out: &CliOutput) -> Result<()> {
     if detach {
         spawn_detached_daemon(&config)?;
         return out.emit(&DaemonDetachedReport {
@@ -32,6 +33,7 @@ pub(crate) fn cmd_daemon(config: WispConfig, detach: bool, out: &CliOutput) -> R
             socket: config.socket_path.display().to_string(),
         });
     }
+    apply_user_lua_setup_for_cli(&mut config)?;
     maybe_reexec_pinned_daemon(&config)?;
     init_daemon_tracing();
     run_daemon(config)

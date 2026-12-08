@@ -33,7 +33,7 @@ pub struct AgentLoopContext<'a> {
     pub session_id: &'a str,
     /// Original run request (`prompt`, `cwd`, overrides, and step limits).
     pub req: &'a RunRequest,
-    /// Effective layered configuration (`wisp.conf` + Lua `wisp.setup`).
+    /// Effective layered configuration (defaults + env + Lua `wisp.setup`).
     pub config: &'a WispConfig,
     /// Pre-computed adaptive hardware/model profile.
     pub profile: &'a AdaptiveProfile,

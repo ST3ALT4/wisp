@@ -41,7 +41,7 @@ mod tests {
             socket_path: sock_path.clone(),
             db_path: sessions_dir.clone(),
             warmup_mode: WarmupMode::Off,
-            lua_enabled: false,
+            lua_init_path: Some(dir.path().join("init.lua")),
             ..Default::default()
         };
 
@@ -100,7 +100,7 @@ mod tests {
                 RpcMethod::Ask(AskRequest {
                     prompt: "summarize diff".to_string(),
                     stdin_context: Some("+let x = 1;".to_string()),
-                    tier: ModelTier::Fast,
+                    tier: Some(ModelTier::Fast),
                     model_override: None,
                     cwd: "/tmp/repo".to_string(),
                 }),
@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reload_lua_and_conf_updates_provider_urls() -> Result<(), Box<dyn std::error::Error>> {
+    async fn reload_lua_updates_provider_urls() -> Result<(), Box<dyn std::error::Error>> {
         let has_lua = std::env::var_os("PATH")
             .map(|p| {
                 std::env::split_paths(&p)
@@ -188,7 +188,7 @@ wisp.setup({
 "#,
         )?;
 
-        let _ = runtime.reload_lua_and_conf().await?;
+        let _ = runtime.reload_lua().await?;
         assert_eq!(runtime.primary_provider().await.kind(), BackendKind::Ollama);
         assert_eq!(
             runtime.primary_provider().await.base_url(),

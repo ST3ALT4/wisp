@@ -116,7 +116,7 @@ pub struct LuaOrchestratorOverrides {
     pub idle_ttl_secs: Option<u64>,
     /// KV slot ID assigned to child turns (`0`).
     pub child_slot: Option<i32>,
-    /// Auto-start and manage a dedicated child `llama-server` from `[fast_llama]` on demand.
+    /// Auto-start and manage a dedicated child `llama-server` from `fast_llama` on demand.
     pub spawn_child_server: Option<bool>,
     /// Named custom child/subagent role definitions.
     #[serde(default)]

@@ -12,8 +12,8 @@ This guide walks you through installing `wisp`, connecting `llama-server` (over 
   - [`llama.cpp` (`llama-server`)](https://github.com/ggml-org/llama.cpp) *(recommended for KV slot pinning, `q8_0` KV cache, speculative decoding, and Unix socket transport)*, or
   - [Ollama](https://ollama.com/), or
   - Any custom OpenAI-compatible HTTP/UDS server launched via `backend_exec`
-- **Optional:**
-  - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for Lua configuration (`init.lua`, `conf.d/*.lua`, `lua/*.lua`), hooks, custom modes, custom tools, and custom harnesses
+- **Lua Runtime:**
+  - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for Lua configuration (`init.lua`, `lua/*.lua`), hooks, custom modes, custom tools, and custom harnesses
   - [`wisp.nvim`](../../wisp.nvim) for Neovim (`>= 0.12.7`) sidebar UI, floating diff/approval modals, and `vim.lsp` bridge
 
 ### Build & Install
@@ -35,15 +35,14 @@ wisp config path
 
 ## 2. First-Run Setup
 
-Initialize starter configuration files in `$XDG_CONFIG_HOME/wisp` (typically `~/.config/wisp/`):
+Initialize `~/.config/wisp/init.lua` in `$XDG_CONFIG_HOME/wisp/`:
 
 ```bash
-wisp config init
+wisp config init            # Interactive terminal setup wizard (pass --defaults for scripted minimal file)
 ```
 
-This creates:
-- **`~/.config/wisp/wisp.conf`** — minimal bootstrap/daemon settings parsed natively in Rust (`< 0.1 ms`).
-- **`~/.config/wisp/init.lua`** — primary Lua configuration (`wisp.setup(...)`, custom modes, hooks, and custom harnesses). *Note: When `lua_enabled = true` and no `init.lua` exists yet, running any `wisp` command creates `~/.config/wisp/init.lua` automatically.*
+In an interactive terminal, running `wisp config init` (or bare `wisp` when no `init.lua` exists yet) walks you through hardware probing, backend choice, machine profile, and model/URL setup before writing a minimal:
+- **`~/.config/wisp/init.lua`** — keeps only strictly needed entrypoint settings (`wisp.setup(...)`) plus optional `require(...)` calls into `~/.config/wisp/lua/*.lua`. *Note: In non-TTY / scripted runs, `wisp` seeds minimal defaults automatically if `init.lua` does not exist yet.*
 
 Next, inspect your detected CPU topology, live `MemAvailable`, SIMD capabilities, backend reachability, and computed `AdaptiveProfile`:
 
@@ -137,19 +136,16 @@ You do not need to keep everything in a single `init.lua`. `wisp-lua` supports m
 
 ```text
 ~/.config/wisp/
-├── wisp.conf              # Optional minimal Rust bootstrap overrides
-├── init.lua               # Entrypoint (calls wisp.setup and/or require(...))
-├── lua/                   # Modules loaded via require("...")
-│   ├── modes.lua
-│   └── backends.lua
-└── conf.d/                # Auto-loaded in sorted filename order after init.lua
-    ├── 10_tools.lua
-    └── 20_prompts.lua
+├── init.lua               # Minimal entrypoint (essential wisp.setup + require(...))
+└── lua/                   # Optional user modules loaded via require("...")
+    ├── modes.lua
+    ├── backends.lua
+    └── prompts.lua
 ```
 
-- **Deep-merging `wisp.setup({...})`:** Calling `wisp.setup` across `init.lua` and `conf.d/*.lua` merges nested tables (`llama`, `fast_llama`, `backend_exec`, `prompt`, `sampling`, `orchestrator`, `tools`, `verify`, `ide`, `sandbox`, `modes`) instead of clobbering sibling keys.
-- **Hot reload:** Edit any file in `wisp.conf`, `init.lua`, `conf.d/`, or `lua/` and run `wisp reload`. `LuaWorker` tracks module mtimes, clears cached custom modules from `package.loaded`, and rebuilds providers if backend URLs changed.
-- **Project-local overrides:** Repository configs at `.wisp/init.lua`, `.wisp/conf.d/*.lua`, and `.wisp/lua/*.lua` are blocked by default until you approve their SHA-256 hash:
+- **Deep-merging `wisp.setup({...})`:** Calling `wisp.setup` across `init.lua` and required `lua/*.lua` modules merges nested tables (`llama`, `fast_llama`, `backend_exec`, `prompt`, `sampling`, `orchestrator`, `tools`, `verify`, `ide`, `sandbox`, `modes`) instead of clobbering sibling keys.
+- **Hot reload:** Edit `init.lua` or any file under `lua/` and run `wisp reload`. `LuaWorker` tracks module mtimes, clears cached custom modules from `package.loaded`, and rebuilds providers if backend URLs changed.
+- **Project-local overrides:** Repository configs at `.wisp/init.lua` and `.wisp/lua/*.lua` are blocked by default until you approve their SHA-256 hash:
   ```bash
   wisp trust .wisp/init.lua
   ```

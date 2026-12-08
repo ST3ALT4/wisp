@@ -107,7 +107,6 @@ impl Renderable for DaemonDetachedReport {
 /// Report emitted by `wisp config path`.
 #[derive(Debug, Serialize)]
 pub(crate) struct ConfigPathsReport {
-    pub(crate) wisp_conf: String,
     pub(crate) init_lua: String,
     pub(crate) trust: String,
     pub(crate) sessions: String,
@@ -117,7 +116,6 @@ pub(crate) struct ConfigPathsReport {
 impl Renderable for ConfigPathsReport {
     fn render_human(&self, ui: &UiContext) -> String {
         let rows = [
-            ("wisp.conf", self.wisp_conf.clone()),
             ("init.lua", self.init_lua.clone()),
             ("trust", self.trust.clone()),
             ("sessions", self.sessions.clone()),

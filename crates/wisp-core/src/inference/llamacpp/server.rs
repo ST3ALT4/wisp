@@ -15,7 +15,7 @@ pub struct LlamaLaunchSpec {
     pub endpoint: String,
 }
 
-/// Resolve the launch command, arguments, and endpoint for `[llama]` or `[fast_llama]`.
+/// Resolve the launch command, arguments, and endpoint for `llama` or `fast_llama`.
 pub fn resolve_llama_launch_spec(
     config: &WispConfig,
     fast: bool,
@@ -75,9 +75,10 @@ pub fn build_llama_server_argv(
     default_threads: usize,
     default_ctx: u32,
 ) -> Result<(String, Vec<String>), CoreError> {
-    let model = cfg.model.as_deref().ok_or_else(|| {
-        CoreError::Config("missing [llama].model path in wisp.conf or init.lua".to_string())
-    })?;
+    let model = cfg
+        .model
+        .as_deref()
+        .ok_or_else(|| CoreError::Config("missing llama.model path in init.lua".to_string()))?;
 
     let threads = cfg.threads.unwrap_or(default_threads).max(1);
     let ctx_size = cfg.ctx_size.unwrap_or(default_ctx).max(256);

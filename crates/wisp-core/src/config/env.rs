@@ -102,9 +102,6 @@ impl WispConfig {
         if let Some(v) = env::var_os("WISP_LUA_INIT").filter(|v| !v.is_empty()) {
             self.lua_init_path = Some(PathBuf::from(v));
         }
-        if let Some(v) = non_empty_env("WISP_LUA_ENABLED") {
-            self.lua_enabled = !matches!(v.as_str(), "0" | "false" | "off" | "no");
-        }
         if let Some(v) = non_empty_env("WISP_LUA_CAPS") {
             self.lua_capabilities = Some(
                 v.split(',')

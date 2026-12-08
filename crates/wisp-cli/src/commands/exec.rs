@@ -31,11 +31,10 @@ pub(crate) struct RunArgs {
 pub(crate) fn cmd_ask(config: &WispConfig, opts: PromptExecArgs, out: &CliOutput) -> Result<()> {
     let (prompt, context) = resolve_prompt_and_stdin(opts.prompt, opts.no_stdin)?;
     let cwd = current_cwd_string();
-    let resolved_tier = opts.tier.map_or(config.default_tier, ModelTier::from);
     let ask_req = AskRequest {
         prompt,
         stdin_context: context,
-        tier: resolved_tier,
+        tier: opts.tier.map(ModelTier::from),
         model_override: opts.model,
         cwd,
     };

@@ -1,17 +1,19 @@
 //! `wisp config <init|path>` command handlers.
 
 use std::fs;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
 use anyhow::Result;
-use wisp_core::conf::{render_default_conf, render_default_init_lua};
-use wisp_core::config::{WispConfig, default_conf_path, default_lua_init_path, default_trust_path};
+use wisp_core::config::{
+    WispConfig, default_lua_init_path, default_trust_path, render_default_init_lua,
+};
 
 use crate::cli::ConfigAction;
 use crate::output::{CliOutput, ConfigFileInitStatus, ConfigInitReport, ConfigPathsReport};
+use crate::ui::run_interactive_bootstrap;
 
 pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOutput) -> Result<()> {
-    let conf_path = default_conf_path();
     let init_path = config
         .lua_init_path
         .clone()
@@ -19,33 +21,31 @@ pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOut
 
     match action {
         ConfigAction::Path => out.emit(&ConfigPathsReport {
-            wisp_conf: conf_path.display().to_string(),
             init_lua: init_path.display().to_string(),
             trust: default_trust_path().display().to_string(),
             sessions: config.db_path.display().to_string(),
             socket: config.socket_path.display().to_string(),
         }),
-        ConfigAction::Init { force } => {
-            if let Some(parent) = conf_path.parent() {
-                fs::create_dir_all(parent)?;
+        ConfigAction::Init { force, defaults } => {
+            if !defaults
+                && !out.as_json
+                && io::stdin().is_terminal()
+                && io::stdout().is_terminal()
+                && (!init_path.exists() || force)
+            {
+                let _ = run_interactive_bootstrap(&out.ui, config, &init_path)?;
+                return Ok(());
             }
-            let conf_status = write_if_missing_or_force(&conf_path, &render_default_conf(), force)?;
+
             let lua_status =
                 write_if_missing_or_force(&init_path, &render_default_init_lua(), force)?;
 
             out.emit(&ConfigInitReport {
-                files: vec![
-                    ConfigFileInitStatus {
-                        name: "wisp.conf",
-                        path: conf_path.display().to_string(),
-                        status: conf_status,
-                    },
-                    ConfigFileInitStatus {
-                        name: "init.lua",
-                        path: init_path.display().to_string(),
-                        status: lua_status,
-                    },
-                ],
+                files: vec![ConfigFileInitStatus {
+                    name: "init.lua",
+                    path: init_path.display().to_string(),
+                    status: lua_status,
+                }],
             })
         }
     }

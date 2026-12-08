@@ -43,10 +43,10 @@ pub async fn serve_until_shutdown(
     runtime: Arc<DaemonRuntime>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), CoreError> {
-    if let Some(worker) = &runtime.lua_worker
-        && let Ok(state) = worker
-            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
-            .await
+    if let Ok(state) = runtime
+        .lua_worker
+        .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+        .await
     {
         let prev = runtime.config.read().await.clone();
         let mut next = prev.clone();

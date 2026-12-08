@@ -6,7 +6,7 @@ use wisp_proto::{ChildLifelinePolicy, ModelTier, OrchestrationMode, ReasoningEff
 
 use super::paths::default_llama_unix_socket;
 
-/// User-configurable `llama-server` process launch settings (from `wisp.conf` or `init.lua`).
+/// User-configurable `llama-server` process launch settings configured in `init.lua`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlamaServerConfig {
     /// Binary path or name (`llama-server`).
@@ -160,7 +160,7 @@ pub struct RoleConfig {
     pub temperature: Option<f32>,
 }
 
-/// Orchestration topology and child model lifeline configuration (`[orchestrator]` / Lua).
+/// Orchestration topology and child model lifeline configuration (`orchestrator` in Lua).
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrchestratorConfig {
     /// Active orchestration mode (`auto`, `single_model`, `orchestrator`).
@@ -169,7 +169,7 @@ pub struct OrchestratorConfig {
     pub child_lifeline: ChildLifelinePolicy,
     /// KV cache slot ID assigned to child turns (`0`).
     pub child_slot: i32,
-    /// Automatically spawn/manage `[fast_llama]` on demand and reap per `child_lifeline`.
+    /// Automatically spawn/manage `fast_llama` on demand and reap per `child_lifeline`.
     pub spawn_child_server: bool,
     /// Custom named agent/child roles declared in Lua.
     pub roles: BTreeMap<String, RoleConfig>,

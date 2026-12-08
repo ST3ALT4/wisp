@@ -9,13 +9,13 @@
 | Guide | What You'll Learn |
 | :--- | :--- |
 | **[Complete User & Developer Guide](docs/GUIDE.md)** | End-to-end setup, local UDS `llama-server`, `backend_exec`, modular Lua, custom `sysinfo` modes, prompt/sampling tuning, and Neovim usage |
-| **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | `wisp.conf` vs. Lua `wisp.setup`, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, orchestrator & child lifelines, and `WISP_*` env vars |
+| **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, orchestrator & child lifelines, and `WISP_*` env vars |
 | **[CLI Reference](docs/CLI_REFERENCE.md)** | Every `wisp` command (`doctor`, `ping`, `ask`, `run`, `child`, `server`, `sessions`, `reload`), `--color` / `--json` piping rules, and all 9 built-in tools |
-| **[LuaJIT & Modular Config Guide](docs/LUA_GUIDE.md)** | `init.lua`, `conf.d/*.lua`, `lua/*.lua` (`require`), `wisp trust`, `wisp.register_mode` + `wisp.sys.info()`, lifecycle hooks, custom roles/tools/harnesses, and Host SDK |
+| **[LuaJIT & Modular Config Guide](docs/LUA_GUIDE.md)** | Minimal `init.lua`, `lua/*.lua` (`require`), `wisp trust`, `wisp.register_mode` + `wisp.sys.info()`, lifecycle hooks, custom roles/tools/harnesses, and Host SDK |
 | **[Universal IDE Protocol](docs/IDE_PROTOCOL.md)** | NDJSON over Unix Domain Socket contract (`SocketIdeBridge`) for connecting any external editor |
 | **[System Architecture](docs/ARCHITECTURE.md)** | Five-crate layout, adaptive hardware governor, `hyper` HTTP/1.1 + UDS client, KV prefix pinning, and IPC invariants |
 | **[Benchmarks & SLOs](docs/BENCHMARKS.md)** | Target latency/RSS SLOs, recorded per-turn telemetry fields, and offline verification methodology |
-| **[Example Configs](docs/init.lua.example)** | Starter [init.lua.example](docs/init.lua.example) and [wisp.conf.example](docs/wisp.conf.example) templates |
+| **[Example Config](docs/init.lua.example)** | Minimal starter [init.lua.example](docs/init.lua.example) template |
 
 ---
 
@@ -48,15 +48,13 @@ cargo build --release --workspace
 
 ## 2. Five-Minute Quick Start
 
-### Step 1 — Initialize Config Files
+### Step 1 — Initialize Config (`init.lua`)
 
 ```bash
-wisp config init
+wisp config init            # Interactive setup wizard in TTY (or --defaults for non-interactive)
 ```
 
-This writes starter files under `$XDG_CONFIG_HOME/wisp` (typically `~/.config/wisp/`):
-- `wisp.conf` — minimal Rust-native bootstrap/daemon overrides parsed in `< 0.1 ms`.
-- `init.lua` — primary Lua configuration (`wisp.setup(...)`, `backend_exec`, `prompt`, `sampling`, `tools`, `verify`, `ide`, `modes`, hooks, and custom harnesses). Also supports `~/.config/wisp/lua/*.lua` (`require`) and sorted `~/.config/wisp/conf.d/*.lua` drop-ins. *(Automatically created on first run if missing.)*
+This writes a minimal `~/.config/wisp/init.lua` under `$XDG_CONFIG_HOME/wisp/` (`wisp.setup({...})`). Optional custom modules, hooks, and harnesses go under `~/.config/wisp/lua/*.lua` loaded via `require(...)`. *(In non-TTY environments, `wisp` creates a minimal default `init.lua` automatically if missing; running bare `wisp` in an interactive TTY launches first-run setup.)*
 
 Verify all active paths at any time:
 
@@ -77,7 +75,7 @@ wisp doctor --no-daemon
 ### Step 3 — Connect Your Model Backend
 
 #### Option A: Local `llama-server` (Linux Unix Socket Default)
-On Linux, `wisp` defaults `llama.host` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (`unix://...`). Set `model` in `~/.config/wisp/init.lua` (or `[llama]` in `wisp.conf`), and let `wisp` pin `-t`, `-c`, `-fa`, and `taskset` CPU affinity:
+On Linux, `wisp` defaults `llama.host` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (`unix://...`). Set `llama.model` in `~/.config/wisp/init.lua`, and let `wisp` pin `-t`, `-c`, `-fa`, and `taskset` CPU affinity:
 
 ```bash
 # Inspect the generated launch command
@@ -145,7 +143,7 @@ wisp run --harness quick_ask "What does ChildLifecycleManager do?"
 wisp ping                         # Check daemon latency, RSS, and active model policy
 wisp child status                 # List active or waiting orchestrator child models
 wisp child release                # Immediately unload/stop waiting child workers
-wisp reload                       # Hot-reload wisp.conf + modular Lua scripts + HTTP/UDS clients
+wisp reload                       # Hot-reload modular Lua scripts, config, & HTTP/UDS clients
 wisp sessions --limit 10          # Browse plain-text session history
 wisp sessions show <SESSION_ID>   # Inspect chronological transcript for one session
 ```
@@ -161,7 +159,7 @@ Neovim integration lives in the standalone [`wisp.nvim`](../wisp.nvim) repositor
 | :--- | :--- |
 | [`crates/wisp-proto`](crates/wisp-proto) | Pure DTOs, UDS NDJSON RPC protocol frames, telemetry structs, and error codes |
 | [`crates/wisp-ide`](crates/wisp-ide) | Editor-agnostic `IdeBridge` trait, `SocketIdeBridge` (UDS NDJSON), `LspQuery` contract, and capability flags |
-| [`crates/wisp-lua`](crates/wisp-lua) | Out-of-process sandboxed `/usr/bin/luajit` worker, modular `conf.d`/`lua` loader, bitmask hooks, and SDK RPC bridge |
+| [`crates/wisp-lua`](crates/wisp-lua) | Out-of-process sandboxed `/usr/bin/luajit` worker, modular `lua/*.lua` loader, bitmask hooks, and SDK RPC bridge |
 | [`crates/wisp-core`](crates/wisp-core) | `sysprobe`, `AdaptiveProfile`, `hyper` HTTP/1.1 + UDS client, orchestrator, `ChildLifecycleManager`, 9 dev-env/file tools, verify pipeline, plain-text store, and daemon |
 | [`crates/wisp-cli`](crates/wisp-cli) | `wisp` binary entrypoint, sync UDS client, daemon spawner, server manager, and adaptive terminal UI |
 

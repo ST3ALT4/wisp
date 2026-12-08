@@ -24,7 +24,7 @@ pub(crate) struct Cli {
     pub(crate) color: CliColorMode,
 
     #[command(subcommand)]
-    pub(crate) command: Commands,
+    pub(crate) command: Option<Commands>,
 }
 
 /// Top-level `wisp` subcommands.
@@ -87,22 +87,22 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: ChildAction,
     },
-    /// Manage user-editable `wisp.conf` and `init.lua` configuration files.
+    /// Manage `~/.config/wisp/init.lua` and inspect active wisp paths.
     Config {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Inspect command or start/stop managed `llama-server` instance(s) configured in `wisp.conf` / `init.lua`.
+    /// Inspect command or start/stop managed `llama-server` instance(s) configured in `init.lua`.
     Server {
         #[command(subcommand)]
         action: ServerAction,
     },
     /// Trust a project-local `.wisp/*.lua` script by recording its SHA-256 digest.
     Trust {
-        /// Path to `.wisp/init.lua` or custom `.lua` harness script.
+        /// Path to `.wisp/init.lua` or custom `.lua` module.
         path: PathBuf,
     },
-    /// Hot-reload `wisp.conf` and Lua scripts inside the running `wispd` daemon.
+    /// Hot-reload Lua configuration and scripts inside the running `wispd` daemon.
     Reload,
     /// List, search, or inspect recorded plain-text sessions.
     #[command(args_conflicts_with_subcommands = true)]
@@ -137,13 +137,16 @@ pub(crate) struct PromptExecArgs {
 /// Subcommands for `wisp config`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigAction {
-    /// Write starter `~/.config/wisp/wisp.conf` and `~/.config/wisp/init.lua` files.
+    /// Interactively configure (or write starter) `~/.config/wisp/init.lua`.
     Init {
-        /// Overwrite existing config files if they already exist.
+        /// Overwrite existing `init.lua` if it already exists.
         #[arg(long)]
         force: bool,
+        /// Write minimal default `init.lua` non-interactively without launching the setup prompt.
+        #[arg(long)]
+        defaults: bool,
     },
-    /// Print active paths for `wisp.conf`, `init.lua`, trust store, sessions, and socket.
+    /// Print active paths for `init.lua`, trust store, sessions, and socket.
     Path,
 }
 
@@ -162,12 +165,12 @@ pub(crate) enum ChildAction {
 /// Subcommands for `wisp server`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum ServerAction {
-    /// Print hardware-pinned `taskset` + `llama-server` command derived from `wisp.conf` + `sysprobe`.
+    /// Print hardware-pinned `taskset` + `llama-server` command derived from `init.lua` + `sysprobe`.
     Cmd {
-        /// Override `[llama].model` GGUF path.
+        /// Override `llama.model` GGUF path.
         #[arg(long)]
         model: Option<String>,
-        /// Target `[fast_llama]` sidecar instead of primary `Think` server.
+        /// Target `fast_llama` sidecar instead of primary `Think` server.
         #[arg(long)]
         fast: bool,
         /// Print only the raw shell command line without UI headers.
@@ -176,13 +179,13 @@ pub(crate) enum ServerAction {
     },
     /// Launch `llama-server` pinned to `sysprobe` compute/subagent cores.
     Start {
-        /// Start the `[fast_llama]` sidecar instead of `[llama]`.
+        /// Start the `fast_llama` sidecar instead of `llama`.
         #[arg(long)]
         fast: bool,
     },
     /// Stop managed `llama-server` process(es).
     Stop {
-        /// Stop the `[fast_llama]` sidecar instead of `[llama]`.
+        /// Stop the `fast_llama` sidecar instead of `llama`.
         #[arg(long)]
         fast: bool,
     },
@@ -296,31 +299,45 @@ mod tests {
     #[test]
     fn parses_streamlined_server_sessions_and_enum_aliases()
     -> Result<(), Box<dyn std::error::Error>> {
+        let bare = Cli::try_parse_from(["wisp"])?;
+        assert!(bare.command.is_none());
+
+        let cfg_init = Cli::try_parse_from(["wisp", "config", "init", "--defaults", "--force"])?;
+        assert!(matches!(
+            cfg_init.command,
+            Some(Commands::Config {
+                action: ConfigAction::Init {
+                    force: true,
+                    defaults: true
+                }
+            })
+        ));
+
         let srv = Cli::try_parse_from(["wisp", "server", "cmd", "--fast", "--model", "m.gguf"])?;
         assert!(matches!(
             srv.command,
-            Commands::Server {
+            Some(Commands::Server {
                 action: ServerAction::Cmd {
                     fast: true,
                     raw: false,
                     ..
                 }
-            }
+            })
         ));
 
         let sess_show = Cli::try_parse_from(["wisp", "sessions", "show", "abc-123"])?;
         assert!(matches!(
             sess_show.command,
-            Commands::Sessions {
+            Some(Commands::Sessions {
                 action: Some(SessionsAction::Show { .. }),
                 ..
-            }
+            })
         ));
 
         let sess_bare =
             Cli::try_parse_from(["wisp", "sessions", "--search", "foo", "--limit", "5"])?;
         match sess_bare.command {
-            Commands::Sessions { action: None, list } => {
+            Some(Commands::Sessions { action: None, list }) => {
                 assert_eq!(list.search.as_deref(), Some("foo"));
                 assert_eq!(list.limit, 5);
             }
@@ -339,11 +356,11 @@ mod tests {
         ])?;
         assert!(matches!(
             run_snake.command,
-            Commands::Run {
+            Some(Commands::Run {
                 mode: Some(CliOrchestrationMode::SingleModel),
                 child_lifeline: Some(CliChildLifeline::WaitForUser),
                 ..
-            }
+            })
         ));
 
         // Legacy `server-cmd` and `--show` are cleanly removed.

@@ -9,16 +9,45 @@ pub(crate) mod server;
 pub(crate) mod sessions;
 pub(crate) mod trust;
 
+use std::io::{self, IsTerminal};
+
 use anyhow::Result;
-use wisp_core::config::WispConfig;
+use clap::CommandFactory;
+use wisp_core::config::{WispConfig, default_lua_init_path, ensure_default_init_lua};
 
 use crate::cli::{Cli, Commands};
 use crate::client::apply_user_lua_setup_for_cli;
 use crate::output::CliOutput;
+use crate::ui::run_interactive_bootstrap;
 
 /// Dispatch parsed CLI arguments to the matching subcommand handler.
 pub(crate) fn dispatch(cli: Cli, mut config: WispConfig, out: &CliOutput) -> Result<()> {
-    match cli.command {
+    let Some(command) = cli.command else {
+        let init_path = config
+            .lua_init_path
+            .clone()
+            .unwrap_or_else(default_lua_init_path);
+        if !init_path.exists() && is_interactive_tty(out) {
+            let _ = run_interactive_bootstrap(&out.ui, &config, &init_path)?;
+            return Ok(());
+        }
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    };
+
+    if matches!(
+        command,
+        Commands::Daemon { .. }
+            | Commands::Doctor { .. }
+            | Commands::Ask { .. }
+            | Commands::Run { .. }
+            | Commands::Server { .. }
+    ) {
+        ensure_first_run_init_lua(&config, out)?;
+    }
+
+    match command {
         Commands::Daemon { detach } => daemon::cmd_daemon(config, detach, out),
         Commands::Doctor { no_daemon } => doctor::cmd_doctor(&config, no_daemon, out),
         Commands::Ping { no_spawn } => daemon::cmd_ping(&config, no_spawn, out),
@@ -58,4 +87,24 @@ pub(crate) fn dispatch(cli: Cli, mut config: WispConfig, out: &CliOutput) -> Res
         Commands::Reload => daemon::cmd_reload(&config, out),
         Commands::Sessions { action, list } => sessions::cmd_sessions(&config, action, list, out),
     }
+}
+
+fn ensure_first_run_init_lua(config: &WispConfig, out: &CliOutput) -> Result<()> {
+    let init_path = config
+        .lua_init_path
+        .clone()
+        .unwrap_or_else(default_lua_init_path);
+    if init_path.exists() {
+        return Ok(());
+    }
+    if is_interactive_tty(out) {
+        let _ = run_interactive_bootstrap(&out.ui, config, &init_path)?;
+    } else {
+        let _ = ensure_default_init_lua(&init_path);
+    }
+    Ok(())
+}
+
+fn is_interactive_tty(out: &CliOutput) -> bool {
+    !out.as_json && io::stdin().is_terminal() && io::stdout().is_terminal()
 }

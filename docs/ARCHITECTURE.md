@@ -10,7 +10,7 @@
 crates/
 ├── wisp-proto/     # Pure DTOs, UDS NDJSON frames, AgentEvent, MachineProfile, MAX_RPC_LINE_BYTES
 ├── wisp-ide/       # Editor-agnostic IdeBridge trait, SocketIdeBridge (NDJSON UDS), LspQuery, IdeCapabilities
-├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, modular conf.d/lua, Host SDK RPC
+├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, modular lua/ require loader, Host SDK RPC
 ├── wisp-core/      # sysprobe, AdaptiveProfile, hyper-backed LocalHttpClient, Orchestrator, ChildLifecycleManager,
 │                   # PrefixManager/ContextBudgeter, ToolExecutor (with dev-env tools), EventStore, UDS DaemonRuntime
 └── wisp-cli/       # Fast `wisp` binary entrypoint, sync UDS client, terminal-width UI renderer, daemon auto-spawner
@@ -49,9 +49,9 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 ## 4. Orchestrator, Child Lifelines & Layered Configuration
 
-1. **Layered Configuration (`config/` + `conf.rs` + `lua_bridge/`):**
-   - Built-in adaptive defaults -> `$XDG_CONFIG_HOME/wisp/wisp.conf` -> `~/.config/wisp/init.lua` (`wisp.setup`) -> workspace `$PWD/.wisp/init.lua` (SHA-256 trust gated) -> CLI flags.
-   - `wisp reload` hot-reloads `wisp.conf`, refreshes Lua hooks/harnesses/tools, clears caches, and rebuilds active backend/sidecar HTTP providers live when backend kind or endpoint URLs change.
+1. **Layered Configuration (`config/` + `lua_bridge/`):**
+   - Built-in adaptive defaults -> `WISP_*` env vars -> `~/.config/wisp/init.lua` (`wisp.setup` + `require` from `lua/*.lua`) -> workspace `$PWD/.wisp/init.lua` (SHA-256 trust gated) -> CLI flags.
+   - `wisp reload` hot-reloads Lua config, modules, hooks, harnesses, and tools, clears caches, and rebuilds active backend/sidecar HTTP providers live when backend kind or endpoint URLs change.
 2. **Orchestration Modes & `ChildLifecycleManager`:**
    - `OrchestrationMode::{Auto, SingleModel, Orchestrator}` lets users run a single primary model or coordinate fast/named worker roles.
    - `ChildLifecycleManager` enforces `FreeImmediately` (unload/kill immediately after step), `IdleTtl` (keep warm up to `idle_ttl_secs`), or `WaitForUser` (`wisp child status` / `wisp child release` or RAM-pressure eviction).

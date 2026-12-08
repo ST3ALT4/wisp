@@ -1,4 +1,4 @@
-//! Canonical configuration string parsers shared across env vars, `wisp.conf`, and Lua overrides.
+//! Canonical configuration string parsers shared across env vars and Lua overrides.
 
 use wisp_proto::{
     BackendKind, ChildLifelinePolicy, MachineProfile, ModelTier, OrchestrationMode,
