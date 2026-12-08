@@ -44,7 +44,15 @@
 
           postInstall = ''
             wrapProgram "$out/bin/wisp" \
-              --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.luajit ]}"
+              --prefix PATH : "${
+                pkgs.lib.makeBinPath (
+                  [
+                    pkgs.luajit
+                    pkgs.llama-cpp
+                  ]
+                  ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.util-linux ]
+                )
+              }"
           '';
 
           meta = {

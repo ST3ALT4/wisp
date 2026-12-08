@@ -926,6 +926,11 @@ mod tests {
         let (_, tcp_args) = build_llama_server_argv(&tcp_cfg, &[], 4, 4096)?;
         assert!(tcp_args.windows(2).any(|w| w == ["--port", "8080"]));
         assert_eq!(tcp_cfg.endpoint_url(), "http://127.0.0.1:8080");
+
+        tcp_cfg.host = "0.0.0.0".to_string();
+        let (_, all_if_args) = build_llama_server_argv(&tcp_cfg, &[], 4, 4096)?;
+        assert!(all_if_args.windows(2).any(|w| w == ["--host", "0.0.0.0"]));
+        assert_eq!(tcp_cfg.endpoint_url(), "http://127.0.0.1:8080");
         Ok(())
     }
 }

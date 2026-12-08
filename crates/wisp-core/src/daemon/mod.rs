@@ -197,8 +197,22 @@ impl DaemonRuntime {
         };
 
         self.rebuild_providers_if_changed(&prev, &next).await?;
+        let backend_launch_changed =
+            prev.llama != next.llama || prev.backend_exec != next.backend_exec;
         *self.config.write().await = next;
+        if backend_launch_changed {
+            self.stop_managed_primary().await;
+            self.ensure_primary_backend_started().await;
+        }
         Ok((hooks, tools, harnesses))
+    }
+
+    async fn stop_managed_primary(&self) {
+        let mut guard = self.managed_primary.lock().await;
+        if let Some(mut existing) = guard.take() {
+            let _ = existing.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), existing.child.wait()).await;
+        }
     }
 
     async fn discover_models_cached(

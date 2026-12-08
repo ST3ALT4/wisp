@@ -71,6 +71,10 @@ impl LlamaServerConfig {
             host.to_string()
         } else if host.starts_with('/') {
             format!("unix://{host}")
+        } else if host == "0.0.0.0" {
+            format!("http://127.0.0.1:{}", self.port)
+        } else if host == "::" || host == "[::]" {
+            format!("http://[::1]:{}", self.port)
         } else {
             format!("http://{host}:{}", self.port)
         }
