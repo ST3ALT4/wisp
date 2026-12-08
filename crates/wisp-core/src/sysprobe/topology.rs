@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use wisp_proto::HostCapabilities;
 
+#[cfg(any(target_os = "linux", test))]
 use super::memory::parse_proc_meminfo_snapshot;
 use crate::config::{WispConfig, format_cpu_list, parse_cpu_list};
 
@@ -104,11 +105,11 @@ fn init_static_topology() -> StaticHostTopology {
 /// Check safely whether the current process's Linux CPU affinity matches `expected`.
 #[must_use]
 pub fn current_cpu_affinity_matches(expected: &[usize]) -> bool {
-    if expected.is_empty() {
-        return true;
-    }
     #[cfg(target_os = "linux")]
     {
+        if expected.is_empty() {
+            return true;
+        }
         if let Ok(raw) = fs::read_to_string("/proc/self/status")
             && let Some(allowed) = parse_cpus_allowed_list(&raw)
         {
@@ -117,8 +118,12 @@ pub fn current_cpu_affinity_matches(expected: &[usize]) -> bool {
             sorted_expected.dedup();
             return allowed == sorted_expected;
         }
+        false
     }
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        expected.is_empty()
+    }
 }
 
 /// Parse `Cpus_allowed_list:` from `/proc/self/status`.

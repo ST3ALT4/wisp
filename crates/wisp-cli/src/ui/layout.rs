@@ -45,10 +45,7 @@ pub(super) fn detect_unicode_support() -> bool {
         .or_else(|_| std::env::var("LANG"))
         .unwrap_or_default();
     let lower = locale.to_ascii_lowercase();
-    if lower == "c" || lower == "posix" {
-        return false;
-    }
-    true
+    lower != "c" && lower != "posix"
 }
 
 pub(super) fn resolve_stdout_stderr_color(mode: CliColorMode) -> (bool, bool) {
