@@ -78,8 +78,7 @@ Run the multi-turn agent harness with KV prefix caching, tool calling, verificat
 | `--model` | `<MODEL>` | Explicit model override (bypasses orchestrator sidecar delegation) |
 | `--reasoning` | `off` \| `low` \| `high` | Override dynamic turn reasoning effort |
 | `--harness` | `<NAME\|PATH>` | Run a registered Lua harness (`wisp.register_harness`) or standalone `.lua` script |
-| `--nvim-socket` | `<PATH>` | Override Neovim RPC socket (`$NVIM`) |
-| `--ide-socket` | `<PATH>` | Alias overriding `--nvim-socket` |
+| `--ide-socket` | `<PATH>` | Connect to an external IDE UDS bridge (`wisp-ide::SocketIdeBridge`) |
 | `--mode` | `auto` \| `single-model` \| `orchestrator` | Override orchestration topology |
 | `--child-lifeline` | `free-immediately` \| `idle-ttl` \| `wait-for-user` | Override child model/server retention after completion |
 | `--idle-ttl-secs` | `30` | Grace period when `--child-lifeline idle-ttl` is selected |
@@ -121,7 +120,7 @@ wisp config path
 ---
 
 ### `wisp server-cmd` & `wisp server <start | stop>`
-Print hardware-pinned `taskset` / `-t` / `-c` `llama-server` arguments derived from `[llama]` (or `[fast_llama]` with `--fast`), or launch/stop detached local server processes.
+Print hardware-pinned `taskset` / `-t` / `-c` `llama-server` arguments derived from `[llama]` (or `[fast_llama]` with `--fast`), or launch/stop detached local server processes. Honors `backend_exec` configured in Lua when launching the primary server.
 
 ```bash
 wisp server-cmd --model /models/qwen3-4b.gguf
@@ -150,20 +149,26 @@ wisp reload
 
 ---
 
-### `wisp sessions [--search <QUERY>] [--limit <N>]`
-List or search recorded plain-text sessions stored in `$XDG_DATA_HOME/wisp/sessions/` (`index.tsv` + `<session_id>.log`, default `--limit 20`).
+### `wisp sessions [--search <QUERY>] [--limit <N>] [--show <SESSION_ID>]`
+List or search recorded plain-text sessions stored in `$XDG_DATA_HOME/wisp/sessions/` (`index.tsv` + `<session_id>.log`, default `--limit 20`), or print the chronological transcript for a specific session with `--show`.
 
 ```bash
 wisp sessions --search "refactor" --limit 10
+wisp sessions --show <SESSION_ID>
 ```
 
 ---
 
 ## Built-In Agent Tools
 
-`wisp run` exposes up to `profile.max_tools_exposed` bounded tools cleanly inside the model prefix:
+`wisp run` exposes up to `profile.max_tools_exposed` bounded tools cleanly inside the model prefix (all filterable/configurable in Lua `wisp.setup({ tools = ... })`):
 
 - **`read_file`**: Reads up to 120 lines per call (`path`, optional `start_line`, `end_line`).
-- **`edit_file`**: Applies targeted `SEARCH/REPLACE` blocks cleanly via Neovim `on_diff_proposal` (when interactive) or direct verified patch application, rejecting ambiguous matches.
+- **`edit_file`**: Applies targeted `SEARCH/REPLACE` blocks via the connected `IdeBridge` (`propose_diff`) or atomic patch application, expanding hunk boundaries to full lines and rejecting ambiguous matches.
+- **`write_file`**: Creates a new file or overwrites an existing file atomically (routed through `IdeBridge::propose_diff` when connected).
 - **`grep_search`**: Bounded workspace substring search (`pattern`, optional `path`, `max_matches`).
-- **`run_command`**: Executes shell commands pinned to non-inference `harness_cpus` (and `nice -n 10` on `daily_driver`/`eco`), truncating verbose output head+tail within `8 KiB` so model KV budgets stay bounded.
+- **`find_files`**: Lists workspace files without spawning shell commands, skipping `tools.find_ignore` directories (default `.git`, `target`, `node_modules`).
+- **`lsp_query`**: Routes `diagnostics`, `definition`, `references`, `hover`, and `symbols` through the connected IDE's LSP (`IdeBridge::lsp_query`).
+- **`git_status`**: Shows compact `git status --short --branch` output without requiring `run_command` approval.
+- **`git_diff`**: Shows bounded unified git diffs (`tools.git_diff_context` lines, unstaged or `--staged`).
+- **`run_command`**: Executes shell commands pinned to non-inference `harness_cpus` (and active mode `nice_level`), truncating verbose output head+tail within `8 KiB` so model KV budgets stay bounded.

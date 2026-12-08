@@ -1281,6 +1281,7 @@ mod tests {
             socket_path: sock_path.clone(),
             db_path: sessions_dir.clone(),
             warmup_mode: WarmupMode::Off,
+            lua_enabled: false,
             ..Default::default()
         };
 

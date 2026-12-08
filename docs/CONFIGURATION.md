@@ -1,8 +1,8 @@
 # `wisp` Configuration & Tailscale Guide
 
-This guide covers every configuration layer in `wisp`: how settings override one another, how to tune CPU/RAM headroom, how to connect to `llama-server` / `Ollama` (locally or over Tailscale), and how to configure orchestration, tools, verification, and sandboxing.
+This guide covers every configuration layer in `wisp`: how minimal `wisp.conf` and modular Lua `init.lua` override one another, how to tune CPU/RAM headroom, how to connect `llama-server` (over Linux Unix sockets, local TCP, or Tailscale) and `Ollama`, and how to configure orchestration, tools, verification, prompts, and sampling.
 
-> Starter template: see [wisp.conf.example](wisp.conf.example) for a complete, ready-to-copy config file.
+> Starter templates: see [wisp.conf.example](wisp.conf.example) and [init.lua.example](init.lua.example).
 
 ---
 
@@ -10,34 +10,36 @@ This guide covers every configuration layer in `wisp`: how settings override one
 
 `wisp` resolves configuration from lowest to highest precedence:
 
-1. **Built-in adaptive defaults** (`WispConfig::default()`)
-2. **`wisp.conf`** (`$XDG_CONFIG_HOME/wisp/wisp.conf`, or `$WISP_CONF` if set)
+1. **Built-in adaptive defaults** (`WispConfig::baseline()`)
+2. **`wisp.conf`** (`$XDG_CONFIG_HOME/wisp/wisp.conf`, or `$WISP_CONF` if set) — minimal bootstrap/daemon settings
 3. **`WISP_*` environment variables** (e.g., `WISP_BACKEND`, `WISP_PROFILE`, `WISP_LLAMACPP_URL`)
-4. **Global Lua config** (`$XDG_CONFIG_HOME/wisp/init.lua` or `$WISP_LUA_INIT` via `wisp.setup({...})`)
-5. **Project-local Lua config** (`$PWD/.wisp/init.lua`, enabled only after `wisp trust .wisp/init.lua`)
+4. **Global modular Lua config** (`$XDG_CONFIG_HOME/wisp/init.lua` or `$WISP_LUA_INIT`, plus `conf.d/*.lua` and `lua/*.lua` via `require`)
+5. **Project-local modular Lua config** (`$PWD/.wisp/init.lua`, `.wisp/conf.d/*.lua`, `.wisp/lua/**/*.lua`, enabled only after `wisp trust <path>`)
 6. **CLI flags** passed on individual `wisp ask` / `wisp run` invocations
 
 ### Live Reload Without Restarting `wispd`
 
-When you change `wisp.conf` or `~/.config/wisp/init.lua`, run:
+When you edit `wisp.conf` or any Lua file (`init.lua`, `conf.d/*.lua`, `lua/*.lua`), run:
 
 ```bash
 wisp reload
 ```
 
-`DaemonRuntime::reload_lua_and_conf()` reloads `wisp.conf` and Lua scripts, clears cached models and workspace workers, and automatically rebuilds the underlying HTTP client when `backend`, `ollama_url`, `llamacpp_url`, or `fast_llamacpp_url` changes.
+`DaemonRuntime::reload_lua_and_conf()` reloads `wisp.conf` and Lua scripts, clears cached models and workspace workers, and rebuilds the underlying HTTP/UDS client when `backend`, `ollama_url`, `llamacpp_url`, or `fast_llamacpp_url` changes.
 
 ---
 
-## 2. Machine Profiles & OS Headroom
+## 2. Machine Profiles & Custom Modes
 
 Controlled via `machine_profile` in `wisp.conf`, `WISP_PROFILE`, or `wisp.setup({ machine_profile = ... })`:
 
 | Profile | Intended Workload | Default OS Reserved Cores (`auto`) | Default `MemAvailable` Reserve (`auto`) | Tool/Build `nice` Level |
 | :--- | :--- | :--- | :--- | :--- |
-| `daily_driver` *(default)* | Coding laptop / workstation running compositor, browser, LSP, Neovim | `1` physical core (+ SMT siblings) when host has `>= 6` preferred/physical cores | At least `1536 MiB` (scales up cleanly on larger RAM) | `nice -n 10` |
-| `pure_ai` | Dedicated inference server / headless node | `0` cores reserved; opens all preferred cores to compute | Lower reserve (`512–1024 MiB`) unlocking larger context & co-residency | `0` (normal priority) |
-| `eco` | Battery / cool-and-quiet mode | `2` physical cores on `>= 6`-core hosts | Conservative reserve preventing swap pressure | `nice -n 10` |
+| `daily_driver` *(default)* | Coding laptop / workstation running compositor, browser, LSP, IDE | `1` physical core (+ SMT siblings) when host has `>= 6` preferred/physical cores | At least `1536 MiB` (scales up cleanly on larger RAM) | `nice -n 10` |
+| `pure_ai` | Dedicated inference server / headless node | `0` cores reserved; opens all preferred cores to compute | `1024 MiB` reserve unlocking larger context & co-residency | `0` (normal priority) |
+| `eco` | Battery / cool-and-quiet mode | `2` physical cores on `>= 6`-core hosts (`1` on `>= 4`-core hosts) | Conservative reserve (`2048–6144 MiB`) preventing swap pressure | `nice -n 10` |
+
+You can also customize built-in profiles or define new modes dynamically in Lua using `wisp.register_mode(name, spec_or_fn)` and `wisp.sys.info()` (see [LUA_GUIDE.md](LUA_GUIDE.md#3-custom-modes--minimal-wispsysinfo)).
 
 Key memory/swap settings:
 - `os_reserved_cores = auto | 0 | 1 | 2 | ...` — explicit physical cores reserved for OS/UI responsiveness.
@@ -50,23 +52,17 @@ Key memory/swap settings:
 
 ### Local `llama-server` (`backend = llama_cpp`)
 
-Default endpoint is `http://127.0.0.1:8080`, or set a Unix Domain Socket if `llama-server` runs locally:
+On Linux, `wisp` defaults `llama.host` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (`unix://...`) and `fast_llama.host` to `$XDG_RUNTIME_DIR/wisp-fast-llama.sock` for minimal IPC overhead. Setting `port` (or `host = 127.0.0.1`) switches to TCP (`http://127.0.0.1:<port>`).
 
-```ini
-backend = llama_cpp
-llamacpp_url = http://127.0.0.1:8080
-# Or Unix socket:
-# llamacpp_url = unix:///run/user/1000/llama.sock
-```
-
-Under `[llama]`, configure managed command generation (`wisp server-cmd`, `wisp server start`, `wisp server stop`):
+Under `[llama]` in `wisp.conf` or `llama = { ... }` in `init.lua`, configure managed command generation (`wisp server-cmd`, `wisp server start`, `wisp server stop`, or `auto_start = true`):
 
 ```ini
 [llama]
 bin = llama-server
 model = /models/Qwen3-4B-Q4_K_M.gguf
-host = 127.0.0.1
-port = 8080
+# Defaults to Unix socket on Linux; uncomment port or host for TCP:
+# host = 127.0.0.1
+# port = 8080
 ctx_size = auto
 threads = auto
 parallel = 1
@@ -75,7 +71,23 @@ cache_type_k = q8_0
 cache_type_v = q8_0
 batch_size = 512
 ubatch_size = 256
+# auto_start = true
 # extra_args = --jinja --spec-type ngram-simple --draft-max 4
+```
+
+For custom launchers (`ollama serve`, wrappers, extra env vars), configure `backend_exec` in Lua `init.lua`:
+
+```lua
+wisp.setup({
+  backend_exec = {
+    cmd = "llama-server",
+    args = { "-m", "/models/coder.gguf", "--host", "127.0.0.1", "--port", "8080", "--jinja" },
+    env = { OMP_NUM_THREADS = "4" },
+    health_path = "/health",
+    ready_timeout_secs = 20,
+    auto_start = true,
+  },
+})
 ```
 
 ### Local `Ollama` (`backend = ollama`)
@@ -91,7 +103,7 @@ ollama_url = http://127.0.0.1:11434
 
 ### Remote Inference over Tailscale
 
-Because `wisp` uses **Option A (`hyper` HTTP/1.1 + `unix://`, zero TLS bloat)**, traffic over Tailscale should use plain `http://` across your WireGuard tailnet rather than `https://` (`tailscale serve`). WireGuard encrypts all node-to-node packets at the kernel/network layer automatically.
+Because `wisp` uses `hyper` HTTP/1.1 + `unix://` with TLS/HTTP2 compiled out, traffic over Tailscale uses plain `http://` across your WireGuard tailnet rather than `https://`. WireGuard encrypts all node-to-node packets at the kernel/network layer automatically.
 
 #### Setup Steps on the Remote Inference Machine
 
@@ -99,7 +111,7 @@ Because `wisp` uses **Option A (`hyper` HTTP/1.1 + `unix://`, zero TLS bloat)**,
 2. Bind `llama-server` or `Ollama` **only** to that Tailscale IP (do **not** bind `0.0.0.0` on untrusted LANs):
    - **`llama-server`:**
      ```bash
-     llama-server --host 100.64.0.12 --port 8080 -m /models/your-model.gguf -c 16384 -fa
+     llama-server --host 100.64.0.12 --port 8080 -m /models/your-model.gguf -c 16384 -fa on
      ```
    - **`Ollama`:**
      ```bash
@@ -143,22 +155,22 @@ How `LocalHttpClient` handles Tailscale links cleanly:
 
 ## 4. Orchestration, Single-Model Mode & Child Lifelines
 
-Configure how `wisp` uses your primary `Think` model alongside an optional smaller `Fast` sidecar (`0.5B–1B`) under `[orchestrator]`:
+Configure how `wisp` uses your primary `Think` model alongside an optional smaller `Fast` sidecar (`0.5B–1B`) under `[orchestrator]` in `wisp.conf` or `orchestrator = { ... }` in `init.lua`:
 
 ```ini
 [orchestrator]
-mode = auto                  # auto | single_model | orchestrator
+mode = auto                        # auto | single_model | orchestrator
 child_lifeline = free_immediately  # free_immediately | idle_ttl | wait_for_user
-idle_ttl_secs = 30           # grace period when child_lifeline = idle_ttl
-child_slot = 0               # KV slot pinned for child requests
-spawn_child_server = false   # auto-spawn [fast_llama] process on demand
+idle_ttl_secs = 30                 # grace period when child_lifeline = idle_ttl
+child_slot = 0                     # KV slot pinned for child requests
+spawn_child_server = false         # auto-spawn [fast_llama] process on demand
 ```
 
 | `child_lifeline` | Behavior After Sidecar Step Completes |
 | :--- | :--- |
 | `free_immediately` | Erases child KV slot, unloads model (`unload_model`), and kills any `wisp`-managed child server process right away. Best for tighter RAM. |
 | `idle_ttl` | Keeps child warm for `idle_ttl_secs` so follow-up steps reuse warm KV/weights, then reaps via the daemon watchdog. |
-| `wait_for_user` | Retains child until you run `wisp child release [child_id]`, call `:WispChildRelease`, or hit memory pressure. |
+| `wait_for_user` | Retains child until you run `wisp child release [child_id]` or hit memory pressure. |
 
 Override per run without editing config:
 
@@ -169,26 +181,34 @@ wisp run --mode orchestrator --child-lifeline idle_ttl --idle-ttl-secs 45 "Audit
 
 ---
 
-## 5. Tools, Verification, IDE & Lua Sections
+## 5. Lua-Configured Policy: `tools`, `verify`, `ide`, `prompt`, `sampling` & `[lua]`
 
-- **`[tools]`:**
+`tools`, `verify`, `ide`, `modes`, `backend_exec`, `prompt`, and `sampling` are configured in Lua (`~/.config/wisp/init.lua` or `conf.d/*.lua`), keeping `wisp.conf` minimal:
+
+- **`tools` (Lua):**
   - `max_tools`: maximum tool schemas injected into the model prompt (reduces KV bloat on small models).
-  - `enabled` / `disabled`: comma-separated tool filter (`edit_file`, `grep_search`, `read_file`, `run_command`).
+  - `enabled` / `disabled`: tool filter across `read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`.
   - `command_timeout_secs`: shell timeout (default `30`).
-- **`[verify]`:**
-  - `auto_verify = true` runs post-edit checks automatically when `edit_file` modifies files.
-  - `lsp_diagnostics = true` fetches fresh diagnostics from Neovim (when connected).
-  - `command = cargo check --quiet` optionally runs a shell verifier after edits (stderr/stdout output is truncated safely to `8 KiB` before returning to the model).
-- **`[ide]`:**
-  - `adapter = auto | nvim | none`
-  - `socket = /path/to/nvim.sock` (optional override; `$NVIM` is auto-detected)
+  - `find_ignore`: directory/file names skipped by `find_files` (default `{ ".git", "target", "node_modules" }`).
+  - `git_diff_context`: unified context lines for `git_diff` (default `3`).
+- **`verify` (Lua):**
+  - `auto_verify = true` runs post-edit checks automatically after `edit_file` / `write_file`.
+  - `lsp_diagnostics = true` fetches fresh diagnostics from the connected IDE bridge (`--ide-socket`).
+  - `command = "cargo check --quiet"` optionally runs a shell verifier after edits (truncated safely to `8 KiB`).
+- **`ide` (Lua):**
+  - `adapter = "auto" | "socket" | "none"`
+  - `socket = "/path/to/ide.sock"` (optional default; `--ide-socket` overrides per run)
   - `max_diagnostics = 15`
-  - `interactive_approval = true` (prompts Neovim via `on_diff_proposal` / `on_approval` when `--auto-approve` is off)
-- **`[lua]`:**
+  - `interactive_approval = true` (prompts the IDE via `propose_diff` / `request_approval` when `--auto-approve` is off)
+- **`prompt` & `sampling` (Lua):**
+  - Configure `prompt.system`, `prompt.append`, `prompt.user_prefix`, `prompt.user_suffix`, `prompt.chat_template_kwargs`, `prompt.stop`, and per-effort `sampling.{off,low,high}`.
+- **`[lua]` (`wisp.conf` + `sandbox` in Lua):**
   - `enabled = true`
   - `init = ~/.config/wisp/init.lua`
-  - `capabilities = fs_read, ide_rpc, infer` *(comma-separated allowlist from `fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `nvim_rpc`, `infer`)*
+  - `capabilities = fs_read, ide_rpc, infer` *(comma-separated allowlist from `fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`)*
   - `max_instructions = 250000`, `max_memory_kib = 16384`
+
+See [LUA_GUIDE.md](LUA_GUIDE.md) for the full Lua reference.
 
 ---
 
@@ -200,9 +220,9 @@ Every runtime setting below overrides `wisp.conf` when set and non-empty:
 | :--- | :--- |
 | `WISP_CONF` | Custom path to `wisp.conf` |
 | `WISP_BACKEND` | `llama_cpp` \| `ollama` \| `mock` |
-| `WISP_PROFILE` | `daily_driver` \| `pure_ai` \| `eco` |
+| `WISP_PROFILE` | `daily_driver` \| `pure_ai` \| `eco` \| custom Lua mode name |
 | `WISP_OS_CORES` | `auto` or physical core count (`0`, `1`, `2`, ...) |
-| `WISP_LLAMACPP_URL` | Primary `llama-server` URL (`http://...` or `unix:///...`) |
+| `WISP_LLAMACPP_URL` | Primary `llama-server` URL (`unix:///...` or `http://...`) |
 | `WISP_FAST_LLAMACPP_URL` | Optional `Fast` sidecar `llama-server` URL |
 | `WISP_SOCKET` | Override daemon UDS path (`$XDG_RUNTIME_DIR/wisp.sock`) |
 | `WISP_SESSIONS_DIR` / `WISP_DB_PATH` | Override plain-text session store directory |
@@ -217,8 +237,7 @@ Every runtime setting below overrides `wisp.conf` when set and non-empty:
 | `WISP_COMPACT_AT_TOKENS` | Rolling history compaction token trigger |
 | `WISP_ORCHESTRATOR_MODE` | `auto` \| `single_model` \| `orchestrator` |
 | `WISP_CHILD_LIFELINE` | `free_immediately` \| `idle_ttl` \| `wait_for_user` |
-| `WISP_IDE_ADAPTER` / `WISP_IDE_SOCKET` | `auto` \| `nvim` \| `none`, explicit IDE socket |
-| `WISP_NVIM_SOCKET` / `NVIM` | Neovim RPC listen socket (`$NVIM` auto-detected inside Neovim) |
+| `WISP_IDE_ADAPTER` / `WISP_IDE_SOCKET` | `auto` \| `socket` \| `none`, explicit IDE socket |
 | `WISP_HARNESS` | Default custom Lua harness name or script path |
 | `WISP_LUA_INIT` / `WISP_LUA_ENABLED` / `WISP_LUA_CAPS` | Override Lua `init.lua`, toggle runtime, or set capabilities CSV |
 | `COLUMNS` | Override terminal column width used by CLI formatting |

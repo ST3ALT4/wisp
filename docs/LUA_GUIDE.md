@@ -1,44 +1,87 @@
-# LuaJIT Extensibility, Security Sandbox & Neovim Guide
+# LuaJIT Extensibility, Modular Config & Sandbox Guide
 
-`wisp` keeps streaming I/O, HTTP, UDS IPC, context budgets, and diff patching in pure Rust while exposing an out-of-process sandboxed `/usr/bin/luajit` (or `lua`) control plane in `wisp-lua`, plus a first-class Neovim plugin (`wisp.nvim`) over `wisp-ide` / `wisp-nvim`.
+`wisp` keeps streaming I/O, HTTP, UDS IPC, context budgets, and diff patching in pure Rust while exposing an out-of-process sandboxed `/usr/bin/luajit` (or `lua`) control plane in `wisp-lua`.
 
 ---
 
-## 1. Script Discovery & Trust Gate
+## 1. Modular Script Discovery & Trust Gate
 
-`wisp` loads up to two Lua files per workspace session:
-1. **User global script:** `~/.config/wisp/init.lua` (or `$WISP_LUA_INIT`) — trusted by default as user-owned configuration.
-2. **Project-local script:** `$PWD/.wisp/init.lua` — **refused automatically** unless its SHA-256 digest matches `~/.local/share/wisp/trusted_scripts.tsv`:
-   ```bash
-   wisp trust .wisp/init.lua
-   ```
-   If the file changes later, `TrustRegistry` detects the digest mismatch and blocks execution until re-trusted.
+`wisp` discovers and loads Lua scripts in deterministic order:
 
-### Sandbox Enforcement
+1. **User configuration (`~/.config/wisp/`, or `$WISP_LUA_INIT`):**
+   - `~/.config/wisp/init.lua`
+   - Drop-in scripts in `~/.config/wisp/conf.d/*.lua` (sorted lexicographically)
+   - Modules imported via `require(...)` from `~/.config/wisp/` and `~/.config/wisp/lua/?.lua` (`?/init.lua`)
+2. **Project-local scripts (`$PWD/.wisp/`):**
+   - `$PWD/.wisp/init.lua`, `$PWD/.wisp/conf.d/*.lua`, and `$PWD/.wisp/lua/**/*.lua` are **refused automatically** unless each script's SHA-256 digest matches `~/.local/share/wisp/trusted_scripts.tsv`:
+     ```bash
+     wisp trust .wisp/init.lua
+     ```
+   - Any modification invalidates the stored digest until re-trusted.
+
+### Sandbox & Reload Invariants
 - Scripts run inside a dedicated child LuaJIT process pinned to `harness_cpus`.
-- Dangerous OS/debug globals are removed (`os.execute`, `io`, `package`, `debug` access stripped before user scripts execute).
-- Each hook call is bounded by `max_memory_kib` (default `16384 KiB`) and `max_instructions` (`250000` VM instructions via `debug.sethook`), aborting infinite loops cleanly.
-- Every host SDK call (`wisp.tool`, `wisp.infer`, `wisp.ide.*`, `wisp.child.*`, `wisp.verify.run`) checks explicit `capabilities` (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `nvim_rpc`, `infer`).
+- Dangerous OS/debug globals are removed (`os.execute`, `io`, `debug` access stripped before user scripts execute). `package.path` is restricted to configured `wisp` directories, and custom modules loaded via `require(...)` are cleared from `package.loaded` on reload.
+- `LuaWorker` tracks mtimes across `init.lua`, `conf.d/*.lua`, and `lua/**/*.lua`, so `wisp reload` picks up edits to required modules automatically.
+- Each hook call is bounded by `max_memory_kib` (default `16384 KiB`) and `max_instructions` (`250000` VM instructions via `debug.sethook`).
+- Every host SDK call checks explicit `capabilities` (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`).
 - Hooks are tracked via a lock-free `u32` bitmask in `LuaWorker`, incurring **0 IPC calls** for unhooked events.
 
 ---
 
 ## 2. `wisp.setup({...})` Configuration Schema
 
-Settings declared inside `wisp.setup({...})` override `wisp.conf` and can be reloaded live with `wisp reload` (`:WispReload` in Neovim):
+Settings declared inside `wisp.setup({...})` deep-merge across modular calls, override `wisp.conf`, and reload live via `wisp reload`:
 
 ```lua
 wisp.setup({
   backend = "llama_cpp",            -- "llama_cpp" | "ollama" | "mock"
-  machine_profile = "daily_driver", -- "daily_driver" | "pure_ai" | "eco"
+  machine_profile = "daily_driver", -- "daily_driver" | "pure_ai" | "eco" | custom mode name
   os_reserved_cores = 1,
-  -- llamacpp_url = "http://100.64.0.12:8080",
+  -- llamacpp_url = "unix:///run/user/1000/wisp-llama.sock", -- or "http://100.64.0.12:8080"
   -- ollama_url = "http://127.0.0.1:11434",
   -- fast_llamacpp_url = "http://127.0.0.1:8081",
   default_tier = "think",           -- "think" | "fast"
   warmup = "prefix",                -- "prefix" | "ping" | "off"
   max_steps = 8,
   auto_approve = false,
+
+  llama = {
+    bin = "llama-server",
+    model = "/models/Qwen3-4B-Q4_K_M.gguf",
+    -- host = "/run/user/1000/wisp-llama.sock", -- Linux default; setting `port` switches to 127.0.0.1
+    -- port = 8080,
+    flash_attn = true,
+    cache_type_k = "q8_0",
+    cache_type_v = "q8_0",
+    auto_start = false,
+  },
+
+  backend_exec = {
+    -- Optional custom backend runner overriding default llama-server command when auto_start = true:
+    -- cmd = "llama-server",
+    -- args = { "-m", "/models/coder.gguf", "--host", "127.0.0.1", "--port", "8080", "--jinja" },
+    -- env = { OMP_NUM_THREADS = "4" },
+    -- cwd = "/path/to/workdir",
+    health_path = "/health",
+    ready_timeout_secs = 20,
+    auto_start = false,
+  },
+
+  prompt = {
+    -- system = "...", -- replaces default agent system prompt
+    append = "Keep diffs minimal and idiomatic.",
+    user_prefix = "",
+    user_suffix = "",
+    chat_template_kwargs = { enable_thinking = true },
+    stop = {},
+  },
+
+  sampling = {
+    off = { temperature = 0.7, top_p = 0.80, top_k = 20, presence_penalty = 1.5 },
+    low = { temperature = 1.0, top_p = 0.95, top_k = 20, presence_penalty = 0.0 },
+    high = { temperature = 1.0, top_p = 0.95, top_k = 20, presence_penalty = 0.0 },
+  },
 
   orchestrator = {
     mode = "auto",                  -- "auto" | "single_model" | "orchestrator"
@@ -58,8 +101,11 @@ wisp.setup({
   },
 
   tools = {
+    max_tools = 9,
     disabled = { "run_command" },
     command_timeout_secs = 30,
+    find_ignore = { ".git", "target", "node_modules" },
+    git_diff_context = 3,
   },
 
   verify = {
@@ -70,7 +116,8 @@ wisp.setup({
   },
 
   ide = {
-    adapter = "auto",               -- "auto" | "nvim" | "none"
+    adapter = "auto",               -- "auto" | "socket" | "none"
+    -- socket = "/run/user/1000/wisp-nvim.sock",
     max_diagnostics = 15,
     interactive_approval = true,
   },
@@ -85,7 +132,38 @@ wisp.setup({
 
 ---
 
-## 3. Lifecycle Hooks (`wisp.on`)
+## 3. Custom Modes & Minimal `wisp.sys.info()`
+
+You can define custom machine modes (or override `daily_driver` / `pure_ai` / `eco`) with `wisp.register_mode(name, spec_or_fn)` or inside `wisp.setup({ modes = { ... } })`.
+
+`wisp.sys.info()` returns minimal raw numeric metrics for arithmetic calculations (no OS/hostname/process fingerprinting):
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `physical_cores` | `integer` | Physical CPU cores |
+| `logical_cpus` | `integer` | Logical CPU threads |
+| `total_ram_mib` | `integer` | Total installed RAM (MiB) |
+| `available_ram_mib` | `integer` | Currently available RAM (MiB) |
+| `swap_used_mib` | `integer` | Currently used swap (MiB) |
+| `load_avg_1m` | `number` | 1-minute system load average |
+
+```lua
+wisp.register_mode("gaming", function(sys)
+  return {
+    os_reserved_cores = math.max(2, math.floor(sys.physical_cores / 2)),
+    min_avail_ram_mib = math.max(4096, math.floor(sys.total_ram_mib * 0.25)),
+    max_ram_pct = 50,
+    max_threads = math.max(2, sys.physical_cores - 2),
+    max_ctx_cap = 4096,
+    nice_level = 15,
+    daemon_worker_threads = 1,
+  }
+end)
+```
+
+---
+
+## 4. Lifecycle Hooks (`wisp.on`)
 
 | Event Name | When It Runs | Useful Return Fields / Side Effects |
 | :--- | :--- | :--- |
@@ -120,7 +198,7 @@ end)
 
 wisp.on("on_child_done", function(ev)
   if ev.duration_ms > 4000 then
-    return { action = "keep" } -- retain warm child via wait_for_user
+    return { action = "keep" }
   end
   return { action = "free" }
 end)
@@ -135,7 +213,7 @@ end)
 
 ---
 
-## 4. Custom Roles, Tools, Harnesses & Host SDK
+## 5. Custom Roles, Tools, Harnesses & Host SDK
 
 ### Custom Roles (`wisp.register_role`)
 
@@ -164,7 +242,7 @@ wisp.register_tool({
 ```
 
 ### Custom Harnesses (`wisp.register_harness`)
-Run via `wisp run --harness <name> "<prompt>"` (or pass a `.lua` file path cleanly):
+Run via `wisp run --harness <name> "<prompt>"` (or pass a standalone `.lua` file path):
 
 ```lua
 wisp.register_harness("quick_ask", {
@@ -189,47 +267,22 @@ wisp.register_harness("quick_ask", {
 
 | Namespace / Call | Description | Required Capability |
 | :--- | :--- | :--- |
-| `wisp.infer(opts)` | Run a turn against `"think"` or `"fast"` or named role (`messages`, `sampling`, `id_slot`, `reasoning_effort`, `tools`) | `infer` |
-| `wisp.tool(name, args)` | Execute a built-in Rust tool (`read_file`, `edit_file`, `grep_search`, `run_command`) | matching tool cap |
+| `wisp.infer(opts)` | Run a turn against `"think"` or `"fast"` or named role (`messages`, `sampling`, `id_slot`, `reasoning_effort`, `tools`, `stop`) | `infer` |
+| `wisp.tool(name, args)` | Execute a built-in Rust tool (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`) | matching tool cap |
 | `wisp.child.run(opts)` | Acquire & run a named/custom child worker (`child_id`, `role`, `prompt`, `lifeline`) | `infer` |
 | `wisp.child.status()` | List active/waiting child workers | *(read-only)* |
 | `wisp.child.release(child_id)` | Release one (`child_id`) or all (`nil`) child workers immediately | *(read-only)* |
 | `wisp.models.list()` / `unload(m)` | Discover loaded/available models or unload an inactive model | `infer` |
 | `wisp.verify.run(opts)` | Execute bounded verification command inside workspace `cwd` | `shell` |
-| `wisp.ide.snapshot()` / `propose_diff` / `approve` / `reload` | Inspect active buffer + LSP diagnostics, propose hunks, ask confirmation, or reload buffers (`wisp.nvim` aliases cleanly) | `ide_rpc` / `nvim_rpc` |
+| `wisp.ide.snapshot()` / `propose_diff` / `approve` / `reload` | Inspect active IDE snapshot + diagnostics, propose hunks, ask confirmation, or reload buffers | `ide_rpc` |
 | `wisp.config.get()` | Read sanitized runtime config snapshot | *(read-only)* |
 | `wisp.context.truncate(text, head, tail, max_bytes)` / `estimate_tokens(msgs)` | Access Rust's zero-copy truncator & token estimator | *(read-only)* |
-| `wisp.sys.ram_mib()` / `cpus()` | Inspect live free RAM (`MiB`) and pinned `harness_cpus` | *(read-only)* |
+| `wisp.sys.info()` / `ram_mib()` / `cpus()` | Inspect raw numeric sysinfo, free RAM (`MiB`), and pinned `harness_cpus` | *(read-only)* |
 | `wisp.llama.erase_slot(slot_id)` | Clear a `llama-server` KV slot cleanly | `infer` |
 | `wisp.emit(ev)` / `wisp.json.{encode,decode}` | Emit live progress/text events and parse/encode JSON | *(read-only)* |
 
 ---
 
-## 5. Neovim Plugin (`wisp.nvim`)
+## 6. External IDE Integration (`wisp-ide` & `wisp.nvim`)
 
-Add the repository directory to your Neovim runtime path (for example with `lazy.nvim`):
-
-```lua
-{
-  dir = "~/projects/wisp",
-  config = function()
-    require("wisp").setup({
-      bin = "wisp",             -- path or binary name on $PATH
-      auto_approve = false,     -- prompt interactively before writing edits or running commands
-      split_cmd = "botright vnew",
-    })
-  end,
-}
-```
-
-### Available Neovim Commands
-
-- `:WispRun <prompt>` — Streams `wisp --json run --nvim-socket <v:servername>` into a split scratch buffer, passing live file, cursor, selection, and LSP diagnostics.
-- `:WispHarness <name> <prompt>` — Launches a custom Lua harness from Neovim (`wisp run --harness <name> ...`).
-- `:WispReload` — Runs `wisp reload` cleanly inside `wispd`.
-- `:WispChildStatus` — Displays active/waiting orchestrator child models via `vim.notify`.
-- `:WispChildRelease [child_id]` — Frees one or all waiting child workers back to system RAM.
-
-### Interactive Callbacks & Custom UI Overrides
-
-You can override `require("wisp").on_diff_proposal(file, hunks, auto_approve)` or `require("wisp").on_approval(kind, summary, detail)` inside your Neovim config (`wisp-nvim` automatically invokes them via `nvim_exec_lua` whenever connected over `$NVIM` or `--nvim-socket`).
+Editor integrations live outside `wisp` and communicate over `wisp-ide`'s `SocketIdeBridge` (`--ide-socket`). See [IDE_PROTOCOL.md](IDE_PROTOCOL.md) for the wire contract and [`wisp.nvim`](../../wisp.nvim/README.md) for the standalone Neovim (`>= 0.12.7`) plugin.

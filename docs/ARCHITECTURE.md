@@ -9,8 +9,8 @@
 ```
 crates/
 ├── wisp-proto/     # Pure DTOs, UDS NDJSON frames, AgentEvent, MachineProfile, MAX_RPC_LINE_BYTES
-├── wisp-ide/       # Editor-agnostic IdeBridge trait, LspQuery contract, IdeCapabilities, IdeError
-├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, Host SDK RPC
+├── wisp-ide/       # Editor-agnostic IdeBridge trait, SocketIdeBridge (NDJSON UDS), LspQuery, IdeCapabilities
+├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, modular conf.d/lua, Host SDK RPC
 ├── wisp-core/      # sysprobe, AdaptiveProfile, hyper-backed LocalHttpClient, Orchestrator, ChildLifecycleManager,
 │                   # PrefixManager/ContextBudgeter, ToolExecutor (with dev-env tools), EventStore, UDS DaemonRuntime
 └── wisp-cli/       # Fast `wisp` binary entrypoint, sync UDS client, terminal-width UI renderer, daemon auto-spawner
@@ -21,9 +21,9 @@ crates/
 ```mermaid
 flowchart LR
     User["Terminal / External IDE"] -->|"Sync NDJSON UDS"| Daemon["wispd DaemonRuntime (wisp-core)"]
-    Daemon -->|"IdeBridge (wisp-ide)"| ExtIDE["External IDE Adapter (IDE LSP + Diff Review)"]
+    Daemon -->|"SocketIdeBridge (wisp-ide)"| ExtIDE["External IDE (wisp.nvim / IDE LSP + Diff Review)"]
     Daemon -->|"Bitmask Hooks / SDK Stdio"| Lua["Sandboxed /usr/bin/luajit (wisp-lua)"]
-    Daemon -->|"Keep-Alive HTTP/1.1 (hyper LocalHttpClient)"| Primary["llama-server / Ollama (Think Slot 0)"]
+    Daemon -->|"UDS / Keep-Alive HTTP/1.1 (hyper)"| Primary["llama-server / Ollama (Think Slot 0)"]
     Daemon -->|"ChildLifecycleManager"| Sidecar["Fast Sidecar / Role Server (Child Slot)"]
     Daemon -->|"Append-only Logs"| Store["Plain-Text Store (index.tsv + *.log)"]
 ```
@@ -41,9 +41,9 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 ## 3. Inference Transport (`hyper` `LocalHttpClient`), KV Cache & Tool Compaction
 
-- **Battle-Tested Lightweight HTTP/1.1 & UDS:** `crates/wisp-core/src/inference/local_http.rs` wraps `hyper` (`1.x`) + `hyper-util` (`client-legacy`, `http1`, `tokio`) + `http-body-util`, keeping TLS and HTTP/2 compiled out while delegating HTTP/1.1 framing, keep-alive pooling (`60s` idle pool, `30s` TCP keepalive, `TCP_NODELAY`), chunked trailers, and `unix://` domain socket transport (`UnixConnector`) to `hyper`. Connects over `5s` with `8s` discovery timeouts to tolerate remote Tailscale hosts cleanly.
+- **Battle-Tested Lightweight HTTP/1.1 & UDS:** `crates/wisp-core/src/inference/local_http.rs` wraps `hyper` (`1.x`) + `hyper-util` (`client-legacy`, `http1`, `tokio`) + `http-body-util`, keeping TLS and HTTP/2 compiled out while delegating HTTP/1.1 framing, keep-alive pooling (`60s` idle pool, `30s` TCP keepalive, `TCP_NODELAY`), chunked trailers, and `unix://` domain socket transport (`UnixConnector`) to `hyper`. On Linux, managed `llama-server` defaults to `$XDG_RUNTIME_DIR/wisp-llama.sock`. Connects over `5s` with `8s` discovery timeouts to tolerate remote Tailscale hosts cleanly.
 - **KV Prefix Caching:** `PrefixManager` separates the immutable prefix (`system` prompt + pre-serialized `tools_raw_json` + initial user message) pinned to `id_slot = 0` from dynamic git/LSP diagnostics suffixes injected on the newest turn.
-- **Bounded Tool Outputs:** `ContextBudgeter` and `truncate_tool_output` preserve head + tail diagnostics within `8 KiB` bounds across built-in tools (`read_file`, `edit_file`, `write_file`, `glob_files`, `grep`, `run_command`), IDE snapshots, and post-edit `verify.command` failure output.
+- **Bounded Tool Outputs:** `ContextBudgeter` and `truncate_tool_output` preserve head + tail diagnostics within `8 KiB` bounds across built-in tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`), IDE snapshots, and post-edit `verify.command` failure output.
 
 ---
 
@@ -70,8 +70,10 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 All core workspace crates (`wisp-proto`, `wisp-ide`, `wisp-lua`, `wisp-core`, `wisp-cli`) are implemented and tested offline with deterministic mocks. External IDE adapters (such as `wisp-nvim`) live in separate repositories implementing `wisp_ide::IdeBridge`.
 
-- [User & Quick-Start Guide](../README.md)
+- [User & Quick-Start README](../README.md)
+- [Complete User & Developer Guide](GUIDE.md)
 - [Configuration & Tailscale Guide](CONFIGURATION.md)
 - [CLI Reference](CLI_REFERENCE.md)
-- [LuaJIT & Neovim Guide](LUA_AND_NEOVIM.md)
+- [LuaJIT & Modular Config Guide](LUA_GUIDE.md)
+- [Universal IDE Protocol](IDE_PROTOCOL.md)
 - [Benchmarks & SLOs](BENCHMARKS.md)

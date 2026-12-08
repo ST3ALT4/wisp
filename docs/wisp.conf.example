@@ -21,8 +21,9 @@ max_swap_used_mib = 512
 # Active inference backend: llama_cpp | ollama | mock
 backend = llama_cpp
 
-# Primary Think server endpoint (supports http://127.0.0.1:8080 or unix:///tmp/llama.sock)
-llamacpp_url = http://127.0.0.1:8080
+# Primary Think server endpoint (defaults to Unix socket on Linux: $XDG_RUNTIME_DIR/wisp-llama.sock)
+# Uncomment to target a custom HTTP/TCP or Unix socket endpoint:
+# llamacpp_url = http://127.0.0.1:8080
 
 # Optional co-resident 0.5B-1B Fast sidecar URL for triage, compaction, and leaf tasks
 # Example: fast_llamacpp_url = http://127.0.0.1:8081
