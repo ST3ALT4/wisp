@@ -10,7 +10,7 @@
 | :--- | :--- |
 | **[Complete User & Developer Guide](docs/GUIDE.md)** | End-to-end setup, local UDS `llama-server`, `backend_exec`, modular Lua, custom `sysinfo` modes, prompt/sampling tuning, and Neovim usage |
 | **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | `wisp.conf` vs. Lua `wisp.setup`, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, orchestrator & child lifelines, and `WISP_*` env vars |
-| **[CLI Reference](docs/CLI_REFERENCE.md)** | Every `wisp` command (`doctor`, `ping`, `ask`, `run`, `child`, `server`, `sessions --show`, `reload`), `--color` / `--json` piping rules, and all 9 built-in tools |
+| **[CLI Reference](docs/CLI_REFERENCE.md)** | Every `wisp` command (`doctor`, `ping`, `ask`, `run`, `child`, `server`, `sessions`, `reload`), `--color` / `--json` piping rules, and all 9 built-in tools |
 | **[LuaJIT & Modular Config Guide](docs/LUA_GUIDE.md)** | `init.lua`, `conf.d/*.lua`, `lua/*.lua` (`require`), `wisp trust`, `wisp.register_mode` + `wisp.sys.info()`, lifecycle hooks, custom roles/tools/harnesses, and Host SDK |
 | **[Universal IDE Protocol](docs/IDE_PROTOCOL.md)** | NDJSON over Unix Domain Socket contract (`SocketIdeBridge`) for connecting any external editor |
 | **[System Architecture](docs/ARCHITECTURE.md)** | Five-crate layout, adaptive hardware governor, `hyper` HTTP/1.1 + UDS client, KV prefix pinning, and IPC invariants |
@@ -81,7 +81,7 @@ On Linux, `wisp` defaults `llama.host` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (`u
 
 ```bash
 # Inspect the generated launch command
-wisp server-cmd --model /path/to/model.gguf
+wisp server cmd --model /path/to/model.gguf
 
 # Launch detached llama-server manually (or set `llama.auto_start = true` in init.lua)
 wisp server start
@@ -147,7 +147,7 @@ wisp child status                 # List active or waiting orchestrator child mo
 wisp child release                # Immediately unload/stop waiting child workers
 wisp reload                       # Hot-reload wisp.conf + modular Lua scripts + HTTP/UDS clients
 wisp sessions --limit 10          # Browse plain-text session history
-wisp sessions --show <SESSION_ID> # Inspect chronological transcript for one session
+wisp sessions show <SESSION_ID>   # Inspect chronological transcript for one session
 ```
 
 ### Use Inside Neovim (`wisp.nvim`)

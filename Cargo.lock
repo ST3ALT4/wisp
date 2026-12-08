@@ -1101,6 +1101,7 @@ dependencies = [
  "anstyle",
  "anyhow",
  "clap",
+ "serde",
  "serde_json",
  "terminal_size",
  "tokio",

@@ -79,7 +79,7 @@ wisp.setup({
 You can also inspect or manually manage the `taskset`-pinned `llama-server` command:
 
 ```bash
-wisp server-cmd            # Print exact taskset-pinned launch command
+wisp server cmd            # Print exact taskset-pinned launch command
 wisp server start          # Launch detached llama-server
 wisp server stop           # Stop managed llama-server
 ```
@@ -241,7 +241,7 @@ Built-in tools are token-compact and workspace-bounded (`read_file`, `edit_file`
 ```bash
 wisp ping                         # Daemon latency, RSS, and active profile
 wisp sessions --limit 15          # List recent sessions
-wisp sessions --show <SESSION_ID> # Print chronological plain-text transcript
+wisp sessions show <SESSION_ID>   # Print chronological plain-text transcript
 wisp child status                 # Inspect warm orchestrator child workers
 wisp child release                # Unload/kill waiting child workers immediately
 ```

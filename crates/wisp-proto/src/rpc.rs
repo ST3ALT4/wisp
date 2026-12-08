@@ -1,0 +1,549 @@
+//! NDJSON RPC request/response envelopes, streaming events, and status payloads.
+
+use serde::{Deserialize, Serialize};
+
+use crate::PROTOCOL_VERSION;
+use crate::hardware::{AdaptiveProfile, HostCapabilities, InferenceStats, ModelProfile};
+use crate::policy::{
+    BackendKind, ChildLifelinePolicy, DelegationRole, ModelTier, OrchestrationMode, ReasoningEffort,
+};
+
+/// Live status of a warm or managed orchestrator child worker inside `wispd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildStatus {
+    /// Unique logical child identifier (e.g., `fast_sidecar`, `role:reviewer`).
+    pub child_id: String,
+    /// Role handled by this child worker.
+    pub role: String,
+    /// Active model identifier.
+    pub model: String,
+    /// Endpoint URL (`http://...` or `unix:///...`).
+    pub endpoint: String,
+    /// Configured resource lifeline policy.
+    pub lifeline: ChildLifelinePolicy,
+    /// OS process ID if spawned and managed directly by `wisp`.
+    pub managed_pid: Option<u32>,
+    /// Whether the child is currently retained waiting for user input/next turn.
+    pub waiting_for_user: bool,
+    /// Seconds elapsed since this child last completed a turn.
+    pub idle_secs: u64,
+}
+
+/// Parameters for a single-turn streaming `ask` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskRequest {
+    /// User prompt text.
+    pub prompt: String,
+    /// Optional piped stdin context (e.g., git diff or compiler output).
+    pub stdin_context: Option<String>,
+    /// Requested routing tier.
+    pub tier: ModelTier,
+    /// Explicit model override bypassing tier routing.
+    pub model_override: Option<String>,
+    /// Working directory where the request originated.
+    pub cwd: String,
+}
+
+/// Parameters for a multi-turn, tool-using `wisp run` agent request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRequest {
+    /// User goal or coding instruction.
+    pub prompt: String,
+    /// Optional piped stdin context.
+    pub stdin_context: Option<String>,
+    /// Working directory where the request originated.
+    pub cwd: String,
+    /// Optional generic IDE RPC socket path.
+    #[serde(default)]
+    pub ide_socket: Option<String>,
+    /// Optional explicit tier override (`fast` or `think`).
+    pub tier: Option<ModelTier>,
+    /// Explicit model override bypassing orchestrator tier routing.
+    pub model_override: Option<String>,
+    /// Optional reasoning effort override.
+    pub reasoning_override: Option<ReasoningEffort>,
+    /// Optional explicit orchestration mode (`auto`, `single_model`, `orchestrator`).
+    #[serde(default)]
+    pub orchestration_mode: Option<OrchestrationMode>,
+    /// Optional child lifeline override (`free_immediately`, `idle_ttl`, `wait_for_user`).
+    #[serde(default)]
+    pub child_lifeline: Option<ChildLifelinePolicy>,
+    /// Optional custom Lua harness name or script path (`--harness`).
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// Automatically apply edits and safe commands without confirmation prompts.
+    pub auto_approve: bool,
+    /// Maximum agent tool-loop steps before terminating.
+    pub max_steps: u32,
+}
+
+/// Summary metadata for a stored session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// Unique session ID (UUIDv4).
+    pub id: String,
+    /// Working directory associated with the session.
+    pub cwd: String,
+    /// Model tier used when starting the session.
+    pub tier: ModelTier,
+    /// Resolved model name.
+    pub model: String,
+    /// Short session title derived from the initial prompt.
+    pub title: String,
+    /// Unix epoch timestamp in seconds.
+    pub created_at: i64,
+}
+
+/// Diagnostic snapshot returned by `wisp doctor`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    /// Live probed hardware capabilities.
+    pub host: HostCapabilities,
+    /// Configured backend kind.
+    pub backend: BackendKind,
+    /// Configured backend base URL.
+    pub backend_url: String,
+    /// Whether the backend responded to discovery.
+    pub backend_reachable: bool,
+    /// Optional diagnostic message if backend is unreachable.
+    pub backend_error: Option<String>,
+    /// Discovered local models sorted from smallest to largest.
+    pub models: Vec<ModelProfile>,
+    /// Computed hardware- and model-adaptive profile.
+    pub profile: AdaptiveProfile,
+}
+
+/// Daemon status snapshot returned by `wisp ping`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    /// Daemon process ID.
+    pub pid: u32,
+    /// Resident set size of the daemon in MiB (`0.0` if unavailable on OS).
+    pub rss_mib: f64,
+    /// Socket path where the daemon is listening.
+    pub socket_path: String,
+    /// Protocol version supported by the daemon.
+    pub protocol_version: u32,
+    /// Daemon uptime in seconds.
+    pub uptime_secs: u64,
+    /// Latest host probe snapshot.
+    pub host: HostCapabilities,
+    /// Active adaptive profile.
+    pub profile: AdaptiveProfile,
+}
+
+/// Structured event emitted into the session stream and persisted for deterministic replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    /// Emitted when a new session starts.
+    SessionStarted {
+        /// Unique session ID.
+        session_id: String,
+        /// Active routing tier.
+        tier: ModelTier,
+        /// Selected model identifier.
+        model: String,
+        /// Working directory.
+        cwd: String,
+    },
+    /// Emitted once adaptive hardware/model constraints have been resolved for the turn.
+    ProfileComputed {
+        /// Unique session ID.
+        session_id: String,
+        /// Computed adaptive profile used for execution.
+        profile: AdaptiveProfile,
+    },
+    /// Emitted when the orchestrator routes a turn or subtask to `Fast` vs `Think`.
+    Delegated {
+        /// Unique session ID.
+        session_id: String,
+        /// Target worker role.
+        role: DelegationRole,
+        /// Selected model identifier.
+        model: String,
+        /// Selected reasoning effort level.
+        reasoning: ReasoningEffort,
+        /// Short routing rationale.
+        reason: String,
+    },
+    /// Streamed internal reasoning/thinking token delta.
+    ReasoningDelta {
+        /// Unique session ID.
+        session_id: String,
+        /// Incremental UTF-8 reasoning text.
+        text: String,
+    },
+    /// Streamed text token delta produced by the inference backend.
+    TokenDelta {
+        /// Unique session ID.
+        session_id: String,
+        /// Incremental UTF-8 token text.
+        text: String,
+    },
+    /// Emitted when a structured tool call has been parsed from the model stream.
+    ToolCallObserved {
+        /// Unique session ID.
+        session_id: String,
+        /// Backend tool call ID.
+        call_id: String,
+        /// Tool function name.
+        name: String,
+        /// Raw JSON arguments string.
+        arguments_json: String,
+    },
+    /// Emitted when a diff-first edit proposal is prepared or applied.
+    EditProposed {
+        /// Unique session ID.
+        session_id: String,
+        /// Target file path.
+        file: String,
+        /// Number of `SEARCH`/`REPLACE` hunks.
+        hunks: usize,
+        /// Whether the hunks were applied (`true`) or pending/rejected (`false`).
+        applied: bool,
+        /// Concise diff summary.
+        summary: String,
+    },
+    /// Emitted after executing a tool and compacting/truncating its output.
+    ToolResult {
+        /// Unique session ID.
+        session_id: String,
+        /// Matching tool call ID.
+        call_id: String,
+        /// Tool name.
+        name: String,
+        /// Whether output was truncated by the compactor.
+        truncated: bool,
+        /// Concise tool result summary.
+        summary: String,
+    },
+    /// Emitted when rolling context compaction summarizes older turns.
+    ContextCompacted {
+        /// Unique session ID.
+        session_id: String,
+        /// Estimated token count before compaction.
+        before_tokens: u32,
+        /// Estimated token count after compaction.
+        after_tokens: u32,
+        /// Number of historical messages compacted.
+        dropped_turns: usize,
+        /// Whether summarization was offloaded to the `Fast` sidecar model.
+        delegated_to_fast: bool,
+    },
+    /// Emitted when the memory watchdog detects low `MemAvailable` and trims context/slots.
+    MemoryPressure {
+        /// Active session ID if applicable.
+        session_id: Option<String>,
+        /// Live available RAM in MiB.
+        available_ram_mib: u64,
+        /// Configured minimum reserve threshold in MiB.
+        threshold_mib: u64,
+        /// Remediation action taken.
+        action_taken: String,
+    },
+    /// Emitted when an orchestrator child model or server is acquired/started.
+    ChildSpawned {
+        /// Unique session ID.
+        session_id: String,
+        /// Logical child identifier.
+        child_id: String,
+        /// Role assigned to this child.
+        role: String,
+        /// Model served by this child.
+        model: String,
+        /// OS PID if `wisp` spawned and manages the child server process.
+        managed_pid: Option<u32>,
+    },
+    /// Emitted when a finished child stays resident (`idle_ttl` or `wait_for_user`).
+    ChildWaiting {
+        /// Unique session ID.
+        session_id: String,
+        /// Logical child identifier.
+        child_id: String,
+        /// Model served by this child.
+        model: String,
+        /// Active lifeline policy retaining the child.
+        lifeline: ChildLifelinePolicy,
+    },
+    /// Emitted when child model/server resources are released back to the OS.
+    ChildReleased {
+        /// Unique session ID.
+        session_id: String,
+        /// Logical child identifier.
+        child_id: String,
+        /// Model that was unloaded or stopped.
+        model: String,
+        /// Human-readable release trigger (`free_immediately`, `idle_ttl`, `user_released`, `memory_pressure`).
+        reason: String,
+    },
+    /// Emitted when inference finishes for a turn.
+    InferenceCompleted {
+        /// Unique session ID.
+        session_id: String,
+        /// Token and timing statistics.
+        stats: InferenceStats,
+    },
+    /// Emitted cleanly at session completion.
+    SessionFinished {
+        /// Unique session ID.
+        session_id: String,
+    },
+    /// Emitted when a non-fatal or terminal error occurs.
+    Error {
+        /// Unique session ID if available.
+        session_id: Option<String>,
+        /// Human-readable error message.
+        message: String,
+    },
+}
+
+/// RPC method dispatched by `wisp` clients to `wispd`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum RpcMethod {
+    /// Check daemon health, latency, and RSS.
+    Ping,
+    /// Run live host probe + backend model discovery + adaptive policy report.
+    Doctor,
+    /// Execute a streaming `ask` turn.
+    Ask(AskRequest),
+    /// Execute a multi-turn, tool-using agent loop (`wisp run`).
+    Run(RunRequest),
+    /// Hot-reload `wisp.conf` and Lua scripts inside the running daemon.
+    ReloadLua,
+    /// List or search recorded sessions.
+    ListSessions {
+        /// Optional full-text search query.
+        query: Option<String>,
+        /// Maximum number of rows to return.
+        limit: usize,
+    },
+    /// List active or waiting orchestrator child workers managed by `wispd`.
+    ListChildren,
+    /// Explicitly unload/stop one or all warm orchestrator child workers.
+    ReleaseChild {
+        /// Optional specific child ID to release (`None` = release all).
+        child_id: Option<String>,
+    },
+}
+
+/// Client-to-daemon NDJSON request envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcRequest {
+    /// Client-assigned correlation ID.
+    pub id: String,
+    /// Wire protocol version.
+    pub version: u32,
+    /// Method and typed parameters.
+    #[serde(flatten)]
+    pub call: RpcMethod,
+}
+
+impl RpcRequest {
+    /// Construct a versioned RPC request envelope.
+    #[must_use]
+    pub fn new(id: impl Into<String>, call: RpcMethod) -> Self {
+        Self {
+            id: id.into(),
+            version: PROTOCOL_VERSION,
+            call,
+        }
+    }
+}
+
+/// Typed terminal response payload returned by an RPC call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum RpcPayload {
+    /// Result of `Ping`.
+    Pong(Box<DaemonStatus>),
+    /// Result of `Doctor`.
+    Doctor(Box<DoctorReport>),
+    /// Result of `Ask` after streaming completes.
+    AskDone {
+        /// Persisted session ID.
+        session_id: String,
+        /// Final turn statistics if emitted by backend.
+        stats: Option<InferenceStats>,
+    },
+    /// Result of `Run` after the agent loop finishes.
+    RunDone {
+        /// Persisted session ID.
+        session_id: String,
+        /// Number of inference steps executed.
+        steps: u32,
+        /// Final turn statistics if emitted by backend.
+        stats: Option<InferenceStats>,
+    },
+    /// Result of `ReloadLua`.
+    Reloaded {
+        /// Number of registered Lua hook handlers.
+        hooks: usize,
+        /// Number of registered custom Lua tools.
+        tools: usize,
+        /// Names of registered custom Lua harnesses.
+        harnesses: Vec<String>,
+    },
+    /// Result of `ListSessions`.
+    Sessions(Vec<SessionSummary>),
+    /// Result of `ListChildren` or `ReleaseChild`.
+    Children(Vec<ChildStatus>),
+}
+
+/// Daemon-to-client NDJSON response envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum RpcResponse {
+    /// Intermediate streaming event associated with an active request.
+    Event {
+        /// Correlation ID matching the request.
+        id: String,
+        /// Event payload.
+        event: AgentEvent,
+    },
+    /// Final successful response terminating the request stream.
+    Result {
+        /// Correlation ID matching the request.
+        id: String,
+        /// Terminal typed payload.
+        payload: RpcPayload,
+    },
+    /// Terminal error response.
+    Error {
+        /// Correlation ID matching the request.
+        id: String,
+        /// Stable machine-readable error code.
+        code: String,
+        /// Human-readable error message.
+        message: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ide::{EditorDiagnostic, EditorDiagnosticSeverity, EditorSnapshot};
+    use crate::policy::ModelClass;
+
+    #[test]
+    fn model_class_thresholds_map_consistently() {
+        assert_eq!(ModelClass::from_params_billions(1.5), ModelClass::Micro);
+        assert_eq!(ModelClass::from_params_billions(4.0), ModelClass::Small);
+        assert_eq!(ModelClass::from_params_billions(8.0), ModelClass::Medium);
+        assert_eq!(ModelClass::from_params_billions(32.0), ModelClass::Large);
+    }
+
+    #[test]
+    fn rpc_request_and_event_roundtrip_json() -> Result<(), Box<dyn std::error::Error>> {
+        let req = RpcRequest::new(
+            "req-1",
+            RpcMethod::Ask(AskRequest {
+                prompt: "explain diff".to_string(),
+                stdin_context: Some("+fn main() {}".to_string()),
+                tier: ModelTier::Fast,
+                model_override: None,
+                cwd: "/tmp/project".to_string(),
+            }),
+        );
+        let json = serde_json::to_string(&req)?;
+        let decoded: RpcRequest = serde_json::from_str(&json)?;
+        assert_eq!(decoded, req);
+
+        let event = AgentEvent::TokenDelta {
+            session_id: "sess-1".to_string(),
+            text: "hello".to_string(),
+        };
+        let frame = RpcResponse::Event {
+            id: "req-1".to_string(),
+            event,
+        };
+        let frame_json = serde_json::to_string(&frame)?;
+        let decoded_frame: RpcResponse = serde_json::from_str(&frame_json)?;
+        assert_eq!(decoded_frame, frame);
+        Ok(())
+    }
+
+    #[test]
+    fn inference_stats_throughput_handles_zero_durations() {
+        let zero = InferenceStats {
+            model: "test".to_string(),
+            backend: BackendKind::Mock,
+            ttft_ms: 0,
+            prompt_tokens: 0,
+            prompt_eval_ms: 0,
+            decode_tokens: 0,
+            decode_ms: 0,
+            cache_hit_tokens: None,
+        };
+        assert_eq!(zero.decode_tok_per_sec(), 0.0);
+        assert_eq!(zero.prefill_tok_per_sec(), 0.0);
+
+        let nonzero = InferenceStats {
+            prompt_tokens: 500,
+            prompt_eval_ms: 250,
+            decode_tokens: 100,
+            decode_ms: 2000,
+            ..zero
+        };
+        assert!((nonzero.prefill_tok_per_sec() - 2000.0).abs() < f64::EPSILON);
+        assert!((nonzero.decode_tok_per_sec() - 50.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn orchestration_child_lifeline_and_editor_dto_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let modes = [
+            OrchestrationMode::Auto,
+            OrchestrationMode::SingleModel,
+            OrchestrationMode::Orchestrator,
+        ];
+        for m in modes {
+            let encoded = serde_json::to_string(&m)?;
+            let decoded: OrchestrationMode = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, m);
+        }
+
+        let policies = [
+            ChildLifelinePolicy::FreeImmediately,
+            ChildLifelinePolicy::IdleTtl { secs: 45 },
+            ChildLifelinePolicy::WaitForUser,
+        ];
+        for p in policies {
+            let encoded = serde_json::to_string(&p)?;
+            let decoded: ChildLifelinePolicy = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, p);
+        }
+
+        let snap = EditorSnapshot {
+            ide_name: "lsp".to_string(),
+            cwd: "/tmp/repo".to_string(),
+            active_file: Some("src/lib.rs".to_string()),
+            language_id: Some("rust".to_string()),
+            cursor_line: 10,
+            cursor_col: Some(4),
+            selection: None,
+            selected_text: None,
+            diagnostics: vec![EditorDiagnostic {
+                file: "src/lib.rs".to_string(),
+                line: 10,
+                col: 1,
+                severity: EditorDiagnosticSeverity::Error,
+                message: "type mismatch".to_string(),
+                source: Some("rust-analyzer".to_string()),
+            }],
+        };
+        let snap_json = serde_json::to_string(&snap)?;
+        assert_eq!(serde_json::from_str::<EditorSnapshot>(&snap_json)?, snap);
+
+        let release = RpcRequest::new(
+            "rel-1",
+            RpcMethod::ReleaseChild {
+                child_id: Some("fast_sidecar".to_string()),
+            },
+        );
+        let rel_json = serde_json::to_string(&release)?;
+        assert_eq!(serde_json::from_str::<RpcRequest>(&rel_json)?, release);
+        Ok(())
+    }
+}

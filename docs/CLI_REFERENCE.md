@@ -8,7 +8,7 @@
 
 These flags apply to any subcommand:
 
-- `--json` — Emit structured NDJSON events or JSON objects to `stdout` instead of human-readable formatting (automatically disables ANSI styling).
+- `--json` — Emit structured JSON (`stdout`) across every subcommand instead of human-readable formatting (automatically disables ANSI styling). Streaming commands (`ask`, `run`) emit `AgentEvent` NDJSON lines.
 - `--color <auto|always|never>` — Control ANSI color output (`auto` checks TTY + `NO_COLOR`).
 - `-h, --help` — Show command-specific help.
 - `-V, --version` — Print binary version.
@@ -16,14 +16,14 @@ These flags apply to any subcommand:
 ### Output Streams & Terminal Adaptation
 
 - **Clean `stdout` for pipelines:** During `wisp ask` and `wisp run`, `stdout` receives **only raw generated answer tokens** (or raw NDJSON `AgentEvent` lines with `--json`). Route decisions, tool calls, child events, reasoning deltas, and telemetry footers go strictly to `stderr`.
-- **Width-aware layout:** `wisp` reads `COLUMNS` or queries TTY width cleanly via `terminal_size`, clamping table/card layout between `36` and `120` columns (`< 72` cols renders compact stacked cards; `>= 72` cols renders adaptive tables; `TERM=dumb` or non-UTF8 `C`/`POSIX` locales use ASCII borders).
+- **Width-aware layout:** `wisp` reads `COLUMNS` or queries TTY width cleanly via `terminal_size`, clamping table/card layout between `36` and `120` columns (`< 72` cols renders compact stacked cards; `>= 72` cols renders adaptive tables; `TERM=dumb` or non-UTF8 `C`/`POSIX` locales use ASCII borders). Every non-streaming command shares uniform section banners, aligned key-value blocks, and `--json` support.
 
 ---
 
 ## Subcommands
 
 ### `wisp doctor [--no-daemon]`
-Probe host CPU topology, `MemAvailable`, SIMD flags, inference backend reachability, discovered models, and the computed [`AdaptiveProfile`](../crates/wisp-proto/src/lib.rs).
+Probe host CPU topology, `MemAvailable`, SIMD flags, inference backend reachability, discovered models, and the computed [`AdaptiveProfile`](../crates/wisp-proto/src/hardware.rs).
 
 ```bash
 wisp doctor --no-daemon      # Probe directly in-process (ideal for first-time setup)
@@ -119,12 +119,12 @@ wisp config path
 
 ---
 
-### `wisp server-cmd` & `wisp server <start | stop>`
-Print hardware-pinned `taskset` / `-t` / `-c` `llama-server` arguments derived from `[llama]` (or `[fast_llama]` with `--fast`), or launch/stop detached local server processes. Honors `backend_exec` configured in Lua when launching the primary server.
+### `wisp server <cmd | start | stop>`
+Print hardware-pinned `taskset` / `-t` / `-c` `llama-server` commands derived from `[llama]` (or `[fast_llama]` with `--fast`), or launch/stop detached local server processes. Honors `backend_exec` configured in Lua when launching the primary server. Pass `--raw` to `cmd` for a single copy-pasteable shell line without UI headers.
 
 ```bash
-wisp server-cmd --model /models/qwen3-4b.gguf
-wisp server-cmd --fast
+wisp server cmd --model /models/qwen3-4b.gguf
+wisp server cmd --fast --raw
 wisp server start
 wisp server stop
 ```
@@ -141,7 +141,7 @@ wisp trust .wisp/init.lua
 ---
 
 ### `wisp reload`
-Hot-reload `wisp.conf`, user `init.lua` hooks/tools/harnesses, clear cached model/worker state, and rebuild `LocalHttpClient` connections if backend or URLs changed.
+Hot-reload `wisp.conf`, user `init.lua` hooks/tools/harnesses, clear cached model/worker state, and rebuild `LocalHttpClient` connections if backend or URLs changed. Requires an already-running `wispd` instance (connect-only).
 
 ```bash
 wisp reload
@@ -149,12 +149,13 @@ wisp reload
 
 ---
 
-### `wisp sessions [--search <QUERY>] [--limit <N>] [--show <SESSION_ID>]`
-List or search recorded plain-text sessions stored in `$XDG_DATA_HOME/wisp/sessions/` (`index.tsv` + `<session_id>.log`, default `--limit 20`), or print the chronological transcript for a specific session with `--show`.
+### `wisp sessions [list [--search <QUERY>] [--limit <N>] | show <SESSION_ID>]`
+List or search recorded plain-text sessions directly from `$XDG_DATA_HOME/wisp/sessions/` (`index.tsv` + `<session_id>.log`, default `--limit 20`), or print the chronological transcript for a specific session with `show`.
 
 ```bash
 wisp sessions --search "refactor" --limit 10
-wisp sessions --show <SESSION_ID>
+wisp sessions list --search "refactor" --limit 10
+wisp sessions show <SESSION_ID>
 ```
 
 ---

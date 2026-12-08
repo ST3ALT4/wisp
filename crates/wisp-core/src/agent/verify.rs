@@ -10,10 +10,10 @@ use wisp_lua::HookEvent;
 use wisp_lua::runtime::{HostSdkHandler, LuaWorker};
 use wisp_proto::{
     AdaptiveProfile, AgentEvent, ChildLifelinePolicy, DelegationRole, EditorSnapshot,
-    ReasoningEffort,
 };
 
-use crate::config::{WispConfig, parse_child_lifeline};
+use crate::config::WispConfig;
+use crate::config::parsers::{parse_child_lifeline, parse_reasoning_effort};
 use crate::context::budget::{
     DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, truncate_tool_output,
 };
@@ -133,11 +133,7 @@ where
     }
 
     if let Some(eff_str) = route_patch.get("reasoning_effort").and_then(Value::as_str) {
-        let eff = match eff_str {
-            "off" | "none" => ReasoningEffort::Off,
-            "high" => ReasoningEffort::High,
-            _ => ReasoningEffort::Low,
-        };
+        let eff = parse_reasoning_effort(eff_str);
         assignment.decision.effort = eff;
         assignment.decision.sampling =
             sampling_for_effort(eff, assignment.decision.sampling.max_tokens);

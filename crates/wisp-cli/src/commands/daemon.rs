@@ -1,0 +1,147 @@
+//! `wisp daemon`, `wisp ping`, and `wisp reload` command handlers.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use tokio::sync::watch;
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+use wisp_core::config::WispConfig;
+use wisp_core::daemon::{
+    DaemonRuntime, bind_unix_socket, call_unix_stream_sync, serve_until_shutdown,
+};
+use wisp_core::store::EventStore;
+use wisp_core::sysprobe::{
+    build_pinned_command, current_cpu_affinity_matches, probe_host_for_config, resolve_harness_cpus,
+};
+use wisp_core::{build_fast_provider, build_provider};
+use wisp_proto::{RpcMethod, RpcPayload, RpcRequest};
+
+use crate::client::{
+    build_tokio_runtime, connect_existing_sync, connect_or_spawn_sync, spawn_detached_daemon,
+};
+use crate::output::{CliOutput, DaemonDetachedReport, PingReport, ReloadReport};
+
+pub(crate) fn cmd_daemon(config: WispConfig, detach: bool, out: &CliOutput) -> Result<()> {
+    if detach {
+        spawn_detached_daemon(&config)?;
+        return out.emit(&DaemonDetachedReport {
+            status: "listening",
+            socket: config.socket_path.display().to_string(),
+        });
+    }
+    maybe_reexec_pinned_daemon(&config)?;
+    init_daemon_tracing();
+    run_daemon(config)
+}
+
+pub(crate) fn cmd_ping(config: &WispConfig, no_spawn: bool, out: &CliOutput) -> Result<()> {
+    let started = Instant::now();
+    let stream = connect_or_spawn_sync(config, !no_spawn)?;
+    let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::Ping);
+    let status = match call_unix_stream_sync(stream, &req, |_| Ok(()))? {
+        RpcPayload::Pong(status) => *status,
+        other => bail!("unexpected ping payload: {other:?}"),
+    };
+    let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    out.emit(&PingReport { rtt_ms, status })
+}
+
+pub(crate) fn cmd_reload(config: &WispConfig, out: &CliOutput) -> Result<()> {
+    let Some(stream) = connect_existing_sync(config)? else {
+        bail!(
+            "daemon not listening at {} (start with `wisp daemon`)",
+            config.socket_path.display()
+        );
+    };
+    let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::ReloadLua);
+    match call_unix_stream_sync(stream, &req, |_| Ok(()))? {
+        RpcPayload::Reloaded {
+            hooks,
+            tools,
+            harnesses,
+        } => out.emit(&ReloadReport {
+            hooks,
+            tools,
+            harnesses,
+        }),
+        other => bail!("unexpected reload payload: {other:?}"),
+    }
+}
+
+fn init_daemon_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .try_init();
+}
+
+fn maybe_reexec_pinned_daemon(config: &WispConfig) -> Result<()> {
+    if std::env::var_os("WISP_PINNED").is_some() {
+        return Ok(());
+    }
+    let host = probe_host_for_config(config);
+    let harness_cpus = resolve_harness_cpus(&host, config);
+    if harness_cpus.is_empty() || current_cpu_affinity_matches(&harness_cpus) {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().context("cannot locate current wisp executable")?;
+    let mut cmd = build_pinned_command(exe.as_os_str(), &harness_cpus);
+    cmd.arg("daemon").env("WISP_PINNED", "1");
+    let status = cmd.status().context("failed to launch pinned daemon")?;
+    std::process::exit(status.code().unwrap_or(0));
+}
+
+fn run_daemon(config: WispConfig) -> Result<()> {
+    let rt = build_tokio_runtime(config.daemon_worker_threads())?;
+    rt.block_on(async move {
+        let provider =
+            build_provider(&config).context("failed to initialize inference provider")?;
+        let fast_provider =
+            build_fast_provider(&config).context("failed to initialize fast sidecar provider")?;
+        let store = EventStore::open(&config.db_path).context("failed to open plain-text store")?;
+        let socket_path = config.socket_path.clone();
+        let listener = bind_unix_socket(&socket_path)
+            .await
+            .context("failed to bind daemon Unix socket")?;
+        let runtime = Arc::new(DaemonRuntime::with_fast_provider(
+            config,
+            provider,
+            fast_provider,
+            store,
+            socket_path.clone(),
+        ));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        tracing::info!(socket = %socket_path.display(), "wispd started");
+
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        });
+
+        serve_until_shutdown(listener, runtime, shutdown_rx)
+            .await
+            .context("daemon server failed")?;
+        Ok(())
+    })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

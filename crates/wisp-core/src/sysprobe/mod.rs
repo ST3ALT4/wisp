@@ -1,0 +1,280 @@
+//! Cross-platform CPU/RAM probing, cached static topology, and `machine_profile` governor.
+
+mod governor;
+mod memory;
+mod topology;
+
+use wisp_proto::{HostCapabilities, SubagentSchedulingMode};
+
+use crate::config::WispConfig;
+
+pub use governor::compute_adaptive_profile;
+pub use memory::{fast_available_ram_mib, parse_proc_meminfo_snapshot, probe_memory_snapshot};
+pub use topology::{
+    build_pinned_command, build_pinned_command_with_nice, current_cpu_affinity_matches,
+    parse_cpus_allowed_list, resolve_harness_cpus,
+};
+
+use self::memory::fast_load_avg_1m;
+use self::topology::{
+    count_preferred_cores, partition_cpu_samples, partition_uniform_fallback, static_topology,
+};
+
+/// Probe live memory, load average, and CPU partition using default (`daily_driver`) profile.
+#[must_use]
+pub fn probe_host() -> HostCapabilities {
+    probe_host_for_config(&WispConfig::baseline())
+}
+
+/// Collect minimal raw numeric hardware metrics for Lua `wisp.sys.info()`.
+#[must_use]
+pub fn collect_lua_sys_info() -> wisp_lua::LuaSysInfo {
+    let topo = static_topology();
+    let mem = probe_memory_snapshot();
+    wisp_lua::LuaSysInfo {
+        physical_cores: topo.physical_cores,
+        logical_cpus: topo.logical_cpus,
+        total_ram_mib: mem.total_mib.max(topo.total_ram_mib),
+        available_ram_mib: mem.available_mib,
+        swap_used_mib: mem.swap_used_mib,
+        load_avg_1m: fast_load_avg_1m(),
+    }
+}
+
+/// Probe live host capabilities tuned to `config.machine_profile` and `fast_llamacpp_url`.
+///
+/// Static CPU topology and SIMD flags are cached once via `OnceLock`; only `/proc/meminfo`
+/// and `/proc/loadavg` are read per call on Linux.
+#[must_use]
+pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
+    let topo = static_topology();
+    let mem = probe_memory_snapshot();
+    let load_avg_1m = fast_load_avg_1m();
+
+    let preferred_raw = if topo.cpu_samples.is_empty() {
+        topo.physical_cores
+    } else {
+        count_preferred_cores(&topo.cpu_samples)
+    };
+    let os_reserved = config.effective_os_reserved_cores(preferred_raw);
+    let reserve_subagent = config.has_fast_sidecar()
+        && config.subagent_mode == SubagentSchedulingMode::ReservedCoreConcurrent;
+
+    let (preferred_inference_cores, compute_cpu_ids, subagent_cpu_ids, harness_cpu_ids, os_cpu_ids) =
+        if topo.cpu_samples.is_empty() {
+            partition_uniform_fallback(
+                topo.logical_cpus,
+                topo.physical_cores,
+                os_reserved,
+                reserve_subagent,
+            )
+        } else {
+            partition_cpu_samples(&topo.cpu_samples, os_reserved, reserve_subagent)
+        };
+
+    HostCapabilities {
+        os: topo.os.clone(),
+        arch: topo.arch.clone(),
+        logical_cpus: topo.logical_cpus,
+        physical_cores: topo.physical_cores,
+        preferred_inference_cores,
+        compute_cpu_ids,
+        subagent_cpu_ids,
+        harness_cpu_ids,
+        os_cpu_ids,
+        total_ram_mib: mem.total_mib.max(topo.total_ram_mib),
+        available_ram_mib: mem.available_mib,
+        load_avg_1m,
+        simd_features: topo.simd_features.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wisp_proto::{
+        BackendKind, ConcurrencyGate, MachineProfile, ModelClass, ModelProfile, ResidencyPolicy,
+    };
+
+    use super::topology::{
+        CpuTopologySample, estimate_preferred_cores_from_samples, partition_cpu_samples,
+    };
+    use super::*;
+
+    fn sample_model(name: &str, params_b: f32, size_mib: u64) -> ModelProfile {
+        ModelProfile {
+            name: name.to_string(),
+            backend: BackendKind::LlamaCpp,
+            param_billions: params_b,
+            quantization: Some("Q4_K_M".to_string()),
+            size_mib,
+            max_ctx_trained: Some(32768),
+            class: ModelClass::from_params_billions(params_b),
+            supports_tools: true,
+        }
+    }
+
+    fn host(phys: usize, pref: usize, avail_mib: u64, load: f32) -> HostCapabilities {
+        HostCapabilities {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            logical_cpus: phys * 2,
+            physical_cores: phys,
+            preferred_inference_cores: pref,
+            compute_cpu_ids: (0..pref).collect(),
+            subagent_cpu_ids: Vec::new(),
+            harness_cpu_ids: (pref..(phys * 2)).collect(),
+            os_cpu_ids: Vec::new(),
+            total_ram_mib: avail_mib + 2048,
+            available_ram_mib: avail_mib,
+            load_avg_1m: load,
+            simd_features: vec!["avx2".to_string()],
+        }
+    }
+
+    #[test]
+    fn constrained_laptop_selects_safe_single_model_and_mutual_exclusion() {
+        let h = host(4, 4, 4096, 0.5);
+        let models = vec![
+            sample_model("tiny:1.5b", 1.5, 986),
+            sample_model("big:7b", 7.0, 4800),
+        ];
+        let cfg = WispConfig::default();
+        let profile = compute_adaptive_profile(&h, &models, &cfg, None);
+
+        assert_eq!(profile.selected_fast_model.as_deref(), Some("tiny:1.5b"));
+        assert_eq!(profile.selected_think_model.as_deref(), Some("tiny:1.5b"));
+        assert_eq!(profile.residency_policy, ResidencyPolicy::SingleModelOnly);
+        assert_eq!(profile.concurrency_gate, ConcurrencyGate::MutualExclusion);
+        assert!(profile.max_num_ctx <= 2048);
+        assert_eq!(profile.max_tools_exposed, 4);
+    }
+
+    #[test]
+    fn workstation_unlocks_coresident_and_parallel_budget_in_pure_ai() {
+        let h = host(32, 32, 48000, 1.0);
+        let models = vec![
+            sample_model("small:3b", 3.0, 2200),
+            sample_model("coder:14b", 14.0, 9200),
+        ];
+        let cfg = WispConfig {
+            machine_profile: MachineProfile::PureAi,
+            ..Default::default()
+        };
+        let profile = compute_adaptive_profile(&h, &models, &cfg, None);
+
+        assert_eq!(profile.residency_policy, ResidencyPolicy::CoResident);
+        assert_eq!(profile.concurrency_gate, ConcurrencyGate::ParallelBudgeted);
+        assert_eq!(profile.max_num_ctx, 16384);
+        assert_eq!(profile.max_tools_exposed, 8);
+    }
+
+    #[test]
+    fn hybrid_core_scoring_filters_efficiency_cores_and_extra_sockets() {
+        let x86_samples = vec![
+            (0, 0, Some(1024), Some(4_800_000)),
+            (0, 0, Some(1024), Some(4_800_000)),
+            (0, 1, Some(1024), Some(4_500_000)),
+            (0, 1, Some(1024), Some(4_500_000)),
+            (0, 2, Some(1024), Some(3_800_000)),
+            (0, 3, Some(1024), Some(3_800_000)),
+            (0, 4, Some(1024), Some(2_500_000)),
+            (1, 0, Some(1024), Some(4_800_000)),
+        ];
+        assert_eq!(estimate_preferred_cores_from_samples(&x86_samples), Some(2));
+    }
+
+    #[test]
+    fn partitions_six_core_smt_for_daily_driver_vs_pure_ai() {
+        let mut samples = Vec::new();
+        for core in 0..6u32 {
+            samples.push(CpuTopologySample {
+                logical_id: core as usize,
+                pkg_id: 0,
+                core_id: core,
+                score: 4_500_000,
+            });
+            samples.push(CpuTopologySample {
+                logical_id: (core + 6) as usize,
+                pkg_id: 0,
+                core_id: core,
+                score: 4_500_000,
+            });
+        }
+
+        let (pref, compute, subagent, harness, os) = partition_cpu_samples(&samples, 1, true);
+        assert_eq!(pref, 6);
+        assert_eq!(compute, vec![0, 1, 2, 3]);
+        assert_eq!(subagent, vec![4, 10]);
+        assert_eq!(os, vec![5, 11]);
+        assert_eq!(harness, vec![6, 7, 8, 9]);
+
+        let (_, compute_single, sub_single, harness_single, os_single) =
+            partition_cpu_samples(&samples, 1, false);
+        assert_eq!(compute_single, vec![0, 1, 2, 3, 4]);
+        assert!(sub_single.is_empty());
+        assert_eq!(os_single, vec![5, 11]);
+        assert_eq!(harness_single, vec![6, 7, 8, 9, 10]);
+
+        let (_, compute_ai, sub_ai, harness_ai, os_ai) = partition_cpu_samples(&samples, 0, true);
+        assert_eq!(compute_ai, vec![0, 1, 2, 3, 4]);
+        assert_eq!(sub_ai, vec![5, 11]);
+        assert!(os_ai.is_empty());
+        assert_eq!(harness_ai, vec![6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn parses_full_proc_meminfo_snapshot_and_cpus_allowed_list() {
+        let meminfo = "MemTotal:       32645120 kB\nMemFree:         2048000 kB\nMemAvailable:   11796480 kB\nCached:          8192000 kB\nSwapTotal:       4194304 kB\nSwapFree:        3670016 kB\n";
+        let snap = parse_proc_meminfo_snapshot(meminfo);
+        assert_eq!(snap.total_mib, 31880);
+        assert_eq!(snap.available_mib, 11520);
+        assert_eq!(snap.free_mib, 2000);
+        assert_eq!(snap.cached_mib, 8000);
+        assert_eq!(snap.swap_used_mib, 512);
+
+        let status = "Name:\twispd\nCpus_allowed:\t0fc0\nCpus_allowed_list:\t6-10\n";
+        assert_eq!(parse_cpus_allowed_list(status), Some(vec![6, 7, 8, 9, 10]));
+    }
+
+    #[test]
+    fn custom_mode_spec_overrides_reserves_threads_and_ctx() {
+        let mut cfg = WispConfig::from_env();
+        cfg.active_mode = Some("gaming".to_string());
+        cfg.modes.insert(
+            "gaming".to_string(),
+            crate::config::ModeSpec {
+                os_reserved_cores: Some(4),
+                min_avail_ram_mib: Some(6144),
+                max_ram_pct: Some(50),
+                max_threads: Some(2),
+                max_ctx_cap: Some(2048),
+                nice_level: Some(15),
+                daemon_worker_threads: Some(1),
+            },
+        );
+        assert_eq!(cfg.active_mode_name(), "gaming");
+        assert_eq!(cfg.effective_os_reserved_cores(8), 4);
+        assert_eq!(cfg.effective_min_avail_ram_mib(16384), 6144);
+        assert_eq!(cfg.effective_nice_level(), Some(15));
+        assert_eq!(cfg.daemon_worker_threads(), 1);
+
+        let host = HostCapabilities {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            logical_cpus: 16,
+            physical_cores: 8,
+            preferred_inference_cores: 8,
+            compute_cpu_ids: vec![0, 1, 2, 3],
+            subagent_cpu_ids: Vec::new(),
+            harness_cpu_ids: vec![4, 5],
+            os_cpu_ids: vec![6, 7],
+            total_ram_mib: 16384,
+            available_ram_mib: 12288,
+            load_avg_1m: 0.4,
+            simd_features: vec!["avx2".to_string()],
+        };
+        let profile = compute_adaptive_profile(&host, &[], &cfg, None);
+        assert_eq!(profile.inference_threads, 2);
+        assert_eq!(profile.max_num_ctx, 2048);
+    }
+}

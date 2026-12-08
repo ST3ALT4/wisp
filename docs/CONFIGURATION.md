@@ -54,7 +54,7 @@ Key memory/swap settings:
 
 On Linux, `wisp` defaults `llama.host` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (`unix://...`) and `fast_llama.host` to `$XDG_RUNTIME_DIR/wisp-fast-llama.sock` for minimal IPC overhead. Setting `port` (or `host = 127.0.0.1`) switches to TCP (`http://127.0.0.1:<port>`).
 
-Under `[llama]` in `wisp.conf` or `llama = { ... }` in `init.lua`, configure managed command generation (`wisp server-cmd`, `wisp server start`, `wisp server stop`, or `auto_start = true`):
+Under `[llama]` in `wisp.conf` or `llama = { ... }` in `init.lua`, configure managed command generation (`wisp server cmd`, `wisp server start`, `wisp server stop`, or `auto_start = true`):
 
 ```ini
 [llama]

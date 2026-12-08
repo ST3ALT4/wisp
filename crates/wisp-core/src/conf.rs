@@ -3,13 +3,14 @@
 use std::fs;
 use std::path::Path;
 
-use wisp_proto::{
-    BackendKind, ChildLifelinePolicy, MachineProfile, ModelTier, SubagentSchedulingMode, WarmupMode,
-};
+use wisp_proto::ChildLifelinePolicy;
 
-use crate::config::{
-    LlamaServerConfig, WispConfig, parse_child_lifeline, parse_cpu_list, parse_orchestration_mode,
+use crate::config::parsers::{
+    normalize_http_url, parse_backend_kind_strict, parse_child_lifeline, parse_cpu_list,
+    parse_machine_profile_strict, parse_model_tier, parse_orchestration_mode, parse_subagent_mode,
+    parse_warmup_mode,
 };
+use crate::config::{LlamaServerConfig, WispConfig};
 use crate::error::CoreError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,48 +93,31 @@ fn apply_root_key(
 ) -> Result<(), CoreError> {
     match key {
         "backend" => {
-            cfg.backend = match val.to_ascii_lowercase().as_str() {
-                "llama_cpp" | "llamacpp" | "llama-server" => BackendKind::LlamaCpp,
-                "ollama" => BackendKind::Ollama,
-                "mock" => BackendKind::Mock,
-                other => {
-                    return Err(CoreError::Config(format!(
-                        "wisp.conf line {line_no}: unknown backend '{other}'"
-                    )));
-                }
-            };
+            cfg.backend = parse_backend_kind_strict(val).ok_or_else(|| {
+                CoreError::Config(format!("wisp.conf line {line_no}: unknown backend '{val}'"))
+            })?;
         }
         "machine_profile" | "profile" => {
-            cfg.machine_profile = match val.to_ascii_lowercase().as_str() {
-                "pure_ai" | "pure-ai" | "ai" => MachineProfile::PureAi,
-                "eco" | "low_power" => MachineProfile::Eco,
-                "daily_driver" | "daily-driver" | "desktop" => MachineProfile::DailyDriver,
-                other => {
-                    return Err(CoreError::Config(format!(
-                        "wisp.conf line {line_no}: unknown machine_profile '{other}'"
-                    )));
-                }
-            };
+            cfg.machine_profile = parse_machine_profile_strict(val).ok_or_else(|| {
+                CoreError::Config(format!(
+                    "wisp.conf line {line_no}: unknown machine_profile '{val}'"
+                ))
+            })?;
         }
         "os_reserved_cores" => cfg.os_reserved_cores = parse_opt_usize(val, line_no)?,
         "llamacpp_url" => {
-            cfg.llamacpp_url = normalize_url(val);
+            cfg.llamacpp_url = normalize_http_url(val);
             cfg.llamacpp_url_explicit = true;
         }
         "fast_llamacpp_url" => {
             cfg.fast_llamacpp_url = if val.is_empty() {
                 None
             } else {
-                Some(normalize_url(val))
+                Some(normalize_http_url(val))
             };
         }
-        "ollama_url" => cfg.ollama_url = normalize_url(val),
-        "default_tier" => {
-            cfg.default_tier = match val.to_ascii_lowercase().as_str() {
-                "fast" => ModelTier::Fast,
-                _ => ModelTier::Think,
-            };
-        }
+        "ollama_url" => cfg.ollama_url = normalize_http_url(val),
+        "default_tier" => cfg.default_tier = parse_model_tier(val),
         "fast_model" => cfg.fast_model_override = non_empty(val),
         "think_model" => cfg.think_model_override = non_empty(val),
         "threads" => cfg.inference_threads_override = parse_opt_usize(val, line_no)?,
@@ -146,24 +130,13 @@ fn apply_root_key(
                 Some(parsed)
             };
         }
-        "subagent_mode" => {
-            cfg.subagent_mode = match val.to_ascii_lowercase().as_str() {
-                "serialized" | "shared" => SubagentSchedulingMode::SerializedCompute,
-                _ => SubagentSchedulingMode::ReservedCoreConcurrent,
-            };
-        }
+        "subagent_mode" => cfg.subagent_mode = parse_subagent_mode(val),
         "primary_slot" => {
             cfg.primary_slot = val.parse::<i32>().map_err(|_| {
                 CoreError::Config(format!("wisp.conf line {line_no}: invalid primary_slot"))
             })?;
         }
-        "warmup" => {
-            cfg.warmup_mode = match val.to_ascii_lowercase().as_str() {
-                "ping" => WarmupMode::Ping,
-                "off" | "none" | "false" | "0" => WarmupMode::Off,
-                _ => WarmupMode::Prefix,
-            };
-        }
+        "warmup" => cfg.warmup_mode = parse_warmup_mode(val),
         "min_avail_ram_mib" => {
             cfg.min_avail_ram_mib = if val.eq_ignore_ascii_case("auto") || val.is_empty() {
                 None
@@ -372,19 +345,6 @@ fn non_empty(val: &str) -> Option<String> {
     }
 }
 
-fn normalize_url(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("unix://")
-        || trimmed.starts_with("http+unix://")
-    {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    }
-}
-
 fn parse_opt_u32(val: &str, line_no: usize) -> Result<Option<u32>, CoreError> {
     if val.eq_ignore_ascii_case("auto") || val.is_empty() {
         return Ok(None);
@@ -449,6 +409,8 @@ pub fn ensure_default_init_lua(path: &Path) -> Result<bool, CoreError> {
 
 #[cfg(test)]
 mod tests {
+    use wisp_proto::{BackendKind, MachineProfile};
+
     use super::*;
 
     #[test]

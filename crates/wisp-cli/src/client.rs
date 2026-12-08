@@ -1,0 +1,240 @@
+//! Daemon auto-spawning, UDS / in-process RPC client helpers, Lua setup, and stdin reading.
+
+use std::io::{self, IsTerminal, Read};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use tokio::net::UnixStream as AsyncUnixStream;
+use wisp_core::config::{MAX_STDIN_CONTEXT_BYTES, WispConfig};
+use wisp_core::daemon::{
+    DaemonRuntime, call_unix_stream, call_unix_stream_sync, serve_single_stream,
+};
+use wisp_core::lua_bridge::{apply_lua_state, build_lua_runtime_config};
+use wisp_core::store::EventStore;
+use wisp_core::sysprobe::{probe_host_for_config, resolve_harness_cpus};
+use wisp_core::{build_fast_provider, build_provider};
+use wisp_lua::runtime::LuaWorker;
+use wisp_proto::{AgentEvent, RpcPayload, RpcRequest};
+
+/// Build a single- or multi-threaded Tokio runtime matching `worker_threads`.
+pub(crate) fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime> {
+    if worker_threads <= 1 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed creating single-thread Tokio runtime")
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads)
+            .enable_all()
+            .build()
+            .context("failed creating daemon Tokio runtime")
+    }
+}
+
+/// Load `init.lua` configuration overrides asynchronously into `config`.
+pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
+    if !config.lua_enabled {
+        return;
+    }
+    let lua_cfg = build_lua_runtime_config(config, None, &[], false);
+    let worker = LuaWorker::new(lua_cfg);
+    if let Ok(state) = worker
+        .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))
+        .await
+    {
+        apply_lua_state(config, &state);
+    }
+}
+
+/// Synchronously apply `init.lua` overrides for CLI commands that run without `wispd`.
+pub(crate) fn apply_user_lua_setup_for_cli(config: &mut WispConfig) -> Result<()> {
+    if !config.lua_enabled {
+        return Ok(());
+    }
+    let rt = build_tokio_runtime(1)?;
+    rt.block_on(apply_user_lua_setup_async(config));
+    Ok(())
+}
+
+/// Connect to the running `wispd` UDS listener, optionally auto-spawning it when `auto_spawn == true`.
+pub(crate) fn connect_or_spawn_sync(
+    config: &WispConfig,
+    auto_spawn: bool,
+) -> Result<StdUnixStream> {
+    let socket_path = &config.socket_path;
+    if let Ok(stream) = StdUnixStream::connect(socket_path) {
+        return Ok(stream);
+    }
+    if !auto_spawn {
+        bail!(
+            "daemon not listening at {} (start with `wisp daemon` or omit `--no-spawn`)",
+            socket_path.display()
+        );
+    }
+    spawn_detached_daemon(config)?;
+    StdUnixStream::connect(socket_path)
+        .with_context(|| format!("failed to connect to {}", socket_path.display()))
+}
+
+/// Connect directly to an already-running `wispd` daemon without auto-spawning.
+pub(crate) fn connect_existing_sync(config: &WispConfig) -> Result<Option<StdUnixStream>> {
+    match StdUnixStream::connect(&config.socket_path) {
+        Ok(s) => Ok(Some(s)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed connecting to daemon socket {}",
+                config.socket_path.display()
+            )
+        }),
+    }
+}
+
+/// Spawn `wispd` detached pinned to reserved harness CPUs and wait up to 3s for its socket.
+pub(crate) fn spawn_detached_daemon(config: &WispConfig) -> Result<()> {
+    let socket_path = &config.socket_path;
+    if StdUnixStream::connect(socket_path).is_ok() {
+        return Ok(());
+    }
+
+    let host = probe_host_for_config(config);
+    let harness_cpus = resolve_harness_cpus(&host, config);
+    let exe = std::env::current_exe().context("cannot locate current wisp executable")?;
+    let mut cmd: Command =
+        wisp_core::sysprobe::build_pinned_command(exe.as_os_str(), &harness_cpus);
+    cmd.arg("daemon")
+        .env("WISP_PINNED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to spawn detached wisp daemon")?;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if StdUnixStream::connect(socket_path).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    bail!(
+        "timed out waiting for wisp daemon socket at {}",
+        socket_path.display()
+    );
+}
+
+/// Construct an in-process [`DaemonRuntime`] (used by `--no-daemon`).
+pub(crate) async fn build_inprocess_runtime(
+    effective_cfg: WispConfig,
+) -> Result<Arc<DaemonRuntime>> {
+    let provider = build_provider(&effective_cfg)?;
+    let fast_provider = build_fast_provider(&effective_cfg)?;
+    let store = EventStore::open(&effective_cfg.db_path)?;
+    let socket_path = effective_cfg.socket_path.clone();
+    Ok(Arc::new(DaemonRuntime::with_fast_provider(
+        effective_cfg,
+        provider,
+        fast_provider,
+        store,
+        socket_path,
+    )))
+}
+
+/// Execute an RPC request against `wispd` or an in-process `--no-daemon` stream.
+pub(crate) fn execute_streaming_rpc<F>(
+    config: &WispConfig,
+    req: &RpcRequest,
+    no_daemon: bool,
+    mut on_event: F,
+) -> Result<RpcPayload>
+where
+    F: FnMut(AgentEvent) -> Result<()>,
+{
+    if no_daemon {
+        let rt = build_tokio_runtime(1)?;
+        rt.block_on(async {
+            let mut effective_cfg = config.clone();
+            apply_user_lua_setup_async(&mut effective_cfg).await;
+            let (client_stream, server_stream) = AsyncUnixStream::pair()?;
+            let runtime = build_inprocess_runtime(effective_cfg).await?;
+            tokio::spawn(async move {
+                let _ = serve_single_stream(server_stream, runtime).await;
+            });
+            call_unix_stream(client_stream, req, |ev| {
+                on_event(ev).map_err(|e| wisp_core::error::CoreError::Inference(e.to_string()))
+            })
+            .await
+            .map_err(anyhow::Error::from)
+        })
+    } else {
+        let stream = connect_or_spawn_sync(config, true)?;
+        call_unix_stream_sync(stream, req, |ev| {
+            on_event(ev).map_err(|e| wisp_core::error::CoreError::Inference(e.to_string()))
+        })
+        .map_err(anyhow::Error::from)
+    }
+}
+
+/// Resolve prompt parts plus optional bounded stdin context (`<= 256 KiB`).
+pub(crate) fn resolve_prompt_and_stdin(
+    prompt_parts: Vec<String>,
+    no_stdin: bool,
+) -> Result<(String, Option<String>)> {
+    let stdin_context = if no_stdin || io::stdin().is_terminal() {
+        None
+    } else {
+        read_bounded_stdin()?
+    };
+
+    let mut prompt = prompt_parts.join(" ").trim().to_string();
+    let mut context = stdin_context;
+    if prompt.is_empty() {
+        if let Some(piped) = context.take() {
+            prompt = piped;
+        } else {
+            bail!("prompt is required (pass arguments or pipe input via stdin)");
+        }
+    }
+    Ok((prompt, context))
+}
+
+/// Return current working directory string with `.` fallback.
+pub(crate) fn current_cwd_string() -> String {
+    std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".to_string())
+}
+
+fn read_bounded_stdin() -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let limit = u64::try_from(MAX_STDIN_CONTEXT_BYTES).unwrap_or(256 * 1024);
+    io::stdin()
+        .take(limit + 1)
+        .read_to_end(&mut buf)
+        .context("failed reading stdin")?;
+    let truncated = buf.len() > MAX_STDIN_CONTEXT_BYTES;
+    if truncated {
+        buf.truncate(MAX_STDIN_CONTEXT_BYTES);
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("\n[truncated stdin context at 256 KiB]");
+    }
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}

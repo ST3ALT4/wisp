@@ -1,31 +1,29 @@
 //! Pure safe Rust `/usr/bin/luajit` NDJSON worker and bidirectional Host SDK bridge.
 
+mod paths;
+mod process;
+mod state;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+use self::paths::{collect_script_mtimes, resolve_script_paths};
+use self::process::{
+    WorkerProcess, read_bounded_line, required_capability_for_sdk, spawn_lua_worker,
+};
+use self::state::{compute_hook_mask, parse_loaded_state};
 use crate::{
     Capability, CapabilitySet, HarnessDescriptor, HookEvent, LuaConfigOverrides, LuaModeSpec,
     LuaRoleSpec, LuaRuntimeConfig, LuaRuntimeError, LuaSysInfo, LuaToolDescriptor, TrustRegistry,
 };
-
-/// Embedded pure-Lua runtime bootstrapper and Host SDK.
-const WISP_RUNTIME_LUA: &str = include_str!("wisp_runtime.lua");
-
-/// Maximum NDJSON line size accepted from the Lua worker (1 MiB).
-const MAX_LUA_LINE_BYTES: usize = 1024 * 1024;
-
-static WORKER_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Snapshot of registered Lua extensions returned after loading scripts.
 #[derive(Debug, Clone, Default)]
@@ -79,20 +77,6 @@ pub struct LuaWorker {
     loaded_mtimes: Mutex<Vec<(PathBuf, Option<SystemTime>)>>,
 }
 
-struct WorkerProcess {
-    _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    bootstrap_path: PathBuf,
-}
-
-impl Drop for WorkerProcess {
-    fn drop(&mut self) {
-        let _ = self._child.start_kill();
-        let _ = fs::remove_file(&self.bootstrap_path);
-    }
-}
-
 impl LuaWorker {
     /// Create a new lazy Lua worker manager (spawns `luajit` only when scripts exist or are requested).
     #[must_use]
@@ -133,7 +117,7 @@ impl LuaWorker {
         &self,
         sys_info: Option<LuaSysInfo>,
     ) -> Result<LoadedLuaState, LuaRuntimeError> {
-        let resolved = self.resolve_script_paths()?;
+        let resolved = resolve_script_paths(&self.runtime_cfg)?;
         let mtimes = collect_script_mtimes(&resolved.watched_paths);
         if resolved.scripts.is_empty() {
             let empty = LoadedLuaState::default();
@@ -171,7 +155,7 @@ impl LuaWorker {
         &self,
         sys_info: Option<LuaSysInfo>,
     ) -> Result<(LoadedLuaState, bool), LuaRuntimeError> {
-        let resolved = self.resolve_script_paths()?;
+        let resolved = resolve_script_paths(&self.runtime_cfg)?;
         let mtimes = collect_script_mtimes(&resolved.watched_paths);
         if *self.loaded_mtimes.lock().await == mtimes {
             let cached = self.loaded.lock().await.clone();
@@ -268,77 +252,6 @@ impl LuaWorker {
         self.exec_worker_op(req, sdk).await
     }
 
-    fn resolve_script_paths(&self) -> Result<ResolvedLuaPaths, LuaRuntimeError> {
-        let mut scripts = Vec::new();
-        let mut package_paths = Vec::new();
-        let mut watched_paths = Vec::new();
-
-        if let Some(user_path) = &self.runtime_cfg.user_init_path {
-            if let Some(user_dir) = user_path.parent() {
-                let lua_dir = user_dir.join("lua");
-                package_paths.push(format!("{}/?.lua", user_dir.display()));
-                package_paths.push(format!("{}/?.lua", lua_dir.display()));
-                package_paths.push(format!("{}/?/init.lua", lua_dir.display()));
-                collect_lua_files_recursive(&lua_dir, &mut watched_paths);
-                if user_path.is_file() {
-                    let s = user_path.display().to_string();
-                    scripts.push(s.clone());
-                    watched_paths.push(s);
-                }
-                let mut dropins = collect_sorted_conf_d(&user_dir.join("conf.d"));
-                for p in dropins.drain(..) {
-                    let s = p.display().to_string();
-                    scripts.push(s.clone());
-                    watched_paths.push(s);
-                }
-            } else if user_path.is_file() {
-                let s = user_path.display().to_string();
-                scripts.push(s.clone());
-                watched_paths.push(s);
-            }
-        }
-
-        if let Some(ws_path) = &self.runtime_cfg.workspace_init_path
-            && let Some(ws_dir) = ws_path.parent()
-        {
-            let mut ws_candidates = Vec::new();
-            if ws_path.is_file() {
-                ws_candidates.push(ws_path.clone());
-            }
-            ws_candidates.extend(collect_sorted_conf_d(&ws_dir.join("conf.d")));
-
-            if !ws_candidates.is_empty() {
-                let trust_file = self.runtime_cfg.trust_path.as_ref().ok_or_else(|| {
-                    LuaRuntimeError::UntrustedWorkspaceScript(
-                        ws_candidates[0].display().to_string(),
-                    )
-                })?;
-                let registry = TrustRegistry::new(trust_file);
-                for cand in &ws_candidates {
-                    registry.verify_trusted(cand)?;
-                    let s = cand.display().to_string();
-                    scripts.push(s.clone());
-                    watched_paths.push(s);
-                }
-                let ws_lua_dir = ws_dir.join("lua");
-                let mut ws_mods = Vec::new();
-                collect_lua_files_recursive(&ws_lua_dir, &mut ws_mods);
-                for m in &ws_mods {
-                    registry.verify_trusted(Path::new(m))?;
-                    watched_paths.push(m.clone());
-                }
-                package_paths.push(format!("{}/?.lua", ws_dir.display()));
-                package_paths.push(format!("{}/?.lua", ws_lua_dir.display()));
-                package_paths.push(format!("{}/?/init.lua", ws_lua_dir.display()));
-            }
-        }
-        Ok(ResolvedLuaPaths {
-            scripts,
-            package_paths,
-            watched_paths,
-        })
-    }
-
     async fn exec_worker_op(
         &self,
         req: Value,
@@ -354,17 +267,9 @@ impl LuaWorker {
 
         let line = serde_json::to_string(&req)
             .map_err(|e| LuaRuntimeError::Runtime(format!("JSON encode error: {e}")))?;
-        if let Err(e) = proc.stdin.write_all(line.as_bytes()).await {
+        if let Err(e) = write_ndjson_line(&mut proc.stdin, &line).await {
             *guard = None;
-            return Err(LuaRuntimeError::Io(e.to_string()));
-        }
-        if let Err(e) = proc.stdin.write_all(b"\n").await {
-            *guard = None;
-            return Err(LuaRuntimeError::Io(e.to_string()));
-        }
-        if let Err(e) = proc.stdin.flush().await {
-            *guard = None;
-            return Err(LuaRuntimeError::Io(e.to_string()));
+            return Err(e);
         }
 
         loop {
@@ -401,18 +306,7 @@ impl LuaWorker {
                 };
                 let reply_str = serde_json::to_string(&reply)
                     .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
-                proc.stdin
-                    .write_all(reply_str.as_bytes())
-                    .await
-                    .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
-                proc.stdin
-                    .write_all(b"\n")
-                    .await
-                    .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
-                proc.stdin
-                    .flush()
-                    .await
-                    .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
+                write_ndjson_line(&mut proc.stdin, &reply_str).await?;
                 continue;
             }
 
@@ -430,251 +324,29 @@ impl LuaWorker {
     }
 }
 
+async fn write_ndjson_line(
+    stdin: &mut tokio::process::ChildStdin,
+    line: &str,
+) -> Result<(), LuaRuntimeError> {
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
+    stdin
+        .write_all(b"\n")
+        .await
+        .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
+    Ok(())
+}
+
 /// Build default capability set allowing safe read, IDE/Neovim RPC, and local inference.
 #[must_use]
 pub fn default_worker_capabilities() -> CapabilitySet {
     CapabilitySet::from_iter_caps([Capability::FsRead, Capability::IdeRpc, Capability::Infer])
-}
-
-fn required_capability_for_sdk(method: &str, params: &Value) -> Option<Capability> {
-    match method {
-        "infer" | "erase_slot" | "child_run" | "child_release" | "models_unload" => {
-            Some(Capability::Infer)
-        }
-        "ide_snapshot" | "ide_propose_diff" | "ide_approve" | "ide_reload" => {
-            Some(Capability::IdeRpc)
-        }
-        "verify_run" => Some(Capability::Shell),
-        "tool" => match params.get("name").and_then(Value::as_str) {
-            Some("edit_file" | "write_file") => Some(Capability::FsWrite),
-            Some("run_command") => Some(Capability::Shell),
-            _ => Some(Capability::FsRead),
-        },
-        _ => None,
-    }
-}
-
-struct ResolvedLuaPaths {
-    scripts: Vec<String>,
-    package_paths: Vec<String>,
-    watched_paths: Vec<String>,
-}
-
-fn collect_sorted_conf_d(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("lua"))
-        .collect();
-    files.sort();
-    files
-}
-
-fn collect_lua_files_recursive(dir: &Path, out: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for p in paths {
-        if p.is_dir() {
-            collect_lua_files_recursive(&p, out);
-        } else if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("lua") {
-            out.push(p.display().to_string());
-        }
-    }
-}
-
-fn collect_script_mtimes(scripts: &[String]) -> Vec<(PathBuf, Option<SystemTime>)> {
-    scripts
-        .iter()
-        .map(|raw| {
-            let path = PathBuf::from(raw);
-            let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-            (path, mtime)
-        })
-        .collect()
-}
-
-fn compute_hook_mask(events: &BTreeSet<HookEvent>) -> u32 {
-    events.iter().fold(0u32, |acc, ev| acc | ev.bit())
-}
-
-async fn read_bounded_line(reader: &mut BufReader<ChildStdout>) -> Result<String, LuaRuntimeError> {
-    let mut buf = Vec::new();
-    let n = reader
-        .read_until(b'\n', &mut buf)
-        .await
-        .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
-    if n == 0 {
-        return Err(LuaRuntimeError::Runtime(
-            "Lua worker exited unexpectedly".to_string(),
-        ));
-    }
-    if buf.len() > MAX_LUA_LINE_BYTES {
-        return Err(LuaRuntimeError::Runtime(format!(
-            "Lua worker line exceeded {MAX_LUA_LINE_BYTES} bytes"
-        )));
-    }
-    String::from_utf8(buf)
-        .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid UTF-8 from Lua worker: {e}")))
-}
-
-fn spawn_lua_worker(cfg: &LuaRuntimeConfig) -> Result<WorkerProcess, LuaRuntimeError> {
-    let lua_bin = find_lua_binary().ok_or_else(|| {
-        LuaRuntimeError::Runtime("no 'luajit' or 'lua' binary found in PATH".to_string())
-    })?;
-
-    let seq = WORKER_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let bootstrap_path =
-        std::env::temp_dir().join(format!("wisp-runtime-{}-{seq}.lua", std::process::id()));
-    fs::write(&bootstrap_path, WISP_RUNTIME_LUA)
-        .map_err(|e| LuaRuntimeError::Io(format!("failed writing runtime bootstrap: {e}")))?;
-
-    let mut cmd = build_lua_pinned_command(&lua_bin, &cfg.harness_cpus);
-    cmd.arg(&bootstrap_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| LuaRuntimeError::Io(format!("failed spawning Lua worker: {e}")))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| LuaRuntimeError::Runtime("Lua worker stdin unavailable".to_string()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| LuaRuntimeError::Runtime("Lua worker stdout unavailable".to_string()))?;
-
-    Ok(WorkerProcess {
-        _child: child,
-        stdin,
-        stdout: BufReader::new(stdout),
-        bootstrap_path,
-    })
-}
-
-fn build_lua_pinned_command(lua_bin: &Path, harness_cpus: &[usize]) -> Command {
-    #[cfg(target_os = "linux")]
-    {
-        if !harness_cpus.is_empty() && find_binary_in_path("taskset").is_some() {
-            let cpu_list: String = harness_cpus
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut cmd = Command::new("taskset");
-            cmd.arg("-c").arg(cpu_list).arg(lua_bin);
-            return cmd;
-        }
-    }
-    let _ = harness_cpus;
-    Command::new(lua_bin)
-}
-
-fn find_lua_binary() -> Option<PathBuf> {
-    find_binary_in_path("luajit").or_else(|| find_binary_in_path("lua"))
-}
-
-fn find_binary_in_path(name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRuntimeError> {
-    let config: LuaConfigOverrides = val
-        .get("config")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid wisp.setup config: {e}")))?
-        .unwrap_or_default();
-
-    let hook_count = val
-        .get("hook_count")
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0);
-
-    let hook_events: BTreeSet<HookEvent> = val
-        .get("registered_hooks")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter_map(HookEvent::from_name)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let tools: Vec<LuaToolDescriptor> = val
-        .get("tools")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua tool descriptor: {e}")))?
-        .unwrap_or_default();
-
-    let harnesses: Vec<HarnessDescriptor> = val
-        .get("harnesses")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua harness descriptor: {e}")))?
-        .unwrap_or_default();
-
-    let mut roles = config
-        .orchestrator
-        .as_ref()
-        .map(|o| o.roles.clone())
-        .unwrap_or_default();
-    if let Some(extra_roles) = val
-        .get("roles")
-        .cloned()
-        .map(serde_json::from_value::<BTreeMap<String, LuaRoleSpec>>)
-        .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua role descriptor: {e}")))?
-    {
-        for (name, spec) in extra_roles {
-            roles.insert(name, spec);
-        }
-    }
-
-    let mut modes = config.modes.clone();
-    if let Some(extra_modes) = val
-        .get("modes")
-        .cloned()
-        .map(serde_json::from_value::<BTreeMap<String, LuaModeSpec>>)
-        .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua mode descriptor: {e}")))?
-    {
-        for (name, spec) in extra_modes {
-            modes.insert(name.to_ascii_lowercase(), spec);
-        }
-    }
-
-    Ok(LoadedLuaState {
-        config,
-        hook_count,
-        hook_events,
-        tools,
-        harnesses,
-        roles,
-        modes,
-    })
 }
 
 /// Wrapper sharing a [`LuaWorker`] safely across tasks.
@@ -682,8 +354,11 @@ pub type SharedLuaWorker = Arc<LuaWorker>;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::TempDir;
 
+    use super::process::find_lua_binary;
     use super::*;
 
     struct MockSdk;
@@ -936,7 +611,6 @@ wisp.setup({
             Some(0.25)
         );
 
-        // Touching required module triggers reload detection.
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(
             &mod_file,

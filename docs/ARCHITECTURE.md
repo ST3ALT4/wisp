@@ -32,7 +32,7 @@ flowchart LR
 
 ## 2. Adaptive Hardware Governor (`sysprobe` + `MachineProfile`)
 
-At daemon startup and before each session turn, `wisp-core::sysprobe` computes an [`AdaptiveProfile`](../crates/wisp-proto/src/lib.rs):
+At daemon startup and before each session turn, `wisp-core::sysprobe` computes an [`AdaptiveProfile`](../crates/wisp-proto/src/hardware.rs):
 1. **CPU Topology & OS Headroom:** Probes physical/logical core counts and L3 cache groups. Under `MachineProfile::DailyDriver` and `Eco`, reserves physical cores for desktop responsiveness and pins `wisp` + tool/build subprocesses onto reserved non-inference cores with optional OS `nice`. `MachineProfile::PureAi` opens all physical cores and inference headroom.
 2. **Memory & Swap Ceiling:** Reads live `/proc/meminfo` (`MemAvailable`, `SwapTotal - SwapFree`). Scales `max_num_ctx`, residency policy (`CoResident`, `SwapOnTierChange`, `SingleModelOnly`), and enforces background RAM/swap watchdog checks.
 3. **Model Footprint Inspection:** Queries `/v1/models` and `/props` (on `llama-server`) or `/api/tags` + `/api/show` (on `Ollama`), preferring tool-capable models cleanly when running `wisp run`.
@@ -49,7 +49,7 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 ## 4. Orchestrator, Child Lifelines & Layered Configuration
 
-1. **Layered Configuration (`config.rs` + `conf.rs` + `lua_bridge.rs`):**
+1. **Layered Configuration (`config/` + `conf.rs` + `lua_bridge/`):**
    - Built-in adaptive defaults -> `$XDG_CONFIG_HOME/wisp/wisp.conf` -> `~/.config/wisp/init.lua` (`wisp.setup`) -> workspace `$PWD/.wisp/init.lua` (SHA-256 trust gated) -> CLI flags.
    - `wisp reload` hot-reloads `wisp.conf`, refreshes Lua hooks/harnesses/tools, clears caches, and rebuilds active backend/sidecar HTTP providers live when backend kind or endpoint URLs change.
 2. **Orchestration Modes & `ChildLifecycleManager`:**
@@ -61,7 +61,7 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 ## 5. Sandbox, IPC & Session Storage Invariants
 
 - **LuaJIT Sandboxing:** Runs `/usr/bin/luajit` (falling back to `lua`) out-of-process with a `16 MiB` (`16384 KiB`) memory limit (`max_memory_kib`), stripped dangerous globals (`os.execute`, `io`, `debug`), instruction-count hook aborting runaway scripts (`max_instructions = 250000`), and O(1) bitmask hook gating.
-- **Bounded Framing & Responsive CLI Rendering:** The CLI client uses synchronous `StdUnixStream` + capped `BufReader` (`MAX_RPC_LINE_BYTES`) and formats output via `crates/wisp-cli/src/ui.rs` (`terminal_size` + `unicode-width` + `anstyle`, respecting `COLUMNS`, `NO_COLOR`, `--color`, and raw `stdout` token streaming); the daemon uses `LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES)` and bounded `tokio::sync::mpsc` / `Semaphore` channels.
+- **Bounded Framing & Responsive CLI Rendering:** The CLI client uses synchronous `StdUnixStream` + capped `BufReader` (`MAX_RPC_LINE_BYTES`) and formats output via `crates/wisp-cli/src/ui/` + `output.rs` (`terminal_size` + `unicode-width` + `anstyle`, respecting `COLUMNS`, `NO_COLOR`, `--color`, universal `--json`, and raw `stdout` token streaming); the daemon uses `LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES)` and bounded `tokio::sync::mpsc` / `Semaphore` channels.
 - **Plain-Text Transcripts:** Sessions persist under `$XDG_DATA_HOME/wisp/sessions/` in human-inspectable `index.tsv` and `<session_id>.log` files, guarded against path traversal.
 
 ---

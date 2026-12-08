@@ -81,7 +81,7 @@ child_lifeline = free_immediately
 # Note: Tools, verify, and IDE settings are configured via Lua (`~/.config/wisp/init.lua` -> `wisp.setup({...})`).
 
 [llama]
-# Primary Think llama-server executable and GGUF path (used by `wisp server-cmd` & `wisp server start`)
+# Primary Think llama-server executable and GGUF path (used by `wisp server cmd` & `wisp server start`)
 bin = llama-server
 # model = /path/to/Qwen4-35B-A3B-UD-IQ4_XS.gguf
 # Defaults to a Unix Domain Socket on Linux ($XDG_RUNTIME_DIR/wisp-llama.sock); set host = 127.0.0.1 for TCP.
