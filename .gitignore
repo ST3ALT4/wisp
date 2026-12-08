@@ -7,3 +7,4 @@
 .wisp/
 .env
 .DS_Store
+flake.lock
