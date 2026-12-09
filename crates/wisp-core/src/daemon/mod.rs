@@ -127,9 +127,16 @@ mod tests {
         assert!(lines.len() >= 6);
         assert!(lines.iter().any(|l| l.contains("fix: handle error")));
 
-        let _ = shutdown_tx.send(true);
+        // 4. `Shutdown` RPC replies, then stops the server and removes the socket.
+        let stream = UnixStream::connect(&sock_path).await?;
+        let bye = call_unix_stream(stream, &RpcRequest::new("4", RpcMethod::Shutdown), |_| {
+            Ok(())
+        })
+        .await?;
+        assert_eq!(bye, RpcPayload::ShuttingDown);
         server_task.await??;
         assert!(!sock_path.exists());
+        drop(shutdown_tx);
         Ok(())
     }
 

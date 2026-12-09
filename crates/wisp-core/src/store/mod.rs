@@ -293,6 +293,7 @@ const fn event_kind(ev: &AgentEvent) -> &'static str {
         AgentEvent::ChildWaiting { .. } => "child_waiting",
         AgentEvent::ChildReleased { .. } => "child_released",
         AgentEvent::InferenceCompleted { .. } => "inference_completed",
+        AgentEvent::Notice { .. } => "notice",
         AgentEvent::SessionFinished { .. } => "session_finished",
         AgentEvent::Error { .. } => "error",
     }
@@ -319,9 +320,9 @@ fn format_event_plain(ev: &AgentEvent) -> String {
             reason,
             ..
         } => format!("role={role} model={model} reasoning={reasoning} reason={reason}"),
-        AgentEvent::ReasoningDelta { text, .. } | AgentEvent::TokenDelta { text, .. } => {
-            escape_tsv(text)
-        }
+        AgentEvent::ReasoningDelta { text, .. }
+        | AgentEvent::TokenDelta { text, .. }
+        | AgentEvent::Notice { text, .. } => escape_tsv(text),
         AgentEvent::ToolCallObserved {
             call_id,
             name,

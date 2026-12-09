@@ -80,6 +80,10 @@ pub async fn serve_until_shutdown(
                     break;
                 }
             }
+            () = runtime.shutdown_signal.notified() => {
+                tracing::info!("shutdown requested over RPC");
+                break;
+            }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
                 let rt = Arc::clone(&runtime);

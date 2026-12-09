@@ -262,6 +262,15 @@ where
         .await?;
     }
 
+    if let Some(ref stats) = final_stats {
+        let ev_stats = AgentEvent::InferenceCompleted {
+            session_id: session_id.to_string(),
+            stats: stats.clone(),
+        };
+        emit(ev_stats.clone())?;
+        sess.log_events.push(ev_stats);
+    }
+
     if let Some(worker) = lua_worker.as_ref()
         && worker.has_hook(HookEvent::OnSessionEnd)
     {
@@ -271,6 +280,20 @@ where
             serde_json::json!({
                 "session_id": session_id,
                 "steps": steps_taken,
+                "stats": final_stats.as_ref().map(|st| serde_json::json!({
+                    "model": st.model,
+                    "ttft_ms": st.ttft_ms,
+                    "prompt_tokens": st.prompt_tokens,
+                    "prompt_eval_ms": st.prompt_eval_ms,
+                    "decode_tokens": st.decode_tokens,
+                    "decode_ms": st.decode_ms,
+                    "decode_tok_s": st.decode_tok_per_sec(),
+                    "cache_hit_tokens": st.cache_hit_tokens,
+                })),
+                "profile": {
+                    "threads": profile.inference_threads,
+                    "ctx": profile.max_num_ctx,
+                },
             }),
             sess.sdk_bridge.as_ref(),
             &mut SdkDrain {
@@ -280,15 +303,6 @@ where
             },
         )
         .await;
-    }
-
-    if let Some(ref stats) = final_stats {
-        let ev_stats = AgentEvent::InferenceCompleted {
-            session_id: session_id.to_string(),
-            stats: stats.clone(),
-        };
-        emit(ev_stats.clone())?;
-        sess.log_events.push(ev_stats);
     }
 
     Ok(AgentRunResult {
@@ -607,6 +621,86 @@ end)
             } if child_id == "fast_sidecar" && reason == "free_immediately"
         )));
         assert!(child_mgr.list_children().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn on_session_end_receives_stats_and_notifies_stderr_channel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let has_lua = std::env::var_os("PATH")
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
+            })
+            .unwrap_or(false);
+        if !has_lua {
+            return Ok(());
+        }
+
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.on("on_session_end", function(ev)
+  local st = ev.stats or {}
+  wisp.notify(string.format("done %s steps=%d threads=%d", tostring(st.model), ev.steps, ev.profile.threads))
+end)
+"#,
+        )?;
+
+        let mut cfg = WispConfig::default();
+        cfg.sandbox.init_path = Some(init_lua);
+        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+        let worker = Arc::new(LuaWorker::new(lua_cfg));
+        let state = worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
+        crate::lua_bridge::apply_lua_state(&mut cfg, &state);
+
+        let think = Arc::new(MockProvider::sample(vec!["answer".to_string()]));
+        let req = RunRequest {
+            prompt: "hello".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 1,
+            ..RunRequest::default()
+        };
+        let profile = sample_profile();
+
+        let mut events = Vec::new();
+        let _ = run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-notice-1",
+                req: &req,
+                config: &cfg,
+                profile: &profile,
+                harness_cpus: &[],
+                think_provider: think,
+                fast_provider: None,
+                think_model: "mock-think:4b".to_string(),
+                fast_model: None,
+                inference_semaphore: Arc::new(Semaphore::new(1)),
+                fast_semaphore: Arc::new(Semaphore::new(1)),
+                lua_worker: Some(worker),
+                child_manager: None,
+            },
+            |ev| {
+                events.push(ev);
+                Ok(())
+            },
+        )
+        .await?;
+
+        let notice = events.iter().find_map(|e| match e {
+            AgentEvent::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        let expected = format!(
+            "done mock-think:4b steps=1 threads={}",
+            profile.inference_threads
+        );
+        assert_eq!(notice.as_deref(), Some(expected.as_str()));
         Ok(())
     }
 

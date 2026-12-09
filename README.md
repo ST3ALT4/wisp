@@ -1,6 +1,6 @@
 # `wisp` — CPU-First Extensible Agent Harness
 
-`wisp` is a local-first Rust coding agent harness built for **CPU-bound workstations, daily-driver laptops, and remote Tailscale inference servers**. It dynamically inspects host CPU topology and live free RAM, keeps daemon overhead minimal (`< 25 MiB` idle RSS, `< 10 ms` CLI UDS ping), defaults to Unix Domain Sockets on Linux for `llama-server` IPC, decouples editors behind `wisp-ide` (`--ide-socket`), and exposes an out-of-process sandboxed LuaJIT control plane.
+`wisp` is a local-first Rust coding agent harness built for **CPU-bound workstations, daily-driver laptops, and remote Tailscale inference servers**. It dynamically inspects host CPU topology and live free RAM, keeps daemon overhead minimal (`< 25 MiB` idle RSS, `< 10 ms` CLI round-trip), defaults to Unix Domain Sockets on Linux for `llama-server` IPC, decouples editors behind `wisp-ide` (`--ide-socket`), and exposes an out-of-process sandboxed LuaJIT control plane.
 
 ---
 
@@ -8,9 +8,9 @@
 
 | Guide | What You'll Learn |
 | :--- | :--- |
-| **[Complete User & Developer Guide](docs/GUIDE.md)** | End-to-end setup, local UDS `llama-server`, `backend_exec`, modular Lua, custom `sysinfo` modes, prompt/sampling tuning, and Neovim usage |
+| **[Complete User & Developer Guide](docs/GUIDE.md)** | End-to-end setup, local UDS `llama-server`, `backend.exec`, modular Lua, custom `sysinfo` modes, prompt/sampling tuning, and Neovim usage |
 | **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, orchestrator & child lifelines, and `WISP_*` env vars |
-| **[CLI Reference](docs/CLI_REFERENCE.md)** | Every `wisp` command (`doctor`, `ping`, `ask`, `run`, `child`, `server`, `sessions`, `reload`), `--color` / `--json` piping rules, and all 9 built-in tools |
+| **[CLI Reference](docs/CLI_REFERENCE.md)** | The 9 `wisp` commands, `--json` / `--color` rules, and the 9 built-in tools |
 | **[LuaJIT & Modular Config Guide](docs/LUA_GUIDE.md)** | Minimal `init.lua`, `lua/*.lua` (`require`), `wisp trust`, `wisp.register_mode` + `wisp.sys.info()`, lifecycle hooks, custom roles/tools/harnesses, and Host SDK |
 | **[Universal IDE Protocol](docs/IDE_PROTOCOL.md)** | NDJSON over Unix Domain Socket contract (`SocketIdeBridge`) for connecting any external editor |
 | **[System Architecture](docs/ARCHITECTURE.md)** | Five-crate layout, adaptive hardware governor, `hyper` HTTP/1.1 + UDS client, KV prefix pinning, and IPC invariants |
@@ -26,7 +26,7 @@
 - **Inference backend** running locally (Unix socket / TCP) or on a Tailscale machine:
   - [`llama.cpp` (`llama-server`)](https://github.com/ggml-org/llama.cpp) *(recommended for KV slot pinning, speculative decoding, and `wisp server` / `auto_start` management)*, or
   - [Ollama](https://ollama.com/), or
-  - Any OpenAI-compatible server launched via `backend_exec` in Lua
+  - Any OpenAI-compatible server launched via `backend.exec` in Lua
 - **Optional:**
   - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for modular Lua configuration, custom `sysinfo` modes, hooks, tools, and harnesses
   - `lua-language-server` (`lua_ls`) for IDE autocompletion and type checking via generated `.luarc.json` and `lua/wisp_meta.lua`
@@ -58,6 +58,7 @@ wisp config init            # Interactive setup wizard in TTY (or --defaults for
 This writes a streamlined, explicit config bundle under `$XDG_CONFIG_HOME/wisp/`:
 - `init.lua` (`wisp.setup({...})`)
 - `lua/profiles.lua` (explicitly defines and describes `daily_driver`, `pure_ai`, and `eco`)
+- `lua/ui.lua` (optional extra CLI output, such as the `wisp run` stats footer, via `wisp.notify`)
 - `lua/wisp_meta.lua` (LuaLS `---@meta` type definitions)
 - `.luarc.json` (LuaLS workspace config for `~/.config/wisp/`)
 
@@ -129,39 +130,33 @@ See the **[Tailscale Setup section](docs/CONFIGURATION.md#remote-inference-over-
 ## 3. Everyday Workflows
 
 ### Quick Single-Turn Q&A (`wisp ask`)
-Pipe compiler errors or git diffs cleanly; `stdout` emits **only raw model tokens** while route/telemetry metadata stays on `stderr`:
+stdout carries **only the answer**, so it pipes cleanly:
 
 ```bash
-git diff | wisp ask --tier fast "Write a crisp conventional commit message"
+git diff | wisp ask "Write a crisp conventional commit message"
 wisp ask "Explain Rust Pin<P> in five lines" > answer.txt
 ```
 
-### Multi-Turn Coding Agent (`wisp run`)
-Runs the built-in tool loop (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`), KV prefix caching (`Slot 0`), rolling context compaction, and automatic verification:
+### Coding Agent (`wisp run`)
+Runs the built-in tool loop (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`) with KV prefix caching, context compaction, and automatic verification:
 
 ```bash
-# Auto mode (single model or fast sidecar triage depending on config + free RAM)
 wisp run "Fix compiler warning in src/lib.rs"
-
-# Force single cohesive model with capped step budget
-wisp run --mode single-model --max-steps 4 "Refactor parse_config"
-
-# Spawn orchestrator fast sidecar and immediately free its RAM after completion
-wisp run --mode orchestrator --child-lifeline free-immediately "Summarize src/daemon/mod.rs"
-
-# Run a custom Lua harness defined in init.lua
+wisp run --auto-approve --max-steps 4 "Refactor parse_config"
 wisp run --harness quick_ask "What does ChildLifecycleManager do?"
 ```
 
-### Manage Daemon, Child Workers & Session Logs
+Orchestration mode, child lifelines, reasoning effort, and tiers live in `init.lua`, not in flags. Extra output such as the stats footer comes from `lua/ui.lua` (see the [Lua guide](docs/LUA_GUIDE.md#cli-output-is-yours-lua-ui)).
+
+### Daemon & Sessions
 
 ```bash
-wisp ping                         # Check daemon latency, RSS, and active model policy
-wisp child status                 # List active or waiting orchestrator child models
-wisp child release                # Immediately unload/stop waiting child workers
-wisp reload                       # Hot-reload modular Lua scripts, config, & HTTP/UDS clients
-wisp sessions --limit 10          # Browse plain-text session history
-wisp sessions show <SESSION_ID>   # Inspect chronological transcript for one session
+wisp status                       # daemon up? which child models are loaded?
+wisp status --release             # unload child models now
+wisp daemon reload                # re-read init.lua + lua/*.lua
+wisp daemon stop
+wisp sessions --limit 10          # recent sessions
+wisp sessions show <SESSION_ID>   # one transcript
 ```
 
 ### Use Inside Neovim (`wisp.nvim`)

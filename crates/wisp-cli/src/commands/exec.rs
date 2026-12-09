@@ -6,24 +6,17 @@ use anstyle::{Effects, Style};
 use anyhow::Result;
 use uuid::Uuid;
 use wisp_core::config::WispConfig;
-use wisp_proto::{
-    AgentEvent, AskRequest, ModelTier, OrchestrationMode, ReasoningEffort, RpcMethod, RpcPayload,
-    RpcRequest, RunRequest,
-};
+use wisp_proto::{AgentEvent, AskRequest, RpcMethod, RpcRequest, RunRequest};
 
-use crate::cli::{CliChildLifeline, CliOrchestrationMode, CliReasoning, PromptExecArgs};
+use crate::cli::PromptExecArgs;
 use crate::client::{current_cwd_string, execute_streaming_rpc, resolve_prompt_and_stdin};
 use crate::output::CliOutput;
 
 /// Combined options for `wisp run`.
 pub(crate) struct RunArgs {
     pub(crate) exec: PromptExecArgs,
-    pub(crate) reasoning: Option<CliReasoning>,
     pub(crate) harness: Option<String>,
     pub(crate) ide_socket: Option<String>,
-    pub(crate) mode: Option<CliOrchestrationMode>,
-    pub(crate) child_lifeline: Option<CliChildLifeline>,
-    pub(crate) idle_ttl_secs: u64,
     pub(crate) auto_approve: bool,
     pub(crate) max_steps: Option<u32>,
 }
@@ -34,7 +27,7 @@ pub(crate) fn cmd_ask(config: &WispConfig, opts: PromptExecArgs, out: &CliOutput
     let ask_req = AskRequest {
         prompt,
         stdin_context: context,
-        tier: opts.tier.map(ModelTier::from),
+        tier: None,
         model_override: opts.model,
         cwd,
     };
@@ -45,19 +38,16 @@ pub(crate) fn cmd_ask(config: &WispConfig, opts: PromptExecArgs, out: &CliOutput
 pub(crate) fn cmd_run(config: &WispConfig, opts: RunArgs, out: &CliOutput) -> Result<()> {
     let (prompt, context) = resolve_prompt_and_stdin(opts.exec.prompt, opts.exec.no_stdin)?;
     let cwd = current_cwd_string();
-    let child_lifeline = opts
-        .child_lifeline
-        .map(|l| l.into_policy(opts.idle_ttl_secs));
     let run_req = RunRequest {
         prompt,
         stdin_context: context,
         cwd,
         ide_socket: opts.ide_socket.or_else(|| config.ide.socket.clone()),
-        tier: opts.exec.tier.map(ModelTier::from),
+        tier: None,
         model_override: opts.exec.model,
-        reasoning_override: opts.reasoning.map(ReasoningEffort::from),
-        orchestration_mode: opts.mode.map(OrchestrationMode::from),
-        child_lifeline,
+        reasoning_override: None,
+        orchestration_mode: None,
+        child_lifeline: None,
         harness: opts.harness,
         auto_approve: opts.auto_approve,
         max_steps: opts.max_steps.map_or(0, |v| v.clamp(1, 24)),
@@ -72,35 +62,32 @@ fn execute_and_stream(
     no_daemon: bool,
     out: &CliOutput,
 ) -> Result<()> {
-    let mut active_threads = 0usize;
-    let mut active_ctx = 0u32;
     let mut stdout = io::stdout();
-
-    let payload = execute_streaming_rpc(config, req, no_daemon, |ev| {
-        render_rpc_event(ev, out, &mut stdout, &mut active_threads, &mut active_ctx)
+    let mut mid_line = false;
+    execute_streaming_rpc(config, req, no_daemon, |ev| {
+        render_rpc_event(&ev, out, &mut stdout, &mut mid_line)
     })?;
-
-    finish_rpc_output(&payload, out, &mut stdout, active_threads, active_ctx)
+    if !out.as_json && mid_line {
+        writeln!(stdout)?;
+        stdout.flush()?;
+    }
+    Ok(())
 }
 
+/// Print one streamed event: answer tokens to stdout, everything else (if shown) to stderr.
 fn render_rpc_event(
-    ev: AgentEvent,
+    ev: &AgentEvent,
     out: &CliOutput,
     stdout: &mut io::Stdout,
-    active_threads: &mut usize,
-    active_ctx: &mut u32,
+    mid_line: &mut bool,
 ) -> Result<()> {
     if out.as_json {
-        let line = serde_json::to_string(&ev)?;
+        let line = serde_json::to_string(ev)?;
         writeln!(stdout, "{line}")?;
         stdout.flush()?;
         return Ok(());
     }
-    match &ev {
-        AgentEvent::ProfileComputed { profile, .. } => {
-            *active_threads = profile.inference_threads;
-            *active_ctx = profile.max_num_ctx;
-        }
+    match ev {
         AgentEvent::ReasoningDelta { text, .. } => {
             if out.ui.stderr_color() {
                 let dim = Style::new().effects(Effects::DIMMED);
@@ -111,52 +98,23 @@ fn render_rpc_event(
             let _ = io::stderr().flush();
         }
         AgentEvent::TokenDelta { text, .. } => {
+            if !text.is_empty() {
+                *mid_line = !text.ends_with('\n');
+            }
             write!(stdout, "{text}")?;
             stdout.flush()?;
         }
         _ => {
-            if let Some(line) = out.ui.format_stderr_event(&ev) {
+            if let Some(line) = out.ui.format_stderr_event(ev) {
+                // Finish a partial answer line first so stderr lines never glue onto it.
+                if *mid_line {
+                    writeln!(stdout)?;
+                    stdout.flush()?;
+                    *mid_line = false;
+                }
                 eprintln!("{line}");
             }
         }
-    }
-    Ok(())
-}
-
-fn finish_rpc_output(
-    payload: &RpcPayload,
-    out: &CliOutput,
-    stdout: &mut io::Stdout,
-    active_threads: usize,
-    active_ctx: u32,
-) -> Result<()> {
-    if out.as_json {
-        return Ok(());
-    }
-
-    writeln!(stdout)?;
-    stdout.flush()?;
-
-    match payload {
-        RpcPayload::AskDone { stats: Some(s), .. } => {
-            eprintln!(
-                "{}",
-                out.ui
-                    .format_stats_footer(s, None, active_threads, active_ctx)
-            );
-        }
-        RpcPayload::RunDone {
-            steps,
-            stats: Some(s),
-            ..
-        } => {
-            eprintln!(
-                "{}",
-                out.ui
-                    .format_stats_footer(s, Some(*steps), active_threads, active_ctx)
-            );
-        }
-        _ => {}
     }
     Ok(())
 }

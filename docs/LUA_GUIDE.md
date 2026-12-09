@@ -19,10 +19,11 @@ Open `~/.config/wisp/init.lua` or `~/.config/wisp/lua/profiles.lua` in any edito
 ```text
 ~/.config/wisp/
 ├── .luarc.json          # LuaLS workspace config (LuaJIT + lua/wisp_meta.lua)
-├── init.lua             # Concise user entrypoint: require("profiles") + wisp.setup({...})
+├── init.lua             # Concise user entrypoint: require("profiles"), require("ui"), wisp.setup({...})
 └── lua/
     ├── wisp_meta.lua    # Embedded LuaLS ---@meta definitions
-    └── profiles.lua     # Explicit definitions of daily_driver, pure_ai, eco
+    ├── profiles.lua     # Explicit definitions of daily_driver, pure_ai, eco
+    └── ui.lua           # Extra CLI output (run footer) via wisp.notify
 ```
 
 See [`docs/init.lua.example`](init.lua.example) and [`docs/profiles.lua.example`](profiles.lua.example) for starter templates.
@@ -35,6 +36,7 @@ Unknown keys are rejected (`#[serde(deny_unknown_fields)]`) so typos fail loudly
 
 ```lua
 require("profiles")
+require("ui")
 
 wisp.setup({
   profile = "daily_driver", -- "daily_driver" | "pure_ai" | "eco"
@@ -76,7 +78,7 @@ wisp.setup({
 
 ## Custom Modes (`wisp.register_mode`) & Hardware Introspection
 
-`wisp.sys.info()` exposes live CPU topology (`physical_cores`, `logical_cores`, `preferred_cores`, `total_ram_mib`, `avail_ram_mib`, `swap_total_mib`, `swap_free_mib`) so `lua/profiles.lua` can compute explicit thread/RAM targets:
+`wisp.sys.info()` exposes a live snapshot (`physical_cores`, `preferred_cores`, `logical_cpus`, `total_ram_mib`, `available_ram_mib`, `swap_used_mib`, `load_avg_1m`) so `lua/profiles.lua` can compute explicit thread/RAM targets:
 
 ```lua
 local sys = wisp.sys.info()
@@ -98,3 +100,26 @@ Both `wisp.register_mode(name, spec)` and `wisp.setup({ modes = { [name] = spec 
 - `wisp.on(event_name, fn)` — Register lifecycle hooks (`on_session_start`, `on_turn_start`, `on_tool_call`, `on_tool_result`, `on_turn_end`, `on_child_done`, `on_verify_fail`).
 - `wisp.register_tool(spec)` — Register custom sandboxed Lua tools.
 - `wisp.register_harness(name, fn)` — Register custom agent loop harnesses with Host SDK access (`wisp.model.*`, `wisp.tools.*`, `wisp.child.*`, `wisp.ui.*`, `wisp.config.get()`).
+
+---
+
+## CLI Output Is Yours: Lua UI
+
+The `wisp` CLI prints only the essentials: answer tokens on stdout, and tool/edit lines on stderr. Everything else is opt-in from Lua:
+
+- `wisp.notify(text)` prints one line on the CLI's stderr. It never mixes into piped stdout, unlike `wisp.emit`, which streams answer text.
+- `on_session_end` receives `{ session_id, steps, stats = { model, ttft_ms, prompt_tokens, prompt_eval_ms, decode_tokens, decode_ms, decode_tok_s, cache_hit_tokens }, profile = { threads, ctx } }`. `stats` is `nil` if the backend reported none.
+- `on_route`, `on_compact`, `on_child_done`, and the other hooks can `notify` too.
+
+`wisp config init` writes a starter `lua/ui.lua` that prints a one-line footer:
+
+```lua
+wisp.on("on_session_end", function(ev)
+  local st = ev.stats
+  if not st then return end
+  wisp.notify(string.format("%s · %d step%s · ttft %dms · %.1f tok/s",
+    st.model, ev.steps, ev.steps == 1 and "" or "s", st.ttft_ms, st.decode_tok_s))
+end)
+```
+
+Edit it to show more, or remove `require("ui")` from `init.lua` for silent runs. For machine consumption, use `wisp --json run ...`, which streams every `AgentEvent`.

@@ -61,20 +61,50 @@ impl Renderable for DoctorView<'_> {
     }
 }
 
-/// Report emitted by `wisp ping`.
+/// Report emitted by `wisp status`.
 #[derive(Debug, Serialize)]
-pub(crate) struct PingReport {
-    pub(crate) rtt_ms: f64,
-    pub(crate) status: DaemonStatus,
+pub(crate) struct StatusReport {
+    pub(crate) running: bool,
+    pub(crate) rtt_ms: Option<f64>,
+    pub(crate) daemon: Option<DaemonStatus>,
+    pub(crate) children: Vec<ChildStatus>,
 }
 
-impl Renderable for PingReport {
-    fn render_human(&self, ui: &UiContext) -> String {
-        ui.render_ping(&self.status, self.rtt_ms)
+impl StatusReport {
+    /// Report for when no daemon is listening.
+    pub(crate) const fn not_running() -> Self {
+        Self {
+            running: false,
+            rtt_ms: None,
+            daemon: None,
+            children: Vec::new(),
+        }
     }
 }
 
-/// Report emitted by `wisp reload`.
+impl Renderable for StatusReport {
+    fn render_human(&self, ui: &UiContext) -> String {
+        ui.render_status(self)
+    }
+}
+
+/// Report emitted by `wisp daemon stop`.
+#[derive(Debug, Serialize)]
+pub(crate) struct DaemonStopReport {
+    pub(crate) stopped: bool,
+}
+
+impl Renderable for DaemonStopReport {
+    fn render_human(&self, ui: &UiContext) -> String {
+        if self.stopped {
+            ui.render_line(StatusTone::Ok, "wispd stopped")
+        } else {
+            ui.render_line(StatusTone::Muted, "wispd not running")
+        }
+    }
+}
+
+/// Report emitted by `wisp daemon reload`.
 #[derive(Debug, Serialize)]
 pub(crate) struct ReloadReport {
     pub(crate) hooks: usize,
@@ -88,7 +118,7 @@ impl Renderable for ReloadReport {
     }
 }
 
-/// Report emitted by `wisp daemon --detach`.
+/// Report emitted by `wisp daemon start --detach`.
 #[derive(Debug, Serialize)]
 pub(crate) struct DaemonDetachedReport {
     pub(crate) status: &'static str,
@@ -97,11 +127,9 @@ pub(crate) struct DaemonDetachedReport {
 
 impl Renderable for DaemonDetachedReport {
     fn render_human(&self, ui: &UiContext) -> String {
-        ui.render_action_block(
-            "wisp daemon",
+        ui.render_line(
             StatusTone::Ok,
-            "wispd listening",
-            &[("Socket", self.socket.clone())],
+            &format!("wispd listening on {}", self.socket),
         )
     }
 }
@@ -112,6 +140,7 @@ pub(crate) struct ConfigPathsReport {
     pub(crate) init_lua: String,
     pub(crate) lua_dir: String,
     pub(crate) profiles_lua: String,
+    pub(crate) ui_lua: String,
     pub(crate) meta_lua: String,
     pub(crate) luarc_json: String,
     pub(crate) trust: String,
@@ -125,6 +154,7 @@ impl Renderable for ConfigPathsReport {
             ("init.lua", self.init_lua.clone()),
             ("lua_dir", self.lua_dir.clone()),
             ("profiles.lua", self.profiles_lua.clone()),
+            ("ui.lua", self.ui_lua.clone()),
             ("wisp_meta.lua", self.meta_lua.clone()),
             (".luarc.json", self.luarc_json.clone()),
             ("trust", self.trust.clone()),
@@ -151,33 +181,24 @@ pub(crate) struct ConfigInitReport {
 
 impl Renderable for ConfigInitReport {
     fn render_human(&self, ui: &UiContext) -> String {
-        let mut any_existing = false;
-        let mut any_wrote = false;
-        let rows: Vec<(&str, String)> = self
+        let any_wrote = self.files.iter().any(|f| f.status == "wrote");
+        let (tone, summary) = if any_wrote {
+            (StatusTone::Ok, "config ready")
+        } else {
+            (
+                StatusTone::Warn,
+                "config already exists (--force to overwrite)",
+            )
+        };
+        let dir = self
             .files
-            .iter()
-            .map(|f| {
-                if f.status == "exists" {
-                    any_existing = true;
-                } else if f.status == "wrote" {
-                    any_wrote = true;
-                }
-                (f.name, format!("{} ({})", f.path, f.status))
-            })
-            .collect();
-        let tone = if any_existing && !any_wrote {
-            StatusTone::Warn
-        } else {
-            StatusTone::Ok
-        };
-        let summary = if any_existing && !any_wrote {
-            "starter config & LuaLS bundle checked (pass --force to overwrite)"
-        } else if any_existing {
-            "initialized missing config/LuaLS files (pass --force to overwrite existing)"
-        } else {
-            "initialized starter config & LuaLS bundle"
-        };
-        ui.render_action_block("wisp config init", tone, summary, &rows)
+            .first()
+            .and_then(|f| std::path::Path::new(&f.path).parent())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let mut rows: Vec<(&str, String)> = vec![("dir", dir)];
+        rows.extend(self.files.iter().map(|f| (f.name, f.status.to_string())));
+        ui.render_action_block(tone, summary, &rows)
     }
 }
 
@@ -233,7 +254,7 @@ pub(crate) struct ConfigModeView {
     pub(crate) concurrency_gate: Option<String>,
 }
 
-/// Full explicit configuration dump emitted by `wisp config show`.
+/// Full resolved configuration emitted by `wisp config show` (`--json` prints every field).
 #[derive(Debug, Serialize)]
 pub(crate) struct ConfigShowReport {
     pub(crate) profile: String,
@@ -310,7 +331,6 @@ pub(crate) struct ServerCmdReport {
 impl Renderable for ServerCmdReport {
     fn render_human(&self, ui: &UiContext) -> String {
         ui.render_action_block(
-            "wisp server cmd",
             StatusTone::Ok,
             &format!("target {}", self.target),
             &[
@@ -354,8 +374,7 @@ impl Renderable for ServerLifecycleReport {
             rows.push(("Endpoint", ep.clone()));
         }
         rows.push(("PID file", self.pid_file.clone()));
-        let title = format!("wisp server {}", self.action);
-        ui.render_action_block(&title, tone, &headline, &rows)
+        ui.render_action_block(tone, &headline, &rows)
     }
 }
 
@@ -369,7 +388,6 @@ pub(crate) struct TrustReport {
 impl Renderable for TrustReport {
     fn render_human(&self, ui: &UiContext) -> String {
         ui.render_action_block(
-            "wisp trust",
             StatusTone::Ok,
             "trusted workspace Lua script",
             &[
@@ -377,36 +395,6 @@ impl Renderable for TrustReport {
                 ("SHA-256", self.sha256.clone()),
             ],
         )
-    }
-}
-
-/// Report emitted by `wisp child status` / `wisp child release`.
-#[derive(Debug)]
-pub(crate) struct ChildListReport {
-    pub(crate) daemon_running: bool,
-    pub(crate) children: Vec<ChildStatus>,
-}
-
-impl Serialize for ChildListReport {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        self.children.serialize(serializer)
-    }
-}
-
-impl Renderable for ChildListReport {
-    fn render_human(&self, ui: &UiContext) -> String {
-        if !self.daemon_running {
-            return ui.render_action_block(
-                "wisp child",
-                StatusTone::Muted,
-                "no active or waiting child workers (daemon not running)",
-                &[],
-            );
-        }
-        ui.render_children(&self.children)
     }
 }
 

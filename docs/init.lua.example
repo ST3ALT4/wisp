@@ -1,9 +1,12 @@
 -- ~/.config/wisp/init.lua — Wisp configuration entrypoint
 -- LuaLS type-checking and hover documentation are configured via `.luarc.json` + `lua/wisp_meta.lua`.
--- Run `wisp config show` anytime to inspect every resolved default and active profile setting.
+-- `wisp config show` prints the essentials; `wisp --json config show` prints every resolved setting.
 
 -- Register explicit built-in presets ("daily_driver", "pure_ai", "eco") with descriptions.
 require("profiles")
+
+-- Extra `wisp run` output (stats footer etc.) lives in `lua/ui.lua`; delete this line for silent runs.
+require("ui")
 
 wisp.setup({
   -- Active hardware/OS profile (defined explicitly in `lua/profiles.lua`):

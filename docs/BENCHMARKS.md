@@ -11,7 +11,7 @@ This document defines the target Service Level Objectives (SLOs), reproducible m
 | Metric | Target SLO | Measurement Tool |
 | :--- | :--- | :--- |
 | CLI cold startup (`wisp --version`) | `< 10 ms` | `hyperfine` |
-| UDS client round-trip (`wisp ping` warm daemon) | `< 10 ms` | `hyperfine` + internal timer |
+| UDS client round-trip (`wisp status` warm daemon) | `< 10 ms` | `hyperfine` + internal timer |
 | Daemon idle RSS (no active inference) | `< 25 MiB` | `/proc/<pid>/statm` / `/usr/bin/time -v` |
 | `tree-sitter` repo-map indexing throughput *(Phase 2)* | `> 1,000 files/s` | `criterion` |
 | Deterministic event replay throughput *(Phase 5)* | `> 50,000 events/s` | `criterion` |

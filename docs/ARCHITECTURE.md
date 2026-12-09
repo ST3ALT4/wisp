@@ -52,10 +52,10 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 1. **Layered Configuration (`config/` + `lua_bridge/`):**
    - Built-in adaptive defaults -> `WISP_*` env vars -> `~/.config/wisp/init.lua` + `lua/profiles.lua` (`wisp.setup`, `wisp.register_mode`, plus LuaLS `lua/wisp_meta.lua` + `.luarc.json`) -> workspace `$PWD/.wisp/init.lua` (SHA-256 trust gated) -> CLI flags.
-   - `wisp reload` hot-reloads Lua config, modules, hooks, harnesses, and tools, clears caches, and rebuilds active backend/sidecar HTTP providers live when backend kind or endpoint URLs change.
+   - `wisp daemon reload` hot-reloads Lua config, modules, hooks, harnesses, and tools, clears caches, and rebuilds active backend/sidecar HTTP providers live when backend kind or endpoint URLs change.
 2. **Orchestration Modes & `ChildLifecycleManager`:**
    - `OrchestrationMode::{Auto, SingleModel, Orchestrator}` lets users run a single primary model or coordinate fast/named worker roles.
-   - `ChildLifecycleManager` enforces `FreeImmediately` (unload/kill immediately after step), `IdleTtl` (keep warm up to `idle_ttl_secs`), or `WaitForUser` (`wisp child status` / `wisp child release` or RAM-pressure eviction).
+   - `ChildLifecycleManager` enforces `FreeImmediately` (unload/kill immediately after step), `IdleTtl` (keep warm up to `idle_ttl_secs`), or `WaitForUser` (`wisp status` / `wisp status --release` or RAM-pressure eviction).
 
 ---
 
@@ -63,6 +63,7 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 - **LuaJIT Sandboxing:** Runs `/usr/bin/luajit` (falling back to `lua`) out-of-process with a `16 MiB` (`16384 KiB`) memory limit (`max_memory_kib`), stripped dangerous globals (`os.execute`, `io`, `debug`), instruction-count hook aborting runaway scripts (`max_instructions = 250000`), and O(1) bitmask hook gating.
 - **Bounded Framing & Responsive CLI Rendering:** The CLI client uses synchronous `StdUnixStream` + capped `BufReader` (`MAX_RPC_LINE_BYTES`) and formats output via `crates/wisp-cli/src/ui/` + `output.rs` (`terminal_size` + `unicode-width` + `anstyle`, respecting `COLUMNS`, `NO_COLOR`, `--color`, universal `--json`, and raw `stdout` token streaming); the daemon uses `LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES)` and bounded `tokio::sync::mpsc` / `Semaphore` channels.
+- **Minimal CLI, Lua-Rendered Extras:** Human CLI views stay short (`--json` keeps every field). Telemetry footers, routing, and child notes are printed by Lua hooks through `wisp.notify` → `AgentEvent::Notice` (stderr), starting from the generated `lua/ui.lua`.
 - **Plain-Text Transcripts:** Sessions persist under `$XDG_DATA_HOME/wisp/sessions/` in human-inspectable `index.tsv` and `<session_id>.log` files, guarded against path traversal.
 
 ---

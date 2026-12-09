@@ -418,6 +418,9 @@ wisp = {
   emit = function(ev)
     return host_rpc("emit", ev or {})
   end,
+  notify = function(text)
+    return host_rpc("notify", { text = tostring(text or "") })
+  end,
 }
 
 local function load_script_file(path)

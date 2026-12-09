@@ -23,7 +23,7 @@ pub(crate) fn cmd_doctor(config: &WispConfig, no_daemon: bool, out: &CliOutput) 
             Ok::<DoctorReport, anyhow::Error>(runtime.build_doctor_report().await)
         })?
     } else {
-        let stream = connect_or_spawn_sync(config, true)?;
+        let stream = connect_or_spawn_sync(config)?;
         let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::Doctor);
         match call_unix_stream_sync(stream, &req, |_| Ok(()))? {
             RpcPayload::Doctor(report) => *report,

@@ -7,6 +7,7 @@
 3. **User Lua Bundle** (`$XDG_CONFIG_HOME/wisp/` — default `~/.config/wisp/`)
    - `init.lua` (`wisp.setup({ ... })`)
    - `lua/profiles.lua` (explicitly defines & describes `daily_driver`, `pure_ai`, `eco`)
+   - `lua/ui.lua` (extra CLI output via `wisp.notify`, e.g. the run footer)
    - `lua/wisp_meta.lua` (LuaLS `---@meta` type definitions)
    - `.luarc.json` (LuaLS workspace configuration)
 4. **Workspace Lua Override** (`$PWD/.wisp/init.lua`, SHA-256 trust-gated)

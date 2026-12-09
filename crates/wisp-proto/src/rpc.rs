@@ -114,7 +114,7 @@ pub struct DoctorReport {
     pub profile: AdaptiveProfile,
 }
 
-/// Daemon status snapshot returned by `wisp ping`.
+/// Daemon status snapshot returned by `wisp status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     /// Daemon process ID.
@@ -285,6 +285,13 @@ pub enum AgentEvent {
         /// Token and timing statistics.
         stats: InferenceStats,
     },
+    /// User-facing notice text emitted by Lua (`wisp.notify`), rendered on stderr by the CLI.
+    Notice {
+        /// Unique session ID.
+        session_id: String,
+        /// Notice text (printed verbatim).
+        text: String,
+    },
     /// Emitted cleanly at session completion.
     SessionFinished {
         /// Unique session ID.
@@ -327,6 +334,8 @@ pub enum RpcMethod {
         /// Optional specific child ID to release (`None` = release all).
         child_id: Option<String>,
     },
+    /// Gracefully stop the daemon after replying.
+    Shutdown,
 }
 
 /// Client-to-daemon NDJSON request envelope.
@@ -390,6 +399,8 @@ pub enum RpcPayload {
     Sessions(Vec<SessionSummary>),
     /// Result of `ListChildren` or `ReleaseChild`.
     Children(Vec<ChildStatus>),
+    /// Result of `Shutdown`; the daemon stops after sending it.
+    ShuttingDown,
 }
 
 /// Daemon-to-client NDJSON response envelope.

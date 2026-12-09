@@ -1,8 +1,7 @@
-//! `wisp daemon`, `wisp ping`, and `wisp reload` command handlers.
+//! `wisp daemon start|stop|reload` command handlers.
 
 use std::io;
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::watch;
@@ -20,12 +19,15 @@ use wisp_core::{build_fast_provider, build_provider};
 use wisp_proto::{RpcMethod, RpcPayload, RpcRequest};
 
 use crate::client::{
-    apply_user_lua_setup_for_cli, build_tokio_runtime, connect_existing_sync,
-    connect_or_spawn_sync, spawn_detached_daemon,
+    apply_user_lua_setup_for_cli, build_tokio_runtime, connect_existing_sync, spawn_detached_daemon,
 };
-use crate::output::{CliOutput, DaemonDetachedReport, PingReport, ReloadReport};
+use crate::output::{CliOutput, DaemonDetachedReport, DaemonStopReport, ReloadReport};
 
-pub(crate) fn cmd_daemon(mut config: WispConfig, detach: bool, out: &CliOutput) -> Result<()> {
+pub(crate) fn cmd_daemon_start(
+    mut config: WispConfig,
+    detach: bool,
+    out: &CliOutput,
+) -> Result<()> {
     if detach {
         spawn_detached_daemon(&config)?;
         return out.emit(&DaemonDetachedReport {
@@ -39,23 +41,21 @@ pub(crate) fn cmd_daemon(mut config: WispConfig, detach: bool, out: &CliOutput) 
     run_daemon(config)
 }
 
-pub(crate) fn cmd_ping(config: &WispConfig, no_spawn: bool, out: &CliOutput) -> Result<()> {
-    let started = Instant::now();
-    let stream = connect_or_spawn_sync(config, !no_spawn)?;
-    let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::Ping);
-    let status = match call_unix_stream_sync(stream, &req, |_| Ok(()))? {
-        RpcPayload::Pong(status) => *status,
-        other => bail!("unexpected ping payload: {other:?}"),
+pub(crate) fn cmd_daemon_stop(config: &WispConfig, out: &CliOutput) -> Result<()> {
+    let Some(stream) = connect_existing_sync(config)? else {
+        return out.emit(&DaemonStopReport { stopped: false });
     };
-    let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
-
-    out.emit(&PingReport { rtt_ms, status })
+    let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::Shutdown);
+    match call_unix_stream_sync(stream, &req, |_| Ok(()))? {
+        RpcPayload::ShuttingDown => out.emit(&DaemonStopReport { stopped: true }),
+        other => bail!("unexpected shutdown payload: {other:?}"),
+    }
 }
 
 pub(crate) fn cmd_reload(config: &WispConfig, out: &CliOutput) -> Result<()> {
     let Some(stream) = connect_existing_sync(config)? else {
         bail!(
-            "daemon not listening at {} (start with `wisp daemon`)",
+            "daemon not running at {} (start it with `wisp daemon start --detach`)",
             config.socket_path.display()
         );
     };
@@ -93,7 +93,7 @@ fn maybe_reexec_pinned_daemon(config: &WispConfig) -> Result<()> {
     }
     let exe = std::env::current_exe().context("cannot locate current wisp executable")?;
     let mut cmd = build_pinned_command(exe.as_os_str(), &harness_cpus);
-    cmd.arg("daemon").env("WISP_PINNED", "1");
+    cmd.args(["daemon", "start"]).env("WISP_PINNED", "1");
     let status = cmd.status().context("failed to launch pinned daemon")?;
     std::process::exit(status.code().unwrap_or(0));
 }

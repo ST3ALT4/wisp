@@ -32,6 +32,7 @@ pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOut
             init_lua: init_path.display().to_string(),
             lua_dir: support.lua_dir.display().to_string(),
             profiles_lua: support.profiles_lua.display().to_string(),
+            ui_lua: support.ui_lua.display().to_string(),
             meta_lua: support.meta_lua.display().to_string(),
             luarc_json: support.luarc_json.display().to_string(),
             trust: default_trust_path().display().to_string(),

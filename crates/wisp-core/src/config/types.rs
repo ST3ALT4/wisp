@@ -431,7 +431,7 @@ fn normalize_rel_path(raw: &str) -> String {
 /// Model tier, routing, thread/context override, and warmup configuration (`models` in Lua).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelsConfig {
-    /// Default model tier when `--tier` is omitted.
+    /// Default model tier for `ask` / `run`.
     pub default_tier: ModelTier,
     /// Explicit model override for the `Think` tier.
     pub think: Option<String>,

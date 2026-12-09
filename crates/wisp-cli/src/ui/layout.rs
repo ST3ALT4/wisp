@@ -4,10 +4,7 @@ use std::io::{self, IsTerminal};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{
-    CliColorMode, Glyphs, UiContext, style_bold, style_err, style_muted, style_ok, style_title,
-    style_warn,
-};
+use super::{CliColorMode, UiContext, style_bold, style_muted, style_ok, style_title, style_warn};
 use crate::output::StatusTone;
 
 /// Terminal column threshold switching from stacked cards (`< 72`) to aligned tables (`>= 72`).
@@ -251,7 +248,7 @@ pub(super) fn push_kv_block(ui: &UiContext, out: &mut Vec<String>, rows: &[KvRow
     }
     let max_w = ui.layout_width();
     let longest_key = rows.iter().map(|r| display_width(r.key)).max().unwrap_or(8);
-    let max_label = if max_w < 56 { 10 } else { 14 };
+    let max_label = if max_w < 56 { 10 } else { 18 };
     let label_w = longest_key.clamp(8, max_label);
 
     for row in rows {
@@ -309,7 +306,6 @@ fn push_kv_line(
 pub(super) struct TableCell {
     pub(super) plain: String,
     pub(super) styled: Option<String>,
-    pub(super) bold: bool,
 }
 
 impl TableCell {
@@ -317,15 +313,6 @@ impl TableCell {
         Self {
             plain: text.into(),
             styled: None,
-            bold: false,
-        }
-    }
-
-    pub(super) fn bold(text: impl Into<String>) -> Self {
-        Self {
-            plain: text.into(),
-            styled: None,
-            bold: true,
         }
     }
 
@@ -333,7 +320,6 @@ impl TableCell {
         Self {
             plain: plain.into(),
             styled: Some(styled),
-            bold: false,
         }
     }
 }
@@ -391,48 +377,12 @@ pub(super) fn render_table_or_cards(
                 } else {
                     padded
                 }
-            } else if cell.bold {
-                ui.style(false, style_bold(), &padded)
             } else {
                 padded
             };
             rendered_cells.push(out_cell);
         }
         lines.push(format!("  {}", rendered_cells.join("  ")));
-    }
-}
-
-/// Collapse contiguous sorted CPU indices into compact ranges (e.g., `2, 4-5, 12-15`).
-#[must_use]
-pub(crate) fn collapse_cpu_ids(ids: &[usize]) -> String {
-    if ids.is_empty() {
-        return "-".to_string();
-    }
-    let mut sorted = ids.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-
-    let mut parts = Vec::new();
-    let mut start = sorted[0];
-    let mut end = sorted[0];
-    for &id in &sorted[1..] {
-        if id == end + 1 {
-            end = id;
-        } else {
-            parts.push(format_cpu_range(start, end));
-            start = id;
-            end = id;
-        }
-    }
-    parts.push(format_cpu_range(start, end));
-    parts.join(", ")
-}
-
-fn format_cpu_range(start: usize, end: usize) -> String {
-    if start == end {
-        start.to_string()
-    } else {
-        format!("{start}-{end}")
     }
 }
 
@@ -449,26 +399,4 @@ pub(crate) fn format_u64(n: u64) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
-}
-
-pub(super) fn render_ratio_bar(pct: u64, cells: usize, g: Glyphs) -> String {
-    let clamped = pct.min(100);
-    let filled = usize::try_from((clamped.saturating_mul(cells as u64) + 50) / 100)
-        .unwrap_or(0)
-        .min(cells);
-    let mut out = String::with_capacity(cells * 3);
-    for idx in 0..cells {
-        out.push(if idx < filled { g.fill } else { g.empty });
-    }
-    out
-}
-
-pub(super) fn tone_for_mem_pct(pct: u64) -> anstyle::Style {
-    if pct < 15 {
-        style_err()
-    } else if pct < 35 {
-        style_warn()
-    } else {
-        style_ok()
-    }
 }

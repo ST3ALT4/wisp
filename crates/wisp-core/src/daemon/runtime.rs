@@ -68,6 +68,8 @@ pub struct DaemonRuntime {
     pub(super) fast_semaphore: Arc<Semaphore>,
     pub(super) active_model: Mutex<Option<String>>,
     managed_primary: Mutex<Option<ManagedPrimaryServer>>,
+    /// Signalled by the `Shutdown` RPC to stop `serve_until_shutdown`.
+    pub(super) shutdown_signal: tokio::sync::Notify,
 }
 
 impl DaemonRuntime {
@@ -111,6 +113,7 @@ impl DaemonRuntime {
             fast_semaphore: Arc::new(Semaphore::new(1)),
             active_model: Mutex::new(None),
             managed_primary: Mutex::new(None),
+            shutdown_signal: tokio::sync::Notify::new(),
         }
     }
 
@@ -292,7 +295,7 @@ impl DaemonRuntime {
         }
     }
 
-    /// Build a live status snapshot for `wisp ping`.
+    /// Build a live status snapshot for `wisp status`.
     pub async fn build_status(&self) -> DaemonStatus {
         let cfg = self.config.read().await.clone();
         let host = probe_host_for_config(&cfg);

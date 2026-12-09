@@ -12,16 +12,16 @@ pub(crate) use self::bootstrap::run_interactive_bootstrap;
 use self::layout::{detect_terminal_width, detect_unicode_support, resolve_stdout_stderr_color};
 
 #[cfg(test)]
-pub(crate) use self::layout::{collapse_cpu_ids, display_width, truncate_display};
+pub(crate) use self::layout::{display_width, truncate_display};
 
 /// Color output mode controlled by `--color` and `NO_COLOR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum CliColorMode {
-    /// Enable ANSI styles automatically on interactive TTYs when `NO_COLOR` is unset.
+    /// Color on terminals unless `NO_COLOR` is set.
     Auto,
-    /// Always emit ANSI styles even when output is redirected.
+    /// Always color.
     Always,
-    /// Never emit ANSI escape codes.
+    /// Never color.
     Never,
 }
 
@@ -32,8 +32,6 @@ pub(super) struct Glyphs {
     pub(super) arrow: &'static str,
     pub(super) bullet: &'static str,
     pub(super) ellipsis: &'static str,
-    pub(super) fill: char,
-    pub(super) empty: char,
 }
 
 impl Glyphs {
@@ -45,8 +43,6 @@ impl Glyphs {
                 arrow: "▸",
                 bullet: "·",
                 ellipsis: "…",
-                fill: '█',
-                empty: '░',
             }
         } else {
             Self {
@@ -55,8 +51,6 @@ impl Glyphs {
                 arrow: ">",
                 bullet: "*",
                 ellipsis: "...",
-                fill: '#',
-                empty: '.',
             }
         }
     }
@@ -170,9 +164,9 @@ mod tests {
 
     use super::*;
     use crate::output::{
-        ChildListReport, ConfigFileInitStatus, ConfigInitReport, ConfigPathsReport,
-        DaemonDetachedReport, PingReport, ReloadReport, Renderable, ServerCmdReport,
-        ServerLifecycleReport, SessionTranscriptReport, TrustReport,
+        ConfigFileInitStatus, ConfigInitReport, ConfigPathsReport, DaemonDetachedReport,
+        DaemonStopReport, ReloadReport, Renderable, ServerCmdReport, ServerLifecycleReport,
+        SessionTranscriptReport, StatusReport, TrustReport,
     };
 
     fn sample_doctor() -> (WispConfig, DoctorReport) {
@@ -256,13 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn collapses_cpu_ids_and_truncates_utf8_safely() {
-        assert_eq!(
-            collapse_cpu_ids(&[2, 4, 5, 7, 9, 12, 13, 14, 15]),
-            "2, 4-5, 7, 9, 12-15"
-        );
-        assert_eq!(collapse_cpu_ids(&[]), "-");
-
+    fn truncates_utf8_safely() {
         let s = "héllo_日本語_text";
         let tr = truncate_display(s, 9, "…");
         assert!(display_width(&tr) <= 9);
@@ -291,9 +279,11 @@ mod tests {
             idle_secs: 12,
             endpoint: "http://100.64.0.9:8081".to_string(),
         }];
-        let ping = PingReport {
-            rtt_ms: 1.23,
-            status: DaemonStatus {
+        let status = StatusReport {
+            running: true,
+            rtt_ms: Some(1.23),
+            children,
+            daemon: Some(DaemonStatus {
                 pid: 999,
                 rss_mib: 14.5,
                 socket_path: "/run/user/1000/wisp.sock".to_string(),
@@ -301,7 +291,7 @@ mod tests {
                 uptime_secs: 42,
                 host: report.host.clone(),
                 profile: report.profile.clone(),
-            },
+            }),
         };
         let reload = ReloadReport {
             hooks: 3,
@@ -333,8 +323,9 @@ mod tests {
             for rendered in [
                 ui.render_doctor(&cfg, &report),
                 ui.render_sessions(&sessions),
-                ui.render_children(&children),
-                ping.render_human(&ui),
+                status.render_human(&ui),
+                StatusReport::not_running().render_human(&ui),
+                DaemonStopReport { stopped: true }.render_human(&ui),
                 reload.render_human(&ui),
                 srv_cmd.render_human(&ui),
                 transcript.render_human(&ui),
@@ -383,6 +374,7 @@ mod tests {
                 init_lua: "a".to_string(),
                 lua_dir: "b".to_string(),
                 profiles_lua: "c".to_string(),
+                ui_lua: "u".to_string(),
                 meta_lua: "d".to_string(),
                 luarc_json: "e".to_string(),
                 trust: "f".to_string(),
@@ -404,13 +396,11 @@ mod tests {
                 endpoint: Some("unix:///tmp/l.sock".to_string()),
                 pid_file: "/tmp/l.pid".to_string(),
             })?,
-            serde_json::to_value(ChildListReport {
-                daemon_running: false,
-                children: Vec::new(),
-            })?,
+            serde_json::to_value(StatusReport::not_running())?,
         ];
         assert_eq!(items.len(), 5);
-        assert_eq!(items[4], serde_json::json!([]));
+        assert_eq!(items[4]["running"], false);
+        assert_eq!(items[4]["children"], serde_json::json!([]));
         Ok(())
     }
 

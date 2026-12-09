@@ -2,24 +2,23 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use wisp_proto::{ChildLifelinePolicy, ModelTier, OrchestrationMode, ReasoningEffort};
+use clap::{Args, Parser, Subcommand};
 
 use crate::ui::CliColorMode;
 
-/// `wisp` — hardware-adaptive CPU-first coding agent harness.
+/// `wisp` — a small, Lua-extensible coding agent for local models.
 #[derive(Debug, Parser)]
 #[command(
     name = "wisp",
     version,
-    about = "Hardware-adaptive CPU-first coding agent harness"
+    about = "Local coding agent. Configure and extend it in ~/.config/wisp/init.lua"
 )]
 pub(crate) struct Cli {
-    /// Emit structured JSON output instead of human-readable formatting.
+    /// Print machine-readable JSON (full detail) instead of the short human view.
     #[arg(long, global = true)]
     pub(crate) json: bool,
 
-    /// Control ANSI colors in terminal output.
+    /// When to use colors.
     #[arg(long, global = true, value_enum, default_value_t = CliColorMode::Auto)]
     pub(crate) color: CliColorMode,
 
@@ -30,81 +29,46 @@ pub(crate) struct Cli {
 /// Top-level `wisp` subcommands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
-    /// Run the headless Unix-socket daemon (`wispd`).
-    Daemon {
-        /// Spawn daemon detached in the background and exit immediately.
-        #[arg(long)]
-        detach: bool,
-    },
-    /// Probe host CPU/RAM, discover local models, and inspect computed adaptive limits.
-    Doctor {
-        /// Run diagnostic probe directly without connecting to or spawning the daemon.
-        #[arg(long)]
-        no_daemon: bool,
-    },
-    /// Ping the daemon to measure UDS round-trip latency and RSS.
-    Ping {
-        /// Do not auto-spawn the daemon if it is not already running.
-        #[arg(long)]
-        no_spawn: bool,
-    },
-    /// Stream a single-turn prompt (and optional piped stdin context) to the local model.
+    /// Ask a one-shot question (pipe context in on stdin).
     Ask {
         #[command(flatten)]
         exec: PromptExecArgs,
     },
-    /// Run the multi-turn, tool-using CPU-first agent loop.
+    /// Run the coding agent on a task.
     Run {
         #[command(flatten)]
         exec: PromptExecArgs,
-        /// Override dynamic reasoning effort (`off`, `low`, `high`).
-        #[arg(long, value_enum)]
-        reasoning: Option<CliReasoning>,
-        /// Named Lua harness (`wisp.register_harness`) or standalone `.lua` script path.
+        /// Use a Lua harness (`wisp.register_harness` name or `.lua` path).
         #[arg(long)]
         harness: Option<String>,
-        /// Optional IDE RPC socket path.
+        /// Connect to an editor over this Unix socket.
         #[arg(long)]
         ide_socket: Option<String>,
-        /// Orchestration mode override (`auto`, `single-model`, `orchestrator`).
-        #[arg(long, value_enum)]
-        mode: Option<CliOrchestrationMode>,
-        /// Child model/server lifeline after completion (`free-immediately`, `idle-ttl`, `wait-for-user`).
-        #[arg(long, value_enum)]
-        child_lifeline: Option<CliChildLifeline>,
-        /// Idle timeout in seconds when `--child-lifeline idle-ttl` is selected.
-        #[arg(long, default_value_t = 30)]
-        idle_ttl_secs: u64,
-        /// Automatically apply diff edits and safe commands without confirmation.
+        /// Apply edits and safe commands without asking.
         #[arg(long)]
         auto_approve: bool,
-        /// Maximum agent tool-loop steps before terminating (defaults to `max_steps_default`).
+        /// Stop after this many agent steps (1-24).
         #[arg(long)]
         max_steps: Option<u32>,
     },
-    /// Inspect or release warm orchestrator child models/servers inside `wispd`.
-    Child {
-        #[command(subcommand)]
-        action: ChildAction,
+    /// Show whether the daemon is up and which child models are loaded.
+    Status {
+        /// Unload child models (all, or the given child ID).
+        #[arg(long, value_name = "CHILD_ID", num_args = 0..=1, default_missing_value = "")]
+        release: Option<String>,
     },
-    /// Manage `~/.config/wisp/init.lua` and inspect active wisp paths.
+    /// Check hardware, backend, and models.
+    Doctor {
+        /// Probe in-process instead of asking the daemon.
+        #[arg(long)]
+        no_daemon: bool,
+    },
+    /// Create, show, or locate the config.
     Config {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// Inspect command or start/stop managed `llama-server` instance(s) configured in `init.lua`.
-    Server {
-        #[command(subcommand)]
-        action: ServerAction,
-    },
-    /// Trust a project-local `.wisp/*.lua` script by recording its SHA-256 digest.
-    Trust {
-        /// Path to `.wisp/init.lua` or custom `.lua` module.
-        path: PathBuf,
-    },
-    /// Hot-reload Lua configuration and scripts inside the running `wispd` daemon.
-    Reload,
-    /// List, search, or inspect recorded plain-text sessions.
+    /// List or show past sessions.
     #[command(args_conflicts_with_subcommands = true)]
     Sessions {
         #[command(subcommand)]
@@ -112,82 +76,97 @@ pub(crate) enum Commands {
         #[command(flatten)]
         list: SessionsListArgs,
     },
+    /// Manage a local llama-server.
+    Server {
+        #[command(subcommand)]
+        action: ServerAction,
+    },
+    /// Allow a project's `.wisp/*.lua` script to run.
+    Trust {
+        /// Path to the `.lua` file.
+        path: PathBuf,
+    },
+    /// Start, stop, or reload the background daemon.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
 }
 
-/// Prompt execution arguments shared by `wisp ask` and `wisp run`.
+/// Prompt arguments shared by `wisp ask` and `wisp run`.
 #[derive(Debug, Args)]
 pub(crate) struct PromptExecArgs {
-    /// Prompt text; if omitted, stdin must supply input.
+    /// The prompt; if omitted, read from stdin.
     #[arg(trailing_var_arg = true)]
     pub(crate) prompt: Vec<String>,
-    /// Routing tier (`fast` or `think`).
-    #[arg(long, value_enum)]
-    pub(crate) tier: Option<CliTier>,
-    /// Explicit model identifier overriding adaptive tier selection.
+    /// Use this model instead of the configured one.
     #[arg(long)]
     pub(crate) model: Option<String>,
-    /// Ignore piped stdin even if present.
+    /// Ignore piped stdin.
     #[arg(long)]
     pub(crate) no_stdin: bool,
-    /// Run directly in-process without auto-spawning the daemon.
+    /// Run in-process without the daemon.
     #[arg(long)]
     pub(crate) no_daemon: bool,
+}
+
+/// Subcommands for `wisp daemon`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum DaemonAction {
+    /// Start the daemon (in the foreground unless `--detach`).
+    Start {
+        /// Run in the background and return immediately.
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Stop the running daemon.
+    Stop,
+    /// Reload Lua config and scripts in the running daemon.
+    Reload,
 }
 
 /// Subcommands for `wisp config`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigAction {
-    /// Interactively configure (or write starter) `~/.config/wisp/` (`init.lua`, `lua/profiles.lua`, `lua/wisp_meta.lua`, `.luarc.json`).
+    /// Create ~/.config/wisp (interactive in a terminal).
     Init {
-        /// Overwrite existing config and LuaLS files if they already exist.
+        /// Overwrite existing files.
         #[arg(long)]
         force: bool,
-        /// Write minimal default config + LuaLS bundle non-interactively without launching the setup prompt.
+        /// Skip the prompts and write defaults.
         #[arg(long)]
         defaults: bool,
     },
-    /// Show the complete resolved configuration, active profile description, and mode definitions.
+    /// Show the active profile and backend (`--json` for everything).
     Show,
-    /// Print active paths for `init.lua`, `lua/`, LuaLS files, trust store, sessions, and socket.
+    /// Print config, session, and socket paths.
     Path,
-}
-
-/// Subcommands for `wisp child`.
-#[derive(Debug, Subcommand)]
-pub(crate) enum ChildAction {
-    /// List active or waiting child models/servers inside `wispd`.
-    Status,
-    /// Release one or all warm/waiting child models and managed child servers.
-    Release {
-        /// Optional child ID (`fast_sidecar`, role name); omit to release all.
-        child_id: Option<String>,
-    },
 }
 
 /// Subcommands for `wisp server`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum ServerAction {
-    /// Print hardware-pinned `taskset` + `llama-server` command derived from `init.lua` + `sysprobe`.
+    /// Print the llama-server command wisp would run.
     Cmd {
-        /// Override `llama.model` GGUF path.
+        /// Use this GGUF model path.
         #[arg(long)]
         model: Option<String>,
-        /// Target `fast_llama` sidecar instead of primary `Think` server.
+        /// Target the fast sidecar server.
         #[arg(long)]
         fast: bool,
-        /// Print only the raw shell command line without UI headers.
+        /// Print only the shell command.
         #[arg(long)]
         raw: bool,
     },
-    /// Launch `llama-server` pinned to `sysprobe` compute/subagent cores.
+    /// Start llama-server in the background.
     Start {
-        /// Start the `fast_llama` sidecar instead of `llama`.
+        /// Start the fast sidecar server.
         #[arg(long)]
         fast: bool,
     },
-    /// Stop managed `llama-server` process(es).
+    /// Stop the managed llama-server.
     Stop {
-        /// Stop the `fast_llama` sidecar instead of `llama`.
+        /// Stop the fast sidecar server.
         #[arg(long)]
         fast: bool,
     },
@@ -196,10 +175,10 @@ pub(crate) enum ServerAction {
 /// Filter options for listing recorded sessions.
 #[derive(Debug, Args, Default)]
 pub(crate) struct SessionsListArgs {
-    /// Optional substring search query.
+    /// Only sessions containing this text.
     #[arg(long)]
     pub(crate) search: Option<String>,
-    /// Maximum number of sessions to display.
+    /// How many sessions to list.
     #[arg(long, default_value_t = 20)]
     pub(crate) limit: usize,
 }
@@ -207,100 +186,25 @@ pub(crate) struct SessionsListArgs {
 /// Subcommands for `wisp sessions`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionsAction {
-    /// List or search recorded plain-text sessions.
+    /// List sessions.
     List(SessionsListArgs),
-    /// Show the chronological plain-text transcript for a specific session ID.
+    /// Print one session's transcript.
     Show {
-        /// Session ID (or UUID) to inspect.
+        /// Session ID (a unique prefix is enough).
         session_id: String,
     },
 }
 
-/// CLI `--mode` value enum accepting both `kebab-case` and `snake_case`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum CliOrchestrationMode {
-    Auto,
-    #[value(alias = "single_model")]
-    SingleModel,
-    Orchestrator,
-}
-
-impl From<CliOrchestrationMode> for OrchestrationMode {
-    fn from(value: CliOrchestrationMode) -> Self {
-        match value {
-            CliOrchestrationMode::Auto => Self::Auto,
-            CliOrchestrationMode::SingleModel => Self::SingleModel,
-            CliOrchestrationMode::Orchestrator => Self::Orchestrator,
-        }
-    }
-}
-
-/// CLI `--child-lifeline` value enum accepting both `kebab-case` and `snake_case`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum CliChildLifeline {
-    #[value(alias = "free_immediately")]
-    FreeImmediately,
-    #[value(alias = "idle_ttl")]
-    IdleTtl,
-    #[value(alias = "wait_for_user")]
-    WaitForUser,
-}
-
-impl CliChildLifeline {
-    pub(crate) fn into_policy(self, idle_ttl_secs: u64) -> ChildLifelinePolicy {
-        match self {
-            Self::FreeImmediately => ChildLifelinePolicy::FreeImmediately,
-            Self::IdleTtl => ChildLifelinePolicy::IdleTtl {
-                secs: idle_ttl_secs.max(1),
-            },
-            Self::WaitForUser => ChildLifelinePolicy::WaitForUser,
-        }
-    }
-}
-
-/// CLI `--tier` value enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum CliTier {
-    Fast,
-    Think,
-}
-
-impl From<CliTier> for ModelTier {
-    fn from(value: CliTier) -> Self {
-        match value {
-            CliTier::Fast => Self::Fast,
-            CliTier::Think => Self::Think,
-        }
-    }
-}
-
-/// CLI `--reasoning` value enum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum CliReasoning {
-    Off,
-    Low,
-    High,
-}
-
-impl From<CliReasoning> for ReasoningEffort {
-    fn from(value: CliReasoning) -> Self {
-        match value {
-            CliReasoning::Off => Self::Off,
-            CliReasoning::Low => Self::Low,
-            CliReasoning::High => Self::High,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     use super::*;
 
     #[test]
-    fn parses_streamlined_server_sessions_and_enum_aliases()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn parses_minimal_command_tree() -> Result<(), Box<dyn std::error::Error>> {
+        Cli::command().debug_assert();
+
         let bare = Cli::try_parse_from(["wisp"])?;
         assert!(bare.command.is_none());
 
@@ -312,13 +216,6 @@ mod tests {
                     force: true,
                     defaults: true
                 }
-            })
-        ));
-        let cfg_show = Cli::try_parse_from(["wisp", "config", "show"])?;
-        assert!(matches!(
-            cfg_show.command,
-            Some(Commands::Config {
-                action: ConfigAction::Show
             })
         ));
 
@@ -334,15 +231,6 @@ mod tests {
             })
         ));
 
-        let sess_show = Cli::try_parse_from(["wisp", "sessions", "show", "abc-123"])?;
-        assert!(matches!(
-            sess_show.command,
-            Some(Commands::Sessions {
-                action: Some(SessionsAction::Show { .. }),
-                ..
-            })
-        ));
-
         let sess_bare =
             Cli::try_parse_from(["wisp", "sessions", "--search", "foo", "--limit", "5"])?;
         match sess_bare.command {
@@ -353,28 +241,81 @@ mod tests {
             other => return Err(format!("unexpected sessions parse: {other:?}").into()),
         }
 
-        // Accepts both kebab-case and snake_case enum spellings.
-        let run_snake = Cli::try_parse_from([
-            "wisp",
-            "run",
-            "--mode",
-            "single_model",
-            "--child-lifeline",
-            "wait_for_user",
-            "hello",
-        ])?;
+        let status = Cli::try_parse_from(["wisp", "status"])?;
         assert!(matches!(
-            run_snake.command,
+            status.command,
+            Some(Commands::Status { release: None })
+        ));
+        let release_all = Cli::try_parse_from(["wisp", "status", "--release"])?;
+        assert!(matches!(
+            release_all.command,
+            Some(Commands::Status { release: Some(ref id) }) if id.is_empty()
+        ));
+        let release_one = Cli::try_parse_from(["wisp", "status", "--release", "fast_sidecar"])?;
+        assert!(matches!(
+            release_one.command,
+            Some(Commands::Status { release: Some(ref id) }) if id == "fast_sidecar"
+        ));
+
+        for (args, expected) in [
+            (vec!["wisp", "daemon", "start", "--detach"], "start"),
+            (vec!["wisp", "daemon", "stop"], "stop"),
+            (vec!["wisp", "daemon", "reload"], "reload"),
+        ] {
+            let parsed = Cli::try_parse_from(args)?;
+            let got = match parsed.command {
+                Some(Commands::Daemon {
+                    action: DaemonAction::Start { detach: true },
+                }) => "start",
+                Some(Commands::Daemon {
+                    action: DaemonAction::Stop,
+                }) => "stop",
+                Some(Commands::Daemon {
+                    action: DaemonAction::Reload,
+                }) => "reload",
+                other => return Err(format!("unexpected daemon parse: {other:?}").into()),
+            };
+            assert_eq!(got, expected);
+        }
+
+        // Flags used by wisp.nvim keep working.
+        let nvim_run = Cli::try_parse_from([
+            "wisp",
+            "--json",
+            "run",
+            "--no-stdin",
+            "--ide-socket",
+            "/tmp/s.sock",
+            "--auto-approve",
+            "fix it",
+        ])?;
+        assert!(nvim_run.json);
+        assert!(matches!(
+            nvim_run.command,
             Some(Commands::Run {
-                mode: Some(CliOrchestrationMode::SingleModel),
-                child_lifeline: Some(CliChildLifeline::WaitForUser),
+                auto_approve: true,
                 ..
             })
         ));
+        assert!(Cli::try_parse_from(["wisp", "--json", "ask", "--no-stdin", "hi"]).is_ok());
 
-        // Legacy `server-cmd` and `--show` are cleanly removed.
-        assert!(Cli::try_parse_from(["wisp", "server-cmd"]).is_err());
-        assert!(Cli::try_parse_from(["wisp", "sessions", "--show", "abc"]).is_err());
+        // Removed commands and config-duplicating flags are rejected.
+        for removed in [
+            vec!["wisp", "ping"],
+            vec!["wisp", "reload"],
+            vec!["wisp", "child", "status"],
+            vec!["wisp", "daemon", "--detach"],
+            vec!["wisp", "run", "--mode", "auto", "x"],
+            vec!["wisp", "run", "--child-lifeline", "idle-ttl", "x"],
+            vec!["wisp", "run", "--reasoning", "high", "x"],
+            vec!["wisp", "ask", "--tier", "fast", "x"],
+            vec!["wisp", "server-cmd"],
+        ] {
+            assert!(
+                Cli::try_parse_from(removed.clone()).is_err(),
+                "expected {removed:?} to be rejected"
+            );
+        }
         Ok(())
     }
 }

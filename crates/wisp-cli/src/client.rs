@@ -4,6 +4,7 @@ use std::io::{self, IsTerminal, Read};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -36,14 +37,24 @@ pub(crate) fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtim
 }
 
 /// Load `init.lua` configuration overrides asynchronously into `config`.
+///
+/// A broken or unloadable config is reported once on stderr (defaults stay in effect)
+/// instead of being silently ignored.
 pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
     let lua_cfg = build_lua_runtime_config(config, None, &[], false);
     let worker = LuaWorker::new(lua_cfg);
-    if let Ok(state) = worker
+    match worker
         .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))
         .await
     {
-        apply_lua_state(config, &state);
+        Ok(state) => apply_lua_state(config, &state),
+        Err(err) => {
+            // Several code paths load the config in one process; warn only once.
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("wisp: Lua config not applied, using defaults: {err}");
+            }
+        }
     }
 }
 
@@ -55,19 +66,10 @@ pub(crate) fn apply_user_lua_setup_for_cli(config: &mut WispConfig) -> Result<()
 }
 
 /// Connect to the running `wispd` UDS listener, optionally auto-spawning it when `auto_spawn == true`.
-pub(crate) fn connect_or_spawn_sync(
-    config: &WispConfig,
-    auto_spawn: bool,
-) -> Result<StdUnixStream> {
+pub(crate) fn connect_or_spawn_sync(config: &WispConfig) -> Result<StdUnixStream> {
     let socket_path = &config.socket_path;
     if let Ok(stream) = StdUnixStream::connect(socket_path) {
         return Ok(stream);
-    }
-    if !auto_spawn {
-        bail!(
-            "daemon not listening at {} (start with `wisp daemon` or omit `--no-spawn`)",
-            socket_path.display()
-        );
     }
     spawn_detached_daemon(config)?;
     StdUnixStream::connect(socket_path)
@@ -109,7 +111,7 @@ pub(crate) fn spawn_detached_daemon(config: &WispConfig) -> Result<()> {
     let exe = std::env::current_exe().context("cannot locate current wisp executable")?;
     let mut cmd: Command =
         wisp_core::sysprobe::build_pinned_command(exe.as_os_str(), &harness_cpus);
-    cmd.arg("daemon")
+    cmd.args(["daemon", "start"])
         .env("WISP_PINNED", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -175,7 +177,7 @@ where
             .map_err(anyhow::Error::from)
         })
     } else {
-        let stream = connect_or_spawn_sync(config, true)?;
+        let stream = connect_or_spawn_sync(config)?;
         call_unix_stream_sync(stream, req, |ev| {
             on_event(ev).map_err(|e| wisp_core::error::CoreError::Inference(e.to_string()))
         })

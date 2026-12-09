@@ -46,9 +46,9 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
 ) -> Result<Option<InitLuaBootstrapSpec>> {
     let g = ui.glyphs();
     writeln!(writer)?;
-    writeln!(writer, "{}", section_banner(ui, "wisp · First-Run Setup"))?;
+    writeln!(writer, "{}", section_banner(ui, "wisp setup"))?;
     let hw_line = format!(
-        "{} physical ({} preferred) / {} logical cores {} {} MiB available RAM",
+        "{} cores ({} fast) / {} threads {} {} MiB free RAM",
         host.physical_cores,
         host.preferred_inference_cores,
         host.logical_cpus,
@@ -83,11 +83,11 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         writer,
         "1/3 Backend",
         &[
-            "llama_cpp (local llama-server on Unix socket)",
-            "llama_cpp (remote/custom http/https URL)",
-            "ollama (local or remote http/https API)",
-            "openai (any OpenAI-compatible http/https/unix server: vLLM, LM Studio, OpenRouter, etc.)",
-            "mock (offline dry-run)",
+            "llama.cpp, local",
+            "llama.cpp, remote URL",
+            "Ollama",
+            "OpenAI-compatible (vLLM, LM Studio, OpenRouter, ...)",
+            "mock (offline test)",
         ],
         0,
     )?
@@ -106,11 +106,11 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         ui,
         reader,
         writer,
-        "2/3 Machine Profile (explicit rules written to lua/profiles.lua)",
+        "2/3 Profile (editable in lua/profiles.lua)",
         &[
-            "daily_driver (workstation default: reserves 1 OS core >=6c, 1536-4096 MiB RAM, 65% cap, nice 10)",
-            "pure_ai (dedicated node: 0 OS cores reserved, 1024 MiB RAM reserve, 80% cap, nice 0)",
-            "eco (battery & quiet: up to 2 OS cores reserved, 55% RAM cap, <=4096 ctx, nice 10)",
+            "daily_driver: balanced, leaves room for your desktop",
+            "pure_ai: use all cores and most RAM",
+            "eco: battery saver, smaller context",
         ],
         0,
     )?
@@ -184,11 +184,7 @@ fn collect_target_spec<R: BufRead, W: Write>(
     };
 
     writeln!(writer)?;
-    writeln!(
-        writer,
-        "  {}",
-        ui.style(false, style_bold(), "3/3 Endpoint, Model & Auth")
-    )?;
+    writeln!(writer, "  {}", ui.style(false, style_bold(), "3/3 Model"))?;
     match backend_choice {
         BackendChoice::LocalLlamaCpp => {
             let Some(model) =

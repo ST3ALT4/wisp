@@ -1,4 +1,4 @@
-//! Starter `init.lua`, `lua/profiles.lua`, and LuaLS (`.luarc.json` + `lua/wisp_meta.lua`) bundle generation.
+//! Starter `init.lua`, `lua/profiles.lua`, `lua/ui.lua`, and LuaLS (`.luarc.json` + `lua/wisp_meta.lua`) bundle generation.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -15,6 +15,9 @@ const DEFAULT_INIT_LUA_TEMPLATE: &str = include_str!("../../../../docs/init.lua.
 
 /// Explicit preset profile definitions embedded from `docs/profiles.lua.example`.
 const DEFAULT_PROFILES_LUA_TEMPLATE: &str = include_str!("../../../../docs/profiles.lua.example");
+
+/// Default Lua-rendered CLI output extras (run footer) embedded from `docs/ui.lua.example`.
+const DEFAULT_UI_LUA_TEMPLATE: &str = include_str!("../../../../docs/ui.lua.example");
 
 /// Minimal inputs captured by the interactive first-run setup flow to generate `init.lua`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +82,12 @@ pub fn render_default_profiles_lua() -> String {
     DEFAULT_PROFILES_LUA_TEMPLATE.to_string()
 }
 
+/// Render the default `~/.config/wisp/lua/ui.lua` output hooks (run footer via `wisp.notify`).
+#[must_use]
+pub fn render_default_ui_lua() -> String {
+    DEFAULT_UI_LUA_TEMPLATE.to_string()
+}
+
 /// Render the LuaLS workspace configuration (`.luarc.json`) for `~/.config/wisp/`.
 #[must_use]
 pub fn render_luarc_json() -> String {
@@ -93,7 +102,8 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
         "-- ~/.config/wisp/init.lua — Wisp configuration entrypoint\n\
          -- LuaLS type-checking and hover docs: `.luarc.json` + `lua/wisp_meta.lua`\n\
          -- Inspect all resolved defaults & active profile settings anytime: `wisp config show`\n\n\
-         require(\"profiles\")\n\n\
+         require(\"profiles\")\n\
+         require(\"ui\") -- extra run output (footer); delete for silent runs\n\n\
          wisp.setup({\n",
     );
     let _ = writeln!(out, "  -- {}", spec.profile.description());
@@ -152,6 +162,11 @@ pub fn ensure_default_config_bundle(
             )?,
         },
         ConfigBundleEntry {
+            name: "lua/ui.lua",
+            path: support.ui_lua.clone(),
+            status: write_bundle_file(&support.ui_lua, &render_default_ui_lua(), force)?,
+        },
+        ConfigBundleEntry {
             name: "lua/wisp_meta.lua",
             path: support.meta_lua.clone(),
             status: write_bundle_file(&support.meta_lua, WISP_META_LUA, force)?,
@@ -189,6 +204,11 @@ pub fn ensure_support_files_for_init(
                 &render_default_profiles_lua(),
                 force_support,
             )?,
+        },
+        ConfigBundleEntry {
+            name: "lua/ui.lua",
+            path: support.ui_lua.clone(),
+            status: write_bundle_file(&support.ui_lua, &render_default_ui_lua(), force_support)?,
         },
         ConfigBundleEntry {
             name: "lua/wisp_meta.lua",
@@ -249,6 +269,8 @@ mod tests {
 
         let support = support_paths_for_init(&lua_path);
         assert!(support.profiles_lua.is_file());
+        assert!(fs::read_to_string(&support.ui_lua)?.contains("wisp.on(\"on_session_end\""));
+        assert!(content.contains("require(\"ui\")"));
         assert!(support.meta_lua.is_file());
         assert!(support.luarc_json.is_file());
         assert!(fs::read_to_string(&support.profiles_lua)?.contains("daily_driver"));

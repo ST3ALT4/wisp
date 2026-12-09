@@ -11,7 +11,7 @@ This guide walks you through installing `wisp`, connecting `llama-server` (over 
 - **Inference backend:**
   - [`llama.cpp` (`llama-server`)](https://github.com/ggml-org/llama.cpp) *(recommended for KV slot pinning, `q8_0` KV cache, speculative decoding, and Unix socket transport)*, or
   - [Ollama](https://ollama.com/), or
-  - Any custom OpenAI-compatible HTTP/UDS server launched via `backend_exec`
+  - Any custom OpenAI-compatible HTTP/UDS server launched via `backend.exec`
 - **Lua Runtime:**
   - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for Lua configuration (`init.lua`, `lua/*.lua`), hooks, custom modes, custom tools, and custom harnesses
   - [`wisp.nvim`](../../wisp.nvim) for Neovim (`>= 0.12.7`) sidebar UI, floating diff/approval modals, and `vim.lsp` bridge
@@ -56,21 +56,23 @@ wisp doctor --no-daemon
 
 ### Option A: Local `llama-server` (Linux Unix Socket Default)
 
-On Linux, `wisp` defaults `llama.host` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (or `/tmp/wisp-llama-<user>.sock`) and connects over `unix://...` with zero TCP loopback overhead.
+On Linux, `wisp` defaults `backend.llama.host` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (or `/tmp/wisp-llama-<user>.sock`) and connects over `unix://...` with no TCP loopback overhead.
 
 Configure your GGUF model in `~/.config/wisp/init.lua`:
 
 ```lua
 wisp.setup({
-  backend = "llama_cpp",
-  llama = {
-    model = "/models/Qwen3-4B-Q4_K_M.gguf",
-    -- Defaults to $XDG_RUNTIME_DIR/wisp-llama.sock on Linux.
-    -- Set `port = 8080` (or `host = "127.0.0.1"`) to use TCP instead.
-    flash_attn = true,
-    cache_type_k = "q8_0",
-    cache_type_v = "q8_0",
-    auto_start = true, -- wispd spawns & monitors llama-server automatically
+  backend = {
+    kind = "llama_cpp",
+    llama = {
+      model = "/models/Qwen3-4B-Q4_K_M.gguf",
+      -- Defaults to $XDG_RUNTIME_DIR/wisp-llama.sock on Linux.
+      -- Set `port = 8080` (or `host = "127.0.0.1"`) to use TCP instead.
+      flash_attn = true,
+      cache_type_k = "q8_0",
+      cache_type_v = "q8_0",
+      auto_start = true, -- wispd spawns & monitors llama-server automatically
+    },
   },
 })
 ```
@@ -83,21 +85,23 @@ wisp server start          # Launch detached llama-server
 wisp server stop           # Stop managed llama-server
 ```
 
-### Option B: Custom Backend Launcher (`backend_exec`)
+### Option B: Custom Backend Launcher (`backend.exec`)
 
 To launch `ollama serve`, a wrapper script, or any custom OpenAI-compatible server with explicit flags and environment variables:
 
 ```lua
 wisp.setup({
-  backend = "llama_cpp",
-  llamacpp_url = "http://127.0.0.1:8080",
-  backend_exec = {
-    cmd = "llama-server",
-    args = { "-m", "/models/coder.gguf", "--host", "127.0.0.1", "--port", "8080", "--jinja" },
-    env = { OMP_NUM_THREADS = "4" },
-    health_path = "/health",
-    ready_timeout_secs = 20,
-    auto_start = true,
+  backend = {
+    kind = "llama_cpp",
+    url = "http://127.0.0.1:8080",
+    paths = { health = "/health" },
+    exec = {
+      cmd = "llama-server",
+      args = { "-m", "/models/coder.gguf", "--host", "127.0.0.1", "--port", "8080", "--jinja" },
+      env = { OMP_NUM_THREADS = "4" },
+      ready_timeout_secs = 20,
+      auto_start = true,
+    },
   },
 })
 ```
@@ -106,14 +110,16 @@ wisp.setup({
 
 ```lua
 wisp.setup({
-  backend = "ollama",
-  ollama_url = "http://127.0.0.1:11434",
+  backend = {
+    kind = "ollama",
+    url = "http://127.0.0.1:11434",
+  },
 })
 ```
 
 ### Option D: Remote Inference over Tailscale
 
-`wisp` uses `hyper` HTTP/1.1 keep-alive without TLS/HTTP2 overhead—rely on Tailscale's WireGuard tunnel and bind the remote server strictly to its Tailscale IP:
+Plain `http://` is fine inside Tailscale's WireGuard tunnel (`wisp` also speaks `https://` via `hyper-rustls` for public endpoints). Bind the remote server strictly to its Tailscale IP:
 
 ```bash
 # On remote inference box:
@@ -123,8 +129,10 @@ llama-server --host 100.64.0.12 --port 8080 -m /models/your-model.gguf -c 16384 
 ```lua
 -- On your local laptop (~/.config/wisp/init.lua):
 wisp.setup({
-  backend = "llama_cpp",
-  llamacpp_url = "http://100.64.0.12:8080",
+  backend = {
+    kind = "llama_cpp",
+    url = "http://100.64.0.12:8080",
+  },
 })
 ```
 
@@ -143,8 +151,8 @@ You do not need to keep everything in a single `init.lua`. `wisp-lua` supports m
     └── prompts.lua
 ```
 
-- **Deep-merging `wisp.setup({...})`:** Calling `wisp.setup` across `init.lua` and required `lua/*.lua` modules merges nested tables (`llama`, `fast_llama`, `backend_exec`, `prompt`, `sampling`, `orchestrator`, `tools`, `verify`, `ide`, `sandbox`, `modes`) instead of clobbering sibling keys.
-- **Hot reload:** Edit `init.lua` or any file under `lua/` and run `wisp reload`. `LuaWorker` tracks module mtimes, clears cached custom modules from `package.loaded`, and rebuilds providers if backend URLs changed.
+- **Deep-merging `wisp.setup({...})`:** Calling `wisp.setup` across `init.lua` and required `lua/*.lua` modules merges nested tables (`backend`, `fast_backend`, `prompt`, `sampling`, `orchestrator`, `tools`, `verify`, `ide`, `sandbox`, `modes`) instead of clobbering sibling keys.
+- **Hot reload:** Edit `init.lua` or any file under `lua/` and run `wisp daemon reload`. `LuaWorker` tracks module mtimes, clears cached custom modules from `package.loaded`, and rebuilds providers if backend URLs changed.
 - **Project-local overrides:** Repository configs at `.wisp/init.lua` and `.wisp/lua/*.lua` are blocked by default until you approve their SHA-256 hash:
   ```bash
   wisp trust .wisp/init.lua
@@ -180,7 +188,7 @@ wisp.register_mode("gaming", function(sys)
 end)
 
 wisp.setup({
-  machine_profile = "gaming", -- or set WISP_PROFILE=gaming
+  profile = "gaming", -- or set WISP_PROFILE=gaming
 })
 ```
 
@@ -214,10 +222,10 @@ wisp.setup({
 
 ### Terminal Pipelines (`wisp ask`)
 
-`stdout` receives **only generated tokens**; telemetry and logs go to `stderr`:
+`stdout` receives **only the answer**; tool/edit lines and anything your `lua/ui.lua` prints go to `stderr`:
 
 ```bash
-git diff | wisp ask --tier fast "Draft a concise commit message"
+git diff | wisp ask "Draft a concise commit message"
 cargo test 2>&1 | wisp ask "Explain the failing assertion"
 ```
 
@@ -225,7 +233,7 @@ cargo test 2>&1 | wisp ask "Explain the failing assertion"
 
 ```bash
 wisp run "Fix the clippy warning in crates/wisp-core/src/tools/mod.rs"
-wisp run --mode single-model --max-steps 6 "Add unit tests for parse_config"
+wisp run --max-steps 6 "Add unit tests for parse_config"
 wisp run --auto-approve "Format and verify error paths"
 wisp run --harness quick_ask "Summarize README.md"
 ```
@@ -235,12 +243,13 @@ Built-in tools are token-compact and workspace-bounded (`read_file`, `edit_file`
 ### Inspecting Sessions & Daemon Health
 
 ```bash
-wisp ping                         # Daemon latency, RSS, and active profile
+wisp status                       # Daemon up? Which child models are loaded?
+wisp status --release             # Unload child models immediately
 wisp sessions --limit 15          # List recent sessions
 wisp sessions show <SESSION_ID>   # Print chronological plain-text transcript
-wisp child status                 # Inspect warm orchestrator child workers
-wisp child release                # Unload/kill waiting child workers immediately
 ```
+
+Want a stats footer, routing notes, or child-model events while `wisp run` streams? That output is rendered by Lua; edit `~/.config/wisp/lua/ui.lua` (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)).
 
 ### Pairing with Neovim (`wisp.nvim`)
 
@@ -256,6 +265,6 @@ See [IDE_PROTOCOL.md](IDE_PROTOCOL.md) for the exact wire contract and [wisp.nvi
 ## 8. Troubleshooting
 
 - **`wisp doctor --no-daemon` shows backend unreachable:** Check that `llama-server` / `ollama` is running or set `auto_start = true` with a valid `model` path in `init.lua`. On Linux, check `$XDG_RUNTIME_DIR/wisp-llama.sock` permissions or pass `port = 8080` to use TCP.
-- **Lua module changes didn't apply:** Run `wisp reload` (or check `wisp trust <path>` if editing workspace `.wisp/*.lua` files).
+- **Lua module changes didn't apply:** Run `wisp daemon reload` (or check `wisp trust <path>` if editing workspace `.wisp/*.lua` files).
 - **High RAM / swap pressure:** Switch to `eco` or a custom `wisp.register_mode`, lower `min_avail_ram_mib` / `max_swap_used_mib`, or set `orchestrator.child_lifeline = "free_immediately"`.
 - **Neovim diagnostics/LSP issues:** Run `:checkhealth wisp` inside Neovim to verify Neovim `>= 0.12.7`, `wisp` binary resolution, socket binding, and attached LSP clients.

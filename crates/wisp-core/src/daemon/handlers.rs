@@ -127,6 +127,11 @@ pub(super) async fn handle_connection(
                 let remaining = rt.child_manager.list_children().await;
                 send_result(&mut framed, req_id, RpcPayload::Children(remaining)).await?;
             }
+            RpcMethod::Shutdown => {
+                send_result(&mut framed, req_id, RpcPayload::ShuttingDown).await?;
+                rt.shutdown_signal.notify_one();
+                break;
+            }
         }
     }
 

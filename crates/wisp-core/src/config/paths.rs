@@ -17,7 +17,7 @@ pub fn default_lua_init_path() -> PathBuf {
     default_config_dir().join("init.lua")
 }
 
-/// Derive companion support file paths (`.luarc.json`, `lua/profiles.lua`, `lua/wisp_meta.lua`) from an `init.lua` path.
+/// Derive companion support file paths (`.luarc.json`, `lua/profiles.lua`, `lua/ui.lua`, `lua/wisp_meta.lua`) from an `init.lua` path.
 #[must_use]
 pub fn support_paths_for_init(init_path: &Path) -> ConfigSupportPaths {
     let root = init_path
@@ -28,6 +28,7 @@ pub fn support_paths_for_init(init_path: &Path) -> ConfigSupportPaths {
     ConfigSupportPaths {
         luarc_json: root.join(".luarc.json"),
         profiles_lua: lua_dir.join("profiles.lua"),
+        ui_lua: lua_dir.join("ui.lua"),
         meta_lua: lua_dir.join("wisp_meta.lua"),
         lua_dir,
         root_dir: root,
@@ -43,6 +44,8 @@ pub struct ConfigSupportPaths {
     pub lua_dir: PathBuf,
     /// Explicit machine profile definitions (`~/.config/wisp/lua/profiles.lua`).
     pub profiles_lua: PathBuf,
+    /// Lua-rendered CLI output extras such as the run footer (`~/.config/wisp/lua/ui.lua`).
+    pub ui_lua: PathBuf,
     /// LuaLS `---@meta wisp` definitions (`~/.config/wisp/lua/wisp_meta.lua`).
     pub meta_lua: PathBuf,
     /// LuaLS workspace configuration (`~/.config/wisp/.luarc.json`).

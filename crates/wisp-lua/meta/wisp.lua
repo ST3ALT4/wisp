@@ -35,7 +35,7 @@
 ---@alias WispChildLifeline
 ---| "free_immediately" # Unload/erase child resources right after each completed step (default).
 ---| "idle_ttl" # Keep child warm for `idle_ttl_secs` before reaping.
----| "wait_for_user" # Keep child warm until `wisp child release` or RAM pressure.
+---| "wait_for_user" # Keep child warm until `wisp status --release` or RAM pressure.
 
 ---@alias WispReasoningEffort
 ---| "off" # Disable chain-of-thought reasoning tokens.
@@ -125,7 +125,7 @@
 ---@field exec? WispBackendExecConfig Generic local process launcher (overrides `llama` spawn when `cmd` is set).
 
 ---@class WispModelsConfig
----@field default_tier? WispTier Default model tier when `--tier` is omitted (default `"think"`).
+---@field default_tier? WispTier Default model tier for `ask` / `run` (default `"think"`).
 ---@field think? string Explicit `Think` tier model override.
 ---@field fast? string Explicit `Fast` tier model override.
 ---@field threads? integer Override adaptive inference threads (`nil` = auto from `profile` + `sysprobe`).
@@ -252,6 +252,22 @@
 ---@field swap_used_mib integer Currently used swap space in MiB.
 ---@field load_avg_1m number 1-minute OS load average.
 
+---@class WispSessionEndStats
+---@field model string Model that produced the final turn.
+---@field ttft_ms integer Time to first token (ms).
+---@field prompt_tokens integer Prompt tokens evaluated.
+---@field prompt_eval_ms integer Prompt prefill time (ms).
+---@field decode_tokens integer Generated tokens.
+---@field decode_ms integer Decode time (ms).
+---@field decode_tok_s number Decode speed (tokens/s).
+---@field cache_hit_tokens? integer KV prefix cache hits, if reported.
+
+---@class WispSessionEndEvent Payload of `wisp.on("on_session_end", fn)`.
+---@field session_id string Session ID.
+---@field steps integer Agent steps taken.
+---@field stats? WispSessionEndStats Final turn telemetry (nil if the backend reported none).
+---@field profile { threads: integer, ctx: integer } Inference threads and context size used.
+
 ---@class WispToolSpec
 ---@field name string Unique tool function name exposed to the model.
 ---@field description string Concise tool description shown in JSON tool schemas.
@@ -370,6 +386,7 @@
 ---@field sys WispSysApi
 ---@field llama { erase_slot: fun(slot_id?: integer): { erased: integer } }
 ---@field emit fun(ev: { text?: string }): { ok: boolean } Emit streaming progress/text event.
+---@field notify fun(text: string): { ok: boolean } Print a user-facing notice line on the CLI's stderr (never mixed into stdout answer tokens).
 ---@field json WispJsonApi
 
 ---@type WispApi

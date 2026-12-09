@@ -111,6 +111,18 @@ impl HostSdkHandler for CoreSdkBridge {
                 }
                 Ok(serde_json::json!({ "ok": true }))
             }
+            "notify" => {
+                if let Some(text) = params.get("text").and_then(Value::as_str) {
+                    let _ = self
+                        .event_tx
+                        .send(AgentEvent::Notice {
+                            session_id: self.session_id.clone(),
+                            text: text.to_string(),
+                        })
+                        .await;
+                }
+                Ok(serde_json::json!({ "ok": true }))
+            }
             other => Err(LuaRuntimeError::Runtime(format!(
                 "unknown Host SDK method '{other}'"
             ))),

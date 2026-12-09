@@ -14,7 +14,7 @@ use wisp_proto::{ConcurrencyGate, MachineProfile};
 pub use lua_init::{
     ConfigBundleWriteReport, InitLuaBootstrapSpec, ensure_default_config_bundle,
     ensure_default_init_lua, ensure_support_files_for_init, render_default_init_lua,
-    render_default_profiles_lua, render_luarc_json, render_minimal_init_lua,
+    render_default_profiles_lua, render_default_ui_lua, render_luarc_json, render_minimal_init_lua,
 };
 pub use parsers::{
     apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind,
