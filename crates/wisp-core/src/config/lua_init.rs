@@ -1,105 +1,219 @@
-//! Starter `init.lua` rendering and minimal bootstrap generator for `wisp`.
+//! Starter `init.lua`, `lua/profiles.lua`, and LuaLS (`.luarc.json` + `lua/wisp_meta.lua`) bundle generation.
 
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use wisp_lua::WISP_META_LUA;
 use wisp_proto::{BackendKind, MachineProfile};
 
+use super::paths::support_paths_for_init;
 use crate::error::CoreError;
 
 /// Canonical minimal starter Lua configuration embedded from `docs/init.lua.example`.
 const DEFAULT_INIT_LUA_TEMPLATE: &str = include_str!("../../../../docs/init.lua.example");
 
+/// Explicit preset profile definitions embedded from `docs/profiles.lua.example`.
+const DEFAULT_PROFILES_LUA_TEMPLATE: &str = include_str!("../../../../docs/profiles.lua.example");
+
 /// Minimal inputs captured by the interactive first-run setup flow to generate `init.lua`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitLuaBootstrapSpec {
-    /// Selected inference backend (`llama_cpp`, `ollama`, `mock`).
+    /// Selected inference backend (`llama_cpp`, `ollama`, `openai`, `mock`).
     pub backend: BackendKind,
     /// Selected machine workload preset (`daily_driver`, `pure_ai`, `eco`).
-    pub machine_profile: MachineProfile,
+    pub profile: MachineProfile,
     /// Optional local GGUF model path for managed `llama-server`.
     pub llama_model: Option<String>,
     /// Whether `wispd` should auto-start and manage `llama-server`.
     pub llama_auto_start: bool,
-    /// Optional explicit remote/custom `llama-server` endpoint URL.
-    pub llamacpp_url: Option<String>,
-    /// Optional explicit Ollama endpoint URL.
-    pub ollama_url: Option<String>,
+    /// Optional explicit backend endpoint URL (`http://`, `https://`, `unix://`).
+    pub backend_url: Option<String>,
+    /// Optional default model identifier for non-managed or remote backends.
+    pub model: Option<String>,
+    /// Optional environment variable holding a Bearer API key (e.g., `OPENAI_API_KEY`).
+    pub api_key_env: Option<String>,
 }
 
 impl Default for InitLuaBootstrapSpec {
     fn default() -> Self {
         Self {
             backend: BackendKind::LlamaCpp,
-            machine_profile: MachineProfile::DailyDriver,
+            profile: MachineProfile::DailyDriver,
             llama_model: None,
             llama_auto_start: false,
-            llamacpp_url: None,
-            ollama_url: None,
+            backend_url: None,
+            model: None,
+            api_key_env: None,
         }
     }
 }
 
-/// Render the minimal commented starter `~/.config/wisp/init.lua`.
+/// Write status for each file inside the `~/.config/wisp/` starter + LuaLS bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigBundleEntry {
+    /// Logical file name (`init.lua`, `lua/profiles.lua`, `lua/wisp_meta.lua`, `.luarc.json`).
+    pub name: &'static str,
+    /// Full filesystem path.
+    pub path: PathBuf,
+    /// Action taken (`"wrote"` or `"exists"`).
+    pub status: &'static str,
+}
+
+/// Result returned when ensuring or initializing the starter config + LuaLS bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigBundleWriteReport {
+    /// Status entries for each managed starter file.
+    pub files: Vec<ConfigBundleEntry>,
+}
+
+/// Render the starter `~/.config/wisp/init.lua`.
 #[must_use]
 pub fn render_default_init_lua() -> String {
     DEFAULT_INIT_LUA_TEMPLATE.to_string()
 }
 
-/// Render a minimal tailored `init.lua` matching the essential selections in `spec`.
+/// Render the explicit `~/.config/wisp/lua/profiles.lua` preset definitions.
+#[must_use]
+pub fn render_default_profiles_lua() -> String {
+    DEFAULT_PROFILES_LUA_TEMPLATE.to_string()
+}
+
+/// Render the LuaLS workspace configuration (`.luarc.json`) for `~/.config/wisp/`.
+#[must_use]
+pub fn render_luarc_json() -> String {
+    "{\n  \"$schema\": \"https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json\",\n  \"runtime\": {\n    \"version\": \"LuaJIT\",\n    \"path\": [\n      \"?.lua\",\n      \"lua/?.lua\",\n      \"lua/?/init.lua\"\n    ]\n  },\n  \"workspace\": {\n    \"checkThirdParty\": false\n  }\n}\n"
+        .to_string()
+}
+
+/// Render a concise tailored `init.lua` matching the essential selections in `spec`.
 #[must_use]
 pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
     let mut out = String::from(
         "-- ~/.config/wisp/init.lua — Wisp configuration entrypoint\n\
-         -- Place optional modules in `~/.config/wisp/lua/*.lua` and load with `require(\"...\")`.\n\n\
+         -- LuaLS type-checking and hover docs: `.luarc.json` + `lua/wisp_meta.lua`\n\
+         -- Inspect all resolved defaults & active profile settings anytime: `wisp config show`\n\n\
+         require(\"profiles\")\n\n\
          wisp.setup({\n",
     );
-    let _ = writeln!(out, "  backend = \"{}\",", spec.backend);
-    let _ = writeln!(out, "  machine_profile = \"{}\",", spec.machine_profile);
+    let _ = writeln!(out, "  -- {}", spec.profile.description());
+    let _ = writeln!(out, "  profile = \"{}\",\n", spec.profile);
+    out.push_str("  backend = {\n");
+    let _ = writeln!(out, "    kind = \"{}\",", spec.backend);
 
-    match spec.backend {
-        BackendKind::LlamaCpp => {
-            if let Some(ref url) = spec.llamacpp_url {
-                let _ = writeln!(out, "  llamacpp_url = \"{}\",", escape_lua_string(url));
-            }
-            if let Some(ref model) = spec.llama_model {
-                out.push_str("  llama = {\n");
-                let _ = writeln!(out, "    model = \"{}\",", escape_lua_string(model));
-                if spec.llama_auto_start {
-                    out.push_str("    auto_start = true,\n");
-                }
-                out.push_str("  },\n");
-            } else if spec.llamacpp_url.is_none() {
-                out.push_str(
-                    "  -- llama = { model = \"/path/to/model.gguf\", auto_start = true },\n",
-                );
-            }
-        }
-        BackendKind::Ollama => {
-            if let Some(ref url) = spec.ollama_url {
-                let _ = writeln!(out, "  ollama_url = \"{}\",", escape_lua_string(url));
-            }
-        }
-        BackendKind::Mock => {}
+    if let Some(ref url) = spec.backend_url {
+        let _ = writeln!(out, "    url = \"{}\",", escape_lua_string(url));
+    }
+    if let Some(ref model) = spec.model {
+        let _ = writeln!(out, "    model = \"{}\",", escape_lua_string(model));
+    }
+    if let Some(ref env_var) = spec.api_key_env {
+        let _ = writeln!(out, "    api_key_env = \"{}\",", escape_lua_string(env_var));
     }
 
-    out.push_str("})\n");
+    if spec.backend == BackendKind::LlamaCpp {
+        if let Some(ref model) = spec.llama_model {
+            out.push_str("    llama = {\n");
+            let _ = writeln!(out, "      model = \"{}\",", escape_lua_string(model));
+            if spec.llama_auto_start {
+                out.push_str("      auto_start = true,\n");
+            }
+            out.push_str("    },\n");
+        } else if spec.backend_url.is_none() {
+            out.push_str(
+                "    -- llama = { model = \"/path/to/model.gguf\", auto_start = true },\n",
+            );
+        }
+    }
+
+    out.push_str("  },\n})\n");
     out
 }
 
-/// Create `path` from [`render_default_init_lua`] if it does not already exist; returns `true` when written.
+/// Create `init.lua`, `lua/profiles.lua`, `lua/wisp_meta.lua`, and `.luarc.json` when missing (or when `force` is `true`).
+pub fn ensure_default_config_bundle(
+    init_path: &Path,
+    force: bool,
+) -> Result<ConfigBundleWriteReport, CoreError> {
+    let support = support_paths_for_init(init_path);
+    let files = vec![
+        ConfigBundleEntry {
+            name: "init.lua",
+            path: init_path.to_path_buf(),
+            status: write_bundle_file(init_path, &render_default_init_lua(), force)?,
+        },
+        ConfigBundleEntry {
+            name: "lua/profiles.lua",
+            path: support.profiles_lua.clone(),
+            status: write_bundle_file(
+                &support.profiles_lua,
+                &render_default_profiles_lua(),
+                force,
+            )?,
+        },
+        ConfigBundleEntry {
+            name: "lua/wisp_meta.lua",
+            path: support.meta_lua.clone(),
+            status: write_bundle_file(&support.meta_lua, WISP_META_LUA, force)?,
+        },
+        ConfigBundleEntry {
+            name: ".luarc.json",
+            path: support.luarc_json.clone(),
+            status: write_bundle_file(&support.luarc_json, &render_luarc_json(), force)?,
+        },
+    ];
+    Ok(ConfigBundleWriteReport { files })
+}
+
+/// Create `init.lua` and companion LuaLS/`profiles.lua` support files if missing; returns `true` when `init.lua` was written.
 pub fn ensure_default_init_lua(path: &Path) -> Result<bool, CoreError> {
-    if path.exists() {
-        return Ok(false);
+    let report = ensure_default_config_bundle(path, false)?;
+    Ok(report
+        .files
+        .first()
+        .is_some_and(|entry| entry.status == "wrote"))
+}
+
+/// Write missing LuaLS + `profiles.lua` companion files alongside a custom-rendered `init.lua`.
+pub fn ensure_support_files_for_init(
+    init_path: &Path,
+    force_support: bool,
+) -> Result<Vec<ConfigBundleEntry>, CoreError> {
+    let support = support_paths_for_init(init_path);
+    Ok(vec![
+        ConfigBundleEntry {
+            name: "lua/profiles.lua",
+            path: support.profiles_lua.clone(),
+            status: write_bundle_file(
+                &support.profiles_lua,
+                &render_default_profiles_lua(),
+                force_support,
+            )?,
+        },
+        ConfigBundleEntry {
+            name: "lua/wisp_meta.lua",
+            path: support.meta_lua.clone(),
+            status: write_bundle_file(&support.meta_lua, WISP_META_LUA, force_support)?,
+        },
+        ConfigBundleEntry {
+            name: ".luarc.json",
+            path: support.luarc_json.clone(),
+            status: write_bundle_file(&support.luarc_json, &render_luarc_json(), force_support)?,
+        },
+    ])
+}
+
+fn write_bundle_file(path: &Path, content: &str, force: bool) -> Result<&'static str, CoreError> {
+    if path.exists() && !force {
+        return Ok("exists");
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, render_default_init_lua())?;
-    Ok(true)
+    fs::write(path, content)?;
+    Ok("wrote")
 }
 
 fn escape_lua_string(raw: &str) -> String {
@@ -121,38 +235,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_and_bootstrap_init_lua_render_minimal_valid_lua()
+    fn default_and_bootstrap_init_lua_render_explicit_bundle()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
         let lua_path = dir.path().join("init.lua");
         assert!(ensure_default_init_lua(&lua_path)?);
         assert!(!ensure_default_init_lua(&lua_path)?);
+
         let content = fs::read_to_string(&lua_path)?;
-        assert!(content.contains("wisp.setup({"));
-        assert!(!content.contains("conf.d"));
-        assert!(!content.contains("wisp.conf"));
+        assert!(content.contains("require(\"profiles\")"));
+        assert!(content.contains("profile = \"daily_driver\""));
+        assert!(content.contains("backend = {"));
+
+        let support = support_paths_for_init(&lua_path);
+        assert!(support.profiles_lua.is_file());
+        assert!(support.meta_lua.is_file());
+        assert!(support.luarc_json.is_file());
+        assert!(fs::read_to_string(&support.profiles_lua)?.contains("daily_driver"));
+        assert!(fs::read_to_string(&support.meta_lua)?.starts_with("---@meta wisp"));
+        assert!(fs::read_to_string(&support.luarc_json)?.contains("\"LuaJIT\""));
 
         let local = render_minimal_init_lua(&InitLuaBootstrapSpec {
             backend: BackendKind::LlamaCpp,
-            machine_profile: MachineProfile::PureAi,
+            profile: MachineProfile::PureAi,
             llama_model: Some(r#"C:\models\qwen-"4b".gguf"#.to_string()),
             llama_auto_start: true,
-            llamacpp_url: None,
-            ollama_url: None,
+            backend_url: None,
+            model: None,
+            api_key_env: None,
         });
-        assert!(local.contains("backend = \"llama_cpp\""));
-        assert!(local.contains("machine_profile = \"pure_ai\""));
+        assert!(local.contains("kind = \"llama_cpp\""));
+        assert!(local.contains("profile = \"pure_ai\""));
         assert!(local.contains(r#"model = "C:\\models\\qwen-\"4b\".gguf""#));
         assert!(local.contains("auto_start = true"));
 
-        let ollama = render_minimal_init_lua(&InitLuaBootstrapSpec {
-            backend: BackendKind::Ollama,
-            machine_profile: MachineProfile::Eco,
-            ollama_url: Some("http://100.64.0.12:11434".to_string()),
+        let openai = render_minimal_init_lua(&InitLuaBootstrapSpec {
+            backend: BackendKind::OpenAi,
+            profile: MachineProfile::Eco,
+            backend_url: Some("https://api.openai.com/v1".to_string()),
+            model: Some("gpt-4o-mini".to_string()),
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
             ..Default::default()
         });
-        assert!(ollama.contains("backend = \"ollama\""));
-        assert!(ollama.contains("ollama_url = \"http://100.64.0.12:11434\""));
+        assert!(openai.contains("kind = \"openai\""));
+        assert!(openai.contains("url = \"https://api.openai.com/v1\""));
+        assert!(openai.contains("model = \"gpt-4o-mini\""));
+        assert!(openai.contains("api_key_env = \"OPENAI_API_KEY\""));
         Ok(())
     }
 }

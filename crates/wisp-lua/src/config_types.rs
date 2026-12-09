@@ -44,14 +44,39 @@ impl Default for LuaRuntimeConfig {
     }
 }
 
-/// `llama-server` configuration overrides passed from `wisp.setup({ llama = ... })`.
+/// Endpoint path overrides for custom or OpenAI-compatible backends.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaBackendPathsOverrides {
+    /// Chat completion endpoint path override.
+    pub chat: Option<String>,
+    /// Model discovery endpoint path override.
+    pub models: Option<String>,
+    /// Readiness/health check endpoint path override.
+    pub health: Option<String>,
+}
+
+/// Protocol dialect and capability flags for any inference backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaBackendCapabilitiesOverrides {
+    /// Whether the backend/model supports OpenAI tool calling (default `true`).
+    pub supports_tools: Option<bool>,
+    /// Forward `llama.cpp`-specific fields (`id_slot`, `cache_prompt`, `min_p`, `repeat_penalty`, `grammar`, `chat_template_kwargs`).
+    pub send_llama_fields: Option<bool>,
+    /// Forward `reasoning_effort` in OpenAI-compatible chat payloads (`None` = auto).
+    pub send_reasoning_effort: Option<bool>,
+}
+
+/// `llama-server` process flags nested inside `backend.llama` / `fast_backend.llama`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlamaOverrides {
     /// Binary path or name.
     pub bin: Option<String>,
     /// GGUF model file path.
     pub model: Option<String>,
-    /// Bind host address.
+    /// Bind host address or Unix socket path.
     pub host: Option<String>,
     /// Bind TCP port.
     pub port: Option<u16>,
@@ -74,14 +99,115 @@ pub struct LlamaOverrides {
     /// Enable `--lazy-mode on`.
     pub lazy_mode: Option<bool>,
     /// Arbitrary extra flags passed to `llama-server`.
-    #[serde(default, deserialize_with = "deserialize_lua_string_list")]
+    #[serde(default, deserialize_with = "deserialize_lua_list")]
     pub extra_args: Vec<String>,
     /// Auto-launch `llama-server` when unreachable.
     pub auto_start: Option<bool>,
 }
 
+/// Generic local backend process launcher (`backend.exec` / `fast_backend.exec`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaBackendExecOverrides {
+    /// Executable command or path (e.g., `"llama-server"`, `"ollama"`, `"vllm"`).
+    pub cmd: Option<String>,
+    /// CLI arguments passed to `cmd`.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub args: Option<Vec<String>>,
+    /// Extra environment variables passed to the launched backend process.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional working directory for the launched backend process.
+    pub cwd: Option<String>,
+    /// Readiness probe timeout in seconds (default `20`).
+    pub ready_timeout_secs: Option<u64>,
+    /// Automatically start this backend on `wispd` startup when unreachable.
+    pub auto_start: Option<bool>,
+}
+
+/// Unified primary or fast/sidecar backend configuration (`wisp.setup({ backend = ... })`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaBackendConfig {
+    /// Protocol kind (`"llama_cpp"`, `"ollama"`, `"openai"`, `"mock"`, or aliases like `"vllm"`, `"lmstudio"`, `"openrouter"`, `"custom"`).
+    pub kind: Option<String>,
+    /// Endpoint URL (`unix:///...`, `http://...`, `https://...`).
+    pub url: Option<String>,
+    /// Default model identifier served by this backend.
+    pub model: Option<String>,
+    /// Optional literal Bearer API key (prefer `api_key_env`).
+    pub api_key: Option<String>,
+    /// Environment variable name holding the Bearer API key.
+    pub api_key_env: Option<String>,
+    /// Extra HTTP headers attached to every request.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Endpoint path overrides.
+    pub paths: Option<LuaBackendPathsOverrides>,
+    /// Protocol capability flags.
+    pub capabilities: Option<LuaBackendCapabilitiesOverrides>,
+    /// Managed `llama-server` flags (when `kind == "llama_cpp"`).
+    pub llama: Option<LlamaOverrides>,
+    /// Generic backend process launcher (works with any backend kind).
+    pub exec: Option<LuaBackendExecOverrides>,
+}
+
+/// Model routing, threading, context, and warmup overrides (`wisp.setup({ models = ... })`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaModelsOverrides {
+    /// Default model tier (`"think"` or `"fast"`).
+    pub default_tier: Option<String>,
+    /// Explicit `Think` tier model identifier override.
+    pub think: Option<String>,
+    /// Explicit `Fast` tier model identifier override.
+    pub fast: Option<String>,
+    /// Primary inference CPU thread count override.
+    pub threads: Option<usize>,
+    /// Context window (`num_ctx`) override.
+    pub num_ctx: Option<u32>,
+    /// Startup warm-up mode (`"prefix"`, `"ping"`, `"off"`).
+    pub warmup: Option<String>,
+    /// Primary KV cache slot ID (`0`).
+    pub primary_slot: Option<i32>,
+}
+
+/// Hardware and OS safety overrides layered over `profile` (`wisp.setup({ resources = ... })`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaResourcesOverrides {
+    /// Dedicated physical cores reserved for OS/editor/LSP.
+    pub os_reserved_cores: Option<usize>,
+    /// Minimum available RAM reserve (MiB).
+    pub min_avail_ram_mib: Option<u64>,
+    /// Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
+    pub max_ram_pct: Option<u64>,
+    /// Maximum swap usage (MiB) before triggering pressure trim.
+    pub max_swap_used_mib: Option<u64>,
+    /// Explicit logical CPU list pinned to `wispd` + tools.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub harness_cpus: Option<Vec<usize>>,
+    /// Subagent core policy (`"reserved_core"` or `"serialized"`).
+    pub subagent_mode: Option<String>,
+}
+
+/// Multi-turn agent execution defaults (`wisp.setup({ agent = ... })`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaAgentOverrides {
+    /// Default max steps per `wisp run` session.
+    pub max_steps: Option<u32>,
+    /// Auto-approve edits and commands by default.
+    pub auto_approve: Option<bool>,
+    /// Rolling compaction token threshold.
+    pub compaction_trigger_tokens: Option<u32>,
+    /// Default custom harness name or script path.
+    pub default_harness: Option<String>,
+}
+
 /// Custom named agent/child role declared from Lua (`wisp.setup` or `wisp.register_role`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaRoleSpec {
     /// Target model identifier override.
     pub model: Option<String>,
@@ -107,6 +233,7 @@ pub struct LuaRoleSpec {
 
 /// Orchestrator and child-lifeline overrides declared inside `wisp.setup({ orchestrator = ... })`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaOrchestratorOverrides {
     /// Orchestration mode (`"auto"`, `"single_model"`, `"orchestrator"`).
     pub mode: Option<String>,
@@ -116,7 +243,7 @@ pub struct LuaOrchestratorOverrides {
     pub idle_ttl_secs: Option<u64>,
     /// KV slot ID assigned to child turns (`0`).
     pub child_slot: Option<i32>,
-    /// Auto-start and manage a dedicated child `llama-server` from `fast_llama` on demand.
+    /// Auto-start and manage a dedicated child server from `fast_backend` on demand.
     pub spawn_child_server: Option<bool>,
     /// Named custom child/subagent role definitions.
     #[serde(default)]
@@ -125,19 +252,20 @@ pub struct LuaOrchestratorOverrides {
 
 /// Tool exposure and execution policy overrides declared in `wisp.setup({ tools = ... })`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaToolsOverrides {
     /// Hard cap on built-in tools exposed to the model.
     pub max_tools: Option<usize>,
     /// Optional explicit allowlist of tool names.
-    #[serde(default, deserialize_with = "deserialize_opt_lua_string_list")]
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub enabled: Option<Vec<String>>,
     /// Built-in tool names excluded from schemas and execution.
-    #[serde(default, deserialize_with = "deserialize_lua_string_list")]
+    #[serde(default, deserialize_with = "deserialize_lua_list")]
     pub disabled: Vec<String>,
     /// Default shell command timeout in seconds.
     pub command_timeout_secs: Option<u64>,
     /// Directory/file names ignored by `find_files`.
-    #[serde(default, deserialize_with = "deserialize_opt_lua_string_list")]
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub find_ignore: Option<Vec<String>>,
     /// Unified context lines returned by `git_diff` (default 3).
     pub git_diff_context: Option<u32>,
@@ -145,6 +273,7 @@ pub struct LuaToolsOverrides {
 
 /// Verification pipeline overrides declared in `wisp.setup({ verify = ... })`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaVerifyOverrides {
     /// Run verification automatically after file edits.
     pub auto_verify: Option<bool>,
@@ -158,8 +287,9 @@ pub struct LuaVerifyOverrides {
 
 /// IDE integration overrides declared in `wisp.setup({ ide = ... })`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaIdeOverrides {
-    /// Active IDE adapter (`"auto"`, `"none"`).
+    /// Active IDE adapter (`"auto"`, `"socket"`, `"none"`).
     pub adapter: Option<String>,
     /// Explicit IDE RPC socket (`--ide-socket`).
     pub socket: Option<String>,
@@ -171,9 +301,10 @@ pub struct LuaIdeOverrides {
 
 /// Sandbox resource quota overrides declared in `wisp.setup({ sandbox = ... })`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaSandboxOverrides {
     /// Granted sandbox capability names (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`).
-    #[serde(default, deserialize_with = "deserialize_opt_lua_string_list")]
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub capabilities: Option<Vec<String>>,
     /// Maximum Lua VM instructions per hook/tool call.
     pub max_instructions_per_hook: Option<u32>,
@@ -181,104 +312,9 @@ pub struct LuaSandboxOverrides {
     pub max_memory_kib: Option<usize>,
 }
 
-/// Harness and `llama.cpp` overrides declared via `wisp.setup({...})` in `init.lua`.
+/// Prompt formatting and backend template overrides declared in `wisp.setup({ prompt = ... })`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct LuaConfigOverrides {
-    /// Active backend (`llama_cpp`, `ollama`, `mock`).
-    pub backend: Option<String>,
-    /// Machine workload preset (`daily_driver`, `pure_ai`, `eco`).
-    pub machine_profile: Option<String>,
-    /// Dedicated physical cores reserved for OS/Neovim/LSP.
-    pub os_reserved_cores: Option<usize>,
-    /// Primary `Think` `llama-server` URL.
-    pub llamacpp_url: Option<String>,
-    /// Optional `Fast` sidecar `llama-server` URL.
-    pub fast_llamacpp_url: Option<String>,
-    /// Ollama endpoint URL.
-    pub ollama_url: Option<String>,
-    /// Default model tier (`fast`, `think`).
-    pub default_tier: Option<String>,
-    /// Explicit `Fast` tier model identifier.
-    pub fast_model: Option<String>,
-    /// Explicit `Think` tier model identifier.
-    pub think_model: Option<String>,
-    /// Primary inference CPU thread count override.
-    pub threads: Option<usize>,
-    /// Context window (`num_ctx`) override.
-    pub num_ctx: Option<u32>,
-    /// Explicit logical CPU list pinned to `wispd` + tools.
-    #[serde(default)]
-    pub harness_cpus: Option<Vec<usize>>,
-    /// Startup warm-up mode (`prefix`, `ping`, `off`).
-    pub warmup: Option<String>,
-    /// Primary KV cache slot ID (`0`).
-    pub primary_slot: Option<i32>,
-    /// Minimum available RAM reserve (MiB).
-    pub min_avail_ram_mib: Option<u64>,
-    /// Maximum swap usage (MiB) before triggering pressure trim.
-    pub max_swap_used_mib: Option<u64>,
-    /// Subagent core policy (`reserved_core`, `serialized`).
-    pub subagent_mode: Option<String>,
-    /// Rolling compaction token threshold.
-    pub compaction_trigger_tokens: Option<u32>,
-    /// Default max steps per `run` session.
-    pub max_steps: Option<u32>,
-    /// Auto-approve edits and commands by default.
-    pub auto_approve: Option<bool>,
-    /// Replacement static system prompt.
-    pub system_prompt: Option<String>,
-    /// Static addendum appended to the system prompt.
-    pub system_prompt_append: Option<String>,
-    /// Default custom harness name or path.
-    pub default_harness: Option<String>,
-    /// Primary `llama-server` overrides.
-    pub llama: Option<LlamaOverrides>,
-    /// Sidecar `Fast` `llama-server` overrides.
-    pub fast_llama: Option<LlamaOverrides>,
-    /// Orchestration and child-lifeline overrides.
-    pub orchestrator: Option<LuaOrchestratorOverrides>,
-    /// Tool allowlist/denylist overrides.
-    pub tools: Option<LuaToolsOverrides>,
-    /// Verification pipeline overrides.
-    pub verify: Option<LuaVerifyOverrides>,
-    /// IDE adapter and diagnostic limits.
-    pub ide: Option<LuaIdeOverrides>,
-    /// Lua sandbox capability and quota overrides.
-    pub sandbox: Option<LuaSandboxOverrides>,
-    /// Custom or overridden machine mode specs (`wisp.setup({ modes = ... })`).
-    #[serde(default)]
-    pub modes: BTreeMap<String, LuaModeSpec>,
-    /// Custom backend launch specification (`wisp.setup({ backend_exec = ... })`).
-    pub backend_exec: Option<LuaBackendExecOverrides>,
-    /// Prompt formatting, template kwargs, and stop overrides (`wisp.setup({ prompt = ... })`).
-    pub prompt: Option<LuaPromptOverrides>,
-    /// Per-reasoning-effort sampling overrides (`wisp.setup({ sampling = ... })`).
-    pub sampling: Option<LuaSamplingProfiles>,
-}
-
-/// Custom backend launch and readiness probe specification declared in Lua.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LuaBackendExecOverrides {
-    /// Executable command or path (e.g., `"llama-server"`, `"ollama"`, `"vllm"`).
-    pub cmd: Option<String>,
-    /// CLI arguments passed to `cmd`.
-    #[serde(default, deserialize_with = "deserialize_opt_lua_string_list")]
-    pub args: Option<Vec<String>>,
-    /// Extra environment variables passed to the launched backend process.
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Optional working directory for the launched backend process.
-    pub cwd: Option<String>,
-    /// Health probe path appended to `active_backend_url()` (default `"/health"`).
-    pub health_path: Option<String>,
-    /// Readiness probe timeout in seconds (default `20`).
-    pub ready_timeout_secs: Option<u64>,
-    /// Automatically start this backend on `wispd` startup when unreachable.
-    pub auto_start: Option<bool>,
-}
-
-/// Prompt formatting and backend template overrides declared in Lua.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaPromptOverrides {
     /// Replacement static system prompt.
     pub system: Option<String>,
@@ -288,16 +324,17 @@ pub struct LuaPromptOverrides {
     pub user_prefix: Option<String>,
     /// Optional suffix appended to each user prompt turn.
     pub user_suffix: Option<String>,
-    /// Arbitrary `chat_template_kwargs` forwarded to `llama-server` (e.g., `enable_thinking`).
+    /// Arbitrary `chat_template_kwargs` forwarded when supported.
     #[serde(default)]
     pub chat_template_kwargs: BTreeMap<String, serde_json::Value>,
     /// Default stop sequences passed to inference backends.
-    #[serde(default, deserialize_with = "deserialize_opt_lua_string_list")]
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub stop: Option<Vec<String>>,
 }
 
 /// Sampling parameters overriding defaults for one reasoning effort tier.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaSamplingOverrides {
     /// Sampling temperature.
     pub temperature: Option<f32>,
@@ -317,6 +354,7 @@ pub struct LuaSamplingOverrides {
 
 /// Sampling overrides grouped by reasoning effort (`off`, `low`, `high`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaSamplingProfiles {
     /// Overrides applied when `reasoning_effort == Off`.
     pub off: Option<LuaSamplingOverrides>,
@@ -331,6 +369,8 @@ pub struct LuaSamplingProfiles {
 pub struct LuaSysInfo {
     /// Physical CPU cores.
     pub physical_cores: usize,
+    /// Preferred high-throughput compute cores (P-cores on hybrid CPUs).
+    pub preferred_cores: usize,
     /// Logical CPU threads.
     pub logical_cpus: usize,
     /// Total installed RAM in MiB.
@@ -345,7 +385,10 @@ pub struct LuaSysInfo {
 
 /// Declarative or dynamically computed machine mode policy (`wisp.register_mode`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LuaModeSpec {
+    /// Human-readable description of what this mode configures and protects.
+    pub description: Option<String>,
     /// Physical cores reserved for OS/desktop/editor.
     pub os_reserved_cores: Option<usize>,
     /// Minimum available RAM reserve (MiB) protecting OS and page cache.
@@ -360,33 +403,72 @@ pub struct LuaModeSpec {
     pub nice_level: Option<i8>,
     /// Tokio daemon worker thread count (`1..=4`).
     pub daemon_worker_threads: Option<usize>,
+    /// Concurrency gate policy (`"mutual_exclusion"`, `"throttled_concurrent"`, `"parallel_budgeted"`).
+    pub concurrency_gate: Option<String>,
 }
 
-fn deserialize_lua_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+/// Streamlined, strict `wisp.setup({...})` declaration decoded from `init.lua`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaConfigOverrides {
+    /// Active machine profile preset (`"daily_driver"`, `"pure_ai"`, `"eco"`) or custom mode name.
+    pub profile: Option<String>,
+    /// Primary inference backend configuration (`kind`, `url`, `model`, auth, `llama`, `exec`).
+    pub backend: Option<LuaBackendConfig>,
+    /// Optional co-resident fast/sidecar backend configuration.
+    pub fast_backend: Option<LuaBackendConfig>,
+    /// Model selection, threading, context window, and warmup defaults.
+    pub models: Option<LuaModelsOverrides>,
+    /// Hardware and OS safety overrides layered over `profile`.
+    pub resources: Option<LuaResourcesOverrides>,
+    /// Multi-turn agent execution defaults (`max_steps`, `auto_approve`, compaction, default harness).
+    pub agent: Option<LuaAgentOverrides>,
+    /// Orchestration and child-lifeline overrides.
+    pub orchestrator: Option<LuaOrchestratorOverrides>,
+    /// Tool allowlist/denylist overrides.
+    pub tools: Option<LuaToolsOverrides>,
+    /// Verification pipeline overrides.
+    pub verify: Option<LuaVerifyOverrides>,
+    /// IDE adapter and diagnostic limits.
+    pub ide: Option<LuaIdeOverrides>,
+    /// Prompt formatting, template kwargs, and stop overrides.
+    pub prompt: Option<LuaPromptOverrides>,
+    /// Per-reasoning-effort sampling overrides.
+    pub sampling: Option<LuaSamplingProfiles>,
+    /// Lua sandbox capability and quota overrides.
+    pub sandbox: Option<LuaSandboxOverrides>,
+    /// Custom or overridden machine mode specs (`wisp.setup({ modes = ... })`).
+    #[serde(default)]
+    pub modes: BTreeMap<String, LuaModeSpec>,
+}
+
+fn deserialize_lua_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Ok(deserialize_opt_lua_string_list(deserializer)?.unwrap_or_default())
+    Ok(deserialize_opt_lua_list(deserializer)?.unwrap_or_default())
 }
 
-fn deserialize_opt_lua_string_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+fn deserialize_opt_lua_list<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de>,
 {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum StringSeqOrEmptyMap {
-        List(Vec<String>),
+    enum SeqOrEmptyMap<T> {
+        List(Vec<T>),
         Map(serde_json::Map<String, serde_json::Value>),
     }
 
-    let opt = Option::<StringSeqOrEmptyMap>::deserialize(deserializer)?;
+    let opt = Option::<SeqOrEmptyMap<T>>::deserialize(deserializer)?;
     match opt {
         None => Ok(None),
-        Some(StringSeqOrEmptyMap::List(v)) => Ok(Some(v)),
-        Some(StringSeqOrEmptyMap::Map(m)) if m.is_empty() => Ok(Some(Vec::new())),
-        Some(StringSeqOrEmptyMap::Map(_)) => Err(serde::de::Error::custom(
-            "expected list of strings or empty `{}` table",
+        Some(SeqOrEmptyMap::List(v)) => Ok(Some(v)),
+        Some(SeqOrEmptyMap::Map(m)) if m.is_empty() => Ok(Some(Vec::new())),
+        Some(SeqOrEmptyMap::Map(_)) => Err(serde::de::Error::custom(
+            "expected list or empty `{}` table",
         )),
     }
 }
@@ -434,11 +516,23 @@ mod tests {
     }
 
     #[test]
-    fn setup_config_decodes_orchestrator_roles_tools_verify_ide_and_empty_lua_lists()
+    fn setup_config_decodes_streamlined_nested_schema_and_rejects_legacy_keys()
     -> Result<(), Box<dyn std::error::Error>> {
         let val = serde_json::json!({
-            "backend": "llama_cpp",
-            "threads": 6,
+            "profile": "daily_driver",
+            "backend": {
+                "kind": "openai",
+                "url": "https://api.openai.com/v1",
+                "api_key_env": "OPENAI_API_KEY",
+                "model": "gpt-4o-mini",
+                "headers": { "X-Custom": "1" },
+                "paths": { "chat": "/chat/completions", "models": "/models" },
+                "capabilities": { "supports_tools": true, "send_llama_fields": false },
+                "exec": { "cmd": "vllm", "args": {}, "auto_start": false }
+            },
+            "models": { "threads": 6, "warmup": "ping" },
+            "resources": { "harness_cpus": {} },
+            "agent": { "max_steps": 10, "auto_approve": false },
             "orchestrator": {
                 "mode": "orchestrator",
                 "child_lifeline": "wait_for_user",
@@ -451,27 +545,41 @@ mod tests {
             "tools": { "max_tools": 4, "disabled": {}, "find_ignore": [".git", "target"] },
             "verify": { "auto_verify": true, "command": "cargo check" },
             "ide": { "adapter": "auto", "interactive_approval": true },
-            "sandbox": { "capabilities": ["fs_read", "ide_rpc", "infer"] }
+            "prompt": { "system": "custom sys", "append": "keep minimal", "stop": {} },
+            "sandbox": { "capabilities": ["fs_read", "ide_rpc", "infer"] },
+            "modes": {
+                "daily_driver": {
+                    "description": "Balanced workstation default",
+                    "concurrency_gate": "throttled_concurrent"
+                }
+            }
         });
         let parsed: LuaConfigOverrides = serde_json::from_value(val)?;
-        assert_eq!(parsed.threads, Some(6));
+        assert_eq!(parsed.profile.as_deref(), Some("daily_driver"));
+        assert_eq!(
+            parsed.backend.as_ref().and_then(|b| b.kind.as_deref()),
+            Some("openai")
+        );
+        assert_eq!(parsed.models.as_ref().and_then(|m| m.threads), Some(6));
         assert_eq!(
             parsed
-                .orchestrator
+                .resources
                 .as_ref()
-                .and_then(|o| o.roles.get("triage"))
-                .and_then(|r| r.lifeline.as_deref()),
-            Some("free_immediately")
+                .and_then(|r| r.harness_cpus.as_ref())
+                .map(Vec::len),
+            Some(0)
         );
         assert_eq!(parsed.tools.as_ref().map(|t| t.disabled.len()), Some(0));
         assert_eq!(
-            parsed.verify.as_ref().and_then(|v| v.command.as_deref()),
-            Some("cargo check")
+            parsed
+                .modes
+                .get("daily_driver")
+                .and_then(|m| m.description.as_deref()),
+            Some("Balanced workstation default")
         );
-        assert_eq!(
-            parsed.ide.as_ref().and_then(|i| i.adapter.as_deref()),
-            Some("auto")
-        );
+
+        let legacy = serde_json::json!({ "llamacpp_url": "http://127.0.0.1:8080" });
+        assert!(serde_json::from_value::<LuaConfigOverrides>(legacy).is_err());
         Ok(())
     }
 }

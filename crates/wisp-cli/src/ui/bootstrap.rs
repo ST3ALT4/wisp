@@ -19,6 +19,7 @@ enum BackendChoice {
     LocalLlamaCpp,
     RemoteLlamaCpp,
     Ollama,
+    OpenAi,
     Mock,
 }
 
@@ -54,7 +55,6 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         g.bullet,
         host.available_ram_mib
     );
-    let mut intro = String::new();
     let mut intro_lines = Vec::new();
     push_kv_block(
         ui,
@@ -65,10 +65,8 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         ],
     );
     for l in intro_lines {
-        intro.push_str(&l);
-        intro.push('\n');
+        writeln!(writer, "{l}")?;
     }
-    write!(writer, "{intro}")?;
     writeln!(
         writer,
         "  {}",
@@ -86,8 +84,9 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         "1/3 Backend",
         &[
             "llama_cpp (local llama-server on Unix socket)",
-            "llama_cpp (remote/custom http URL)",
-            "ollama (local or remote HTTP API)",
+            "llama_cpp (remote/custom http/https URL)",
+            "ollama (local or remote http/https API)",
+            "openai (any OpenAI-compatible http/https/unix server: vLLM, LM Studio, OpenRouter, etc.)",
             "mock (offline dry-run)",
         ],
         0,
@@ -99,6 +98,7 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         0 => BackendChoice::LocalLlamaCpp,
         1 => BackendChoice::RemoteLlamaCpp,
         2 => BackendChoice::Ollama,
+        3 => BackendChoice::OpenAi,
         _ => BackendChoice::Mock,
     };
 
@@ -106,25 +106,24 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         ui,
         reader,
         writer,
-        "2/3 Machine Profile",
+        "2/3 Machine Profile (explicit rules written to lua/profiles.lua)",
         &[
-            "daily_driver (workstation safe, reserves OS cores + RAM)",
-            "pure_ai (dedicated node / max throughput)",
-            "eco (battery & quiet, conservative reserves)",
+            "daily_driver (workstation default: reserves 1 OS core >=6c, 1536-4096 MiB RAM, 65% cap, nice 10)",
+            "pure_ai (dedicated node: 0 OS cores reserved, 1024 MiB RAM reserve, 80% cap, nice 0)",
+            "eco (battery & quiet: up to 2 OS cores reserved, 55% RAM cap, <=4096 ctx, nice 10)",
         ],
         0,
     )?
     else {
         return Ok(None);
     };
-    let machine_profile = match profile_idx {
+    let profile = match profile_idx {
         1 => MachineProfile::PureAi,
         2 => MachineProfile::Eco,
         _ => MachineProfile::DailyDriver,
     };
 
-    let Some(spec) = collect_target_spec(ui, backend_choice, machine_profile, reader, writer)?
-    else {
+    let Some(spec) = collect_target_spec(ui, backend_choice, profile, reader, writer)? else {
         return Ok(None);
     };
 
@@ -169,7 +168,7 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
 fn collect_target_spec<R: BufRead, W: Write>(
     ui: &UiContext,
     backend_choice: BackendChoice,
-    machine_profile: MachineProfile,
+    profile: MachineProfile,
     reader: &mut R,
     writer: &mut W,
 ) -> Result<Option<InitLuaBootstrapSpec>> {
@@ -177,9 +176,10 @@ fn collect_target_spec<R: BufRead, W: Write>(
         backend: match backend_choice {
             BackendChoice::LocalLlamaCpp | BackendChoice::RemoteLlamaCpp => BackendKind::LlamaCpp,
             BackendChoice::Ollama => BackendKind::Ollama,
+            BackendChoice::OpenAi => BackendKind::OpenAi,
             BackendChoice::Mock => BackendKind::Mock,
         },
-        machine_profile,
+        profile,
         ..Default::default()
     };
 
@@ -187,7 +187,7 @@ fn collect_target_spec<R: BufRead, W: Write>(
     writeln!(
         writer,
         "  {}",
-        ui.style(false, style_bold(), "3/3 Endpoint & Model")
+        ui.style(false, style_bold(), "3/3 Endpoint, Model & Auth")
     )?;
     match backend_choice {
         BackendChoice::LocalLlamaCpp => {
@@ -225,7 +225,7 @@ fn collect_target_spec<R: BufRead, W: Write>(
             } else {
                 normalize_http_url(&url)
             };
-            spec.llamacpp_url = Some(target);
+            spec.backend_url = Some(target);
         }
         BackendChoice::Ollama => {
             let Some(url) = prompt_line(reader, writer, "  Ollama URL [http://127.0.0.1:11434]: ")?
@@ -233,7 +233,46 @@ fn collect_target_spec<R: BufRead, W: Write>(
                 return Ok(None);
             };
             if !url.is_empty() {
-                spec.ollama_url = Some(normalize_http_url(&url));
+                spec.backend_url = Some(normalize_http_url(&url));
+            }
+            let Some(model) = prompt_line(reader, writer, "  Default model (Enter for auto): ")?
+            else {
+                return Ok(None);
+            };
+            if !model.is_empty() {
+                spec.model = Some(model);
+            }
+        }
+        BackendChoice::OpenAi => {
+            let Some(url) = prompt_line(
+                reader,
+                writer,
+                "  Endpoint URL [http://127.0.0.1:8000/v1]: ",
+            )?
+            else {
+                return Ok(None);
+            };
+            spec.backend_url = Some(if url.is_empty() {
+                "http://127.0.0.1:8000/v1".to_string()
+            } else {
+                normalize_http_url(&url)
+            });
+            let Some(model) = prompt_line(reader, writer, "  Model ID (Enter for auto): ")? else {
+                return Ok(None);
+            };
+            if !model.is_empty() {
+                spec.model = Some(model);
+            }
+            let Some(key_env) = prompt_line(
+                reader,
+                writer,
+                "  API key env var (e.g. OPENAI_API_KEY, Enter if none): ",
+            )?
+            else {
+                return Ok(None);
+            };
+            if !key_env.is_empty() {
+                spec.api_key_env = Some(key_env);
             }
         }
         BackendChoice::Mock => {
@@ -384,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_wizard_writes_minimal_default_config_on_enter()
+    fn bootstrap_wizard_writes_streamlined_default_config_on_enter()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("bootstrap-default")?;
         let init_path = dir.0.join("init.lua");
@@ -396,30 +435,34 @@ mod tests {
             run_bootstrap_wizard_with_io(&ui, &sample_host(), &init_path, &mut input, &mut out)?;
         assert!(res.is_some());
         let written = fs::read_to_string(&init_path)?;
-        assert!(written.contains("backend = \"llama_cpp\""));
-        assert!(written.contains("machine_profile = \"daily_driver\""));
-        assert!(!written.contains("conf.d"));
+        assert!(written.contains("require(\"profiles\")"));
+        assert!(written.contains("profile = \"daily_driver\""));
+        assert!(written.contains("kind = \"llama_cpp\""));
         Ok(())
     }
 
     #[test]
-    fn bootstrap_wizard_supports_remote_tailscale_and_cancel()
+    fn bootstrap_wizard_supports_openai_https_and_remote_tailscale_and_cancel()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = TestDir::new("bootstrap-remote")?;
+        let dir = TestDir::new("bootstrap-openai")?;
         let init_path = dir.0.join("init.lua");
         let ui = UiContext::with_dims(80, false, false);
-        let mut input = Cursor::new(b"2\n2\n100.64.0.12:8080\ny\n".to_vec());
+        let mut input = Cursor::new(
+            b"4\n2\nhttps://api.openai.com/v1\ngpt-4o-mini\nOPENAI_API_KEY\ny\n".to_vec(),
+        );
         let mut out = Vec::new();
 
         let spec =
             run_bootstrap_wizard_with_io(&ui, &sample_host(), &init_path, &mut input, &mut out)?
                 .ok_or("expected written spec")?;
-        assert_eq!(spec.backend, BackendKind::LlamaCpp);
-        assert_eq!(spec.machine_profile, MachineProfile::PureAi);
+        assert_eq!(spec.backend, BackendKind::OpenAi);
+        assert_eq!(spec.profile, MachineProfile::PureAi);
         assert_eq!(
-            spec.llamacpp_url.as_deref(),
-            Some("http://100.64.0.12:8080")
+            spec.backend_url.as_deref(),
+            Some("https://api.openai.com/v1")
         );
+        assert_eq!(spec.model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(spec.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
 
         let cancel_path = dir.0.join("cancelled.lua");
         let mut cancel_in = Cursor::new(b"1\n1\n\nn\n".to_vec());

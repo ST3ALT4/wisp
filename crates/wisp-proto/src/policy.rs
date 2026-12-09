@@ -65,15 +65,17 @@ impl fmt::Display for ModelClass {
     }
 }
 
-/// Supported local inference backends.
+/// Supported inference backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
-    /// Local Ollama HTTP API (`127.0.0.1:11434`).
-    Ollama,
-    /// Standalone `llama.cpp` HTTP server (`llama-server`).
+    /// Standalone `llama.cpp` HTTP/UDS server (`llama-server`).
     #[default]
     LlamaCpp,
+    /// Local or remote Ollama HTTP API (`/api/chat`, `/api/tags`).
+    Ollama,
+    /// Any OpenAI-compatible HTTP/HTTPS/UDS server (vLLM, LM Studio, llamafile, SGLang, OpenRouter, LiteLLM, OpenAI, etc.).
+    OpenAi,
     /// Deterministic in-memory mock provider for tests and offline replay.
     Mock,
 }
@@ -83,6 +85,7 @@ impl fmt::Display for BackendKind {
         match self {
             Self::Ollama => f.write_str("ollama"),
             Self::LlamaCpp => f.write_str("llama_cpp"),
+            Self::OpenAi => f.write_str("openai"),
             Self::Mock => f.write_str("mock"),
         }
     }
@@ -263,6 +266,24 @@ pub enum MachineProfile {
     PureAi,
     /// Low-power / heavy-multitasking preset: leaves extra OS cores and tighter context bounds.
     Eco,
+}
+
+impl MachineProfile {
+    /// Explicit human-readable explanation of what this preset configures.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::DailyDriver => {
+                "Balanced workstation/laptop default: reserves 1 physical core (+SMT) on >=6-core hosts for OS/editor/LSP, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, uses 1 daemon worker, and throttles concurrent builds."
+            }
+            Self::PureAi => {
+                "Dedicated inference host: allocates all preferred physical cores (0 OS reserved), keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, boosts context >=16384 on >10 GiB RAM hosts, runs tools at normal priority (nice 0), and uses 2 daemon workers."
+            }
+            Self::Eco => {
+                "Battery & cool-and-quiet mode: reserves up to 2 physical cores (>=6c) or 1 core (>=4c), keeps >=2048-6144 MiB RAM free, caps model RAM at 55% and context at 4096 tokens, runs tools at nice 10, and forces mutual exclusion between builds and inference."
+            }
+        }
+    }
 }
 
 impl fmt::Display for MachineProfile {

@@ -381,6 +381,7 @@ mod tests {
                 "ram_mib" => Ok(serde_json::json!(9800)),
                 "sys_info" => Ok(serde_json::json!({
                     "physical_cores": 8,
+                    "preferred_cores": 8,
                     "logical_cpus": 16,
                     "total_ram_mib": 16384,
                     "available_ram_mib": 9800,
@@ -404,20 +405,28 @@ mod tests {
         fs::write(
             &init_lua,
             r#"
-wisp.setup({
-  warmup = "ping",
-  machine_profile = "gaming",
-  llama = { port = 8095, lazy_mode = true, extra_args = { "--jinja" } }
-})
-
 wisp.register_mode("gaming", function(sys)
   return {
+    description = "Leaves half of physical cores and 25% RAM free for gaming",
     os_reserved_cores = math.max(2, math.floor(sys.physical_cores / 2)),
     min_avail_ram_mib = math.floor(sys.total_ram_mib / 4),
     max_ram_pct = 50,
     nice_level = 15,
+    concurrency_gate = "mutual_exclusion",
   }
 end)
+
+wisp.setup({
+  profile = "gaming",
+  backend = {
+    kind = "llama_cpp",
+    llama = { port = 8095, lazy_mode = true, extra_args = { "--jinja" } },
+  },
+  models = { warmup = "ping" },
+  modes = {
+    gaming = { max_ram_pct = 55 },
+  },
+})
 
 wisp.on("on_route", function(ctx)
   if ctx.prompt == "quick" then
@@ -456,6 +465,7 @@ wisp.register_harness("mini_custom", {
         let state = worker
             .load_configured_scripts_with_sys(Some(LuaSysInfo {
                 physical_cores: 8,
+                preferred_cores: 8,
                 logical_cpus: 16,
                 total_ram_mib: 16384,
                 available_ram_mib: 9800,
@@ -469,16 +479,36 @@ wisp.register_harness("mini_custom", {
         assert!(!worker.has_hook(HookEvent::PreToolCall));
         assert_eq!(state.tools.len(), 1);
         assert_eq!(state.harnesses.len(), 1);
-        assert_eq!(state.config.warmup.as_deref(), Some("ping"));
-        assert_eq!(state.config.llama.as_ref().and_then(|l| l.port), Some(8095));
+        assert_eq!(
+            state
+                .config
+                .models
+                .as_ref()
+                .and_then(|m| m.warmup.as_deref()),
+            Some("ping")
+        );
+        assert_eq!(
+            state
+                .config
+                .backend
+                .as_ref()
+                .and_then(|b| b.llama.as_ref())
+                .and_then(|l| l.port),
+            Some(8095)
+        );
         let gaming = state
             .modes
             .get("gaming")
             .ok_or("expected gaming mode registered")?;
+        assert_eq!(
+            gaming.description.as_deref(),
+            Some("Leaves half of physical cores and 25% RAM free for gaming")
+        );
         assert_eq!(gaming.os_reserved_cores, Some(4));
         assert_eq!(gaming.min_avail_ram_mib, Some(4096));
-        assert_eq!(gaming.max_ram_pct, Some(50));
+        assert_eq!(gaming.max_ram_pct, Some(55));
         assert_eq!(gaming.nice_level, Some(15));
+        assert_eq!(gaming.concurrency_gate.as_deref(), Some("mutual_exclusion"));
 
         let (_, changed) = worker.reload_if_changed().await?;
         assert!(!changed);
@@ -556,7 +586,11 @@ wisp.setup({
 local b = require("backend_mod")
 require("sampling_mod")
 wisp.setup({
-  backend_exec = b,
+  backend = {
+    kind = "openai",
+    url = "https://api.example.com/v1",
+    exec = b,
+  },
   tools = { command_timeout_secs = 45 },
   prompt = {
     user_prefix = "Task: ",
@@ -578,17 +612,19 @@ wisp.setup({
         assert_eq!(
             state
                 .config
-                .backend_exec
+                .backend
                 .as_ref()
-                .and_then(|b| b.cmd.as_deref()),
+                .and_then(|b| b.exec.as_ref())
+                .and_then(|e| e.cmd.as_deref()),
             Some("llama-server")
         );
         assert_eq!(
             state
                 .config
-                .backend_exec
+                .backend
                 .as_ref()
-                .and_then(|b| b.auto_start),
+                .and_then(|b| b.exec.as_ref())
+                .and_then(|e| e.auto_start),
             Some(true)
         );
         assert_eq!(
@@ -625,11 +661,20 @@ return {
         assert_eq!(
             reloaded
                 .config
-                .backend_exec
+                .backend
                 .as_ref()
-                .and_then(|b| b.cmd.as_deref()),
+                .and_then(|b| b.exec.as_ref())
+                .and_then(|e| e.cmd.as_deref()),
             Some("ollama")
         );
         Ok(())
+    }
+
+    #[test]
+    fn embedded_luals_meta_stub_is_valid_and_documents_core_api() {
+        assert!(crate::WISP_META_LUA.starts_with("---@meta wisp"));
+        assert!(crate::WISP_META_LUA.contains("daily_driver"));
+        assert!(crate::WISP_META_LUA.contains("WispBackendConfig"));
+        assert!(crate::WISP_META_LUA.contains("wisp.setup"));
     }
 }

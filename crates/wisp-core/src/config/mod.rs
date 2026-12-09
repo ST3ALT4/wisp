@@ -1,4 +1,4 @@
-//! Runtime configuration, `llama-server` launch specs, and XDG path resolution for `wisp`.
+//! Runtime configuration, unified backend specs, explicit profile resolution, and XDG path helpers for `wisp`.
 
 mod env;
 mod lua_init;
@@ -9,23 +9,28 @@ pub mod types;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use wisp_proto::{
-    BackendKind, MachineProfile, ModelTier, OrchestrationMode, SubagentSchedulingMode, WarmupMode,
-};
+use wisp_proto::{ConcurrencyGate, MachineProfile};
 
 pub use lua_init::{
-    InitLuaBootstrapSpec, ensure_default_init_lua, render_default_init_lua, render_minimal_init_lua,
+    ConfigBundleWriteReport, InitLuaBootstrapSpec, ensure_default_config_bundle,
+    ensure_default_init_lua, ensure_support_files_for_init, render_default_init_lua,
+    render_default_profiles_lua, render_luarc_json, render_minimal_init_lua,
 };
 pub use parsers::{
     apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind,
-    parse_backend_kind_strict, parse_child_lifeline, parse_cpu_list, parse_machine_profile_strict,
-    parse_model_tier, parse_orchestration_mode, parse_reasoning_effort, parse_subagent_mode,
-    parse_warmup_mode,
+    parse_backend_kind_strict, parse_child_lifeline, parse_concurrency_gate_strict, parse_cpu_list,
+    parse_machine_profile_strict, parse_model_tier, parse_orchestration_mode,
+    parse_reasoning_effort, parse_subagent_mode, parse_warmup_mode,
 };
-pub use paths::{default_llama_unix_socket, default_lua_init_path, default_trust_path};
+pub use paths::{
+    ConfigSupportPaths, default_config_dir, default_llama_unix_socket, default_lua_init_path,
+    default_trust_path, support_paths_for_init,
+};
 pub use types::{
-    BackendExecConfig, IdeConfig, LlamaServerConfig, ModeSpec, OrchestratorConfig, PromptConfig,
-    RoleConfig, SamplingOverride, SamplingProfilesConfig, ToolPolicyConfig, VerifyConfig,
+    AgentPolicyConfig, BackendCapabilitiesConfig, BackendConfig, BackendExecConfig,
+    BackendPathsConfig, IdeConfig, LlamaServerConfig, ModeSpec, ModelsConfig, OrchestratorConfig,
+    PromptConfig, ResourcePolicyConfig, RoleConfig, SamplingOverride, SamplingProfilesConfig,
+    SandboxConfig, ToolPolicyConfig, VerifyConfig,
 };
 
 use self::paths::{default_sessions_dir, default_socket_path};
@@ -33,8 +38,11 @@ use self::paths::{default_sessions_dir, default_socket_path};
 /// Default Ollama HTTP endpoint.
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 
-/// Default `llama-server` HTTP endpoint for the primary `Think` model.
+/// Default `llama-server` HTTP endpoint for TCP configurations.
 pub const DEFAULT_LLAMACPP_URL: &str = "http://127.0.0.1:8080";
+
+/// Default generic OpenAI-compatible HTTP endpoint when `backend.url` is omitted.
+pub const DEFAULT_OPENAI_URL: &str = "http://127.0.0.1:8000";
 
 /// Fallback minimum available RAM reserve (MiB) when total RAM is unknown.
 pub const DEFAULT_MIN_AVAIL_RAM_MIB: u64 = 1536;
@@ -45,77 +53,25 @@ pub const DEFAULT_MAX_SWAP_USED_MIB: u64 = 512;
 /// Maximum stdin context bytes read by one-shot CLI requests (256 KiB).
 pub const MAX_STDIN_CONTEXT_BYTES: usize = 256 * 1024;
 
-/// Runtime configuration layered from defaults, environment variables, and Lua.
+/// Runtime configuration layered from baseline defaults, `WISP_*` env vars, and Lua `wisp.setup`.
 #[derive(Debug, Clone)]
 pub struct WispConfig {
-    /// Active inference backend kind (defaults to `LlamaCpp`).
-    pub backend: BackendKind,
-    /// Machine workload preset (`daily_driver`, `pure_ai`, `eco`).
-    pub machine_profile: MachineProfile,
-    /// Optional active custom/named mode key (`wisp.register_mode` / `WISP_PROFILE`).
+    /// Active built-in workload preset (`daily_driver`, `pure_ai`, `eco`).
+    pub profile: MachineProfile,
+    /// Optional active custom mode key (`wisp.register_mode` / `WISP_PROFILE`).
     pub active_mode: Option<String>,
-    /// Custom or overridden machine mode specifications populated from Lua.
+    /// Explicit machine mode definitions populated from `lua/profiles.lua` and `wisp.register_mode`.
     pub modes: BTreeMap<String, ModeSpec>,
-    /// Optional explicit physical core reserve for OS/editor/LSP (`None` = auto from `machine_profile` or active mode).
-    pub os_reserved_cores: Option<usize>,
-    /// Base URL for the Ollama backend.
-    pub ollama_url: String,
-    /// Base URL for the primary `Think` `llama-server` backend.
-    pub llamacpp_url: String,
-    /// Whether `llamacpp_url` was explicitly set by user config or env.
-    pub llamacpp_url_explicit: bool,
-    /// Optional base URL for a co-resident `0.5B-1B` `Fast` sidecar `llama-server`.
-    pub fast_llamacpp_url: Option<String>,
-    /// Unix domain socket path for `wispd`.
-    pub socket_path: PathBuf,
-    /// Directory for plain-text session index (`index.tsv`) and `<id>.log` transcripts.
-    pub db_path: PathBuf,
-    /// Default model tier when `--tier` is omitted.
-    pub default_tier: ModelTier,
-    /// Optional explicit model override for the `Fast` tier.
-    pub fast_model_override: Option<String>,
-    /// Optional explicit model override for the `Think` tier.
-    pub think_model_override: Option<String>,
-    /// Optional override for CPU inference thread count.
-    pub inference_threads_override: Option<usize>,
-    /// Optional override for active context window (`num_ctx`).
-    pub num_ctx_override: Option<u32>,
-    /// Optional explicit list of logical CPU IDs for `wispd` + tools (`WISP_HARNESS_CPUS`).
-    pub harness_cpus_override: Option<Vec<usize>>,
-    /// Subagent CPU core allocation policy (`reserved_core` vs `serialized`).
-    pub subagent_mode: SubagentSchedulingMode,
-    /// Primary KV cache slot pinned for the active agent loop (`WISP_PRIMARY_SLOT`).
-    pub primary_slot: i32,
-    /// Startup warm-up mode (`prefix`, `ping`, `off`).
-    pub warmup_mode: WarmupMode,
-    /// Optional explicit available RAM reserve (MiB) (`None` = auto from `machine_profile`).
-    pub min_avail_ram_mib: Option<u64>,
-    /// Maximum swap usage (MiB) allowed before memory pressure trimming triggers.
-    pub max_swap_used_mib: u64,
-    /// Optional token threshold triggering rolling history compaction (`WISP_COMPACT_AT_TOKENS`).
-    pub compaction_trigger_tokens: Option<u32>,
-    /// Optional default custom Lua harness name or path (`WISP_HARNESS`).
-    pub default_harness: Option<String>,
-    /// Optional full replacement for the static system prompt.
-    pub system_prompt_override: Option<String>,
-    /// Optional static addendum appended once at session start to the immutable system prompt.
-    pub system_prompt_append: Option<String>,
-    /// Optional explicit path to user `init.lua` (`WISP_LUA_INIT`).
-    pub lua_init_path: Option<PathBuf>,
-    /// Optional explicit capability list granted to Lua scripts (`sandbox.capabilities` or `WISP_LUA_CAPS`).
-    pub lua_capabilities: Option<Vec<String>>,
-    /// Maximum Lua VM instructions allowed per hook/tool execution.
-    pub lua_max_instructions: u32,
-    /// Maximum Lua worker heap memory in KiB before quota error.
-    pub lua_max_memory_kib: usize,
-    /// Default max steps for `wisp run`.
-    pub max_steps_default: u32,
-    /// Default auto-approval setting when `--auto-approve` is omitted.
-    pub auto_approve_default: bool,
-    /// Primary `llama-server` launch specification.
-    pub llama: LlamaServerConfig,
-    /// Sidecar `Fast` `llama-server` launch specification.
-    pub fast_llama: LlamaServerConfig,
+    /// Primary inference backend configuration (any protocol, URL, auth, and optional launcher).
+    pub backend: BackendConfig,
+    /// Optional co-resident fast/sidecar backend configuration.
+    pub fast_backend: Option<BackendConfig>,
+    /// Model selection, threading, context, and warmup configuration.
+    pub models: ModelsConfig,
+    /// Hardware and OS safety overrides layered over the active `profile`.
+    pub resources: ResourcePolicyConfig,
+    /// Multi-turn agent defaults (`max_steps`, `auto_approve`, compaction, default harness).
+    pub agent: AgentPolicyConfig,
     /// Single-model vs orchestrator routing and child lifeline configuration.
     pub orchestrator: OrchestratorConfig,
     /// Built-in tool filter and timeout policy.
@@ -124,12 +80,16 @@ pub struct WispConfig {
     pub verify: VerifyConfig,
     /// Connected IDE bridge preferences (`wisp-ide`).
     pub ide: IdeConfig,
-    /// Custom backend launch and readiness probe specification.
-    pub backend_exec: BackendExecConfig,
-    /// Prompt formatting, template kwargs, and stop overrides.
+    /// Prompt formatting, system prompt, template kwargs, and stop overrides.
     pub prompt: PromptConfig,
     /// Per-reasoning-effort sampling overrides.
     pub sampling: SamplingProfilesConfig,
+    /// LuaJIT sandbox paths, capabilities, and resource quotas.
+    pub sandbox: SandboxConfig,
+    /// Unix domain socket path for `wispd`.
+    pub socket_path: PathBuf,
+    /// Directory for plain-text session index (`index.tsv`) and `<id>.log` transcripts.
+    pub db_path: PathBuf,
 }
 
 impl Default for WispConfig {
@@ -139,53 +99,27 @@ impl Default for WispConfig {
 }
 
 impl WispConfig {
-    /// Baseline defaults (preferring `llama.cpp` over Unix socket on Linux and `daily_driver` OS safety).
+    /// Baseline defaults (preferring `llama_cpp` over Unix socket on Linux and `daily_driver` OS safety).
     #[must_use]
     pub fn baseline() -> Self {
-        let llama = LlamaServerConfig::primary_default();
-        let llamacpp_url = llama.endpoint_url();
         Self {
-            backend: BackendKind::LlamaCpp,
-            machine_profile: MachineProfile::DailyDriver,
+            profile: MachineProfile::DailyDriver,
             active_mode: None,
             modes: BTreeMap::new(),
-            os_reserved_cores: None,
-            ollama_url: DEFAULT_OLLAMA_URL.to_string(),
-            llamacpp_url,
-            llamacpp_url_explicit: false,
-            fast_llamacpp_url: None,
-            socket_path: default_socket_path(),
-            db_path: default_sessions_dir(),
-            default_tier: ModelTier::Think,
-            fast_model_override: None,
-            think_model_override: None,
-            inference_threads_override: None,
-            num_ctx_override: None,
-            harness_cpus_override: None,
-            subagent_mode: SubagentSchedulingMode::ReservedCoreConcurrent,
-            primary_slot: 0,
-            warmup_mode: WarmupMode::Prefix,
-            min_avail_ram_mib: None,
-            max_swap_used_mib: DEFAULT_MAX_SWAP_USED_MIB,
-            compaction_trigger_tokens: None,
-            default_harness: None,
-            system_prompt_override: None,
-            system_prompt_append: None,
-            lua_init_path: None,
-            lua_capabilities: None,
-            lua_max_instructions: 250_000,
-            lua_max_memory_kib: 16 * 1024,
-            max_steps_default: 8,
-            auto_approve_default: false,
-            llama,
-            fast_llama: LlamaServerConfig::fast_default(),
+            backend: BackendConfig::primary_default(),
+            fast_backend: None,
+            models: ModelsConfig::default(),
+            resources: ResourcePolicyConfig::default(),
+            agent: AgentPolicyConfig::default(),
             orchestrator: OrchestratorConfig::default(),
             tools: ToolPolicyConfig::default(),
             verify: VerifyConfig::default(),
             ide: IdeConfig::default(),
-            backend_exec: BackendExecConfig::default(),
             prompt: PromptConfig::default(),
             sampling: SamplingProfilesConfig::default(),
+            sandbox: SandboxConfig::default(),
+            socket_path: default_socket_path(),
+            db_path: default_sessions_dir(),
         }
     }
 
@@ -197,12 +131,12 @@ impl WispConfig {
         cfg
     }
 
-    /// Return the canonical active mode name (`active_mode` if set, otherwise `machine_profile` slug).
+    /// Return the canonical active mode name (`active_mode` if set, otherwise `profile` slug).
     #[must_use]
     pub fn active_mode_name(&self) -> String {
         self.active_mode
             .clone()
-            .unwrap_or_else(|| self.machine_profile.to_string())
+            .unwrap_or_else(|| self.profile.to_string())
     }
 
     /// Return the Lua [`ModeSpec`] matching the active mode or built-in profile name, if registered.
@@ -212,82 +146,244 @@ impl WispConfig {
         self.modes.get(&key)
     }
 
+    /// Compute the canonical fallback [`ModeSpec`] for a built-in [`MachineProfile`] given live host hardware.
+    #[must_use]
+    pub fn baseline_mode_spec(
+        profile: MachineProfile,
+        preferred_cores: usize,
+        physical_cores: usize,
+        total_ram_mib: u64,
+        available_ram_mib: u64,
+    ) -> ModeSpec {
+        let preferred = preferred_cores.max(1);
+        let phys = physical_cores.max(1);
+        match profile {
+            MachineProfile::DailyDriver => {
+                let reserve_ram = if total_ram_mib > 0 {
+                    (total_ram_mib / 12).clamp(DEFAULT_MIN_AVAIL_RAM_MIB, 4096)
+                } else {
+                    2048
+                };
+                let gate = if available_ram_mib <= 8192 || phys <= 4 {
+                    ConcurrencyGate::MutualExclusion
+                } else {
+                    ConcurrencyGate::ThrottledConcurrent
+                };
+                ModeSpec {
+                    description: Some(profile.description().to_string()),
+                    os_reserved_cores: Some(usize::from(preferred >= 6)),
+                    min_avail_ram_mib: Some(reserve_ram),
+                    max_ram_pct: Some(65),
+                    max_threads: Some(if preferred >= 10 {
+                        preferred.saturating_sub(2).max(1)
+                    } else {
+                        16
+                    }),
+                    max_ctx_cap: None,
+                    nice_level: Some(10),
+                    daemon_worker_threads: Some(1),
+                    concurrency_gate: Some(gate),
+                }
+            }
+            MachineProfile::PureAi => {
+                let gate = if available_ram_mib <= 8192 || phys <= 4 {
+                    ConcurrencyGate::MutualExclusion
+                } else if available_ram_mib <= 20480 || phys < 16 {
+                    ConcurrencyGate::ThrottledConcurrent
+                } else {
+                    ConcurrencyGate::ParallelBudgeted
+                };
+                ModeSpec {
+                    description: Some(profile.description().to_string()),
+                    os_reserved_cores: Some(0),
+                    min_avail_ram_mib: Some(1024),
+                    max_ram_pct: Some(80),
+                    max_threads: Some(16),
+                    max_ctx_cap: None,
+                    nice_level: Some(0),
+                    daemon_worker_threads: Some(2),
+                    concurrency_gate: Some(gate),
+                }
+            }
+            MachineProfile::Eco => {
+                let os_cores = if preferred >= 6 {
+                    2
+                } else if preferred >= 4 {
+                    1
+                } else {
+                    0
+                };
+                let reserve_ram = if total_ram_mib > 0 {
+                    (total_ram_mib / 8).clamp(2048, 6144)
+                } else {
+                    3072
+                };
+                ModeSpec {
+                    description: Some(profile.description().to_string()),
+                    os_reserved_cores: Some(os_cores),
+                    min_avail_ram_mib: Some(reserve_ram),
+                    max_ram_pct: Some(55),
+                    max_threads: Some(16),
+                    max_ctx_cap: Some(4096),
+                    nice_level: Some(10),
+                    daemon_worker_threads: Some(1),
+                    concurrency_gate: Some(ConcurrencyGate::MutualExclusion),
+                }
+            }
+        }
+    }
+
+    /// Resolve the complete effective [`ModeSpec`] combining Lua mode definitions, baseline preset rules, and `resources.*` overrides.
+    #[must_use]
+    pub fn resolved_active_mode_spec(
+        &self,
+        preferred_cores: usize,
+        physical_cores: usize,
+        total_ram_mib: u64,
+        available_ram_mib: u64,
+    ) -> ModeSpec {
+        let mut spec = if self.active_mode.is_none() {
+            Self::baseline_mode_spec(
+                self.profile,
+                preferred_cores,
+                physical_cores,
+                total_ram_mib,
+                available_ram_mib,
+            )
+        } else {
+            ModeSpec::default()
+        };
+
+        if let Some(lua_spec) = self.active_mode_spec() {
+            if lua_spec.description.is_some() {
+                spec.description = lua_spec.description.clone();
+            }
+            if lua_spec.os_reserved_cores.is_some() {
+                spec.os_reserved_cores = lua_spec.os_reserved_cores;
+            }
+            if lua_spec.min_avail_ram_mib.is_some() {
+                spec.min_avail_ram_mib = lua_spec.min_avail_ram_mib;
+            }
+            if lua_spec.max_ram_pct.is_some() {
+                spec.max_ram_pct = lua_spec.max_ram_pct;
+            }
+            if lua_spec.max_threads.is_some() {
+                spec.max_threads = lua_spec.max_threads;
+            }
+            if lua_spec.max_ctx_cap.is_some() {
+                spec.max_ctx_cap = lua_spec.max_ctx_cap;
+            }
+            if lua_spec.nice_level.is_some() {
+                spec.nice_level = lua_spec.nice_level;
+            }
+            if lua_spec.daemon_worker_threads.is_some() {
+                spec.daemon_worker_threads = lua_spec.daemon_worker_threads;
+            }
+            if lua_spec.concurrency_gate.is_some() {
+                spec.concurrency_gate = lua_spec.concurrency_gate;
+            }
+        }
+
+        if let Some(c) = self.resources.os_reserved_cores {
+            spec.os_reserved_cores = Some(c);
+        }
+        if let Some(r) = self.resources.min_avail_ram_mib {
+            spec.min_avail_ram_mib = Some(r);
+        }
+        if let Some(p) = self.resources.max_ram_pct {
+            spec.max_ram_pct = Some(p);
+        }
+        spec
+    }
+
+    /// Return the human-readable description for the active profile or custom mode.
+    #[must_use]
+    pub fn active_profile_description(&self) -> String {
+        if let Some(desc) = self
+            .active_mode_spec()
+            .and_then(|m| m.description.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return desc.to_string();
+        }
+        if self.active_mode.is_none() {
+            return self.profile.description().to_string();
+        }
+        "Custom machine mode registered in Lua".to_string()
+    }
+
     /// Compute the number of physical cores reserved strictly for the OS/desktop/editor.
     #[must_use]
     pub fn effective_os_reserved_cores(&self, preferred_cores: usize) -> usize {
-        if let Some(explicit) = self.os_reserved_cores {
+        if let Some(explicit) = self.resources.os_reserved_cores {
             return explicit.min(preferred_cores.saturating_sub(1));
         }
         if let Some(mode_cores) = self.active_mode_spec().and_then(|m| m.os_reserved_cores) {
             return mode_cores.min(preferred_cores.saturating_sub(1));
         }
-        match self.machine_profile {
-            MachineProfile::PureAi => 0,
-            MachineProfile::DailyDriver => usize::from(preferred_cores >= 6),
-            MachineProfile::Eco => {
-                if preferred_cores >= 6 {
-                    2
-                } else if preferred_cores >= 4 {
-                    1
-                } else {
-                    0
-                }
-            }
-        }
+        let base = Self::baseline_mode_spec(self.profile, preferred_cores, preferred_cores, 0, 0)
+            .os_reserved_cores
+            .unwrap_or(0);
+        base.min(preferred_cores.saturating_sub(1))
     }
 
     /// Compute the effective minimum available RAM reserve (MiB) protecting OS and page cache.
     #[must_use]
     pub fn effective_min_avail_ram_mib(&self, total_ram_mib: u64) -> u64 {
-        if let Some(explicit) = self.min_avail_ram_mib {
+        if let Some(explicit) = self.resources.min_avail_ram_mib {
             return explicit;
         }
         if let Some(mode_ram) = self.active_mode_spec().and_then(|m| m.min_avail_ram_mib) {
             return mode_ram;
         }
-        match self.machine_profile {
-            MachineProfile::PureAi => 1024,
-            MachineProfile::DailyDriver => {
-                if total_ram_mib > 0 {
-                    (total_ram_mib / 12).clamp(DEFAULT_MIN_AVAIL_RAM_MIB, 4096)
-                } else {
-                    2048
-                }
-            }
-            MachineProfile::Eco => {
-                if total_ram_mib > 0 {
-                    (total_ram_mib / 8).clamp(2048, 6144)
-                } else {
-                    3072
-                }
-            }
-        }
+        Self::baseline_mode_spec(self.profile, 4, 4, total_ram_mib, total_ram_mib)
+            .min_avail_ram_mib
+            .unwrap_or(DEFAULT_MIN_AVAIL_RAM_MIB)
+    }
+
+    /// Compute the effective max percentage (`10..=95`) of available RAM allocated to model budgets.
+    #[must_use]
+    pub fn effective_max_ram_pct(&self) -> u64 {
+        let raw = self
+            .resources
+            .max_ram_pct
+            .or_else(|| self.active_mode_spec().and_then(|m| m.max_ram_pct))
+            .unwrap_or(match self.profile {
+                MachineProfile::PureAi => 80,
+                MachineProfile::DailyDriver => 65,
+                MachineProfile::Eco => 55,
+            });
+        raw.clamp(10, 95)
     }
 
     /// Return whether a co-resident `Fast` sidecar endpoint or model is configured and enabled.
     #[must_use]
     pub fn has_fast_sidecar(&self) -> bool {
-        self.orchestrator.mode != OrchestrationMode::SingleModel
-            && (self.fast_llamacpp_url.is_some() || self.fast_llama.model.is_some())
+        self.orchestrator.mode != wisp_proto::OrchestrationMode::SingleModel
+            && self.fast_backend.is_some()
     }
 
     /// Resolve effective orchestration mode given configured settings and available fast sidecar.
     #[must_use]
-    pub fn effective_orchestration_mode(&self, has_sidecar: bool) -> OrchestrationMode {
+    pub fn effective_orchestration_mode(&self, has_sidecar: bool) -> wisp_proto::OrchestrationMode {
         match self.orchestrator.mode {
-            OrchestrationMode::SingleModel => OrchestrationMode::SingleModel,
-            OrchestrationMode::Orchestrator => OrchestrationMode::Orchestrator,
-            OrchestrationMode::Auto => {
+            wisp_proto::OrchestrationMode::SingleModel => {
+                wisp_proto::OrchestrationMode::SingleModel
+            }
+            wisp_proto::OrchestrationMode::Orchestrator => {
+                wisp_proto::OrchestrationMode::Orchestrator
+            }
+            wisp_proto::OrchestrationMode::Auto => {
                 if has_sidecar {
-                    OrchestrationMode::Orchestrator
+                    wisp_proto::OrchestrationMode::Orchestrator
                 } else {
-                    OrchestrationMode::SingleModel
+                    wisp_proto::OrchestrationMode::SingleModel
                 }
             }
         }
     }
 
-    /// Return Tokio daemon worker thread count matched to active mode or `machine_profile`.
+    /// Return Tokio daemon worker thread count matched to active mode or `profile`.
     #[must_use]
     pub fn daemon_worker_threads(&self) -> usize {
         if let Some(n) = self
@@ -296,7 +392,7 @@ impl WispConfig {
         {
             return n.clamp(1, 4);
         }
-        match self.machine_profile {
+        match self.profile {
             MachineProfile::PureAi => 2,
             MachineProfile::DailyDriver | MachineProfile::Eco => 1,
         }
@@ -312,19 +408,102 @@ impl WispConfig {
                 Some(nice.clamp(-20, 19))
             };
         }
-        match self.machine_profile {
+        match self.profile {
             MachineProfile::PureAi => None,
             MachineProfile::DailyDriver | MachineProfile::Eco => Some(10),
         }
     }
 
-    /// Return the configured base URL for the active backend.
+    /// Return the configured base URL for the active primary backend.
     #[must_use]
-    pub fn active_backend_url(&self) -> &str {
-        match self.backend {
-            BackendKind::Ollama => &self.ollama_url,
-            BackendKind::LlamaCpp => &self.llamacpp_url,
-            BackendKind::Mock => "mock://localhost",
-        }
+    pub fn active_backend_url(&self) -> String {
+        self.backend.effective_url()
+    }
+
+    /// Return the configured base URL for `fast_backend` if configured.
+    #[must_use]
+    pub fn fast_backend_url(&self) -> Option<String> {
+        self.fast_backend.as_ref().map(BackendConfig::effective_url)
+    }
+
+    /// Return explicit `Think` model override (`models.think` or fallback `backend.model`).
+    #[must_use]
+    pub fn effective_think_model_override(&self) -> Option<&str> {
+        self.models
+            .think
+            .as_deref()
+            .or(self.backend.model.as_deref())
+    }
+
+    /// Return explicit `Fast` model override (`models.fast` or fallback `fast_backend.model`).
+    #[must_use]
+    pub fn effective_fast_model_override(&self) -> Option<&str> {
+        self.models.fast.as_deref().or_else(|| {
+            self.fast_backend
+                .as_ref()
+                .and_then(|fb| fb.model.as_deref())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wisp_proto::BackendKind;
+
+    #[test]
+    fn baseline_mode_specs_and_resolved_active_mode_preserve_explicit_descriptions() {
+        let mut cfg = WispConfig::default();
+        let baseline =
+            WispConfig::baseline_mode_spec(MachineProfile::DailyDriver, 6, 6, 16384, 8192);
+        assert_eq!(
+            baseline.description.as_deref(),
+            Some(MachineProfile::DailyDriver.description())
+        );
+        assert_eq!(baseline.max_ram_pct, Some(65));
+        assert!(baseline.concurrency_gate.is_some());
+
+        // Custom mode override should merge on top of baseline and keep description if omitted
+        cfg.modes.insert(
+            "daily_driver".to_string(),
+            ModeSpec {
+                description: None,
+                max_ram_pct: Some(72),
+                ..Default::default()
+            },
+        );
+        let resolved = cfg.resolved_active_mode_spec(6, 6, 16384, 8192);
+        assert_eq!(resolved.max_ram_pct, Some(72));
+        assert_eq!(
+            resolved.description.as_deref(),
+            Some(MachineProfile::DailyDriver.description())
+        );
+        assert_eq!(resolved.concurrency_gate, baseline.concurrency_gate);
+    }
+
+    #[test]
+    fn backend_config_paths_handle_root_and_v1_prefixed_urls_and_redact_auth() {
+        let mut root_backend = BackendConfig::primary_default();
+        root_backend.kind = BackendKind::OpenAi;
+        root_backend.url = Some("https://api.example.com".to_string());
+        root_backend.api_key = Some("sk-secret-literal".to_string());
+        assert_eq!(root_backend.effective_url(), "https://api.example.com");
+        assert!(!root_backend.url_has_base_path());
+        assert_eq!(root_backend.effective_chat_path(), "/v1/chat/completions");
+        assert_eq!(root_backend.effective_models_path(), "/v1/models");
+        assert_eq!(root_backend.effective_health_path(), "/v1/models");
+        assert_eq!(root_backend.auth_summary(), "literal (redacted)");
+
+        let mut prefixed_backend = BackendConfig::primary_default();
+        prefixed_backend.kind = BackendKind::OpenAi;
+        prefixed_backend.url = Some("https://openrouter.ai/api/v1".to_string());
+        prefixed_backend.api_key_env = Some("OPENROUTER_API_KEY".to_string());
+        assert!(prefixed_backend.url_has_base_path());
+        assert_eq!(prefixed_backend.effective_chat_path(), "/chat/completions");
+        assert_eq!(prefixed_backend.effective_models_path(), "/models");
+        assert_eq!(
+            prefixed_backend.auth_summary(),
+            "env:OPENROUTER_API_KEY (unset)"
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! `wisp server <cmd|start|stop>` managed `llama-server` command handlers.
+//! `wisp server <cmd|start|stop>` managed backend command handlers.
 
 use std::fs;
 use std::path::PathBuf;
@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 use wisp_core::config::WispConfig;
-use wisp_core::inference::llamacpp::{format_launch_command, resolve_llama_launch_spec};
+use wisp_core::inference::llamacpp::{format_launch_command, resolve_backend_launch_spec};
 
 use crate::cli::ServerAction;
 use crate::output::{CliOutput, ServerCmdReport, ServerLifecycleReport};
@@ -14,7 +14,7 @@ use crate::output::{CliOutput, ServerCmdReport, ServerLifecycleReport};
 pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOutput) -> Result<()> {
     match action {
         ServerAction::Cmd { model, fast, raw } => {
-            let spec = resolve_llama_launch_spec(config, fast, model.as_deref())?;
+            let spec = resolve_backend_launch_spec(config, fast, model.as_deref())?;
             let command = format_launch_command(&spec.program, &spec.args);
             if raw && !out.as_json {
                 println!("{command}");
@@ -29,18 +29,23 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOut
             })
         }
         ServerAction::Start { fast } => {
-            let spec = resolve_llama_launch_spec(config, fast, None)?;
+            let spec = resolve_backend_launch_spec(config, fast, None)?;
             let mut cmd = Command::new(&spec.program);
             cmd.args(&spec.args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            if !fast {
-                if let Some(ref cwd) = config.backend_exec.cwd {
+            let exec_cfg = if fast {
+                config.fast_backend.as_ref().map(|b| &b.exec)
+            } else {
+                Some(&config.backend.exec)
+            };
+            if let Some(exec) = exec_cfg {
+                if let Some(ref cwd) = exec.cwd {
                     cmd.current_dir(cwd);
                 }
-                if !config.backend_exec.env.is_empty() {
-                    cmd.envs(&config.backend_exec.env);
+                if !exec.env.is_empty() {
+                    cmd.envs(&exec.env);
                 }
             }
             let child = cmd
@@ -99,7 +104,7 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOut
 }
 
 const fn target_label(fast: bool) -> &'static str {
-    if fast { "fast_llama" } else { "llama" }
+    if fast { "fast_backend" } else { "backend" }
 }
 
 fn server_pid_path(fast: bool) -> PathBuf {

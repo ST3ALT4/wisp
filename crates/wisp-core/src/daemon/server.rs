@@ -43,23 +43,28 @@ pub async fn serve_until_shutdown(
     runtime: Arc<DaemonRuntime>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), CoreError> {
-    if let Ok(state) = runtime
+    match runtime
         .lua_worker
         .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
         .await
     {
-        let prev = runtime.config.read().await.clone();
-        let mut next = prev.clone();
-        apply_lua_state(&mut next, &state);
-        if let Err(err) = runtime.rebuild_providers_if_changed(&prev, &next).await {
-            tracing::warn!(error = %err, "failed updating providers from Lua startup config");
+        Ok(state) => {
+            let prev = runtime.config.read().await.clone();
+            let mut next = prev.clone();
+            apply_lua_state(&mut next, &state);
+            if let Err(err) = runtime.rebuild_providers_if_changed(&prev, &next).await {
+                tracing::warn!(error = %err, "failed updating providers from Lua startup config");
+            }
+            *runtime.config.write().await = next;
         }
-        *runtime.config.write().await = next;
+        Err(err) => {
+            tracing::warn!(error = %err, "failed loading Lua startup config");
+        }
     }
 
     runtime.ensure_primary_backend_started().await;
 
-    if runtime.config.read().await.warmup_mode != WarmupMode::Off {
+    if runtime.config.read().await.models.warmup != WarmupMode::Off {
         let rt_warm = Arc::clone(&runtime);
         tokio::spawn(async move {
             rt_warm.run_startup_warmup().await;
@@ -122,8 +127,9 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                     let cfg = rt_watch.config.read().await;
                     let floor = cfg.effective_min_avail_ram_mib(mem.total_mib);
                     let critical_ram = mem.available_mib > 0 && mem.available_mib < floor.saturating_sub(512).max(1024);
-                    let swap_crit = cfg.max_swap_used_mib > 0 && mem.swap_used_mib > cfg.max_swap_used_mib * 2;
-                    let slot = cfg.primary_slot;
+                    let swap_crit = cfg.resources.max_swap_used_mib > 0
+                        && mem.swap_used_mib > cfg.resources.max_swap_used_mib * 2;
+                    let slot = cfg.models.primary_slot;
                     drop(cfg);
 
                     for (cid, model, reason) in rt_watch

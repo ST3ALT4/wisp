@@ -9,7 +9,7 @@ use super::layout::{
     wrap_plain,
 };
 use super::{UiContext, style_bold, style_err, style_muted, style_ok, style_title, style_warn};
-use crate::output::StatusTone;
+use crate::output::{ConfigBackendView, ConfigShowReport, StatusTone};
 
 impl UiContext {
     /// Render a uniform action or status report with section banner, status dot, and aligned KV rows.
@@ -139,7 +139,8 @@ impl UiContext {
             self.style(false, style_bold(), &report.backend.to_string()),
             report.backend_url
         );
-        let sidecar = config.fast_llamacpp_url.as_deref().unwrap_or("-");
+        let fast_url = config.fast_backend_url();
+        let sidecar = fast_url.as_deref().unwrap_or("-");
         let policy_summary = [
             format!(
                 "profile={} (os_cores={reserved_os})",
@@ -148,10 +149,13 @@ impl UiContext {
             format!("mode={}", config.orchestrator.mode),
             format!("lifeline={}", config.orchestrator.child_lifeline),
             format!("ide={}", config.ide.adapter),
-            format!("slot={}", config.primary_slot),
-            format!("warmup={}", config.warmup_mode),
+            format!("slot={}", config.models.primary_slot),
+            format!("warmup={}", config.models.warmup),
             format!("reserve={} MiB", format_u64(eff_reserve)),
-            format!("swap_cap={} MiB", format_u64(config.max_swap_used_mib)),
+            format!(
+                "swap_cap={} MiB",
+                format_u64(config.resources.max_swap_used_mib)
+            ),
         ]
         .join(&format!(" {} ", g.bullet));
 
@@ -167,6 +171,7 @@ impl UiContext {
             ));
         }
         backend_rows.push(KvRow::plain("Policy", policy_summary));
+        backend_rows.push(KvRow::plain("Profile", config.active_profile_description()));
         backend_rows.push(KvRow::plain("Store", config.db_path.display().to_string()));
         push_kv_block(self, &mut lines, &backend_rows);
 
@@ -638,6 +643,169 @@ impl UiContext {
         lines.join("\n")
     }
 
+    /// Render the complete explicit configuration report for `wisp config show`.
+    #[must_use]
+    pub fn render_config_show(&self, cfg: &ConfigShowReport) -> String {
+        let g = self.glyphs();
+        let mut lines = vec![section_banner(
+            self,
+            &format!("wisp config show {} Profile", g.bullet),
+        )];
+        let gate_str = cfg
+            .active_mode
+            .concurrency_gate
+            .as_deref()
+            .unwrap_or("auto");
+        let mode_summary = format!(
+            "os_cores={} {} min_ram={} MiB {} max_ram={}% {} max_threads={} {} max_ctx={} {} nice={} {} daemon_threads={} {} gate={gate_str}",
+            cfg.active_mode
+                .os_reserved_cores
+                .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+            g.bullet,
+            cfg.active_mode
+                .min_avail_ram_mib
+                .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+            g.bullet,
+            cfg.active_mode.max_ram_pct.unwrap_or(cfg.max_ram_pct),
+            g.bullet,
+            cfg.active_mode
+                .max_threads
+                .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+            g.bullet,
+            cfg.active_mode
+                .max_ctx_cap
+                .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+            g.bullet,
+            cfg.active_mode.nice_level.unwrap_or(0),
+            g.bullet,
+            cfg.active_mode.daemon_worker_threads.unwrap_or(1),
+            g.bullet,
+        );
+        push_kv_block(
+            self,
+            &mut lines,
+            &[
+                KvRow::plain("Active", cfg.profile.as_str()),
+                KvRow::plain("Meaning", cfg.profile_description.as_str()),
+                KvRow::plain("Resolved", mode_summary),
+            ],
+        );
+
+        lines.push(String::new());
+        lines.push(section_banner(self, "Backends"));
+        let mut backend_rows = vec![
+            KvRow::plain("Primary", format_backend_summary(&cfg.backend, g.bullet)),
+            KvRow::plain(
+                "Primary Paths",
+                format!(
+                    "chat={} {} models={} {} health={}",
+                    cfg.backend.chat_path,
+                    g.bullet,
+                    cfg.backend.models_path,
+                    g.bullet,
+                    cfg.backend.health_path
+                ),
+            ),
+        ];
+        if let Some(ref fb) = cfg.fast_backend {
+            backend_rows.push(KvRow::plain("Fast", format_backend_summary(fb, g.bullet)));
+        } else {
+            backend_rows.push(KvRow::plain("Fast", "- (not configured)"));
+        }
+        push_kv_block(self, &mut lines, &backend_rows);
+
+        lines.push(String::new());
+        lines.push(section_banner(self, "Models, Resources & Agent"));
+        let models_line = format!(
+            "tier={} {} think={} {} fast={} {} threads={} {} ctx={} {} warmup={} {} slot={}",
+            cfg.default_tier,
+            g.bullet,
+            cfg.think_model.as_deref().unwrap_or("auto"),
+            g.bullet,
+            cfg.fast_model.as_deref().unwrap_or("auto"),
+            g.bullet,
+            cfg.threads
+                .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+            g.bullet,
+            cfg.num_ctx
+                .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+            g.bullet,
+            cfg.warmup,
+            g.bullet,
+            cfg.primary_slot,
+        );
+        let res_line = format!(
+            "os_cores={} {} min_ram={} MiB {} max_ram={}% {} swap_cap={} MiB {} subagent={}",
+            cfg.os_reserved_cores,
+            g.bullet,
+            cfg.min_avail_ram_mib,
+            g.bullet,
+            cfg.max_ram_pct,
+            g.bullet,
+            cfg.max_swap_used_mib,
+            g.bullet,
+            cfg.subagent_mode,
+        );
+        let agent_line = format!(
+            "max_steps={} {} auto_approve={} {} compact_at={} {} harness={} {} orch={} {} lifeline={}",
+            cfg.max_steps,
+            g.bullet,
+            cfg.auto_approve,
+            g.bullet,
+            cfg.compaction_trigger_tokens
+                .map_or_else(|| "auto".to_string(), |v| v.to_string()),
+            g.bullet,
+            cfg.default_harness.as_deref().unwrap_or("-"),
+            g.bullet,
+            cfg.orchestration_mode,
+            g.bullet,
+            cfg.child_lifeline,
+        );
+        let policy_line = format!(
+            "tools_timeout={}s {} auto_verify={} {} lsp_diag={} {} ide={} {} sandbox_caps=[{}]",
+            cfg.command_timeout_secs,
+            g.bullet,
+            cfg.auto_verify,
+            g.bullet,
+            cfg.lsp_diagnostics,
+            g.bullet,
+            cfg.ide_adapter,
+            g.bullet,
+            cfg.sandbox_capabilities.join(", "),
+        );
+        push_kv_block(
+            self,
+            &mut lines,
+            &[
+                KvRow::plain("Models", models_line),
+                KvRow::plain("Resources", res_line),
+                KvRow::plain("Agent", agent_line),
+                KvRow::plain("Policy", policy_line),
+                KvRow::plain("Init Lua", cfg.init_lua.as_str()),
+            ],
+        );
+
+        lines.push(String::new());
+        lines.push(section_banner(
+            self,
+            &format!("Available Modes ({})", cfg.modes.len()),
+        ));
+        let mode_rows: Vec<KvRow<'_>> = cfg
+            .modes
+            .iter()
+            .map(|(name, spec)| {
+                let desc = spec
+                    .description
+                    .as_deref()
+                    .unwrap_or("Custom mode without description");
+                KvRow::plain(name.as_str(), desc)
+            })
+            .collect();
+        push_kv_block(self, &mut lines, &mode_rows);
+
+        lines.join("\n")
+    }
+
     /// Render `wisp reload` summary cleanly.
     #[must_use]
     pub fn render_reload(&self, hooks: usize, tools: usize, harnesses: &[String]) -> String {
@@ -668,4 +836,12 @@ fn model_role_badge(name: &str, profile: &wisp_proto::AdaptiveProfile) -> &'stat
         (false, true) => " [think]",
         (false, false) => "",
     }
+}
+
+fn format_backend_summary(b: &ConfigBackendView, bullet: &str) -> String {
+    let model = b.model.as_deref().unwrap_or("auto");
+    format!(
+        "{} ({}) {bullet} model={model} {bullet} auth={} {bullet} tools={}",
+        b.kind, b.url, b.auth, b.supports_tools
+    )
 }

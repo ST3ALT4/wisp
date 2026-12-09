@@ -1,27 +1,39 @@
-//! `wisp config <init|path>` command handlers.
+//! `wisp config <init|show|path>` command handlers.
 
-use std::fs;
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
-use std::path::Path;
 
 use anyhow::Result;
 use wisp_core::config::{
-    WispConfig, default_lua_init_path, default_trust_path, render_default_init_lua,
+    ModeSpec, WispConfig, default_lua_init_path, default_trust_path, ensure_default_config_bundle,
+    ensure_support_files_for_init, support_paths_for_init,
 };
+use wisp_core::sysprobe::{probe_host_for_config, probe_memory_snapshot};
+use wisp_proto::MachineProfile;
 
 use crate::cli::ConfigAction;
-use crate::output::{CliOutput, ConfigFileInitStatus, ConfigInitReport, ConfigPathsReport};
+use crate::client::apply_user_lua_setup_for_cli;
+use crate::output::{
+    CliOutput, ConfigBackendView, ConfigFileInitStatus, ConfigInitReport, ConfigModeView,
+    ConfigPathsReport, ConfigShowReport,
+};
 use crate::ui::run_interactive_bootstrap;
 
 pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOutput) -> Result<()> {
     let init_path = config
-        .lua_init_path
+        .sandbox
+        .init_path
         .clone()
         .unwrap_or_else(default_lua_init_path);
+    let support = support_paths_for_init(&init_path);
 
     match action {
         ConfigAction::Path => out.emit(&ConfigPathsReport {
             init_lua: init_path.display().to_string(),
+            lua_dir: support.lua_dir.display().to_string(),
+            profiles_lua: support.profiles_lua.display().to_string(),
+            meta_lua: support.meta_lua.display().to_string(),
+            luarc_json: support.luarc_json.display().to_string(),
             trust: default_trust_path().display().to_string(),
             sessions: config.db_path.display().to_string(),
             socket: config.socket_path.display().to_string(),
@@ -33,32 +45,156 @@ pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOut
                 && io::stdout().is_terminal()
                 && (!init_path.exists() || force)
             {
-                let _ = run_interactive_bootstrap(&out.ui, config, &init_path)?;
+                if run_interactive_bootstrap(&out.ui, config, &init_path)?.is_some() {
+                    let entries = ensure_support_files_for_init(&init_path, force)?;
+                    for entry in entries {
+                        eprintln!(
+                            "  {} {} ({})",
+                            entry.name,
+                            entry.path.display(),
+                            entry.status
+                        );
+                    }
+                }
                 return Ok(());
             }
 
-            let lua_status =
-                write_if_missing_or_force(&init_path, &render_default_init_lua(), force)?;
+            let report = ensure_default_config_bundle(&init_path, force)?;
+            let files = report
+                .files
+                .into_iter()
+                .map(|entry| ConfigFileInitStatus {
+                    name: entry.name,
+                    path: entry.path.display().to_string(),
+                    status: entry.status,
+                })
+                .collect();
 
-            out.emit(&ConfigInitReport {
-                files: vec![ConfigFileInitStatus {
-                    name: "init.lua",
-                    path: init_path.display().to_string(),
-                    status: lua_status,
-                }],
-            })
+            out.emit(&ConfigInitReport { files })
+        }
+        ConfigAction::Show => {
+            let mut effective = config.clone();
+            apply_user_lua_setup_for_cli(&mut effective)?;
+            let report = build_config_show_report(&effective, &init_path);
+            out.emit(&report)
         }
     }
 }
 
-fn write_if_missing_or_force(path: &Path, content: &str, force: bool) -> Result<&'static str> {
-    if !path.exists() || force {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, content)?;
-        Ok("wrote")
-    } else {
-        Ok("exists")
+pub(crate) fn build_config_show_report(
+    cfg: &WispConfig,
+    init_path: &std::path::Path,
+) -> ConfigShowReport {
+    let host = probe_host_for_config(cfg);
+    let mem = probe_memory_snapshot();
+    let active_spec = cfg.resolved_active_mode_spec(
+        host.preferred_inference_cores,
+        host.physical_cores,
+        host.total_ram_mib,
+        mem.available_mib,
+    );
+
+    let mut modes = BTreeMap::new();
+    for builtin in [
+        MachineProfile::DailyDriver,
+        MachineProfile::PureAi,
+        MachineProfile::Eco,
+    ] {
+        let key = builtin.to_string();
+        let spec = WispConfig::baseline_mode_spec(
+            builtin,
+            host.preferred_inference_cores,
+            host.physical_cores,
+            host.total_ram_mib,
+            mem.available_mib,
+        );
+        modes.insert(key, mode_view_from_spec(&spec));
+    }
+    for (name, spec) in &cfg.modes {
+        modes.insert(name.clone(), mode_view_from_spec(spec));
+    }
+
+    let backend = ConfigBackendView::from_config(&cfg.backend);
+    let fast_backend = cfg
+        .fast_backend
+        .as_ref()
+        .map(ConfigBackendView::from_config);
+
+    ConfigShowReport {
+        profile: cfg.active_mode_name(),
+        profile_description: cfg.active_profile_description(),
+        active_mode: mode_view_from_spec(&active_spec),
+        backend,
+        fast_backend,
+        default_tier: cfg.models.default_tier.to_string(),
+        think_model: cfg
+            .effective_think_model_override()
+            .map(ToString::to_string),
+        fast_model: cfg.effective_fast_model_override().map(ToString::to_string),
+        threads: cfg.models.threads,
+        num_ctx: cfg.models.num_ctx,
+        warmup: cfg.models.warmup.to_string(),
+        primary_slot: cfg.models.primary_slot,
+        os_reserved_cores: cfg.effective_os_reserved_cores(host.preferred_inference_cores),
+        min_avail_ram_mib: cfg.effective_min_avail_ram_mib(host.total_ram_mib),
+        max_ram_pct: cfg.effective_max_ram_pct(),
+        max_swap_used_mib: cfg.resources.max_swap_used_mib,
+        harness_cpus: cfg.resources.harness_cpus.clone(),
+        subagent_mode: cfg.resources.subagent_mode.to_string(),
+        max_steps: cfg.agent.max_steps,
+        auto_approve: cfg.agent.auto_approve,
+        compaction_trigger_tokens: cfg.agent.compaction_trigger_tokens,
+        default_harness: cfg.agent.default_harness.clone(),
+        orchestration_mode: cfg.orchestrator.mode.to_string(),
+        child_lifeline: cfg.orchestrator.child_lifeline.to_string(),
+        child_slot: cfg.orchestrator.child_slot,
+        spawn_child_server: cfg.orchestrator.spawn_child_server,
+        roles: cfg.orchestrator.roles.keys().cloned().collect(),
+        tools_max: cfg.tools.max_tools,
+        tools_enabled: cfg.tools.enabled.clone(),
+        tools_disabled: cfg.tools.disabled.clone(),
+        command_timeout_secs: cfg.tools.command_timeout_secs,
+        find_ignore: cfg.tools.find_ignore.clone(),
+        git_diff_context: cfg.tools.git_diff_context,
+        auto_verify: cfg.verify.auto_verify,
+        lsp_diagnostics: cfg.verify.lsp_diagnostics,
+        verify_command: cfg.verify.command.clone(),
+        verify_timeout_secs: cfg.verify.timeout_secs,
+        ide_adapter: cfg.ide.adapter.clone(),
+        ide_socket: cfg.ide.socket.clone(),
+        ide_max_diagnostics: cfg.ide.max_diagnostics,
+        ide_interactive_approval: cfg.ide.interactive_approval,
+        prompt_system_custom: cfg.prompt.system.is_some(),
+        prompt_append: cfg.prompt.append.clone(),
+        prompt_user_prefix: cfg.prompt.user_prefix.clone(),
+        prompt_user_suffix: cfg.prompt.user_suffix.clone(),
+        prompt_stop: cfg.prompt.stop.clone(),
+        sandbox_capabilities: cfg.sandbox.capabilities.clone().unwrap_or_else(|| {
+            vec![
+                "fs_read".to_string(),
+                "ide_rpc".to_string(),
+                "infer".to_string(),
+            ]
+        }),
+        sandbox_max_instructions: cfg.sandbox.max_instructions_per_hook,
+        sandbox_max_memory_kib: cfg.sandbox.max_memory_kib,
+        init_lua: init_path.display().to_string(),
+        socket: cfg.socket_path.display().to_string(),
+        sessions: cfg.db_path.display().to_string(),
+        modes,
+    }
+}
+
+fn mode_view_from_spec(spec: &ModeSpec) -> ConfigModeView {
+    ConfigModeView {
+        description: spec.description.clone(),
+        os_reserved_cores: spec.os_reserved_cores,
+        min_avail_ram_mib: spec.min_avail_ram_mib,
+        max_ram_pct: spec.max_ram_pct,
+        max_threads: spec.max_threads,
+        max_ctx_cap: spec.max_ctx_cap,
+        nice_level: spec.nice_level,
+        daemon_worker_threads: spec.daemon_worker_threads,
+        concurrency_gate: spec.concurrency_gate.map(|g| g.to_string()),
     }
 }

@@ -1,10 +1,43 @@
 -- ~/.config/wisp/init.lua — Wisp configuration entrypoint
--- Split optional modules into `~/.config/wisp/lua/*.lua` and load via `require("...")`.
--- Full reference: docs/CONFIGURATION.md & docs/LUA_GUIDE.md
+-- LuaLS type-checking and hover documentation are configured via `.luarc.json` + `lua/wisp_meta.lua`.
+-- Run `wisp config show` anytime to inspect every resolved default and active profile setting.
+
+-- Register explicit built-in presets ("daily_driver", "pure_ai", "eco") with descriptions.
+require("profiles")
 
 wisp.setup({
-  backend = "llama_cpp", -- "llama_cpp" | "ollama" | "mock"
-  machine_profile = "daily_driver", -- "daily_driver" | "pure_ai" | "eco"
+  -- Active hardware/OS profile (defined explicitly in `lua/profiles.lua`):
+  --   "daily_driver": Desktop/laptop default — reserves 1 OS core on >=6-core hosts,
+  --                   keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, tools at nice 10.
+  --   "pure_ai":      Dedicated inference node — 0 OS cores reserved, 80% RAM cap, nice 0.
+  --   "eco":          Battery & quiet — reserves up to 2 OS cores, 55% RAM cap, <=4096 ctx.
+  profile = "daily_driver",
 
-  -- llama = { model = "/path/to/model.gguf", auto_start = true },
+  -- Primary inference backend: "llama_cpp" | "ollama" | "openai" | "mock"
+  backend = {
+    kind = "llama_cpp",
+    -- Linux default when `url` is nil: unix://$XDG_RUNTIME_DIR/wisp-llama.sock
+    -- For Ollama: { kind = "ollama", url = "http://127.0.0.1:11434", model = "qwen3:4b" }
+    -- For any OpenAI-compatible HTTP/HTTPS/UDS server (vLLM, LM Studio, OpenRouter, etc.):
+    --   { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY", model = "gpt-4o-mini" }
+    llama = {
+      -- model = "/path/to/model.gguf",
+      -- auto_start = true,
+    },
+  },
+
+  -- Optional fast/sidecar backend (supports any backend kind, URL, auth, or local process):
+  -- fast_backend = {
+  --   kind = "ollama",
+  --   url = "http://127.0.0.1:11434",
+  --   model = "qwen2.5-coder:0.5b",
+  -- },
+
+  -- Active defaults (uncomment to customize; hover any field in your editor or run `wisp config show`):
+  -- models = { default_tier = "think", warmup = "prefix", primary_slot = 0 },
+  -- resources = { max_swap_used_mib = 512, subagent_mode = "reserved_core" },
+  -- agent = { max_steps = 8, auto_approve = false },
+  -- orchestrator = { mode = "auto", child_lifeline = "free_immediately", idle_ttl_secs = 30 },
+  -- verify = { auto_verify = true, lsp_diagnostics = true },
+  -- ide = { adapter = "auto", max_diagnostics = 15, interactive_approval = true },
 })

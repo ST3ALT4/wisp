@@ -29,6 +29,7 @@
   - Any OpenAI-compatible server launched via `backend_exec` in Lua
 - **Optional:**
   - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for modular Lua configuration, custom `sysinfo` modes, hooks, tools, and harnesses
+  - `lua-language-server` (`lua_ls`) for IDE autocompletion and type checking via generated `.luarc.json` and `lua/wisp_meta.lua`
   - [`wisp.nvim`](../wisp.nvim) for Neovim (`>= 0.12.7`) docked sidebar, floating diff review, and zero-duplicate `vim.lsp` bridge over `--ide-socket`
 
 ### Build & Install from Source
@@ -54,12 +55,19 @@ cargo build --release --workspace
 wisp config init            # Interactive setup wizard in TTY (or --defaults for non-interactive)
 ```
 
-This writes a minimal `~/.config/wisp/init.lua` under `$XDG_CONFIG_HOME/wisp/` (`wisp.setup({...})`). Optional custom modules, hooks, and harnesses go under `~/.config/wisp/lua/*.lua` loaded via `require(...)`. *(In non-TTY environments, `wisp` creates a minimal default `init.lua` automatically if missing; running bare `wisp` in an interactive TTY launches first-run setup.)*
+This writes a streamlined, explicit config bundle under `$XDG_CONFIG_HOME/wisp/`:
+- `init.lua` (`wisp.setup({...})`)
+- `lua/profiles.lua` (explicitly defines and describes `daily_driver`, `pure_ai`, and `eco`)
+- `lua/wisp_meta.lua` (LuaLS `---@meta` type definitions)
+- `.luarc.json` (LuaLS workspace config for `~/.config/wisp/`)
 
-Verify all active paths at any time:
+*(In non-TTY environments, `wisp` creates the default bundle automatically if missing; running bare `wisp` in an interactive TTY launches first-run setup.)*
+
+Verify all active paths or inspect resolved settings at any time:
 
 ```bash
 wisp config path
+wisp config show
 ```
 
 ### Step 2 — Check Hardware & Model Discovery
@@ -75,34 +83,42 @@ wisp doctor --no-daemon
 ### Step 3 — Connect Your Model Backend
 
 #### Option A: Local `llama-server` (Linux Unix Socket Default)
-On Linux, `wisp` defaults `llama.host` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (`unix://...`). Set `llama.model` in `~/.config/wisp/init.lua`, and let `wisp` pin `-t`, `-c`, `-fa`, and `taskset` CPU affinity:
+On Linux, `wisp` defaults `backend.url` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (`unix://...`) when `backend.kind = "llama_cpp"`. Set `backend.model` in `~/.config/wisp/init.lua`, and let `wisp` pin `-t`, `-c`, `-fa`, and `taskset` CPU affinity:
 
 ```bash
 # Inspect the generated launch command
 wisp server cmd --model /path/to/model.gguf
 
-# Launch detached llama-server manually (or set `llama.auto_start = true` in init.lua)
+# Launch detached llama-server manually (or set `backend.llama.auto_start = true` in init.lua)
 wisp server start
 ```
 
-#### Option B: Custom Backend Runner (`backend_exec`) or `Ollama`
+#### Option B: `Ollama`, OpenAI-Compatible, or Custom Backend Runner (`backend.exec`)
 In `~/.config/wisp/init.lua`:
 
 ```lua
 wisp.setup({
-  backend = "ollama", -- or "llama_cpp"
-  ollama_url = "http://127.0.0.1:11434",
-  -- Or use `backend_exec = { cmd = "...", args = {...}, auto_start = true }` for any custom server
+  profile = "daily_driver", -- defined explicitly in lua/profiles.lua
+  backend = {
+    kind = "openai", -- "llama_cpp" | "ollama" | "openai" | "mock"
+    url = "https://api.openai.com/v1",
+    model = "gpt-4o-mini",
+    api_key_env = "OPENAI_API_KEY",
+    -- Or use `exec = { cmd = "...", args = {...}, auto_start = true }` for any local server
+  },
 })
 ```
 
 #### Option C: Remote Machine over Tailscale
-Expose `llama-server` or `Ollama` on the remote host's Tailscale interface (`100.x.y.z` or MagicDNS hostname), then point `wisp` to that `http://` URL (`wisp` compiles out TLS/HTTP2 overhead and uses `TCP_NODELAY` + `30s` keepalive + `5s`/`8s` timeouts):
+Expose `llama-server`, `Ollama`, or any OpenAI-compatible server on the remote host's Tailscale interface (`100.x.y.z` or MagicDNS hostname), then point `wisp` to that `http://` or `https://` URL (`wisp` uses HTTP/1.1 `TCP_NODELAY`, `30s` keepalive, `hyper-rustls` for TLS, and `5s`/`8s` timeouts):
 
 ```lua
 wisp.setup({
-  backend = "llama_cpp",
-  llamacpp_url = "http://my-workstation.tailnet-abc.ts.net:8080",
+  profile = "daily_driver",
+  backend = {
+    kind = "llama_cpp",
+    url = "http://my-workstation.tailnet-abc.ts.net:8080",
+  },
 })
 ```
 

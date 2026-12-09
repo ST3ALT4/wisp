@@ -3,38 +3,65 @@
 use std::env;
 use std::path::PathBuf;
 
+use wisp_proto::BackendKind;
+
 use super::WispConfig;
 use super::parsers::{
     apply_profile_or_mode, normalize_http_url, parse_backend_kind, parse_child_lifeline,
     parse_cpu_list, parse_model_tier, parse_orchestration_mode, parse_subagent_mode,
     parse_warmup_mode,
 };
+use super::types::BackendConfig;
 
 impl WispConfig {
     /// Apply `WISP_*` environment variable overrides on top of loaded config.
     pub fn apply_env_overrides(&mut self) {
         if let Some(raw) = non_empty_env("WISP_BACKEND") {
-            self.backend = parse_backend_kind(&raw);
+            self.backend.kind = parse_backend_kind(&raw);
         }
+        if let Some(raw) =
+            non_empty_env("WISP_BACKEND_URL").or_else(|| non_empty_env("WISP_LLAMACPP_URL"))
+        {
+            self.backend.url = Some(normalize_http_url(&raw));
+        } else if self.backend.kind == BackendKind::Ollama
+            && let Some(raw) = non_empty_env("OLLAMA_HOST")
+        {
+            self.backend.url = Some(normalize_http_url(&raw));
+        }
+        if let Some(raw) = non_empty_env("WISP_BACKEND_MODEL") {
+            self.backend.model = Some(raw);
+        }
+        if let Some(raw) = non_empty_env("WISP_API_KEY") {
+            self.backend.api_key = Some(raw);
+        }
+        if let Some(raw) = non_empty_env("WISP_API_KEY_ENV") {
+            self.backend.api_key_env = Some(raw);
+        }
+
+        if let Some(raw) = non_empty_env("WISP_FAST_BACKEND") {
+            let fb = self
+                .fast_backend
+                .get_or_insert_with(BackendConfig::fast_default);
+            fb.kind = parse_backend_kind(&raw);
+        }
+        if let Some(raw) = non_empty_env("WISP_FAST_BACKEND_URL")
+            .or_else(|| non_empty_env("WISP_FAST_LLAMACPP_URL"))
+        {
+            let fb = self
+                .fast_backend
+                .get_or_insert_with(BackendConfig::fast_default);
+            fb.url = Some(normalize_http_url(&raw));
+        }
+
         if let Some(raw) = non_empty_env("WISP_PROFILE") {
             apply_profile_or_mode(self, &raw);
         }
         if let Some(raw) = non_empty_env("WISP_OS_CORES") {
             if raw.eq_ignore_ascii_case("auto") {
-                self.os_reserved_cores = None;
+                self.resources.os_reserved_cores = None;
             } else if let Ok(n) = raw.parse::<usize>() {
-                self.os_reserved_cores = Some(n);
+                self.resources.os_reserved_cores = Some(n);
             }
-        }
-        if let Some(raw) = non_empty_env("OLLAMA_HOST") {
-            self.ollama_url = normalize_http_url(&raw);
-        }
-        if let Some(raw) = non_empty_env("WISP_LLAMACPP_URL") {
-            self.llamacpp_url = normalize_http_url(&raw);
-            self.llamacpp_url_explicit = true;
-        }
-        if let Some(raw) = non_empty_env("WISP_FAST_LLAMACPP_URL") {
-            self.fast_llamacpp_url = Some(normalize_http_url(&raw));
         }
 
         if let Some(v) = env::var_os("WISP_SOCKET").filter(|v| !v.is_empty()) {
@@ -47,63 +74,63 @@ impl WispConfig {
             self.db_path = PathBuf::from(v);
         }
         if let Some(raw) = non_empty_env("WISP_DEFAULT_TIER") {
-            self.default_tier = parse_model_tier(&raw);
+            self.models.default_tier = parse_model_tier(&raw);
         }
         if let Some(v) = non_empty_env("WISP_FAST_MODEL") {
-            self.fast_model_override = Some(v);
+            self.models.fast = Some(v);
         }
         if let Some(v) = non_empty_env("WISP_THINK_MODEL") {
-            self.think_model_override = Some(v);
+            self.models.think = Some(v);
         }
         if let Some(n) = non_empty_env("WISP_THREADS").and_then(|s| s.parse::<usize>().ok())
             && n > 0
         {
-            self.inference_threads_override = Some(n);
+            self.models.threads = Some(n);
         }
         if let Some(n) = non_empty_env("WISP_NUM_CTX").and_then(|s| s.parse::<u32>().ok())
             && n >= 256
         {
-            self.num_ctx_override = Some(n);
+            self.models.num_ctx = Some(n);
         }
         if let Some(s) = non_empty_env("WISP_HARNESS_CPUS") {
-            self.harness_cpus_override = Some(parse_cpu_list(&s));
+            self.resources.harness_cpus = Some(parse_cpu_list(&s));
         }
         if let Some(raw) = non_empty_env("WISP_SUBAGENT_MODE") {
-            self.subagent_mode = parse_subagent_mode(&raw);
+            self.resources.subagent_mode = parse_subagent_mode(&raw);
         }
         if let Some(n) = non_empty_env("WISP_PRIMARY_SLOT").and_then(|s| s.parse::<i32>().ok())
             && n >= 0
         {
-            self.primary_slot = n;
+            self.models.primary_slot = n;
         }
         if let Some(raw) = non_empty_env("WISP_WARMUP") {
-            self.warmup_mode = parse_warmup_mode(&raw);
+            self.models.warmup = parse_warmup_mode(&raw);
         }
         if let Some(raw) = non_empty_env("WISP_MIN_AVAIL_RAM_MIB") {
             if raw.eq_ignore_ascii_case("auto") {
-                self.min_avail_ram_mib = None;
+                self.resources.min_avail_ram_mib = None;
             } else if let Ok(n) = raw.parse::<u64>()
                 && n >= 256
             {
-                self.min_avail_ram_mib = Some(n);
+                self.resources.min_avail_ram_mib = Some(n);
             }
         }
         if let Some(n) = non_empty_env("WISP_MAX_SWAP_MIB").and_then(|s| s.parse::<u64>().ok()) {
-            self.max_swap_used_mib = n;
+            self.resources.max_swap_used_mib = n;
         }
         if let Some(n) = non_empty_env("WISP_COMPACT_AT_TOKENS").and_then(|s| s.parse::<u32>().ok())
             && n >= 512
         {
-            self.compaction_trigger_tokens = Some(n);
+            self.agent.compaction_trigger_tokens = Some(n);
         }
         if let Some(v) = non_empty_env("WISP_HARNESS") {
-            self.default_harness = Some(v);
+            self.agent.default_harness = Some(v);
         }
         if let Some(v) = env::var_os("WISP_LUA_INIT").filter(|v| !v.is_empty()) {
-            self.lua_init_path = Some(PathBuf::from(v));
+            self.sandbox.init_path = Some(PathBuf::from(v));
         }
         if let Some(v) = non_empty_env("WISP_LUA_CAPS") {
-            self.lua_capabilities = Some(
+            self.sandbox.capabilities = Some(
                 v.split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())

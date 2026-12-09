@@ -176,11 +176,13 @@ mod tests {
     };
 
     fn sample_doctor() -> (WispConfig, DoctorReport) {
-        let cfg = WispConfig {
+        let mut cfg = WispConfig {
             db_path: PathBuf::from("/tmp/wisp-sessions/history"),
-            fast_llamacpp_url: Some("http://100.64.0.9:8081".to_string()),
             ..Default::default()
         };
+        let mut fb = wisp_core::config::BackendConfig::fast_default();
+        fb.url = Some("http://100.64.0.9:8081".to_string());
+        cfg.fast_backend = Some(fb);
         let host = HostCapabilities {
             os: "linux".to_string(),
             arch: "x86_64".to_string(),
@@ -379,9 +381,13 @@ mod tests {
             })?,
             serde_json::to_value(ConfigPathsReport {
                 init_lua: "a".to_string(),
-                trust: "b".to_string(),
-                sessions: "c".to_string(),
-                socket: "d".to_string(),
+                lua_dir: "b".to_string(),
+                profiles_lua: "c".to_string(),
+                meta_lua: "d".to_string(),
+                luarc_json: "e".to_string(),
+                trust: "f".to_string(),
+                sessions: "g".to_string(),
+                socket: "h".to_string(),
             })?,
             serde_json::to_value(ConfigInitReport {
                 files: vec![ConfigFileInitStatus {
@@ -405,6 +411,29 @@ mod tests {
         ];
         assert_eq!(items.len(), 5);
         assert_eq!(items[4], serde_json::json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn config_show_report_renders_profile_description_and_redacts_api_keys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = wisp_core::config::WispConfig::default();
+        cfg.backend.kind = wisp_proto::BackendKind::OpenAi;
+        cfg.backend.url = Some("https://api.openai.com/v1".to_string());
+        cfg.backend.model = Some("gpt-4o-mini".to_string());
+        cfg.backend.api_key = Some("sk-secret-literal".to_string());
+        let report = crate::commands::config::build_config_show_report(
+            &cfg,
+            std::path::Path::new("/tmp/init.lua"),
+        );
+        let ui = UiContext::with_dims(100, false, false);
+        let rendered = crate::output::Renderable::render_human(&report, &ui);
+        assert!(rendered.contains("daily_driver"));
+        assert!(rendered.contains("redacted"));
+        assert!(!rendered.contains("sk-secret-literal"));
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["profile"], "daily_driver");
+        assert_eq!(json["backend"]["auth"], "literal (redacted)");
         Ok(())
     }
 }

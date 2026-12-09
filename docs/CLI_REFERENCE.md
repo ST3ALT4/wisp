@@ -108,20 +108,22 @@ wisp child release                # Release all warm/waiting children immediatel
 
 ---
 
-### `wisp config <init [--force] [--defaults] | path>`
-Run the interactive setup wizard to create minimal `$XDG_CONFIG_HOME/wisp/init.lua` (or write starter defaults non-interactively with `--defaults`), or inspect active config/trust/session/socket paths.
+### `wisp config <init [--force] [--defaults] | show | path>`
+Run the interactive setup wizard to create `$XDG_CONFIG_HOME/wisp/` (`init.lua`, `lua/profiles.lua`, `lua/wisp_meta.lua`, `.luarc.json`) or write starter defaults non-interactively with `--defaults`, inspect all resolved configuration values and active profile descriptions (`show`), or inspect active config/trust/session/socket paths (`path`).
 
 ```bash
 wisp config init
 wisp config init --defaults
 wisp config init --force
+wisp config show
+wisp config show --json
 wisp config path
 ```
 
 ---
 
 ### `wisp server <cmd | start | stop>`
-Print hardware-pinned `taskset` / `-t` / `-c` `llama-server` commands derived from `llama` (or `fast_llama` with `--fast`) in `init.lua`, or launch/stop detached local server processes. Honors `backend_exec` configured in Lua when launching the primary server. Pass `--raw` to `cmd` for a single copy-pasteable shell line without UI headers.
+Print hardware-pinned `taskset` / `-t` / `-c` `llama-server` commands derived from `backend.llama` (or `fast_backend.llama` with `--fast`) in `init.lua`, or launch/stop detached local server processes. Honors `backend.exec` (or `fast_backend.exec` with `--fast`) configured in Lua when launching the server. Pass `--raw` to `cmd` for a single copy-pasteable shell line without UI headers.
 
 ```bash
 wisp server cmd --model /models/qwen3-4b.gguf

@@ -15,19 +15,57 @@ use super::{
 };
 use crate::error::CoreError;
 
-/// Inference provider targeting a local or configured Ollama server.
+/// Optional path, header, and capability overrides for [`OllamaProvider`].
+#[derive(Debug, Clone)]
+pub struct OllamaProviderOptions {
+    /// Chat endpoint path (default `"/api/chat"`).
+    pub chat_path: String,
+    /// Model tags listing path (default `"/api/tags"`).
+    pub models_path: String,
+    /// Extra HTTP headers attached to every request.
+    pub headers: BTreeMap<String, String>,
+    /// Override whether discovered models advertise tool calling when `/api/show` omits it (`None` = inspect `/api/show`).
+    pub supports_tools_override: Option<bool>,
+}
+
+impl Default for OllamaProviderOptions {
+    fn default() -> Self {
+        Self {
+            chat_path: "/api/chat".to_string(),
+            models_path: "/api/tags".to_string(),
+            headers: BTreeMap::new(),
+            supports_tools_override: None,
+        }
+    }
+}
+
+/// Inference provider targeting a local or remote Ollama server over HTTP, HTTPS, or Unix socket.
 #[derive(Debug, Clone)]
 pub struct OllamaProvider {
     client: LocalHttpClient,
     base_url: String,
+    opts: OllamaProviderOptions,
 }
 
 impl OllamaProvider {
     /// Construct an Ollama provider with a Tailscale-resilient connect timeout.
     pub fn new(base_url: impl Into<String>) -> Result<Self, CoreError> {
+        Self::with_options(base_url, OllamaProviderOptions::default())
+    }
+
+    /// Construct an Ollama provider with custom headers and endpoint path overrides.
+    pub fn with_options(
+        base_url: impl Into<String>,
+        opts: OllamaProviderOptions,
+    ) -> Result<Self, CoreError> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = LocalHttpClient::new(&base_url, Duration::from_secs(5))?;
-        Ok(Self { client, base_url })
+        let client =
+            LocalHttpClient::with_headers(&base_url, Duration::from_secs(5), &opts.headers)?;
+        Ok(Self {
+            client,
+            base_url,
+            opts,
+        })
     }
 
     async fn fetch_show_metadata(&self, model: &str) -> Option<OllamaShowResponse> {
@@ -54,13 +92,17 @@ impl InferenceProvider for OllamaProvider {
     async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError> {
         let bytes = self
             .client
-            .get_bytes("/api/tags", Duration::from_secs(8))
+            .get_bytes(&self.opts.models_path, Duration::from_secs(8))
             .await?;
         let tags: OllamaTagsResponse = serde_json::from_slice(&bytes)?;
         let mut profiles = Vec::with_capacity(tags.models.len());
         for entry in tags.models {
             let show = self.fetch_show_metadata(&entry.name).await;
-            profiles.push(build_model_profile(&entry, show.as_ref()));
+            let mut profile = build_model_profile(&entry, show.as_ref());
+            if let Some(st) = self.opts.supports_tools_override {
+                profile.supports_tools = st;
+            }
+            profiles.push(profile);
         }
         profiles.sort_by(|a, b| {
             a.param_billions
@@ -98,7 +140,10 @@ impl InferenceProvider for OllamaProvider {
             serde_json::to_vec(&payload)?
         };
 
-        let mut stream = self.client.post_json_stream("/api/chat", &body).await?;
+        let mut stream = self
+            .client
+            .post_json_stream(&self.opts.chat_path, &body)
+            .await?;
         let (tx, rx) = mpsc::channel(64);
         let model_name = req.model;
         tokio::spawn(async move {
@@ -161,7 +206,7 @@ impl InferenceProvider for OllamaProvider {
         }))?;
         let _ = self
             .client
-            .post_json_bytes("/api/chat", &body, Duration::from_secs(5))
+            .post_json_bytes(&self.opts.chat_path, &body, Duration::from_secs(5))
             .await;
         Ok(())
     }

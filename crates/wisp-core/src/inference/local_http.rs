@@ -1,5 +1,6 @@
-//! Pooled HTTP/1.1 keep-alive and Unix Domain Socket client powered by `hyper` and `hyper-util`.
+//! Pooled HTTP/1.1, HTTPS (TLS 1.2/1.3 via `rustls`), and Unix Domain Socket client powered by `hyper`.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -8,9 +9,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, Uri, header};
+use http::header::{HeaderName, HeaderValue};
+use http::{Method, Request, Uri, header};
 use http_body_util::{BodyExt, Either, Empty, Full};
 use hyper::body::Incoming;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -123,29 +126,47 @@ impl Service<Uri> for UnixConnector {
 
 #[derive(Clone)]
 enum PoolClient {
-    Tcp(Client<HttpConnector, ReqBody>),
+    Tcp(Client<HttpsConnector<HttpConnector>, ReqBody>),
     Unix(Client<UnixConnector, ReqBody>),
 }
 
-/// Pooled HTTP/1.1 keep-alive client supporting `http://` (loopback or Tailscale) and `unix://` servers.
+/// Pooled HTTP/1.1 keep-alive client supporting `http://`, `https://`, and `unix://` servers.
 #[derive(Clone)]
 pub struct LocalHttpClient {
     endpoint: EndpointKind,
     pool: PoolClient,
+    default_headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl std::fmt::Debug for LocalHttpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_names: Vec<&str> = self
+            .default_headers
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
         f.debug_struct("LocalHttpClient")
             .field("endpoint", &self.endpoint)
+            .field("header_keys", &header_names)
             .finish()
     }
 }
 
 impl LocalHttpClient {
-    /// Parse a local/tailnet `http://host:port[/prefix]` or `unix:///path/to.sock` endpoint.
+    /// Parse a local/remote `http://host:port[/prefix]`, `https://host[/prefix]`, or `unix:///path/to.sock` endpoint.
     pub fn new(base_url: &str, connect_timeout: Duration) -> Result<Self, CoreError> {
+        Self::with_headers(base_url, connect_timeout, &BTreeMap::new())
+    }
+
+    /// Parse an endpoint and attach persistent custom HTTP headers (such as `Authorization: Bearer ...`).
+    pub fn with_headers(
+        base_url: &str,
+        connect_timeout: Duration,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<Self, CoreError> {
+        let parsed_headers = compile_headers(headers)?;
         let trimmed = base_url.trim().trim_end_matches('/');
+
         if let Some(sock) = trimmed
             .strip_prefix("unix://")
             .or_else(|| trimmed.strip_prefix("http+unix://"))
@@ -168,19 +189,19 @@ impl LocalHttpClient {
             return Ok(Self {
                 endpoint,
                 pool: PoolClient::Unix(client),
+                default_headers: parsed_headers,
             });
         }
 
-        if trimmed.starts_with("https://") {
+        let scheme = if trimmed.starts_with("https://") {
+            "https"
+        } else if trimmed.starts_with("http://") {
+            "http"
+        } else {
             return Err(CoreError::Config(format!(
-                "HTTPS is not enabled in Option A HTTP/1.1 transport ('{trimmed}'); use http:// over your Tailscale tailnet or unix://..."
+                "unsupported scheme in '{trimmed}' (expected http://, https://, or unix://)"
             )));
-        }
-        if !trimmed.starts_with("http://") {
-            return Err(CoreError::Config(format!(
-                "unsupported scheme in '{trimmed}' (expected http:// or unix://)"
-            )));
-        }
+        };
 
         let uri: Uri = trimmed
             .parse()
@@ -195,24 +216,31 @@ impl LocalHttpClient {
             p => p.trim_end_matches('/').to_string(),
         };
 
-        let mut connector = HttpConnector::new();
-        connector.enforce_http(true);
-        connector.set_nodelay(true);
-        connector.set_keepalive(Some(Duration::from_secs(30)));
-        connector.set_connect_timeout(Some(connect_timeout));
+        let mut http_connector = HttpConnector::new();
+        http_connector.enforce_http(false);
+        http_connector.set_nodelay(true);
+        http_connector.set_keepalive(Some(Duration::from_secs(30)));
+        http_connector.set_connect_timeout(Some(connect_timeout));
+
+        let https_connector = HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http_connector);
 
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_timer(TokioTimer::new())
             .pool_max_idle_per_host(4)
-            .build(connector);
+            .build(https_connector);
 
         Ok(Self {
             endpoint: EndpointKind::Tcp {
-                scheme_authority: format!("http://{authority}"),
+                scheme_authority: format!("{scheme}://{authority}"),
                 base_path,
             },
             pool: PoolClient::Tcp(client),
+            default_headers: parsed_headers,
         })
     }
 
@@ -288,6 +316,9 @@ impl LocalHttpClient {
     ) -> Result<hyper::Response<Incoming>, CoreError> {
         let uri = self.build_uri(path)?;
         let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in &self.default_headers {
+            builder = builder.header(k, v);
+        }
         if body.is_some() {
             builder = builder.header(
                 header::CONTENT_TYPE,
@@ -335,13 +366,27 @@ impl LocalHttpClient {
                 scheme_authority,
                 base_path,
             } => format!("{scheme_authority}{base_path}{norm_path}"),
-            EndpointKind::Unix { base_path, .. } => {
+            EndpointKind::Unix { base_path } => {
                 format!("http://localhost{base_path}{norm_path}")
             }
         };
         raw.parse::<Uri>()
             .map_err(|e| CoreError::Http(format!("invalid request URI '{raw}': {e}")))
     }
+}
+
+fn compile_headers(
+    headers: &BTreeMap<String, String>,
+) -> Result<Vec<(HeaderName, HeaderValue)>, CoreError> {
+    let mut out = Vec::with_capacity(headers.len());
+    for (k, v) in headers {
+        let name = HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|e| CoreError::Config(format!("invalid HTTP header name '{k}': {e}")))?;
+        let val = HeaderValue::from_str(v.trim())
+            .map_err(|e| CoreError::Config(format!("invalid HTTP header value for '{k}': {e}")))?;
+        out.push((name, val));
+    }
+    Ok(out)
 }
 
 async fn collect_bounded_body(body: Incoming, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
@@ -369,7 +414,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn tcp_client_reuses_keepalive_and_decodes_chunked_stream()
+    async fn tcp_client_reuses_keepalive_sends_headers_and_decodes_chunked_stream()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -377,7 +422,13 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await?;
             let mut req_buf = [0u8; 2048];
-            let _ = sock.read(&mut req_buf).await?;
+            let n1 = sock.read(&mut req_buf).await?;
+            let req_str = String::from_utf8_lossy(&req_buf[..n1]);
+            assert!(
+                req_str
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer sk-test")
+            );
             let body1 = br#"{"ok":true}"#;
             let resp1 = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
@@ -394,15 +445,19 @@ mod tests {
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         });
 
-        let client = LocalHttpClient::new(&format!("http://{addr}"), Duration::from_secs(2))?;
-        let b1 = client
-            .get_bytes("/v1/models", Duration::from_secs(2))
-            .await?;
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer sk-test".to_string());
+        let client = LocalHttpClient::with_headers(
+            &format!("http://{addr}/v1"),
+            Duration::from_secs(2),
+            &headers,
+        )?;
+        assert!(!format!("{client:?}").contains("sk-test"));
+
+        let b1 = client.get_bytes("/models", Duration::from_secs(2)).await?;
         assert_eq!(b1, br#"{"ok":true}"#);
 
-        let mut rx = client
-            .post_json_stream("/v1/chat/completions", b"{}")
-            .await?;
+        let mut rx = client.post_json_stream("/chat/completions", b"{}").await?;
         let mut collected = Vec::new();
         while let Some(chunk) = rx.recv().await {
             collected.extend_from_slice(&chunk?);
@@ -481,9 +536,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_https_and_reports_http_errors_and_size_caps()
+    async fn accepts_https_rejects_bad_schemes_and_reports_http_errors_and_size_caps()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let err = LocalHttpClient::new("https://example.ts.net:8080", Duration::from_secs(2));
+        let https_client =
+            LocalHttpClient::new("https://api.openai.com/v1", Duration::from_secs(2))?;
+        let built = https_client.build_uri("/chat/completions")?;
+        assert_eq!(
+            built.to_string(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+
+        let err = LocalHttpClient::new("ftp://example.com:8080", Duration::from_secs(2));
         assert!(matches!(err, Err(CoreError::Config(_))));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;

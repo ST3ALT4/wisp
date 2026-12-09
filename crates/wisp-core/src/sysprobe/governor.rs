@@ -10,7 +10,7 @@ use crate::config::WispConfig;
 /// Minimum memory headroom (MiB) reserved before allowing co-resident large+fast models.
 const CO_RESIDENT_RESERVE_MIB: u64 = 4096;
 
-/// Compute a deterministic, hardware-, model-, and `machine_profile`-adaptive execution policy.
+/// Compute a deterministic, hardware-, model-, and `profile`-adaptive execution policy.
 #[must_use]
 pub fn compute_adaptive_profile(
     host: &HostCapabilities,
@@ -27,16 +27,14 @@ pub fn compute_adaptive_profile(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    let mode_spec = config.active_mode_spec();
+    let mode_spec = config.resolved_active_mode_spec(
+        host.preferred_inference_cores,
+        host.physical_cores,
+        host.total_ram_mib,
+        host.available_ram_mib,
+    );
     let reserve_mib = config.effective_min_avail_ram_mib(host.total_ram_mib);
-    let pct_cap = mode_spec
-        .and_then(|m| m.max_ram_pct)
-        .map(|p| p.clamp(10, 95))
-        .unwrap_or(match config.machine_profile {
-            MachineProfile::PureAi => 80,
-            MachineProfile::DailyDriver => 65,
-            MachineProfile::Eco => 55,
-        });
+    let pct_cap = config.effective_max_ram_pct();
     let pct_budget = (host.available_ram_mib * pct_cap) / 100;
     let abs_budget = host.available_ram_mib.saturating_sub(reserve_mib);
     let safe_model_budget_mib = pct_budget.min(abs_budget).max(512);
@@ -44,8 +42,8 @@ pub fn compute_adaptive_profile(
     let (selected_fast, selected_think) = select_tier_models(
         &sorted_models,
         safe_model_budget_mib,
-        config.fast_model_override.as_deref(),
-        config.think_model_override.as_deref(),
+        config.effective_fast_model_override(),
+        config.effective_think_model_override(),
         &mut notes,
     );
 
@@ -64,7 +62,7 @@ pub fn compute_adaptive_profile(
         &mut notes,
     );
 
-    let subagent_mode = config.subagent_mode;
+    let subagent_mode = config.resources.subagent_mode;
     let subagent_threads = match subagent_mode {
         SubagentSchedulingMode::ReservedCoreConcurrent if !host.subagent_cpu_ids.is_empty() => {
             host.subagent_cpu_ids.len().clamp(1, 4)
@@ -80,16 +78,13 @@ pub fn compute_adaptive_profile(
     let base_threads = if !host.compute_cpu_ids.is_empty() {
         host.compute_cpu_ids.len()
     } else {
-        compute_inference_threads(host.preferred_inference_cores, config.machine_profile)
+        compute_inference_threads(host.preferred_inference_cores, config.profile)
     };
     let mode_capped_threads = mode_spec
-        .and_then(|m| m.max_threads)
+        .max_threads
         .map_or(base_threads, |cap| base_threads.min(cap.max(1)));
-    let inference_threads = config
-        .inference_threads_override
-        .unwrap_or(mode_capped_threads)
-        .max(1);
-    if let Some(t) = config.inference_threads_override {
+    let inference_threads = config.models.threads.unwrap_or(mode_capped_threads).max(1);
+    if let Some(t) = config.models.threads {
         notes.push(format!(
             "inference_threads overridden to {t} via config/env"
         ));
@@ -101,7 +96,8 @@ pub fn compute_adaptive_profile(
         ));
     }
 
-    let (concurrency_gate, max_build_jobs) = compute_concurrency_gate(host, config.machine_profile);
+    let (concurrency_gate, max_build_jobs) =
+        compute_concurrency_gate(host, config.profile, mode_spec.concurrency_gate);
     notes.push(format!(
         "concurrency_gate={concurrency_gate}, max_build_jobs={max_build_jobs} (avail_ram={} MiB, reserve={} MiB, load_1m={:.2})",
         host.available_ram_mib, reserve_mib, host.load_avg_1m
@@ -109,17 +105,15 @@ pub fn compute_adaptive_profile(
 
     let (mut token_budget, max_tools_exposed, mut base_ctx_cap) =
         budget_for_model_class(model_class);
-    if config.machine_profile == MachineProfile::PureAi
+    if config.profile == MachineProfile::PureAi
         && host.available_ram_mib >= 24576
         && matches!(model_class, ModelClass::Medium | ModelClass::Large)
     {
         base_ctx_cap = base_ctx_cap.max(16384);
     }
 
-    let host_ctx_cap = host_context_cap(host.available_ram_mib, config.machine_profile);
-    let mode_ctx_cap = mode_spec
-        .and_then(|m| m.max_ctx_cap)
-        .map_or(u32::MAX, |c| c.max(256));
+    let host_ctx_cap = host_context_cap(host.available_ram_mib, config.profile);
+    let mode_ctx_cap = mode_spec.max_ctx_cap.map_or(u32::MAX, |c| c.max(256));
     let trained_ctx_cap = active_model
         .and_then(|m| m.max_ctx_trained)
         .unwrap_or(u32::MAX);
@@ -127,7 +121,7 @@ pub fn compute_adaptive_profile(
         .min(host_ctx_cap)
         .min(mode_ctx_cap)
         .min(trained_ctx_cap);
-    if let Some(ctx_override) = config.num_ctx_override {
+    if let Some(ctx_override) = config.models.num_ctx {
         max_num_ctx = ctx_override.min(trained_ctx_cap);
         notes.push(format!("max_num_ctx overridden to {max_num_ctx}"));
     }
@@ -167,8 +161,7 @@ fn select_tier_models<'a>(
 ) -> (Option<&'a ModelProfile>, Option<&'a ModelProfile>) {
     if sorted_models.is_empty() {
         notes.push(
-            "no local models discovered yet; profile computed from host capabilities only"
-                .to_string(),
+            "no models discovered yet; profile computed from host capabilities only".to_string(),
         );
         return (None, None);
     }
@@ -278,12 +271,26 @@ fn compute_inference_threads(preferred_cores: usize, machine_profile: MachinePro
 fn compute_concurrency_gate(
     host: &HostCapabilities,
     machine_profile: MachineProfile,
+    mode_gate: Option<ConcurrencyGate>,
 ) -> (ConcurrencyGate, usize) {
     let overloaded = host.load_avg_1m > (host.physical_cores.max(1) as f32) * 0.85;
+    if overloaded {
+        let jobs = (host.physical_cores / 2).clamp(1, 2);
+        return (ConcurrencyGate::MutualExclusion, jobs);
+    }
+
+    if let Some(gate) = mode_gate {
+        let jobs = match gate {
+            ConcurrencyGate::MutualExclusion => (host.physical_cores / 2).clamp(1, 2),
+            ConcurrencyGate::ThrottledConcurrent => (host.physical_cores / 3).clamp(2, 4),
+            ConcurrencyGate::ParallelBudgeted => (host.physical_cores / 2).clamp(4, 12),
+        };
+        return (gate, jobs);
+    }
+
     if machine_profile == MachineProfile::Eco
         || host.available_ram_mib <= 8192
         || host.physical_cores <= 4
-        || overloaded
     {
         let jobs = (host.physical_cores / 2).clamp(1, 2);
         (ConcurrencyGate::MutualExclusion, jobs)

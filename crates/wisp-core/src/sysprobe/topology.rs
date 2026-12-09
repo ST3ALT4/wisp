@@ -140,7 +140,7 @@ pub fn parse_cpus_allowed_list(status_text: &str) -> Option<Vec<usize>> {
 /// Return resolved harness CPU IDs from explicit config override or host probe.
 #[must_use]
 pub fn resolve_harness_cpus(host: &HostCapabilities, config: &WispConfig) -> Vec<usize> {
-    if let Some(ref override_cpus) = config.harness_cpus_override
+    if let Some(ref override_cpus) = config.resources.harness_cpus
         && !override_cpus.is_empty()
     {
         return override_cpus.clone();

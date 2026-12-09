@@ -16,10 +16,12 @@ use wisp_proto::{
     AdaptiveProfile, BackendKind, ChildLifelinePolicy, ChildStatus, HostCapabilities,
 };
 
-use crate::config::WispConfig;
+use crate::build_provider_for_backend;
+use crate::config::{BackendConfig, WispConfig};
 use crate::error::CoreError;
 use crate::inference::InferenceProvider;
-use crate::inference::llamacpp::{LlamaCppProvider, build_llama_server_argv};
+use crate::inference::llamacpp::resolve_backend_launch_spec;
+use crate::inference::local_http::LocalHttpClient;
 
 /// Outcome of releasing or parking a child model after a completed turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,23 +167,30 @@ impl ChildLifecycleManager {
             }
         }
 
-        let should_spawn = cfg.backend == BackendKind::LlamaCpp
-            && cfg.fast_llama.model.is_some()
-            && (cfg.orchestrator.spawn_child_server || cfg.fast_llama.auto_start);
+        let _ = (host, profile);
+        let fast_cfg = cfg.fast_backend.as_ref();
+        let should_spawn = fast_cfg.is_some_and(|fb| {
+            fb.exec.auto_start
+                || (fb.kind == BackendKind::LlamaCpp
+                    && fb.llama.model.is_some()
+                    && (cfg.orchestrator.spawn_child_server || fb.llama.auto_start))
+        });
 
-        let (provider, endpoint, managed, newly_spawned, managed_pid) =
-            if should_spawn && !probe_fast_url_reachable(&cfg.fast_llamacpp_url).await {
-                let (prov, url, server) = spawn_managed_fast_llama(cfg, host, profile).await?;
-                let pid = server.pid;
-                (prov, url, Some(server), true, pid)
-            } else if let Some(ext) = external_provider {
-                let url = ext.base_url().to_string();
-                (ext, url, None, false, None)
-            } else {
-                return Err(CoreError::Config(format!(
-                    "no child provider available for child '{child_id}'"
-                )));
-            };
+        let (provider, endpoint, managed, newly_spawned, managed_pid) = if let Some(fb) = fast_cfg
+            && should_spawn
+            && !probe_fast_backend_reachable(fb).await
+        {
+            let (prov, url, server) = spawn_managed_fast_backend(cfg, fb).await?;
+            let pid = server.pid;
+            (prov, url, Some(server), true, pid)
+        } else if let Some(ext) = external_provider {
+            let url = ext.base_url().to_string();
+            (ext, url, None, false, None)
+        } else {
+            return Err(CoreError::Config(format!(
+                "no child provider available for child '{child_id}'"
+            )));
+        };
 
         let entry = ChildEntry {
             child_id: child_id.to_string(),
@@ -368,61 +377,60 @@ async fn cleanup_child_entry(mut entry: ChildEntry) {
     }
 }
 
-async fn probe_fast_url_reachable(url: &Option<String>) -> bool {
-    let Some(u) = url.as_deref() else {
+async fn probe_fast_backend_reachable(fb: &BackendConfig) -> bool {
+    let url = fb.effective_url();
+    let headers = fb.resolved_headers().unwrap_or_default();
+    let Ok(http) = LocalHttpClient::with_headers(&url, Duration::from_secs(2), &headers) else {
         return false;
     };
-    let Ok(prov) = LlamaCppProvider::new(u) else {
-        return false;
-    };
-    prov.health_check().await.unwrap_or(false)
+    http.get_bytes(&fb.effective_health_path(), Duration::from_secs(2))
+        .await
+        .is_ok()
 }
 
-async fn spawn_managed_fast_llama(
+async fn spawn_managed_fast_backend(
     cfg: &WispConfig,
-    host: &HostCapabilities,
-    profile: &AdaptiveProfile,
+    fb: &BackendConfig,
 ) -> Result<(Arc<dyn InferenceProvider>, String, ManagedChildServer), CoreError> {
-    let cpus = if host.subagent_cpu_ids.is_empty() {
-        host.compute_cpu_ids.as_slice()
-    } else {
-        host.subagent_cpu_ids.as_slice()
-    };
-    let (prog, args) = build_llama_server_argv(
-        &cfg.fast_llama,
-        cpus,
-        profile.subagent_threads.max(1),
-        cfg.fast_llama.ctx_size.unwrap_or(2048),
-    )?;
-
-    let mut std_cmd = std::process::Command::new(&prog);
+    let spec = resolve_backend_launch_spec(cfg, true, None)?;
+    let mut std_cmd = std::process::Command::new(&spec.program);
     std_cmd
-        .args(&args)
+        .args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(ref cwd) = fb.exec.cwd {
+        std_cmd.current_dir(cwd);
+    }
+    if !fb.exec.env.is_empty() {
+        std_cmd.envs(&fb.exec.env);
+    }
 
     let mut tokio_cmd = tokio::process::Command::from(std_cmd);
     tokio_cmd.kill_on_drop(true);
     let mut child = tokio_cmd.spawn()?;
     let pid = child.id();
 
-    let url = cfg
-        .fast_llamacpp_url
-        .clone()
-        .unwrap_or_else(|| cfg.fast_llama.endpoint_url());
-    let provider = LlamaCppProvider::new(&url)?;
+    let url = spec.endpoint;
+    let provider = build_provider_for_backend(fb)?;
+    let headers = fb.resolved_headers().unwrap_or_default();
+    let http = LocalHttpClient::with_headers(&url, Duration::from_secs(2), &headers)?;
+    let health_path = fb.effective_health_path();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(fb.exec.ready_timeout_secs.clamp(1, 120));
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             return Err(CoreError::Inference(format!(
-                "managed child llama-server exited early with {status}"
+                "managed child backend exited early with {status}"
             )));
         }
-        if provider.health_check().await.unwrap_or(false) {
+        if http
+            .get_bytes(&health_path, Duration::from_secs(2))
+            .await
+            .is_ok()
+        {
             return Ok((
-                Arc::new(provider),
+                provider,
                 url,
                 ManagedChildServer {
                     child: Some(child),
@@ -435,7 +443,7 @@ async fn spawn_managed_fast_llama(
 
     let _ = child.kill().await;
     Err(CoreError::Inference(format!(
-        "timed out waiting for managed child llama-server at {url}"
+        "timed out waiting for managed child backend at {url}"
     )))
 }
 

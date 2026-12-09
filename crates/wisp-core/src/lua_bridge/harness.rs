@@ -135,7 +135,7 @@ where
         config,
         profile,
         harness_cpus,
-        run_req.auto_approve || config.auto_approve_default,
+        run_req.auto_approve || config.agent.auto_approve,
         nice_level,
     );
     let bridge = CoreSdkBridge {
@@ -148,7 +148,7 @@ where
         think_model: think_model.clone(),
         fast_model,
         profile: profile.clone(),
-        primary_slot: config.primary_slot,
+        primary_slot: config.models.primary_slot,
         harness_cpus: harness_cpus.to_vec(),
         executor,
         ide,
@@ -174,7 +174,7 @@ where
         "prompt": run_req.prompt,
         "stdin_context": run_req.stdin_context,
         "cwd": run_req.cwd,
-        "auto_approve": run_req.auto_approve || config.auto_approve_default,
+        "auto_approve": run_req.auto_approve || config.agent.auto_approve,
         "max_steps": run_req.max_steps,
         "editor": initial_snap,
     });

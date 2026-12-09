@@ -1,50 +1,95 @@
-//! `llama.cpp` HTTP server (`llama-server`) OpenAI-compatible zero-bloat local SSE adapter.
+//! `llama.cpp` HTTP/UDS server (`llama-server`) streaming, KV slot management, and model discovery adapter.
 
 mod server;
 mod wire;
 
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::sync::mpsc;
-use wisp_proto::{BackendKind, InferenceStats, ModelClass, ModelProfile};
+use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
 pub use server::{
-    LlamaLaunchSpec, build_llama_server_argv, format_launch_command, resolve_llama_launch_spec,
+    LlamaLaunchSpec, build_llama_server_argv, format_launch_command, resolve_backend_launch_spec,
 };
-use wire::{
-    LlamaModelsResponse, LlamaPropsResponse, SseOutcome, ToolCallAccumulator, build_llama_payload,
-    parse_sse_line,
-};
+use wire::{LlamaModelsResponse, LlamaPropsResponse, build_llama_payload};
 
 use super::local_http::LocalHttpClient;
-use super::{
-    ChatRequest, InferenceProvider, MAX_STREAM_LINE_BYTES, StreamEvent, estimate_params_billions,
-    for_each_complete_line,
-};
+use super::openai_sse::spawn_openai_sse_stream;
+use super::{ChatRequest, InferenceProvider, StreamEvent, estimate_params_billions};
+use crate::config::BackendCapabilitiesConfig;
 use crate::error::CoreError;
 
-/// Inference provider targeting a local `llama-server` instance over pooled TCP or Unix socket.
+/// Optional path, header, and capability overrides for [`LlamaCppProvider`].
+#[derive(Debug, Clone)]
+pub struct LlamaCppProviderOptions {
+    /// Chat completion endpoint path (default `"/v1/chat/completions"`).
+    pub chat_path: String,
+    /// Model listing endpoint path (default `"/v1/models"`).
+    pub models_path: String,
+    /// Health probe endpoint path (default `"/health"`).
+    pub health_path: String,
+    /// Optional fallback model identifier when `/v1/models` is empty/unavailable.
+    pub configured_model: Option<String>,
+    /// Dialect capabilities.
+    pub capabilities: BackendCapabilitiesConfig,
+    /// Extra HTTP headers attached to every request.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for LlamaCppProviderOptions {
+    fn default() -> Self {
+        Self {
+            chat_path: "/v1/chat/completions".to_string(),
+            models_path: "/v1/models".to_string(),
+            health_path: "/health".to_string(),
+            configured_model: None,
+            capabilities: BackendCapabilitiesConfig {
+                supports_tools: true,
+                send_llama_fields: Some(true),
+                send_reasoning_effort: Some(true),
+            },
+            headers: BTreeMap::new(),
+        }
+    }
+}
+
+/// Inference provider targeting a `llama-server` instance over pooled HTTP, HTTPS, or Unix socket.
 #[derive(Debug, Clone)]
 pub struct LlamaCppProvider {
     client: LocalHttpClient,
     base_url: String,
+    opts: LlamaCppProviderOptions,
 }
 
 impl LlamaCppProvider {
     /// Construct a `llama-server` provider backed by a persistent keep-alive `hyper` connection pool.
     pub fn new(base_url: impl Into<String>) -> Result<Self, CoreError> {
-        let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = LocalHttpClient::new(&base_url, Duration::from_secs(5))?;
-        Ok(Self { client, base_url })
+        Self::with_options(base_url, LlamaCppProviderOptions::default())
     }
 
-    /// Probe `/health` on `llama-server` to check readiness during managed child launch.
+    /// Construct a `llama-server` provider with custom headers, paths, and capabilities.
+    pub fn with_options(
+        base_url: impl Into<String>,
+        opts: LlamaCppProviderOptions,
+    ) -> Result<Self, CoreError> {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let client =
+            LocalHttpClient::with_headers(&base_url, Duration::from_secs(5), &opts.headers)?;
+        Ok(Self {
+            client,
+            base_url,
+            opts,
+        })
+    }
+
+    /// Probe `/health` on `llama-server` to check readiness during managed launch.
     pub async fn health_check(&self) -> Result<bool, CoreError> {
         Ok(self
             .client
-            .get_bytes("/health", Duration::from_secs(2))
+            .get_bytes(&self.opts.health_path, Duration::from_secs(2))
             .await
             .is_ok())
     }
@@ -121,7 +166,7 @@ impl InferenceProvider for LlamaCppProvider {
     async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError> {
         let body = self
             .client
-            .get_bytes("/v1/models", Duration::from_secs(8))
+            .get_bytes(&self.opts.models_path, Duration::from_secs(8))
             .await?;
         let models_resp: LlamaModelsResponse = serde_json::from_slice(&body)?;
         let props = self.fetch_props().await;
@@ -130,7 +175,8 @@ impl InferenceProvider for LlamaCppProvider {
             .and_then(|p| p.default_generation_settings.as_ref())
             .and_then(|s| s.n_ctx);
 
-        let profiles = models_resp
+        let supports_tools = self.opts.capabilities.supports_tools;
+        let mut profiles: Vec<ModelProfile> = models_resp
             .data
             .into_iter()
             .map(|entry| {
@@ -144,10 +190,26 @@ impl InferenceProvider for LlamaCppProvider {
                     size_mib: size_bytes / (1024 * 1024),
                     max_ctx_trained: n_ctx_trained,
                     class: ModelClass::from_params_billions(params),
-                    supports_tools: true,
+                    supports_tools,
                 }
             })
             .collect();
+
+        if profiles.is_empty()
+            && let Some(ref model) = self.opts.configured_model
+        {
+            let params = estimate_params_billions(model, 0);
+            profiles.push(ModelProfile {
+                name: model.clone(),
+                backend: BackendKind::LlamaCpp,
+                param_billions: params,
+                quantization: None,
+                size_mib: 0,
+                max_ctx_trained: n_ctx_trained,
+                class: ModelClass::from_params_billions(params),
+                supports_tools,
+            });
+        }
 
         Ok(profiles)
     }
@@ -157,125 +219,29 @@ impl InferenceProvider for LlamaCppProvider {
         req: ChatRequest,
     ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError> {
         let body_bytes = {
-            let payload = build_llama_payload(&req, true, None);
+            let payload = build_llama_payload(&req, &self.opts.capabilities, true, None);
             serde_json::to_vec(&payload)?
         };
         let model_name = req.model;
-        let mut stream = self
+        let stream = self
             .client
-            .post_json_stream("/v1/chat/completions", &body_bytes)
+            .post_json_stream(&self.opts.chat_path, &body_bytes)
             .await?;
-
-        let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(async move {
-            let started = Instant::now();
-            let mut ttft_ms: Option<u64> = None;
-            let mut buf = Vec::with_capacity(4096);
-            let mut final_stats: Option<InferenceStats> = None;
-            let mut tool_acc = ToolCallAccumulator::default();
-            let mut done = false;
-
-            while let Some(chunk_res) = stream.recv().await {
-                let bytes = match chunk_res {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                };
-                buf.extend_from_slice(&bytes);
-
-                let mut pending_events = Vec::new();
-                let parse_res = for_each_complete_line(&mut buf, MAX_STREAM_LINE_BYTES, |line| {
-                    if done {
-                        return Ok(());
-                    }
-                    let outcomes =
-                        parse_sse_line(line, &model_name, started, &mut ttft_ms, &mut tool_acc)?;
-                    for outcome in outcomes {
-                        match outcome {
-                            SseOutcome::ReasoningDelta(t) => {
-                                pending_events.push(StreamEvent::ReasoningDelta(t));
-                            }
-                            SseOutcome::Delta(t) => pending_events.push(StreamEvent::Delta(t)),
-                            SseOutcome::ToolCallDelta {
-                                index,
-                                id,
-                                name,
-                                arguments_delta,
-                            } => {
-                                pending_events.push(StreamEvent::ToolCallDelta {
-                                    index,
-                                    id,
-                                    name,
-                                    arguments_delta,
-                                });
-                            }
-                            SseOutcome::Stats(stats) => final_stats = Some(stats),
-                            SseOutcome::DoneMarker => {
-                                done = true;
-                            }
-                        }
-                    }
-                    Ok(())
-                });
-
-                if let Err(e) = parse_res {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-
-                for ev in pending_events {
-                    if tx.send(Ok(ev)).await.is_err() {
-                        return;
-                    }
-                }
-
-                if done {
-                    let assembled = tool_acc.take_all();
-                    if !assembled.is_empty()
-                        && tx
-                            .send(Ok(StreamEvent::ToolCallsReady(assembled)))
-                            .await
-                            .is_err()
-                    {
-                        return;
-                    }
-                    let stats = final_stats.take().unwrap_or(InferenceStats {
-                        model: model_name.clone(),
-                        backend: BackendKind::LlamaCpp,
-                        ttft_ms: ttft_ms.unwrap_or(0),
-                        prompt_tokens: 0,
-                        prompt_eval_ms: 0,
-                        decode_tokens: 0,
-                        decode_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        cache_hit_tokens: None,
-                    });
-                    let _ = tx.send(Ok(StreamEvent::Done(stats))).await;
-                    return;
-                }
-            }
-
-            let assembled = tool_acc.take_all();
-            if !assembled.is_empty() {
-                let _ = tx.send(Ok(StreamEvent::ToolCallsReady(assembled))).await;
-            }
-            if let Some(stats) = final_stats {
-                let _ = tx.send(Ok(StreamEvent::Done(stats))).await;
-            }
-        });
-
-        Ok(rx)
+        Ok(spawn_openai_sse_stream(
+            stream,
+            model_name,
+            BackendKind::LlamaCpp,
+        ))
     }
 
     async fn warmup(&self, req: ChatRequest) -> Result<(), CoreError> {
         let body_bytes = {
-            let payload = build_llama_payload(&req, false, Some(1));
+            let payload = build_llama_payload(&req, &self.opts.capabilities, false, Some(1));
             serde_json::to_vec(&payload)?
         };
         let _ = self
             .client
-            .post_json_bytes("/v1/chat/completions", &body_bytes, Duration::from_secs(30))
+            .post_json_bytes(&self.opts.chat_path, &body_bytes, Duration::from_secs(30))
             .await?;
         Ok(())
     }
@@ -302,13 +268,15 @@ impl InferenceProvider for LlamaCppProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::time::Instant;
 
     use wisp_proto::{ReasoningEffort, SamplingParams};
 
+    use super::wire::parse_llama_sse_line;
     use super::*;
     use crate::config::LlamaServerConfig;
+    use crate::inference::openai_sse::{SseOutcome, ToolCallAccumulator};
     use crate::inference::{ChatMessage, pre_serialize_tools};
 
     #[test]
@@ -320,14 +288,14 @@ mod tests {
 
         let think_line = r#"data: {"choices":[{"delta":{"reasoning_content":"checking "}}]}"#;
         assert_eq!(
-            parse_sse_line(think_line, "qwen4.gguf", started, &mut ttft, &mut acc)?,
+            parse_llama_sse_line(think_line, "qwen4.gguf", started, &mut ttft, &mut acc)?,
             vec![SseOutcome::ReasoningDelta("checking ".to_string())]
         );
 
         let tc1 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"edit_file","arguments":"{\"path\":\"a.rs\""}}]}}]}"#;
         let tc2 = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":",\"blocks\":[]}"}}]}}]}"#;
-        let _ = parse_sse_line(tc1, "qwen4.gguf", started, &mut ttft, &mut acc)?;
-        let _ = parse_sse_line(tc2, "qwen4.gguf", started, &mut ttft, &mut acc)?;
+        let _ = parse_llama_sse_line(tc1, "qwen4.gguf", started, &mut ttft, &mut acc)?;
+        let _ = parse_llama_sse_line(tc2, "qwen4.gguf", started, &mut ttft, &mut acc)?;
 
         let assembled = acc.take_all();
         assert_eq!(assembled.len(), 1);
@@ -337,13 +305,14 @@ mod tests {
 
         let delta_line = r#"data: {"choices":[{"delta":{"content":"fn main"}}]}"#;
         assert_eq!(
-            parse_sse_line(delta_line, "qwen4.gguf", started, &mut ttft, &mut acc)?,
+            parse_llama_sse_line(delta_line, "qwen4.gguf", started, &mut ttft, &mut acc)?,
             vec![SseOutcome::Delta("fn main".to_string())]
         );
         assert!(ttft.is_some());
 
         let timing_line = r#"data: {"choices":[],"timings":{"prompt_n":200,"prompt_ms":140.2,"predicted_n":32,"predicted_ms":800.0,"cache_n":160}}"#;
-        let outcomes = parse_sse_line(timing_line, "qwen4.gguf", started, &mut ttft, &mut acc)?;
+        let outcomes =
+            parse_llama_sse_line(timing_line, "qwen4.gguf", started, &mut ttft, &mut acc)?;
         match outcomes.as_slice() {
             [SseOutcome::Stats(stats)] => {
                 assert_eq!(stats.prompt_tokens, 200);
@@ -356,7 +325,7 @@ mod tests {
         }
 
         assert_eq!(
-            parse_sse_line("data: [DONE]", "qwen4.gguf", started, &mut ttft, &mut acc)?,
+            parse_llama_sse_line("data: [DONE]", "qwen4.gguf", started, &mut ttft, &mut acc)?,
             vec![SseOutcome::DoneMarker]
         );
         Ok(())
@@ -394,7 +363,7 @@ mod tests {
             stop: vec!["</tool_call>".to_string()],
             chat_template_kwargs: BTreeMap::new(),
         };
-        let payload = build_llama_payload(&req, true, None);
+        let payload = build_llama_payload(&req, &BackendCapabilitiesConfig::default(), true, None);
         let json = serde_json::to_value(&payload)?;
         assert_eq!(json["id_slot"], 0);
         assert_eq!(json["cache_prompt"], true);

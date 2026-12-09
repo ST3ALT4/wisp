@@ -1,3 +1,4 @@
+---@diagnostic disable: duplicate-set-field, inject-field
 -- wisp_runtime.lua: lightweight NDJSON worker & Host SDK for wisp-lua (LuaJIT / Lua 5.1+)
 local json = {}
 
@@ -272,27 +273,17 @@ wisp = {
     if type(opts) ~= "table" then return end
     for k, v in pairs(opts) do
       if k == "modes" and type(v) == "table" then
-        local resolved_modes = state.config_overrides.modes or {}
         local sys = state.in_load and state.sys_info or host_rpc("sys_info", {})
         for mname, mspec in pairs(v) do
-          if type(mspec) == "function" then
-            local out = mspec(sys)
-            if type(out) == "table" then
-              if type(resolved_modes[mname]) == "table" then
-                deep_merge(resolved_modes[mname], out)
-              else
-                resolved_modes[mname] = out
-              end
-            end
-          elseif type(mspec) == "table" then
-            if type(resolved_modes[mname]) == "table" then
-              deep_merge(resolved_modes[mname], mspec)
+          local resolved = type(mspec) == "function" and mspec(sys) or mspec
+          if type(resolved) == "table" then
+            if type(state.modes[mname]) == "table" then
+              deep_merge(state.modes[mname], resolved)
             else
-              resolved_modes[mname] = mspec
+              state.modes[mname] = resolved
             end
           end
         end
-        state.config_overrides.modes = resolved_modes
       elseif type(state.config_overrides[k]) == "table" and type(v) == "table" and not is_array(state.config_overrides[k]) and not is_array(v) then
         deep_merge(state.config_overrides[k], v)
       else
@@ -350,7 +341,11 @@ wisp = {
     if type(resolved) ~= "table" then
       error("wisp.register_mode(name, spec_or_fn) must resolve to a table")
     end
-    state.modes[name] = resolved
+    if type(state.modes[name]) == "table" then
+      deep_merge(state.modes[name], resolved)
+    else
+      state.modes[name] = resolved
+    end
   end,
   infer = function(opts)
     return host_rpc("infer", opts or {})

@@ -17,7 +17,7 @@ use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
 use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
-use crate::inference::llamacpp::resolve_llama_launch_spec;
+use crate::inference::llamacpp::resolve_backend_launch_spec;
 use crate::inference::local_http::LocalHttpClient;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, pre_serialize_tools};
 use crate::lua_bridge::{apply_lua_state, build_lua_runtime_config};
@@ -124,20 +124,17 @@ impl DaemonRuntime {
         self.fast_provider.read().await.clone()
     }
 
-    /// Rebuild active primary/sidecar providers when backend kind or endpoint URLs change.
+    /// Rebuild active primary/sidecar providers when backend configuration changes.
     pub async fn rebuild_providers_if_changed(
         &self,
         prev: &WispConfig,
         next: &WispConfig,
     ) -> Result<(), CoreError> {
-        let primary_changed = prev.backend != next.backend
-            || prev.ollama_url != next.ollama_url
-            || prev.llamacpp_url != next.llamacpp_url;
-        if primary_changed {
+        if prev.backend != next.backend {
             let fresh = build_provider(next)?;
             *self.provider.write().await = fresh;
         }
-        if prev.fast_llamacpp_url != next.fast_llamacpp_url {
+        if prev.fast_backend != next.fast_backend {
             let fresh_fast = build_fast_provider(next)?;
             *self.fast_provider.write().await = fresh_fast;
         }
@@ -155,8 +152,8 @@ impl DaemonRuntime {
         let prev = self.config.read().await.clone();
         let mut next = WispConfig::from_env();
         let defaults = WispConfig::default();
-        if prev.lua_init_path.is_some() && next.lua_init_path.is_none() {
-            next.lua_init_path = prev.lua_init_path.clone();
+        if prev.sandbox.init_path.is_some() && next.sandbox.init_path.is_none() {
+            next.sandbox.init_path = prev.sandbox.init_path.clone();
         }
         if next.socket_path == defaults.socket_path && prev.socket_path != defaults.socket_path {
             next.socket_path = prev.socket_path.clone();
@@ -179,7 +176,7 @@ impl DaemonRuntime {
 
         self.rebuild_providers_if_changed(&prev, &next).await?;
         let backend_launch_changed =
-            prev.llama != next.llama || prev.backend_exec != next.backend_exec;
+            prev.backend.llama != next.backend.llama || prev.backend.exec != next.backend.exec;
         *self.config.write().await = next;
         if backend_launch_changed {
             self.stop_managed_primary().await;
@@ -319,7 +316,7 @@ impl DaemonRuntime {
     /// Run startup warm-up asynchronously so SSD-mmap'd pages and Slot 0 KV prefix are hot.
     pub async fn run_startup_warmup(&self) {
         let cfg = self.config.read().await.clone();
-        if cfg.warmup_mode == WarmupMode::Off {
+        if cfg.models.warmup == WarmupMode::Off {
             return;
         }
         let Ok((models, _)) = self.discover_models_cached(true).await else {
@@ -335,7 +332,7 @@ impl DaemonRuntime {
             return;
         };
 
-        let (messages, tools_vec) = match cfg.warmup_mode {
+        let (messages, tools_vec) = match cfg.models.warmup {
             WarmupMode::Prefix => (
                 vec![
                     ChatMessage::system(DEFAULT_AGENT_SYSTEM_PROMPT),
@@ -357,7 +354,7 @@ impl DaemonRuntime {
             num_ctx: profile.max_num_ctx,
             num_thread: profile.inference_threads,
             keep_alive: None,
-            id_slot: Some(cfg.primary_slot),
+            id_slot: Some(cfg.models.primary_slot),
             cache_prompt: true,
             reasoning_effort: Some(ReasoningEffort::Off),
             preserve_thinking: false,
@@ -377,24 +374,22 @@ impl DaemonRuntime {
         if let Err(err) = provider.warmup(req).await {
             tracing::debug!(error = %err, "background warm-up skipped or failed");
         } else {
-            tracing::info!(mode = %cfg.warmup_mode, slot = cfg.primary_slot, "background warm-up completed");
+            tracing::info!(mode = %cfg.models.warmup, slot = cfg.models.primary_slot, "background warm-up completed");
         }
     }
 
-    /// Spawn the primary backend process when `llama.auto_start` or `backend_exec.auto_start` is enabled and unreachable.
+    /// Spawn the primary backend process when `backend.llama.auto_start` or `backend.exec.auto_start` is enabled and unreachable.
     pub async fn ensure_primary_backend_started(&self) {
         let cfg = self.config.read().await.clone();
-        if !(cfg.backend_exec.auto_start || cfg.llama.auto_start) {
+        let should_auto = cfg.backend.exec.auto_start
+            || (cfg.backend.kind == BackendKind::LlamaCpp && cfg.backend.llama.auto_start);
+        if !should_auto {
             return;
         }
-        let endpoint = cfg.active_backend_url().to_string();
-        let health_path =
-            if cfg.backend == BackendKind::Ollama && cfg.backend_exec.health_path == "/health" {
-                "/api/tags".to_string()
-            } else {
-                cfg.backend_exec.health_path.clone()
-            };
-        if let Ok(http) = LocalHttpClient::new(&endpoint, Duration::from_secs(2))
+        let endpoint = cfg.active_backend_url();
+        let health_path = cfg.backend.effective_health_path();
+        let headers = cfg.backend.resolved_headers().unwrap_or_default();
+        if let Ok(http) = LocalHttpClient::with_headers(&endpoint, Duration::from_secs(2), &headers)
             && http
                 .get_bytes(&health_path, Duration::from_secs(2))
                 .await
@@ -410,13 +405,13 @@ impl DaemonRuntime {
             return;
         }
 
-        if cfg.backend_exec.cmd.is_none()
-            && !(cfg.backend == BackendKind::LlamaCpp && cfg.llama.model.is_some())
+        if cfg.backend.exec.cmd.is_none()
+            && !(cfg.backend.kind == BackendKind::LlamaCpp && cfg.backend.llama.model.is_some())
         {
             return;
         }
 
-        let spec = match resolve_llama_launch_spec(&cfg, false, None) {
+        let spec = match resolve_backend_launch_spec(&cfg, false, None) {
             Ok(s) => s,
             Err(err) => {
                 tracing::warn!(error = %err, "cannot auto-start primary backend");
@@ -430,11 +425,11 @@ impl DaemonRuntime {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        if let Some(ref cwd) = cfg.backend_exec.cwd {
+        if let Some(ref cwd) = cfg.backend.exec.cwd {
             cmd.current_dir(cwd);
         }
-        if !cfg.backend_exec.env.is_empty() {
-            cmd.envs(&cfg.backend_exec.env);
+        if !cfg.backend.exec.env.is_empty() {
+            cmd.envs(&cfg.backend.exec.env);
         }
 
         let mut child = match cmd.spawn() {
@@ -446,8 +441,9 @@ impl DaemonRuntime {
         };
 
         let deadline =
-            Instant::now() + Duration::from_secs(cfg.backend_exec.ready_timeout_secs.clamp(1, 120));
-        if let Ok(http) = LocalHttpClient::new(&endpoint, Duration::from_secs(2)) {
+            Instant::now() + Duration::from_secs(cfg.backend.exec.ready_timeout_secs.clamp(1, 120));
+        if let Ok(http) = LocalHttpClient::with_headers(&endpoint, Duration::from_secs(2), &headers)
+        {
             while Instant::now() < deadline {
                 if let Ok(Some(status)) = child.try_wait() {
                     tracing::warn!(program = %spec.program, %status, "auto-started backend exited early");

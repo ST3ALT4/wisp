@@ -1,0 +1,359 @@
+//! Shared OpenAI-compatible SSE stream parser and streaming event bridge.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use bytes::Bytes;
+use serde::Deserialize;
+use tokio::sync::mpsc;
+use wisp_proto::{BackendKind, InferenceStats};
+
+use super::{MAX_STREAM_LINE_BYTES, StreamEvent, ToolCall, for_each_complete_line};
+use crate::error::CoreError;
+
+#[derive(Debug, Default)]
+struct PartialToolCall {
+    id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+/// Incremental OpenAI delta `tool_calls` assembler across SSE chunks.
+#[derive(Debug, Default)]
+pub struct ToolCallAccumulator {
+    calls: BTreeMap<usize, PartialToolCall>,
+}
+
+impl ToolCallAccumulator {
+    /// Append incremental tool call delta fields by index.
+    pub fn push(
+        &mut self,
+        index: usize,
+        id: Option<&str>,
+        name: Option<&str>,
+        args_delta: Option<&str>,
+    ) {
+        let entry = self.calls.entry(index).or_default();
+        if let Some(id_val) = id
+            && !id_val.is_empty()
+        {
+            entry.id = Some(id_val.to_string());
+        }
+        if let Some(name_val) = name
+            && !name_val.is_empty()
+        {
+            entry.name.push_str(name_val);
+        }
+        if let Some(arg_val) = args_delta {
+            entry.arguments.push_str(arg_val);
+        }
+    }
+
+    /// Drain all assembled tool calls ordered by index.
+    pub fn take_all(&mut self) -> Vec<ToolCall> {
+        let taken = std::mem::take(&mut self.calls);
+        taken
+            .into_iter()
+            .filter(|(_, p)| !p.name.is_empty())
+            .map(|(idx, p)| ToolCall {
+                id: p.id.unwrap_or_else(|| format!("call_{idx}")),
+                name: p.name,
+                arguments: p.arguments,
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiSseChunk {
+    #[serde(default)]
+    choices: Vec<OpenAiSseChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
+    #[serde(default)]
+    timings: Option<LlamaTimings>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiSseChoice {
+    #[serde(default)]
+    delta: Option<OpenAiSseDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiSseDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAiSseToolCallDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiSseToolCallDelta {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<OpenAiSseFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiSseFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiUsage {
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlamaTimings {
+    prompt_n: Option<u32>,
+    prompt_ms: Option<f64>,
+    predicted_n: Option<u32>,
+    predicted_ms: Option<f64>,
+    cache_n: Option<u32>,
+}
+
+/// Decoded outcome from one SSE `data:` line.
+#[derive(Debug, PartialEq)]
+pub enum SseOutcome {
+    /// Incremental reasoning/thinking text.
+    ReasoningDelta(String),
+    /// Incremental assistant text.
+    Delta(String),
+    /// Incremental tool call delta.
+    ToolCallDelta {
+        /// Tool call index within the completion choice.
+        index: usize,
+        /// Optional call ID.
+        id: Option<String>,
+        /// Optional tool name.
+        name: Option<String>,
+        /// Incremental JSON argument fragment.
+        arguments_delta: String,
+    },
+    /// Completion timing and token statistics.
+    Stats(InferenceStats),
+    /// Terminal `[DONE]` marker.
+    DoneMarker,
+}
+
+/// Parse one OpenAI-compatible SSE line into zero or more [`SseOutcome`]s.
+pub fn parse_sse_line(
+    line: &str,
+    model_name: &str,
+    backend_kind: BackendKind,
+    started: Instant,
+    ttft_ms: &mut Option<u64>,
+    tool_acc: &mut ToolCallAccumulator,
+) -> Result<Vec<SseOutcome>, CoreError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return Ok(Vec::new());
+    }
+    let Some(data) = trimmed.strip_prefix("data:") else {
+        return Ok(Vec::new());
+    };
+    let payload = data.trim();
+    if payload == "[DONE]" {
+        return Ok(vec![SseOutcome::DoneMarker]);
+    }
+
+    let chunk: OpenAiSseChunk = serde_json::from_str(payload)?;
+    let mut outcomes = Vec::new();
+
+    if let Some(choice) = chunk.choices.first()
+        && let Some(delta) = choice.delta.as_ref()
+    {
+        if let Some(reasoning) = delta
+            .reasoning_content
+            .as_ref()
+            .or(delta.reasoning.as_ref())
+            && !reasoning.is_empty()
+        {
+            if ttft_ms.is_none() {
+                *ttft_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            outcomes.push(SseOutcome::ReasoningDelta(reasoning.clone()));
+        }
+
+        if let Some(text) = delta.content.as_ref()
+            && !text.is_empty()
+        {
+            if ttft_ms.is_none() {
+                *ttft_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            outcomes.push(SseOutcome::Delta(text.clone()));
+        }
+
+        for tc in &delta.tool_calls {
+            let fn_name = tc.function.as_ref().and_then(|f| f.name.as_deref());
+            let fn_args = tc.function.as_ref().and_then(|f| f.arguments.as_deref());
+            tool_acc.push(tc.index, tc.id.as_deref(), fn_name, fn_args);
+            if ttft_ms.is_none() {
+                *ttft_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            outcomes.push(SseOutcome::ToolCallDelta {
+                index: tc.index,
+                id: tc.id.clone(),
+                name: fn_name.map(ToString::to_string),
+                arguments_delta: fn_args.unwrap_or_default().to_string(),
+            });
+        }
+    }
+
+    if chunk.timings.is_some() || chunk.usage.is_some() {
+        let t = chunk.timings.as_ref();
+        let u = chunk.usage.as_ref();
+        let stats = InferenceStats {
+            model: model_name.to_string(),
+            backend: backend_kind,
+            ttft_ms: ttft_ms.unwrap_or(0),
+            prompt_tokens: t
+                .and_then(|v| v.prompt_n)
+                .or_else(|| u.and_then(|v| v.prompt_tokens))
+                .unwrap_or(0),
+            prompt_eval_ms: t
+                .and_then(|v| v.prompt_ms)
+                .map(|v| v.round() as u64)
+                .unwrap_or(0),
+            decode_tokens: t
+                .and_then(|v| v.predicted_n)
+                .or_else(|| u.and_then(|v| v.completion_tokens))
+                .unwrap_or(0),
+            decode_ms: t
+                .and_then(|v| v.predicted_ms)
+                .map(|v| v.round() as u64)
+                .unwrap_or(0),
+            cache_hit_tokens: t.and_then(|v| v.cache_n),
+        };
+        outcomes.push(SseOutcome::Stats(stats));
+    }
+
+    Ok(outcomes)
+}
+
+/// Spawn a bounded background task decoding raw HTTP SSE chunks into [`StreamEvent`]s.
+#[must_use]
+pub fn spawn_openai_sse_stream(
+    mut stream: mpsc::Receiver<Result<Bytes, CoreError>>,
+    model_name: String,
+    backend_kind: BackendKind,
+) -> mpsc::Receiver<Result<StreamEvent, CoreError>> {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let mut ttft_ms: Option<u64> = None;
+        let mut buf = Vec::with_capacity(4096);
+        let mut final_stats: Option<InferenceStats> = None;
+        let mut tool_acc = ToolCallAccumulator::default();
+        let mut done = false;
+
+        while let Some(chunk_res) = stream.recv().await {
+            let bytes = match chunk_res {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
+            buf.extend_from_slice(&bytes);
+
+            let mut pending_events = Vec::new();
+            let parse_res = for_each_complete_line(&mut buf, MAX_STREAM_LINE_BYTES, |line| {
+                if done {
+                    return Ok(());
+                }
+                let outcomes = parse_sse_line(
+                    line,
+                    &model_name,
+                    backend_kind,
+                    started,
+                    &mut ttft_ms,
+                    &mut tool_acc,
+                )?;
+                for outcome in outcomes {
+                    match outcome {
+                        SseOutcome::ReasoningDelta(t) => {
+                            pending_events.push(StreamEvent::ReasoningDelta(t));
+                        }
+                        SseOutcome::Delta(t) => pending_events.push(StreamEvent::Delta(t)),
+                        SseOutcome::ToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            arguments_delta,
+                        } => {
+                            pending_events.push(StreamEvent::ToolCallDelta {
+                                index,
+                                id,
+                                name,
+                                arguments_delta,
+                            });
+                        }
+                        SseOutcome::Stats(stats) => final_stats = Some(stats),
+                        SseOutcome::DoneMarker => {
+                            done = true;
+                        }
+                    }
+                }
+                Ok(())
+            });
+
+            if let Err(e) = parse_res {
+                let _ = tx.send(Err(e)).await;
+                return;
+            }
+
+            for ev in pending_events {
+                if tx.send(Ok(ev)).await.is_err() {
+                    return;
+                }
+            }
+
+            if done {
+                let assembled = tool_acc.take_all();
+                if !assembled.is_empty()
+                    && tx
+                        .send(Ok(StreamEvent::ToolCallsReady(assembled)))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                let stats = final_stats.take().unwrap_or(InferenceStats {
+                    model: model_name.clone(),
+                    backend: backend_kind,
+                    ttft_ms: ttft_ms.unwrap_or(0),
+                    prompt_tokens: 0,
+                    prompt_eval_ms: 0,
+                    decode_tokens: 0,
+                    decode_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    cache_hit_tokens: None,
+                });
+                let _ = tx.send(Ok(StreamEvent::Done(stats))).await;
+                return;
+            }
+        }
+
+        let assembled = tool_acc.take_all();
+        if !assembled.is_empty() {
+            let _ = tx.send(Ok(StreamEvent::ToolCallsReady(assembled))).await;
+        }
+        if let Some(stats) = final_stats {
+            let _ = tx.send(Ok(StreamEvent::Done(stats))).await;
+        }
+    });
+    rx
+}

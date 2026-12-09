@@ -160,7 +160,7 @@ async fn handle_ask(
         return Err(CoreError::NoModelsAvailable);
     }
 
-    let tier = ask.tier.unwrap_or(cfg.default_tier);
+    let tier = ask.tier.unwrap_or(cfg.models.default_tier);
     let profile = compute_adaptive_profile(&host, &models, &cfg, ask.model_override.as_deref());
     let model = ask
         .model_override
@@ -212,7 +212,7 @@ async fn handle_ask(
         ResidencyPolicy::SwapOnTierChange | ResidencyPolicy::SingleModelOnly => "2m".to_string(),
     });
 
-    let sys_prompt = cfg.system_prompt_override.clone().unwrap_or_else(|| {
+    let sys_prompt = cfg.prompt.system.clone().unwrap_or_else(|| {
         "You are wisp, a concise, accurate coding assistant. Answer directly without fluff."
             .to_string()
     });
@@ -226,7 +226,7 @@ async fn handle_ask(
         num_ctx: profile.max_num_ctx,
         num_thread: profile.inference_threads,
         keep_alive,
-        id_slot: Some(cfg.primary_slot),
+        id_slot: Some(cfg.models.primary_slot),
         cache_prompt: true,
         reasoning_effort: Some(route.effort),
         preserve_thinking: false,
@@ -316,13 +316,13 @@ async fn handle_run(
         .ok_or(CoreError::NoModelsAvailable)?;
 
     let fast_model = cfg
-        .fast_model_override
-        .clone()
+        .effective_fast_model_override()
+        .map(ToString::to_string)
         .or(fast_discovered_model)
         .or_else(|| profile.selected_fast_model.clone());
 
     let session_id = Uuid::new_v4().to_string();
-    let tier = run_req.tier.unwrap_or(cfg.default_tier);
+    let tier = run_req.tier.unwrap_or(cfg.models.default_tier);
     let summary = SessionSummary {
         id: session_id.clone(),
         cwd: run_req.cwd.clone(),

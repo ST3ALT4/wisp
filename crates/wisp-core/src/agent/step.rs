@@ -39,8 +39,8 @@ where
     let mem = probe_memory_snapshot();
     let active_floor = config.effective_min_avail_ram_mib(mem.total_mib);
     let under_ram_pressure = mem.available_mib > 0 && mem.available_mib < active_floor;
-    let under_swap_pressure =
-        config.max_swap_used_mib > 0 && mem.swap_used_mib > config.max_swap_used_mib;
+    let under_swap_pressure = config.resources.max_swap_used_mib > 0
+        && mem.swap_used_mib > config.resources.max_swap_used_mib;
 
     if under_ram_pressure || under_swap_pressure {
         let mut action = if under_swap_pressure {
@@ -79,7 +79,7 @@ where
             sess.log_events.push(ev_rel);
         }
         if under_ram_pressure && mem.available_mib < active_floor.saturating_sub(512).max(1024) {
-            let _ = think_provider.erase_slot(config.primary_slot).await;
+            let _ = think_provider.erase_slot(config.models.primary_slot).await;
             action.push_str("+erase_slot");
         }
         let ev_mem = AgentEvent::MemoryPressure {

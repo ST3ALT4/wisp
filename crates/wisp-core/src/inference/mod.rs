@@ -3,6 +3,8 @@
 pub mod llamacpp;
 pub mod local_http;
 pub mod ollama;
+pub mod openai;
+pub mod openai_sse;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};

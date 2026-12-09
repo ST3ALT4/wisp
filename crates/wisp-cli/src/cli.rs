@@ -137,16 +137,18 @@ pub(crate) struct PromptExecArgs {
 /// Subcommands for `wisp config`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigAction {
-    /// Interactively configure (or write starter) `~/.config/wisp/init.lua`.
+    /// Interactively configure (or write starter) `~/.config/wisp/` (`init.lua`, `lua/profiles.lua`, `lua/wisp_meta.lua`, `.luarc.json`).
     Init {
-        /// Overwrite existing `init.lua` if it already exists.
+        /// Overwrite existing config and LuaLS files if they already exist.
         #[arg(long)]
         force: bool,
-        /// Write minimal default `init.lua` non-interactively without launching the setup prompt.
+        /// Write minimal default config + LuaLS bundle non-interactively without launching the setup prompt.
         #[arg(long)]
         defaults: bool,
     },
-    /// Print active paths for `init.lua`, trust store, sessions, and socket.
+    /// Show the complete resolved configuration, active profile description, and mode definitions.
+    Show,
+    /// Print active paths for `init.lua`, `lua/`, LuaLS files, trust store, sessions, and socket.
     Path,
 }
 
@@ -310,6 +312,13 @@ mod tests {
                     force: true,
                     defaults: true
                 }
+            })
+        ));
+        let cfg_show = Cli::try_parse_from(["wisp", "config", "show"])?;
+        assert!(matches!(
+            cfg_show.command,
+            Some(Commands::Config {
+                action: ConfigAction::Show
             })
         ));
 

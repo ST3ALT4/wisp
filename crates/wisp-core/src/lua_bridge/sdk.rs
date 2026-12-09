@@ -740,7 +740,11 @@ impl CoreSdkBridge {
             .map(String::as_str)
             .collect();
         serde_json::json!({
-            "machine_profile": self.config.machine_profile.to_string(),
+            "profile": self.config.active_mode_name(),
+            "profile_description": self.config.active_profile_description(),
+            "backend_kind": self.config.backend.kind.to_string(),
+            "backend_url": self.config.active_backend_url(),
+            "fast_backend_url": self.config.fast_backend_url(),
             "orchestration_mode": self.config.orchestrator.mode.to_string(),
             "child_lifeline": self.config.orchestrator.child_lifeline.to_string(),
             "think_model": self.think_model,

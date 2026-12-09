@@ -1,15 +1,52 @@
-//! XDG config, runtime socket, trust index, and session directory path resolution.
+//! XDG config, LuaLS, runtime socket, trust index, and session directory path resolution.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Default user configuration directory (`~/.config/wisp`).
+#[must_use]
+pub fn default_config_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(env::temp_dir)
+        .join("wisp")
+}
 
 /// Default path to user `init.lua` (`~/.config/wisp/init.lua`).
 #[must_use]
 pub fn default_lua_init_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(env::temp_dir)
-        .join("wisp")
-        .join("init.lua")
+    default_config_dir().join("init.lua")
+}
+
+/// Derive companion support file paths (`.luarc.json`, `lua/profiles.lua`, `lua/wisp_meta.lua`) from an `init.lua` path.
+#[must_use]
+pub fn support_paths_for_init(init_path: &Path) -> ConfigSupportPaths {
+    let root = init_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(default_config_dir, Path::to_path_buf);
+    let lua_dir = root.join("lua");
+    ConfigSupportPaths {
+        luarc_json: root.join(".luarc.json"),
+        profiles_lua: lua_dir.join("profiles.lua"),
+        meta_lua: lua_dir.join("wisp_meta.lua"),
+        lua_dir,
+        root_dir: root,
+    }
+}
+
+/// Resolved companion files alongside `init.lua`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigSupportPaths {
+    /// Directory containing `init.lua` (`~/.config/wisp`).
+    pub root_dir: PathBuf,
+    /// Modular Lua directory (`~/.config/wisp/lua`).
+    pub lua_dir: PathBuf,
+    /// Explicit machine profile definitions (`~/.config/wisp/lua/profiles.lua`).
+    pub profiles_lua: PathBuf,
+    /// LuaLS `---@meta wisp` definitions (`~/.config/wisp/lua/wisp_meta.lua`).
+    pub meta_lua: PathBuf,
+    /// LuaLS workspace configuration (`~/.config/wisp/.luarc.json`).
+    pub luarc_json: PathBuf,
 }
 
 /// Default path to trusted workspace scripts index (`~/.local/share/wisp/trusted_scripts.tsv`).

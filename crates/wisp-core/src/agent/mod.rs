@@ -108,7 +108,7 @@ where
         .harness
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .or(config.default_harness.as_deref());
+        .or(config.agent.default_harness.as_deref());
     if let Some(harness_name) = selected_harness {
         let worker = lua_worker.ok_or_else(|| {
             CoreError::Config(format!(
@@ -464,10 +464,8 @@ wisp.register_harness("lua_editor", {
 "#,
         )?;
 
-        let cfg = WispConfig {
-            lua_init_path: Some(init_lua),
-            ..Default::default()
-        };
+        let mut cfg = WispConfig::default();
+        cfg.sandbox.init_path = Some(init_lua);
         let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
         let _ = worker
@@ -550,10 +548,8 @@ end)
 "#,
         )?;
 
-        let mut cfg = WispConfig {
-            lua_init_path: Some(init_lua),
-            ..Default::default()
-        };
+        let mut cfg = WispConfig::default();
+        cfg.sandbox.init_path = Some(init_lua);
         let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
         let state = worker
@@ -621,10 +617,8 @@ end)
         let target = dir.path().join("lib.rs");
         fs::write(&target, "pub fn x() -> i32 { 1 }\n")?;
 
-        let mut cfg = WispConfig {
-            max_steps_default: 16,
-            ..Default::default()
-        };
+        let mut cfg = WispConfig::default();
+        cfg.agent.max_steps = 16;
         cfg.verify.auto_verify = true;
         cfg.verify.command = Some(
             "awk 'BEGIN { for (i = 1; i <= 500; i++) printf \"verify_err_%d_abcdefghijklmnopqrstuvwxyz0123456789\\n\", i; exit 1 }'".to_string(),

@@ -1,8 +1,10 @@
 //! Unified JSON and human-readable CLI output pipeline for `wisp`.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use serde::Serialize;
-use wisp_core::config::WispConfig;
+use wisp_core::config::{BackendConfig, WispConfig};
 use wisp_proto::{ChildStatus, DaemonStatus, DoctorReport, SessionSummary};
 
 use crate::ui::UiContext;
@@ -108,6 +110,10 @@ impl Renderable for DaemonDetachedReport {
 #[derive(Debug, Serialize)]
 pub(crate) struct ConfigPathsReport {
     pub(crate) init_lua: String,
+    pub(crate) lua_dir: String,
+    pub(crate) profiles_lua: String,
+    pub(crate) meta_lua: String,
+    pub(crate) luarc_json: String,
     pub(crate) trust: String,
     pub(crate) sessions: String,
     pub(crate) socket: String,
@@ -117,6 +123,10 @@ impl Renderable for ConfigPathsReport {
     fn render_human(&self, ui: &UiContext) -> String {
         let rows = [
             ("init.lua", self.init_lua.clone()),
+            ("lua_dir", self.lua_dir.clone()),
+            ("profiles.lua", self.profiles_lua.clone()),
+            ("wisp_meta.lua", self.meta_lua.clone()),
+            (".luarc.json", self.luarc_json.clone()),
             ("trust", self.trust.clone()),
             ("sessions", self.sessions.clone()),
             ("socket", self.socket.clone()),
@@ -125,7 +135,7 @@ impl Renderable for ConfigPathsReport {
     }
 }
 
-/// Outcome for one generated starter config file in `wisp config init`.
+/// Outcome for one generated starter config/LuaLS file in `wisp config init`.
 #[derive(Debug, Serialize)]
 pub(crate) struct ConfigFileInitStatus {
     pub(crate) name: &'static str,
@@ -142,27 +152,148 @@ pub(crate) struct ConfigInitReport {
 impl Renderable for ConfigInitReport {
     fn render_human(&self, ui: &UiContext) -> String {
         let mut any_existing = false;
+        let mut any_wrote = false;
         let rows: Vec<(&str, String)> = self
             .files
             .iter()
             .map(|f| {
                 if f.status == "exists" {
                     any_existing = true;
+                } else if f.status == "wrote" {
+                    any_wrote = true;
                 }
                 (f.name, format!("{} ({})", f.path, f.status))
             })
             .collect();
-        let tone = if any_existing {
+        let tone = if any_existing && !any_wrote {
             StatusTone::Warn
         } else {
             StatusTone::Ok
         };
-        let summary = if any_existing {
-            "starter config checked (pass --force to overwrite existing)"
+        let summary = if any_existing && !any_wrote {
+            "starter config & LuaLS bundle checked (pass --force to overwrite)"
+        } else if any_existing {
+            "initialized missing config/LuaLS files (pass --force to overwrite existing)"
         } else {
-            "initialized starter config"
+            "initialized starter config & LuaLS bundle"
         };
         ui.render_action_block("wisp config init", tone, summary, &rows)
+    }
+}
+
+/// Secret-redacted summary of a configured backend in `wisp config show`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigBackendView {
+    pub(crate) kind: String,
+    pub(crate) url: String,
+    pub(crate) model: Option<String>,
+    pub(crate) auth: String,
+    pub(crate) headers: Vec<String>,
+    pub(crate) chat_path: String,
+    pub(crate) models_path: String,
+    pub(crate) health_path: String,
+    pub(crate) supports_tools: bool,
+    pub(crate) llama_model: Option<String>,
+    pub(crate) llama_auto_start: bool,
+    pub(crate) exec_cmd: Option<String>,
+    pub(crate) exec_auto_start: bool,
+}
+
+impl ConfigBackendView {
+    pub(crate) fn from_config(cfg: &BackendConfig) -> Self {
+        Self {
+            kind: cfg.kind.to_string(),
+            url: cfg.effective_url(),
+            model: cfg.model.clone(),
+            auth: cfg.auth_summary(),
+            headers: cfg.headers.keys().cloned().collect(),
+            chat_path: cfg.effective_chat_path(),
+            models_path: cfg.effective_models_path(),
+            health_path: cfg.effective_health_path(),
+            supports_tools: cfg.capabilities.supports_tools,
+            llama_model: cfg.llama.model.clone(),
+            llama_auto_start: cfg.llama.auto_start,
+            exec_cmd: cfg.exec.cmd.clone(),
+            exec_auto_start: cfg.exec.auto_start,
+        }
+    }
+}
+
+/// Resolved mode parameters and description shown by `wisp config show`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigModeView {
+    pub(crate) description: Option<String>,
+    pub(crate) os_reserved_cores: Option<usize>,
+    pub(crate) min_avail_ram_mib: Option<u64>,
+    pub(crate) max_ram_pct: Option<u64>,
+    pub(crate) max_threads: Option<usize>,
+    pub(crate) max_ctx_cap: Option<u32>,
+    pub(crate) nice_level: Option<i8>,
+    pub(crate) daemon_worker_threads: Option<usize>,
+    pub(crate) concurrency_gate: Option<String>,
+}
+
+/// Full explicit configuration dump emitted by `wisp config show`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigShowReport {
+    pub(crate) profile: String,
+    pub(crate) profile_description: String,
+    pub(crate) active_mode: ConfigModeView,
+    pub(crate) backend: ConfigBackendView,
+    pub(crate) fast_backend: Option<ConfigBackendView>,
+    pub(crate) default_tier: String,
+    pub(crate) think_model: Option<String>,
+    pub(crate) fast_model: Option<String>,
+    pub(crate) threads: Option<usize>,
+    pub(crate) num_ctx: Option<u32>,
+    pub(crate) warmup: String,
+    pub(crate) primary_slot: i32,
+    pub(crate) os_reserved_cores: usize,
+    pub(crate) min_avail_ram_mib: u64,
+    pub(crate) max_ram_pct: u64,
+    pub(crate) max_swap_used_mib: u64,
+    pub(crate) harness_cpus: Option<Vec<usize>>,
+    pub(crate) subagent_mode: String,
+    pub(crate) max_steps: u32,
+    pub(crate) auto_approve: bool,
+    pub(crate) compaction_trigger_tokens: Option<u32>,
+    pub(crate) default_harness: Option<String>,
+    pub(crate) orchestration_mode: String,
+    pub(crate) child_lifeline: String,
+    pub(crate) child_slot: i32,
+    pub(crate) spawn_child_server: bool,
+    pub(crate) roles: Vec<String>,
+    pub(crate) tools_max: Option<usize>,
+    pub(crate) tools_enabled: Option<Vec<String>>,
+    pub(crate) tools_disabled: Vec<String>,
+    pub(crate) command_timeout_secs: u64,
+    pub(crate) find_ignore: Vec<String>,
+    pub(crate) git_diff_context: u32,
+    pub(crate) auto_verify: bool,
+    pub(crate) lsp_diagnostics: bool,
+    pub(crate) verify_command: Option<String>,
+    pub(crate) verify_timeout_secs: u64,
+    pub(crate) ide_adapter: String,
+    pub(crate) ide_socket: Option<String>,
+    pub(crate) ide_max_diagnostics: usize,
+    pub(crate) ide_interactive_approval: bool,
+    pub(crate) prompt_system_custom: bool,
+    pub(crate) prompt_append: Option<String>,
+    pub(crate) prompt_user_prefix: Option<String>,
+    pub(crate) prompt_user_suffix: Option<String>,
+    pub(crate) prompt_stop: Vec<String>,
+    pub(crate) sandbox_capabilities: Vec<String>,
+    pub(crate) sandbox_max_instructions: u32,
+    pub(crate) sandbox_max_memory_kib: usize,
+    pub(crate) init_lua: String,
+    pub(crate) socket: String,
+    pub(crate) sessions: String,
+    pub(crate) modes: BTreeMap<String, ConfigModeView>,
+}
+
+impl Renderable for ConfigShowReport {
+    fn render_human(&self, ui: &UiContext) -> String {
+        ui.render_config_show(self)
     }
 }
 
@@ -250,6 +381,7 @@ impl Renderable for TrustReport {
 }
 
 /// Report emitted by `wisp child status` / `wisp child release`.
+#[derive(Debug)]
 pub(crate) struct ChildListReport {
     pub(crate) daemon_running: bool,
     pub(crate) children: Vec<ChildStatus>,
@@ -279,6 +411,7 @@ impl Renderable for ChildListReport {
 }
 
 /// Report emitted by `wisp sessions` / `wisp sessions list`.
+#[derive(Debug)]
 pub(crate) struct SessionsListReport {
     pub(crate) sessions: Vec<SessionSummary>,
 }
@@ -299,6 +432,7 @@ impl Renderable for SessionsListReport {
 }
 
 /// Report emitted by `wisp sessions show <SESSION_ID>`.
+#[derive(Debug)]
 pub(crate) struct SessionTranscriptReport {
     pub(crate) session_id: String,
     pub(crate) lines: Vec<String>,

@@ -1,18 +1,21 @@
 //! Canonical configuration string parsers shared across env vars and Lua overrides.
 
 use wisp_proto::{
-    BackendKind, ChildLifelinePolicy, MachineProfile, ModelTier, OrchestrationMode,
-    ReasoningEffort, SubagentSchedulingMode, WarmupMode,
+    BackendKind, ChildLifelinePolicy, ConcurrencyGate, MachineProfile, ModelTier,
+    OrchestrationMode, ReasoningEffort, SubagentSchedulingMode, WarmupMode,
 };
 
 use super::WispConfig;
 
-/// Parse a backend name strictly (`llama_cpp`, `llamacpp`, `llama-server`, `ollama`, `mock`).
+/// Parse a backend kind strictly (`llama_cpp`, `ollama`, `openai`, `mock`, and common OpenAI-compatible aliases).
 #[must_use]
 pub fn parse_backend_kind_strict(raw: &str) -> Option<BackendKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "llama_cpp" | "llamacpp" | "llama-server" => Some(BackendKind::LlamaCpp),
         "ollama" => Some(BackendKind::Ollama),
+        "openai" | "openai_compat" | "openai-compat" | "openai_compatible" | "custom"
+        | "generic" | "vllm" | "lmstudio" | "lm_studio" | "sglang" | "litellm" | "openrouter"
+        | "llamafile" | "localai" | "tabby" | "tabbyapi" => Some(BackendKind::OpenAi),
         "mock" => Some(BackendKind::Mock),
         _ => None,
     }
@@ -38,10 +41,27 @@ pub fn parse_machine_profile_strict(raw: &str) -> Option<MachineProfile> {
 /// Apply either a built-in [`MachineProfile`] or a custom Lua mode name onto [`WispConfig`].
 pub fn apply_profile_or_mode(cfg: &mut WispConfig, raw: &str) {
     if let Some(mp) = parse_machine_profile_strict(raw) {
-        cfg.machine_profile = mp;
+        cfg.profile = mp;
         cfg.active_mode = None;
     } else {
         cfg.active_mode = Some(raw.trim().to_ascii_lowercase());
+    }
+}
+
+/// Parse a concurrency gate policy strictly (`mutual_exclusion`, `throttled_concurrent`, `parallel_budgeted`).
+#[must_use]
+pub fn parse_concurrency_gate_strict(raw: &str) -> Option<ConcurrencyGate> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mutual_exclusion" | "mutual-exclusion" | "exclusive" => {
+            Some(ConcurrencyGate::MutualExclusion)
+        }
+        "throttled_concurrent" | "throttled-concurrent" | "throttled" => {
+            Some(ConcurrencyGate::ThrottledConcurrent)
+        }
+        "parallel_budgeted" | "parallel-budgeted" | "parallel" => {
+            Some(ConcurrencyGate::ParallelBudgeted)
+        }
+        _ => None,
     }
 }
 
@@ -166,7 +186,7 @@ pub fn parse_child_lifeline(raw: &str, idle_ttl_secs: Option<u64>) -> ChildLifel
     ChildLifelinePolicy::FreeImmediately
 }
 
-/// Normalize a user-provided HTTP or Unix socket endpoint URL.
+/// Normalize a user-provided HTTP, HTTPS, or Unix socket endpoint URL.
 #[must_use]
 pub fn normalize_http_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -176,6 +196,8 @@ pub fn normalize_http_url(raw: &str) -> String {
         || trimmed.starts_with("http+unix://")
     {
         trimmed.to_string()
+    } else if trimmed.starts_with('/') {
+        format!("unix://{trimmed}")
     } else {
         format!("http://{trimmed}")
     }

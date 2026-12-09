@@ -31,8 +31,14 @@ pub fn probe_host() -> HostCapabilities {
 pub fn collect_lua_sys_info() -> wisp_lua::LuaSysInfo {
     let topo = static_topology();
     let mem = probe_memory_snapshot();
+    let preferred_cores = if topo.cpu_samples.is_empty() {
+        topo.physical_cores
+    } else {
+        count_preferred_cores(&topo.cpu_samples)
+    };
     wisp_lua::LuaSysInfo {
         physical_cores: topo.physical_cores,
+        preferred_cores,
         logical_cpus: topo.logical_cpus,
         total_ram_mib: mem.total_mib.max(topo.total_ram_mib),
         available_ram_mib: mem.available_mib,
@@ -41,7 +47,7 @@ pub fn collect_lua_sys_info() -> wisp_lua::LuaSysInfo {
     }
 }
 
-/// Probe live host capabilities tuned to `config.machine_profile` and `fast_llamacpp_url`.
+/// Probe live host capabilities tuned to `config.profile` / active mode and `fast_backend`.
 ///
 /// Static CPU topology and SIMD flags are cached once via `OnceLock`; only `/proc/meminfo`
 /// and `/proc/loadavg` are read per call on Linux.
@@ -58,7 +64,7 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
     };
     let os_reserved = config.effective_os_reserved_cores(preferred_raw);
     let reserve_subagent = config.has_fast_sidecar()
-        && config.subagent_mode == SubagentSchedulingMode::ReservedCoreConcurrent;
+        && config.resources.subagent_mode == SubagentSchedulingMode::ReservedCoreConcurrent;
 
     let (preferred_inference_cores, compute_cpu_ids, subagent_cpu_ids, harness_cpu_ids, os_cpu_ids) =
         if topo.cpu_samples.is_empty() {
@@ -157,7 +163,7 @@ mod tests {
             sample_model("coder:14b", 14.0, 9200),
         ];
         let cfg = WispConfig {
-            machine_profile: MachineProfile::PureAi,
+            profile: MachineProfile::PureAi,
             ..Default::default()
         };
         let profile = compute_adaptive_profile(&h, &models, &cfg, None);
@@ -243,6 +249,7 @@ mod tests {
         cfg.modes.insert(
             "gaming".to_string(),
             crate::config::ModeSpec {
+                description: Some("Gaming mode".to_string()),
                 os_reserved_cores: Some(4),
                 min_avail_ram_mib: Some(6144),
                 max_ram_pct: Some(50),
@@ -250,6 +257,7 @@ mod tests {
                 max_ctx_cap: Some(2048),
                 nice_level: Some(15),
                 daemon_worker_threads: Some(1),
+                concurrency_gate: Some(ConcurrencyGate::MutualExclusion),
             },
         );
         assert_eq!(cfg.active_mode_name(), "gaming");

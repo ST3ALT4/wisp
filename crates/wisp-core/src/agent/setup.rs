@@ -124,7 +124,7 @@ where
         }
     }
 
-    let auto_approve = req.auto_approve || config.auto_approve_default;
+    let auto_approve = req.auto_approve || config.agent.auto_approve;
     let executor = build_tool_executor(
         &req.cwd,
         config,
@@ -145,7 +145,7 @@ where
         think_model: think_model.clone(),
         fast_model: fast_model.clone(),
         profile: profile.clone(),
-        primary_slot: config.primary_slot,
+        primary_slot: config.models.primary_slot,
         harness_cpus: harness_cpus.to_vec(),
         executor: executor.clone(),
         ide,
@@ -205,18 +205,20 @@ where
     }
 
     let mut system_prompt = config
-        .system_prompt_override
+        .prompt
+        .system
         .clone()
         .unwrap_or_else(|| DEFAULT_AGENT_SYSTEM_PROMPT.to_string());
-    if let Some(append) = config.system_prompt_append.as_deref()
+    if let Some(append) = config.prompt.append.as_deref()
         && !append.trim().is_empty()
     {
         system_prompt.push('\n');
         system_prompt.push_str(append.trim());
     }
 
-    let prefix = PrefixManager::new(system_prompt, tools, config.primary_slot);
-    let budgeter = ContextBudgeter::new(profile.max_num_ctx, config.compaction_trigger_tokens);
+    let prefix = PrefixManager::new(system_prompt, tools, config.models.primary_slot);
+    let budgeter =
+        ContextBudgeter::new(profile.max_num_ctx, config.agent.compaction_trigger_tokens);
 
     let raw_prompt = match req.stdin_context.as_deref() {
         Some(ctx) if !ctx.trim().is_empty() => {
@@ -261,7 +263,7 @@ where
         fast_model,
         profile.clone(),
         OrchestratorPolicy {
-            primary_slot: config.primary_slot,
+            primary_slot: config.models.primary_slot,
             min_avail_ram_mib: mem_reserve_mib,
             mode: effective_mode,
             roles: config.orchestrator.roles.clone(),
@@ -269,7 +271,7 @@ where
     );
 
     let requested_steps = if req.max_steps == 0 {
-        config.max_steps_default
+        config.agent.max_steps
     } else {
         req.max_steps
     };

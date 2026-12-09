@@ -37,13 +37,13 @@ mod tests {
         let sock_path = dir.path().join("wisp.sock");
         let sessions_dir = dir.path().join("sessions");
 
-        let cfg = WispConfig {
+        let mut cfg = WispConfig {
             socket_path: sock_path.clone(),
             db_path: sessions_dir.clone(),
-            warmup_mode: WarmupMode::Off,
-            lua_init_path: Some(dir.path().join("init.lua")),
             ..Default::default()
         };
+        cfg.models.warmup = WarmupMode::Off;
+        cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
 
         let provider = Arc::new(MockProvider::sample(vec![
             "fix: ".to_string(),
@@ -149,15 +149,16 @@ mod tests {
         let init_lua = dir.path().join("init.lua");
         fs::write(&init_lua, "")?;
 
-        let cfg = WispConfig {
+        let mut cfg = WispConfig {
             socket_path: dir.path().join("wisp.sock"),
             db_path: dir.path().join("sessions"),
-            warmup_mode: WarmupMode::Off,
-            backend: BackendKind::LlamaCpp,
-            llamacpp_url: "http://127.0.0.1:8080".to_string(),
-            lua_init_path: Some(init_lua.clone()),
             ..Default::default()
         };
+        cfg.models.warmup = WarmupMode::Off;
+        cfg.backend.kind = BackendKind::LlamaCpp;
+        cfg.backend.url = Some("http://127.0.0.1:8080".to_string());
+        cfg.sandbox.init_path = Some(init_lua.clone());
+
         let initial_provider = build_provider(&cfg)?;
         let store = EventStore::open(&cfg.db_path)?;
         let runtime = Arc::new(DaemonRuntime::new(
@@ -181,9 +182,15 @@ mod tests {
             &init_lua,
             r#"
 wisp.setup({
-  backend = "ollama",
-  ollama_url = "http://127.0.0.1:11435",
-  fast_llama = { port = 18082 },
+  backend = {
+    kind = "ollama",
+    url = "http://127.0.0.1:11435",
+  },
+  fast_backend = {
+    kind = "openai",
+    url = "https://api.example.com/v1",
+    model = "fast-mini",
+  },
 })
 "#,
         )?;
@@ -198,7 +205,8 @@ wisp.setup({
             .sidecar_provider()
             .await
             .ok_or("expected fast sidecar provider after reload")?;
-        assert_eq!(sidecar.base_url(), "http://127.0.0.1:18082");
+        assert_eq!(sidecar.kind(), BackendKind::OpenAi);
+        assert_eq!(sidecar.base_url(), "https://api.example.com/v1");
         Ok(())
     }
 }

@@ -23,7 +23,7 @@ flowchart LR
     User["Terminal / External IDE"] -->|"Sync NDJSON UDS"| Daemon["wispd DaemonRuntime (wisp-core)"]
     Daemon -->|"SocketIdeBridge (wisp-ide)"| ExtIDE["External IDE (wisp.nvim / IDE LSP + Diff Review)"]
     Daemon -->|"Bitmask Hooks / SDK Stdio"| Lua["Sandboxed /usr/bin/luajit (wisp-lua)"]
-    Daemon -->|"UDS / Keep-Alive HTTP/1.1 (hyper)"| Primary["llama-server / Ollama (Think Slot 0)"]
+    Daemon -->|"UDS / HTTP/1.1 / HTTPS (hyper)"| Primary["llama-server / Ollama / OpenAI-compatible"]
     Daemon -->|"ChildLifecycleManager"| Sidecar["Fast Sidecar / Role Server (Child Slot)"]
     Daemon -->|"Append-only Logs"| Store["Plain-Text Store (index.tsv + *.log)"]
 ```
@@ -41,7 +41,8 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 ## 3. Inference Transport (`hyper` `LocalHttpClient`), KV Cache & Tool Compaction
 
-- **Battle-Tested Lightweight HTTP/1.1 & UDS:** `crates/wisp-core/src/inference/local_http.rs` wraps `hyper` (`1.x`) + `hyper-util` (`client-legacy`, `http1`, `tokio`) + `http-body-util`, keeping TLS and HTTP/2 compiled out while delegating HTTP/1.1 framing, keep-alive pooling (`60s` idle pool, `30s` TCP keepalive, `TCP_NODELAY`), chunked trailers, and `unix://` domain socket transport (`UnixConnector`) to `hyper`. On Linux, managed `llama-server` defaults to `$XDG_RUNTIME_DIR/wisp-llama.sock`. Connects over `5s` with `8s` discovery timeouts to tolerate remote Tailscale hosts cleanly.
+- **Battle-Tested Lightweight HTTP/1.1, HTTPS & UDS:** `crates/wisp-core/src/inference/local_http.rs` wraps `hyper` (`1.x`) + `hyper-util` (`client-legacy`, `http1`, `tokio`) + `hyper-rustls` (`ring` + `webpki-roots`), keeping HTTP/2 compiled out while supporting `http://`, `https://` TLS, and `unix://` domain sockets (`UnixConnector`) with `TCP_NODELAY`, `30s` TCP keepalive, `60s` idle pool, and `5s`/`8s` timeouts. On Linux, managed `llama-server` defaults to `$XDG_RUNTIME_DIR/wisp-llama.sock`.
+- **Unified Providers:** `LlamaCppProvider`, `OllamaProvider`, generic `OpenAiProvider` (for vLLM, LM Studio, OpenRouter, LiteLLM, SGLang, llamafile, etc.), and `MockProvider`.
 - **KV Prefix Caching:** `PrefixManager` separates the immutable prefix (`system` prompt + pre-serialized `tools_raw_json` + initial user message) pinned to `id_slot = 0` from dynamic git/LSP diagnostics suffixes injected on the newest turn.
 - **Bounded Tool Outputs:** `ContextBudgeter` and `truncate_tool_output` preserve head + tail diagnostics within `8 KiB` bounds across built-in tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`), IDE snapshots, and post-edit `verify.command` failure output.
 
@@ -50,7 +51,7 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 ## 4. Orchestrator, Child Lifelines & Layered Configuration
 
 1. **Layered Configuration (`config/` + `lua_bridge/`):**
-   - Built-in adaptive defaults -> `WISP_*` env vars -> `~/.config/wisp/init.lua` (`wisp.setup` + `require` from `lua/*.lua`) -> workspace `$PWD/.wisp/init.lua` (SHA-256 trust gated) -> CLI flags.
+   - Built-in adaptive defaults -> `WISP_*` env vars -> `~/.config/wisp/init.lua` + `lua/profiles.lua` (`wisp.setup`, `wisp.register_mode`, plus LuaLS `lua/wisp_meta.lua` + `.luarc.json`) -> workspace `$PWD/.wisp/init.lua` (SHA-256 trust gated) -> CLI flags.
    - `wisp reload` hot-reloads Lua config, modules, hooks, harnesses, and tools, clears caches, and rebuilds active backend/sidecar HTTP providers live when backend kind or endpoint URLs change.
 2. **Orchestration Modes & `ChildLifecycleManager`:**
    - `OrchestrationMode::{Auto, SingleModel, Orchestrator}` lets users run a single primary model or coordinate fast/named worker roles.

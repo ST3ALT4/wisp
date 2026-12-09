@@ -1,4 +1,6 @@
-//! Hardware-pinned `llama-server` command builders shared by `wispd` and `wisp server`.
+//! Hardware-pinned `llama-server` and custom `backend.exec` command builders shared by `wispd` and `wisp server`.
+
+use wisp_proto::BackendKind;
 
 use crate::config::{LlamaServerConfig, WispConfig, format_cpu_list};
 use crate::error::CoreError;
@@ -7,38 +9,48 @@ use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config};
 /// Resolved launch specification (`program`, `args`, `endpoint`) for a managed backend process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlamaLaunchSpec {
-    /// Executable program name or path (e.g., `"taskset"` or `"llama-server"`).
+    /// Executable program name or path (e.g., `"taskset"`, `"llama-server"`, `"vllm"`).
     pub program: String,
     /// Arguments passed to `program`.
     pub args: Vec<String>,
-    /// Target HTTP or Unix domain socket endpoint URL.
+    /// Target HTTP, HTTPS, or Unix domain socket endpoint URL.
     pub endpoint: String,
 }
 
-/// Resolve the launch command, arguments, and endpoint for `llama` or `fast_llama`.
-pub fn resolve_llama_launch_spec(
+/// Resolve the launch command, arguments, and endpoint for primary `backend` or `fast_backend`.
+pub fn resolve_backend_launch_spec(
     config: &WispConfig,
     fast: bool,
     model_override: Option<&str>,
 ) -> Result<LlamaLaunchSpec, CoreError> {
-    if !fast
-        && model_override.is_none()
-        && let Some(cmd) = config.backend_exec.cmd.as_deref()
+    let backend_cfg = if fast {
+        config.fast_backend.as_ref().ok_or_else(|| {
+            CoreError::Config("no fast_backend configured in init.lua".to_string())
+        })?
+    } else {
+        &config.backend
+    };
+
+    if model_override.is_none()
+        && let Some(cmd) = backend_cfg.exec.cmd.as_deref()
     {
         return Ok(LlamaLaunchSpec {
             program: cmd.to_string(),
-            args: config.backend_exec.args.clone(),
-            endpoint: config.active_backend_url().to_string(),
+            args: backend_cfg.exec.args.clone(),
+            endpoint: backend_cfg.effective_url(),
         });
+    }
+
+    if backend_cfg.kind != BackendKind::LlamaCpp {
+        return Err(CoreError::Config(format!(
+            "backend kind '{}' requires `exec.cmd` in init.lua to launch or manage its server process",
+            backend_cfg.kind
+        )));
     }
 
     let host = probe_host_for_config(config);
     let profile = compute_adaptive_profile(&host, &[], config, None);
-    let mut server_cfg = if fast {
-        config.fast_llama.clone()
-    } else {
-        config.llama.clone()
-    };
+    let mut server_cfg = backend_cfg.llama.clone();
     if let Some(model) = model_override {
         server_cfg.model = Some(model.to_string());
     }
@@ -58,7 +70,10 @@ pub fn resolve_llama_launch_spec(
         )
     };
 
-    let endpoint = server_cfg.endpoint_url();
+    let endpoint = backend_cfg
+        .url
+        .clone()
+        .unwrap_or_else(|| server_cfg.endpoint_url());
     let (program, args) =
         build_llama_server_argv(&server_cfg, &cpus, default_threads, default_ctx)?;
     Ok(LlamaLaunchSpec {
@@ -75,10 +90,9 @@ pub fn build_llama_server_argv(
     default_threads: usize,
     default_ctx: u32,
 ) -> Result<(String, Vec<String>), CoreError> {
-    let model = cfg
-        .model
-        .as_deref()
-        .ok_or_else(|| CoreError::Config("missing llama.model path in init.lua".to_string()))?;
+    let model = cfg.model.as_deref().ok_or_else(|| {
+        CoreError::Config("missing backend.llama.model path in init.lua".to_string())
+    })?;
 
     let threads = cfg.threads.unwrap_or(default_threads).max(1);
     let ctx_size = cfg.ctx_size.unwrap_or(default_ctx).max(256);

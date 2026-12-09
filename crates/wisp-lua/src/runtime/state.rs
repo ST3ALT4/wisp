@@ -82,7 +82,11 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua mode descriptor: {e}")))?
     {
         for (name, spec) in extra_modes {
-            modes.insert(name.to_ascii_lowercase(), spec);
+            let key = name.to_ascii_lowercase();
+            modes
+                .entry(key)
+                .and_modify(|existing| merge_lua_mode_spec(existing, &spec))
+                .or_insert(spec);
         }
     }
 
@@ -95,4 +99,34 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         roles,
         modes,
     })
+}
+
+fn merge_lua_mode_spec(dst: &mut LuaModeSpec, src: &LuaModeSpec) {
+    if src.description.is_some() {
+        dst.description = src.description.clone();
+    }
+    if src.os_reserved_cores.is_some() {
+        dst.os_reserved_cores = src.os_reserved_cores;
+    }
+    if src.min_avail_ram_mib.is_some() {
+        dst.min_avail_ram_mib = src.min_avail_ram_mib;
+    }
+    if src.max_ram_pct.is_some() {
+        dst.max_ram_pct = src.max_ram_pct;
+    }
+    if src.max_threads.is_some() {
+        dst.max_threads = src.max_threads;
+    }
+    if src.max_ctx_cap.is_some() {
+        dst.max_ctx_cap = src.max_ctx_cap;
+    }
+    if src.nice_level.is_some() {
+        dst.nice_level = src.nice_level;
+    }
+    if src.daemon_worker_threads.is_some() {
+        dst.daemon_worker_threads = src.daemon_worker_threads;
+    }
+    if src.concurrency_gate.is_some() {
+        dst.concurrency_gate = src.concurrency_gate.clone();
+    }
 }
