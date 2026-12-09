@@ -1,6 +1,6 @@
 # `wisp` CLI Reference
 
-The CLI is deliberately small. Each command prints a short human view; `--json` prints every field. Anything beyond that, such as telemetry footers, routing notes, or child-model chatter, is rendered by your Lua config (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)). Behaviour such as orchestration mode, reasoning effort, tiers, and child lifelines is set in `init.lua`, not with flags.
+The CLI is deliberately small. Each command prints a short human view; `--json` prints every field. Anything beyond that, such as telemetry footers, routing notes, or child-model chatter, is rendered by your Lua config (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)). Behaviour such as roles, the advisor, reasoning effort, and child lifelines is set in `init.lua`, not with flags.
 
 ```
 wisp ask       Ask a one-shot question (pipe context in on stdin)
@@ -34,7 +34,7 @@ Single-turn answer. Piped stdin (up to 256 KiB) is added as context.
 
 | Flag | Description |
 | :--- | :--- |
-| `--model <MODEL>` | Use this model instead of the configured one |
+| `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run |
 | `--no-stdin` | Ignore piped stdin |
 | `--no-daemon` | Run in-process without the daemon |
 
@@ -51,7 +51,7 @@ Multi-step coding agent with tools, KV prefix caching, and verification.
 
 | Flag | Description |
 | :--- | :--- |
-| `--model <MODEL>` | Use this model instead of the configured one |
+| `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run |
 | `--harness <NAME\|PATH>` | Run a Lua harness (`wisp.register_harness`) or a standalone `.lua` script |
 | `--ide-socket <PATH>` | Connect to an editor bridge ([IDE_PROTOCOL.md](IDE_PROTOCOL.md)) |
 | `--auto-approve` | Apply edits and safe commands without asking |
@@ -65,7 +65,17 @@ wisp run --auto-approve --max-steps 6 "Add unit tests for parse_config"
 wisp run --harness quick_ask "Summarize README.md"
 ```
 
-Orchestration (`orchestrator.mode`, `orchestrator.child_lifeline`), reasoning, and model tiers are configured in `init.lua`.
+Models, roles (`main`, `advisor`, custom roles), routing and reasoning are configured in `init.lua`.
+
+---
+
+### `@path` mentions (`ask` and `run`)
+
+`@src/lib.rs`, `@src/lib.rs:42`, or `@src/lib.rs:12-30` in a prompt attaches that file or range (relative to the current directory) as a fenced snippet. Up to 8 mentions, 400 lines / 32 KiB each; unknown paths stay plain text. `:WispSend` in Neovim types these for you.
+
+### Editor attachment
+
+`wisp run` connects to an editor automatically: `--ide-socket`, else `WISP_IDE_SOCKET`, else the editor whose lockfile names a directory containing yours ([IDE_PROTOCOL.md](IDE_PROTOCOL.md#finding-the-editor)).
 
 ---
 
@@ -76,7 +86,7 @@ One line for the daemon (pid, RSS, uptime) plus one line per loaded child model.
 ```bash
 wisp status
 wisp status --release              # unload all child models
-wisp status --release fast_sidecar # unload one
+wisp status --release role:fast    # stop one on-demand role server
 ```
 
 ---
@@ -110,16 +120,21 @@ wisp sessions show <SESSION_ID>
 
 ---
 
-## `wisp server <cmd | start | stop> [--fast]`
+## `wisp server <cmd | start | stop | bench> [MODEL]`
 
-Manage a local `llama-server` configured in `backend.llama` (or `fast_backend.llama` with `--fast`); `backend.exec` is honored when launching.
+Manage the `llama-server` for a model wisp loads itself (`models.<key>.file`). `MODEL` is a `models` key; the default is `roles.main`. Each model gets its own socket and pid file.
 
 ```bash
-wisp server cmd --model /models/qwen3-4b.gguf
-wisp server cmd --fast --raw   # just the shell line
-wisp server start
-wisp server stop
+wisp server cmd               # exact taskset-pinned launch line
+wisp server cmd tiny --raw    # just the shell line, for another managed model
+wisp server start small
+wisp server stop small
+wisp server bench             # thread sweep (llama-bench) + speculative A/B (llama-server)
+wisp server bench --quick     # fewer repetitions
+wisp --json server bench      # every measurement
 ```
+
+`bench` prints prefill and decode tok/s for each thread layout (P-cores, P-1, P+E) and each `--spec-type`, then a line to paste into `models.<key>`, for example `threads = 6, threads_batch = 14, speculative = { type = "ngram-mod" }`. Speculation is only suggested if it beats `none` by at least 5%.
 
 ---
 

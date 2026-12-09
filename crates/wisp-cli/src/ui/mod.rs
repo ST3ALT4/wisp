@@ -158,8 +158,8 @@ mod tests {
     use wisp_core::config::WispConfig;
     use wisp_proto::{
         AdaptiveProfile, BackendKind, ChildLifelinePolicy, ChildStatus, ConcurrencyGate,
-        DaemonStatus, DoctorReport, HostCapabilities, ModelClass, ModelProfile, ModelTier,
-        PROTOCOL_VERSION, ResidencyPolicy, SessionSummary, SubagentSchedulingMode, TokenBudget,
+        DaemonStatus, DoctorReport, HostCapabilities, ModelClass, ModelProfile, PROTOCOL_VERSION,
+        SessionSummary, TokenBudget,
     };
 
     use super::*;
@@ -170,13 +170,10 @@ mod tests {
     };
 
     fn sample_doctor() -> (WispConfig, DoctorReport) {
-        let mut cfg = WispConfig {
+        let cfg = WispConfig {
             db_path: PathBuf::from("/tmp/wisp-sessions/history"),
             ..Default::default()
         };
-        let mut fb = wisp_core::config::BackendConfig::fast_default();
-        fb.url = Some("http://100.64.0.9:8081".to_string());
-        cfg.fast_backend = Some(fb);
         let host = HostCapabilities {
             os: "linux".to_string(),
             arch: "x86_64".to_string(),
@@ -184,9 +181,10 @@ mod tests {
             preferred_inference_cores: 6,
             logical_cpus: 22,
             compute_cpu_ids: vec![0, 1, 3, 6, 8],
-            subagent_cpu_ids: vec![4],
+            side_cpu_ids: vec![4],
             harness_cpu_ids: vec![2, 5, 7, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
             os_cpu_ids: vec![10, 11],
+            efficiency_cpu_ids: Vec::new(),
             total_ram_mib: 15345,
             available_ram_mib: 7870,
             load_avg_1m: 1.42,
@@ -216,12 +214,10 @@ mod tests {
         ];
         let profile = AdaptiveProfile {
             inference_threads: 5,
-            subagent_threads: 1,
-            subagent_mode: SubagentSchedulingMode::ReservedCoreConcurrent,
+            side_threads: 1,
             max_build_jobs: 2,
             max_num_ctx: 4096,
             max_tools_exposed: 5,
-            residency_policy: ResidencyPolicy::SwapOnTierChange,
             concurrency_gate: ConcurrencyGate::MutualExclusion,
             token_budget: TokenBudget {
                 system: 500,
@@ -230,10 +226,9 @@ mod tests {
                 diagnostics: 370,
                 history: 400,
             },
-            selected_fast_model: Some("qwen2.5-coder-0.5b-instruct-q4_k_m".to_string()),
-            selected_think_model: Some("qwen3-4b-thinking-q4_k_m".to_string()),
+            selected_model: Some("qwen3-4b-thinking-q4_k_m".to_string()),
             notes: vec![
-                "Long adaptive note explaining why SwapOnTierChange was picked for available system RAM on this machine."
+                "Long adaptive note explaining why this model was picked for available system RAM on this machine."
                     .to_string(),
             ],
         };
@@ -263,15 +258,15 @@ mod tests {
         let sessions = vec![SessionSummary {
             id: "12345678-abcd-efgh".to_string(),
             cwd: "/home/ani/projects/wisp".to_string(),
-            tier: ModelTier::Think,
+            role: "main".to_string(),
             model: "qwen3-4b-thinking-q4_k_m".to_string(),
             title: "Refactor HTTP client to hyper and make CLI responsive across terminal sizes"
                 .to_string(),
             created_at: 1000,
         }];
         let children = vec![ChildStatus {
-            child_id: "fast_sidecar".to_string(),
-            role: "fast_worker".to_string(),
+            child_id: "role:fast".to_string(),
+            role: "fast".to_string(),
             model: "qwen2.5-coder-0.5b".to_string(),
             lifeline: ChildLifelinePolicy::IdleTtl { secs: 30 },
             waiting_for_user: true,
@@ -299,7 +294,7 @@ mod tests {
             harnesses: vec!["quick_ask".to_string(), "tdd_loop".to_string()],
         };
         let srv_cmd = ServerCmdReport {
-            target: "llama",
+            target: "main".to_string(),
             endpoint: "unix:///run/user/1000/wisp-llama.sock".to_string(),
             program: "taskset".to_string(),
             args: vec!["-c".to_string(), "0-4".to_string()],
@@ -390,7 +385,7 @@ mod tests {
             })?,
             serde_json::to_value(ServerLifecycleReport {
                 action: "start",
-                target: "llama",
+                target: "main".to_string(),
                 status: "started",
                 pid: Some(100),
                 endpoint: Some("unix:///tmp/l.sock".to_string()),
@@ -423,7 +418,10 @@ mod tests {
         assert!(!rendered.contains("sk-secret-literal"));
         let json = serde_json::to_value(&report)?;
         assert_eq!(json["profile"], "daily_driver");
-        assert_eq!(json["backend"]["auth"], "literal (redacted)");
+        assert_eq!(
+            json["roles"]["main"]["endpoint"]["auth"],
+            "literal (redacted)"
+        );
         Ok(())
     }
 }

@@ -198,26 +198,48 @@ impl ToolExecutor {
         if let Some(bridge) = ide {
             let abs_str = abs_path.display().to_string();
             let ide_label = bridge.ide_name().to_string();
-            if let Ok(true) = bridge
+            match bridge
                 .propose_diff(&abs_str, hunks, self.auto_approve)
                 .await
             {
-                return Ok(ToolExecutionOutcome {
-                    output: format!("applied {hunk_count} hunk(s) in {ide_label}: {display_path}"),
-                    truncated: false,
-                    summary: format!("updated {display_path} via {ide_label} ({hunk_count} hunks)"),
-                    edit_info: Some((display_path.to_string(), hunk_count, true)),
-                });
-            }
-            if !self.auto_approve {
-                return Ok(ToolExecutionOutcome {
-                    output: format!(
-                        "proposed {hunk_count} hunk(s) in {ide_label} for {display_path} (awaiting user acceptance)"
-                    ),
-                    truncated: false,
-                    summary: format!("proposed {display_path} ({hunk_count} hunks)"),
-                    edit_info: Some((display_path.to_string(), hunk_count, false)),
-                });
+                Ok(d) if d.applied => {
+                    let output = if d.edited {
+                        format!(
+                            "applied in {ide_label} with the user's own changes: {display_path}. Re-read the file before editing it again."
+                        )
+                    } else {
+                        format!("applied {hunk_count} hunk(s) in {ide_label}: {display_path}")
+                    };
+                    return Ok(ToolExecutionOutcome {
+                        output,
+                        truncated: false,
+                        summary: format!(
+                            "updated {display_path} via {ide_label} ({hunk_count} hunks)"
+                        ),
+                        edit_info: Some((display_path.to_string(), hunk_count, true)),
+                    });
+                }
+                Ok(_) if !self.auto_approve => {
+                    return Ok(ToolExecutionOutcome {
+                        output: format!(
+                            "the user rejected this change in {ide_label}; {display_path} is unchanged"
+                        ),
+                        truncated: false,
+                        summary: format!("rejected {display_path} ({hunk_count} hunks)"),
+                        edit_info: Some((display_path.to_string(), hunk_count, false)),
+                    });
+                }
+                Err(e) if !self.auto_approve => {
+                    return Ok(ToolExecutionOutcome {
+                        output: format!(
+                            "could not review the change in {ide_label} ({e}); {display_path} is unchanged"
+                        ),
+                        truncated: false,
+                        summary: format!("not applied: {display_path}"),
+                        edit_info: Some((display_path.to_string(), hunk_count, false)),
+                    });
+                }
+                _ => {}
             }
         }
 

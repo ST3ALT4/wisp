@@ -39,3 +39,27 @@ Metrics evaluated across `Micro` (`<= 2B`), `Small` (`3B–6B`), and `Medium` (`
 - **Valid Tool-Call Rate (%)**
 - **Patch Apply Success Rate (%)**
 - **Median Wall-Clock Time (s)** and **Peak Combined RSS (MiB)**
+
+---
+
+## 4. Tuning a Model on Your Machine (`wisp server bench`)
+
+`wisp server bench [MODEL] [--quick]` measures one `models` entry (default `roles.main`):
+
+1. **Thread sweep (`llama-bench -o jsonl`):** pp512 and tg128 for three layouts taken from the probed topology: all P-cores, P-cores minus one, and P+E. LP-E cores (below 60% of the top core's max frequency) are never used. Each layout is pinned with `-C <mask>`.
+2. **Speculation A/B (`llama-server`):** one temporary server per `--spec-type` (`none`, `ngram-simple`, `ngram-mod`, `ngram-cache`, plus `draft-simple` if `speculative.draft` is set). Each gets a temperature-0 code-edit prompt where most of the output repeats the input. That is the common case for agent edits, and where speculation helps most. Decode tok/s and draft acceptance come from llama-server `timings`.
+3. **Suggestion:** decode threads = fastest tg, prefill threads = fastest pp (if different), speculation = fastest type only if it beats `none` by ≥ 5%. Paste the printed line into `models.<key>`.
+
+Why the default placement splits cores: decode is memory-bandwidth bound and waits for the slowest thread, so `-t` stays on P-cores. Prefill is compute bound, so with `pure_ai` (or an explicit `threads_batch`) `-tb`/`-Cb` add the E-cores.
+
+## 5. More tok/s on CPU: What Matters Most
+
+In rough order of impact:
+
+- **Model size dominates decode speed.** Each decoded token streams every active weight from RAM. Use the smallest model that does the job as `roles.main` and keep a big one as `roles.advisor`. MoE models (e.g. ~3B active parameters) decode like small dense models but need RAM for all experts.
+- **Quantization:** Q4_0 / IQ4_XS are usually fastest on x86 (Q4_0 gets online repacking for AVX2/VNNI). Q4_K_M is a good quality default. Avoid Q8 for decode-bound use unless quality demands it.
+- **Speculation is free speed for edits:** `speculative = { type = "ngram-mod" }` uses no extra RAM. A same-family 0.5B draft (`draft = ...`) helps more on novel text.
+- **Fewer tokens beats faster tokens:** short system prompts and tool schemas (less prefill), `reasoning = "off"` for executor turns, tight `max_tokens`, tool-output truncation.
+- **Keep the KV cache warm:** stable prompt prefixes (dynamic context last), `cache_prompt`, and `--cache-reuse 256` (wisp default) so compaction and mid-context edits don't force a full re-prefill.
+- **OS:** performance power profile and AC power (laptops cap frequency hard on battery), transparent hugepages on, `load_mode = "mlock"` when RAM allows, and close memory-bandwidth-heavy apps (video in a browser).
+- **Threads:** more is not better for decode. Past the memory-bandwidth limit, extra threads add sync overhead. Let `bench` decide.

@@ -8,9 +8,7 @@ use tokio::sync::{Mutex, mpsc};
 use wisp_ide::DynIdeBridge;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::{HostSdkHandler, LuaWorker};
-use wisp_proto::{
-    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, DelegationRole, EditorSnapshot,
-};
+use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorSnapshot};
 
 use crate::config::WispConfig;
 use crate::config::parsers::{parse_child_lifeline, parse_reasoning_effort};
@@ -21,8 +19,7 @@ use crate::context::prefix::DynamicSuffixContext;
 use crate::error::CoreError;
 use crate::inference::ToolCall;
 use crate::lua_bridge::drain_sdk_events;
-use crate::orchestrator::{Orchestrator, WorkerAssignment};
-use crate::router::sampling_for_effort;
+use crate::routing::{RoleRegistry, TurnAssignment};
 use crate::tools::run_bounded_shell;
 
 /// Shared SDK event sink threaded through Lua hook and verification calls.
@@ -36,6 +33,7 @@ pub(super) struct SdkDrain<'a, F> {
 pub(super) struct RouteHookInput<'a> {
     pub prompt: &'a str,
     pub step: u32,
+    pub repair_attempt: u32,
     pub has_lsp_diagnostics: bool,
     pub language_id: Option<&'a str>,
 }
@@ -52,13 +50,13 @@ pub(super) struct VerifyContext<'a> {
     pub ide: &'a Arc<Mutex<Option<DynIdeBridge>>>,
     pub lua_worker: Option<&'a Arc<LuaWorker>>,
     pub sdk: &'a dyn HostSdkHandler,
-    pub role: DelegationRole,
 }
 
 /// Outcome of post-edit verification attached to the next tool turn.
 pub(super) struct VerifyOutcome {
     pub has_lsp_diagnostics: bool,
-    pub escalate_think: bool,
+    /// Verification found diagnostics or failures (input to the advisor "stuck" trigger).
+    pub failed: bool,
     pub suffix: Option<DynamicSuffixContext>,
 }
 
@@ -81,10 +79,13 @@ where
     .await
 }
 
+/// Let Lua's `on_route` pick the turn's role, model, effort, sampling, and lifeline.
+///
+/// Returns the lifeline the hook asked for, if any.
 pub(super) async fn apply_lua_route_hook<F>(
     worker: &LuaWorker,
-    orchestrator: &Orchestrator,
-    assignment: &mut WorkerAssignment,
+    roles: &RoleRegistry,
+    assignment: &mut TurnAssignment,
     input: RouteHookInput<'_>,
     sdk: &dyn HostSdkHandler,
     drain: &mut SdkDrain<'_, F>,
@@ -92,18 +93,20 @@ pub(super) async fn apply_lua_route_hook<F>(
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
-    let Ok(Some(route_patch)) = call_hook_draining(
+    let Ok(Some(patch)) = call_hook_draining(
         worker,
         HookEvent::OnRoute,
         serde_json::json!({
             "prompt": input.prompt,
             "step": input.step,
+            "repair_attempt": input.repair_attempt,
             "has_lsp_diagnostics": input.has_lsp_diagnostics,
             "filetype": input.language_id,
             "language_id": input.language_id,
-            "role": assignment.role.to_string(),
+            "role": assignment.role,
+            "roles": roles.names(),
             "model": assignment.model,
-            "reasoning_effort": assignment.decision.effort.to_string(),
+            "reasoning_effort": assignment.effort.to_string(),
         }),
         sdk,
         drain,
@@ -113,65 +116,63 @@ where
         return None;
     };
 
-    if let Some(role_name) = route_patch.get("role").and_then(Value::as_str) {
-        if let Some(custom) = orchestrator.assign_named_role(role_name) {
-            *assignment = custom;
-        } else if role_name.eq_ignore_ascii_case("fast")
-            || role_name.eq_ignore_ascii_case("fast_worker")
-        {
-            if orchestrator.fast_worker_ready() {
-                assignment.role = DelegationRole::FastWorker;
-            }
-        } else if role_name.eq_ignore_ascii_case("think")
-            || role_name.eq_ignore_ascii_case("single")
-        {
-            assignment.role = DelegationRole::ThinkPrimary;
+    let effort = patch
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(parse_reasoning_effort);
+    if let Some(name) = patch.get("role").and_then(Value::as_str) {
+        match roles.get(name) {
+            Some(role) => *assignment = roles.assign(role, effort, input.repair_attempt),
+            None => tracing::warn!(
+                role = name,
+                "on_route picked an unknown role; staying on {}",
+                assignment.role
+            ),
         }
     }
-    if let Some(model_over) = route_patch.get("model").and_then(Value::as_str) {
-        assignment.model = model_over.to_string();
+    if let Some(model) = patch.get("model").and_then(Value::as_str) {
+        assignment.model = model.to_string();
     }
-
-    if let Some(eff_str) = route_patch.get("reasoning_effort").and_then(Value::as_str) {
-        let eff = parse_reasoning_effort(eff_str);
-        assignment.decision.effort = eff;
-        assignment.decision.sampling =
-            sampling_for_effort(eff, assignment.decision.sampling.max_tokens);
-        assignment.decision.reason = "overridden by Lua on_route hook".to_string();
+    if let Some(eff) = effort {
+        assignment.effort = eff;
+        assignment.sampling = roles.sampling_for(eff, assignment.sampling.max_tokens);
     }
-    if let Some(samp) = route_patch.get("sampling") {
+    assignment.reason = "chosen by Lua on_route".to_string();
+    if let Some(samp) = patch.get("sampling") {
+        let s = &mut assignment.sampling;
         if let Some(t) = samp.get("temperature").and_then(Value::as_f64) {
-            assignment.decision.sampling.temperature = t as f32;
+            s.temperature = t as f32;
         }
         if let Some(p) = samp.get("top_p").and_then(Value::as_f64) {
-            assignment.decision.sampling.top_p = p as f32;
+            s.top_p = p as f32;
         }
         if let Some(k) = samp.get("top_k").and_then(Value::as_u64)
             && let Ok(k32) = u32::try_from(k)
         {
-            assignment.decision.sampling.top_k = k32;
+            s.top_k = k32;
         }
         if let Some(pp) = samp.get("presence_penalty").and_then(Value::as_f64) {
-            assignment.decision.sampling.presence_penalty = pp as f32;
+            s.presence_penalty = pp as f32;
         }
         if let Some(mp) = samp.get("min_p").and_then(Value::as_f64) {
-            assignment.decision.sampling.min_p = Some(mp as f32);
+            s.min_p = Some(mp as f32);
         }
         if let Some(rp) = samp.get("repeat_penalty").and_then(Value::as_f64) {
-            assignment.decision.sampling.repeat_penalty = Some(rp as f32);
+            s.repeat_penalty = Some(rp as f32);
         }
         if let Some(mt) = samp.get("max_tokens").and_then(Value::as_u64)
             && let Ok(mt32) = u32::try_from(mt)
         {
-            assignment.decision.sampling.max_tokens = Some(mt32);
+            s.max_tokens = Some(mt32);
         }
     }
 
-    route_patch
-        .get("child_lifeline")
+    patch
+        .get("lifeline")
+        .or_else(|| patch.get("child_lifeline"))
         .and_then(Value::as_str)
         .map(|raw| {
-            let ttl = route_patch.get("idle_ttl_secs").and_then(Value::as_u64);
+            let ttl = patch.get("idle_ttl_secs").and_then(Value::as_u64);
             parse_child_lifeline(raw, ttl)
         })
 }
@@ -292,26 +293,21 @@ where
         verify_failures.push(msg.to_string());
     }
 
-    let mut escalate_think = false;
-    if has_lsp_diagnostics || !verify_failures.is_empty() {
-        if ctx.role == DelegationRole::FastWorker {
-            escalate_think = true;
-        }
-        if let Some(worker) = ctx.lua_worker
-            && worker.has_hook(HookEvent::OnVerifyFail)
-        {
-            let _ = call_hook_draining(
-                worker,
-                HookEvent::OnVerifyFail,
-                serde_json::json!({
-                    "diagnostics": verify_snap.as_ref().map(|s| &s.diagnostics),
-                    "failures": verify_failures,
-                }),
-                ctx.sdk,
-                drain,
-            )
-            .await;
-        }
+    if (has_lsp_diagnostics || !verify_failures.is_empty())
+        && let Some(worker) = ctx.lua_worker
+        && worker.has_hook(HookEvent::OnVerifyFail)
+    {
+        let _ = call_hook_draining(
+            worker,
+            HookEvent::OnVerifyFail,
+            serde_json::json!({
+                "diagnostics": verify_snap.as_ref().map(|s| &s.diagnostics),
+                "failures": verify_failures,
+            }),
+            ctx.sdk,
+            drain,
+        )
+        .await;
     }
 
     let mut sfx = build_suffix(
@@ -343,7 +339,7 @@ where
 
     VerifyOutcome {
         has_lsp_diagnostics,
-        escalate_think,
+        failed: has_lsp_diagnostics || !verify_failures.is_empty(),
         suffix,
     }
 }

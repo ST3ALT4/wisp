@@ -1,27 +1,21 @@
-//! Orchestrator child model & managed subprocess lifecycle governor.
+//! On-demand role servers and their lifelines.
 //!
-//! Enforces configured [`ChildLifelinePolicy`] (`free_immediately`, `idle_ttl`, or `wait_for_user`),
-//! auto-spawning optional `fast_llama` child servers on demand and cleanly freeing KV slots,
-//! Ollama weights, and managed processes when released or under memory pressure.
+//! When a turn (or `wisp.child.run`) lands on a role whose model wisp manages but is not running,
+//! the server is started here. Afterwards the role's [`ChildLifelinePolicy`] (`free_immediately`,
+//! `idle_ttl`, `wait_for_user`) decides whether it stays warm; KV slots, Ollama weights, and the
+//! process are freed on release or under memory pressure.
 
 use std::collections::BTreeMap;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::process::Child;
 use tokio::sync::Mutex;
-use tokio::time::sleep;
-use wisp_proto::{
-    AdaptiveProfile, BackendKind, ChildLifelinePolicy, ChildStatus, HostCapabilities,
-};
+use wisp_proto::{ChildLifelinePolicy, ChildStatus};
 
-use crate::build_provider_for_backend;
 use crate::config::{BackendConfig, WispConfig};
 use crate::error::CoreError;
 use crate::inference::InferenceProvider;
-use crate::inference::llamacpp::resolve_backend_launch_spec;
-use crate::inference::local_http::LocalHttpClient;
+use crate::inference::llamacpp::{ManagedServer, backend_healthy, start_managed_server};
 
 /// Outcome of releasing or parking a child model after a completed turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,24 +40,22 @@ pub enum ChildFinishOutcome {
 
 /// Parameters passed to [`ChildLifecycleManager::acquire_child`].
 pub struct ChildAcquireRequest<'a> {
-    /// Logical child identifier (e.g., `"fast_sidecar"` or custom role name).
+    /// Logical child identifier (`role:<name>`, or a `wisp.child.run` `child_id`).
     pub child_id: &'a str,
-    /// Role label assigned to this child worker.
+    /// Role name.
     pub role: &'a str,
     /// Target model identifier.
     pub model: &'a str,
-    /// KV cache slot ID assigned to child turns.
+    /// KV cache slot ID used for child turns.
     pub slot_id: i32,
     /// Retention policy applied after the child finishes a turn.
     pub lifeline: ChildLifelinePolicy,
-    /// Effective layered configuration snapshot.
+    /// Effective configuration (for CPU placement of a started server).
     pub config: &'a WispConfig,
-    /// Host CPU/RAM capabilities snapshot.
-    pub host: &'a HostCapabilities,
-    /// Computed adaptive execution profile.
-    pub profile: &'a AdaptiveProfile,
-    /// Pre-configured external provider if no child server spawn is needed.
-    pub external_provider: Option<Arc<dyn InferenceProvider>>,
+    /// The role model's endpoint; started when wisp manages it and it is down.
+    pub backend: Option<&'a BackendConfig>,
+    /// Provider for that endpoint.
+    pub provider: Arc<dyn InferenceProvider>,
 }
 
 /// Acquired child provider handle and spawn metadata.
@@ -77,23 +69,10 @@ pub struct AcquiredChild {
     pub model: String,
     /// Inference provider for executing child requests.
     pub provider: Arc<dyn InferenceProvider>,
-    /// True if this acquisition newly started/registered the child resource.
+    /// True if this acquisition started the server.
     pub newly_spawned: bool,
-    /// OS PID if `wisp` manages this child `llama-server` process.
+    /// OS PID if wisp manages this child's server process.
     pub managed_pid: Option<u32>,
-}
-
-struct ManagedChildServer {
-    child: Option<Child>,
-    pid: Option<u32>,
-}
-
-impl Drop for ManagedChildServer {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.start_kill();
-        }
-    }
 }
 
 struct ChildEntry {
@@ -107,7 +86,7 @@ struct ChildEntry {
     last_used: Instant,
     waiting_for_user: bool,
     active_leases: usize,
-    managed: Option<ManagedChildServer>,
+    managed: Option<ManagedServer>,
 }
 
 /// Thread-safe governor managing child model lifelines and optional managed child servers.
@@ -123,96 +102,74 @@ impl ChildLifecycleManager {
         Self::default()
     }
 
-    /// Acquire (or auto-spawn) a child worker provider for `req.child_id` and register a lease.
+    /// Acquire `req.child_id` (starting its server if needed) and register a lease.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] when the role's managed server cannot be started.
     pub async fn acquire_child(
         &self,
         req: ChildAcquireRequest<'_>,
     ) -> Result<AcquiredChild, CoreError> {
         let child_id = req.child_id;
-        let role = req.role;
-        let model = req.model;
-        let slot_id = req.slot_id;
-        let lifeline = req.lifeline;
-        let cfg = req.config;
-        let host = req.host;
-        let profile = req.profile;
-        let external_provider = req.external_provider;
-
         {
             let mut guard = self.entries.lock().await;
             if let Some(existing) = guard.get_mut(child_id) {
-                let alive = match existing.managed.as_mut().and_then(|m| m.child.as_mut()) {
-                    Some(proc) => matches!(proc.try_wait(), Ok(None)),
-                    None => true,
-                };
+                let alive = existing
+                    .managed
+                    .as_mut()
+                    .is_none_or(ManagedServer::is_running);
                 if alive {
                     existing.active_leases = existing.active_leases.saturating_add(1);
                     existing.waiting_for_user = false;
                     existing.last_used = Instant::now();
-                    existing.lifeline = lifeline;
-                    if !model.is_empty() {
-                        existing.model = model.to_string();
+                    existing.lifeline = req.lifeline;
+                    if !req.model.is_empty() {
+                        existing.model = req.model.to_string();
                     }
-                    let pid = existing.managed.as_ref().and_then(|m| m.pid);
                     return Ok(AcquiredChild {
                         child_id: existing.child_id.clone(),
                         role: existing.role.clone(),
                         model: existing.model.clone(),
                         provider: Arc::clone(&existing.provider),
                         newly_spawned: false,
-                        managed_pid: pid,
+                        managed_pid: existing.managed.as_ref().and_then(|m| m.pid),
                     });
                 }
                 guard.remove(child_id);
             }
         }
 
-        let _ = (host, profile);
-        let fast_cfg = cfg.fast_backend.as_ref();
-        let should_spawn = fast_cfg.is_some_and(|fb| {
-            fb.exec.auto_start
-                || (fb.kind == BackendKind::LlamaCpp
-                    && fb.llama.model.is_some()
-                    && (cfg.orchestrator.spawn_child_server || fb.llama.auto_start))
-        });
-
-        let (provider, endpoint, managed, newly_spawned, managed_pid) = if let Some(fb) = fast_cfg
-            && should_spawn
-            && !probe_fast_backend_reachable(fb).await
-        {
-            let (prov, url, server) = spawn_managed_fast_backend(cfg, fb).await?;
-            let pid = server.pid;
-            (prov, url, Some(server), true, pid)
-        } else if let Some(ext) = external_provider {
-            let url = ext.base_url().to_string();
-            (ext, url, None, false, None)
-        } else {
-            return Err(CoreError::Config(format!(
-                "no child provider available for child '{child_id}'"
-            )));
+        let managed = match req.backend {
+            Some(b) if b.is_wisp_managed() && !backend_healthy(b).await => {
+                Some(start_managed_server(req.config, b).await?)
+            }
+            _ => None,
         };
+        let managed_pid = managed.as_ref().and_then(|m| m.pid);
+        let newly_spawned = managed.is_some();
 
         let entry = ChildEntry {
             child_id: child_id.to_string(),
-            role: role.to_string(),
-            model: model.to_string(),
-            endpoint,
-            provider: Arc::clone(&provider),
-            slot_id,
-            lifeline,
+            role: req.role.to_string(),
+            model: req.model.to_string(),
+            endpoint: req.provider.base_url().to_string(),
+            provider: Arc::clone(&req.provider),
+            slot_id: req.slot_id,
+            lifeline: req.lifeline,
             last_used: Instant::now(),
             waiting_for_user: false,
             active_leases: 1,
             managed,
         };
-
-        let mut guard = self.entries.lock().await;
-        guard.insert(child_id.to_string(), entry);
+        self.entries
+            .lock()
+            .await
+            .insert(child_id.to_string(), entry);
         Ok(AcquiredChild {
             child_id: child_id.to_string(),
-            role: role.to_string(),
-            model: model.to_string(),
-            provider,
+            role: req.role.to_string(),
+            model: req.model.to_string(),
+            provider: req.provider,
             newly_spawned,
             managed_pid,
         })
@@ -369,82 +326,9 @@ impl ChildLifecycleManager {
 async fn cleanup_child_entry(mut entry: ChildEntry) {
     let _ = entry.provider.erase_slot(entry.slot_id).await;
     let _ = entry.provider.unload_model(&entry.model).await;
-    if let Some(mut managed) = entry.managed.take()
-        && let Some(mut child) = managed.child.take()
-    {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+    if let Some(server) = entry.managed.take() {
+        server.stop().await;
     }
-}
-
-async fn probe_fast_backend_reachable(fb: &BackendConfig) -> bool {
-    let url = fb.effective_url();
-    let headers = fb.resolved_headers().unwrap_or_default();
-    let Ok(http) = LocalHttpClient::with_headers(&url, Duration::from_secs(2), &headers) else {
-        return false;
-    };
-    http.get_bytes(&fb.effective_health_path(), Duration::from_secs(2))
-        .await
-        .is_ok()
-}
-
-async fn spawn_managed_fast_backend(
-    cfg: &WispConfig,
-    fb: &BackendConfig,
-) -> Result<(Arc<dyn InferenceProvider>, String, ManagedChildServer), CoreError> {
-    let spec = resolve_backend_launch_spec(cfg, true, None)?;
-    let mut std_cmd = std::process::Command::new(&spec.program);
-    std_cmd
-        .args(&spec.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(ref cwd) = fb.exec.cwd {
-        std_cmd.current_dir(cwd);
-    }
-    if !fb.exec.env.is_empty() {
-        std_cmd.envs(&fb.exec.env);
-    }
-
-    let mut tokio_cmd = tokio::process::Command::from(std_cmd);
-    tokio_cmd.kill_on_drop(true);
-    let mut child = tokio_cmd.spawn()?;
-    let pid = child.id();
-
-    let url = spec.endpoint;
-    let provider = build_provider_for_backend(fb)?;
-    let headers = fb.resolved_headers().unwrap_or_default();
-    let http = LocalHttpClient::with_headers(&url, Duration::from_secs(2), &headers)?;
-    let health_path = fb.effective_health_path();
-
-    let deadline = Instant::now() + Duration::from_secs(fb.exec.ready_timeout_secs.clamp(1, 120));
-    while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(CoreError::Inference(format!(
-                "managed child backend exited early with {status}"
-            )));
-        }
-        if http
-            .get_bytes(&health_path, Duration::from_secs(2))
-            .await
-            .is_ok()
-        {
-            return Ok((
-                provider,
-                url,
-                ManagedChildServer {
-                    child: Some(child),
-                    pid,
-                },
-            ));
-        }
-        sleep(Duration::from_millis(25)).await;
-    }
-
-    let _ = child.kill().await;
-    Err(CoreError::Inference(format!(
-        "timed out waiting for managed child backend at {url}"
-    )))
 }
 
 #[cfg(test)]
@@ -453,10 +337,7 @@ mod tests {
 
     use async_trait::async_trait;
     use tokio::sync::mpsc;
-    use wisp_proto::{
-        ConcurrencyGate, ModelClass, ModelProfile, ResidencyPolicy, SubagentSchedulingMode,
-        TokenBudget,
-    };
+    use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
     use super::*;
     use crate::inference::{ChatRequest, StreamEvent};
@@ -532,70 +413,29 @@ mod tests {
         }
     }
 
-    fn dummy_host_and_profile() -> (HostCapabilities, AdaptiveProfile, WispConfig) {
-        let host = HostCapabilities {
-            os: "linux".to_string(),
-            arch: "x86_64".to_string(),
-            logical_cpus: 8,
-            physical_cores: 4,
-            preferred_inference_cores: 4,
-            compute_cpu_ids: vec![0, 1, 2],
-            subagent_cpu_ids: vec![3],
-            harness_cpu_ids: vec![4, 5],
-            os_cpu_ids: vec![6, 7],
-            total_ram_mib: 16384,
-            available_ram_mib: 10240,
-            load_avg_1m: 0.2,
-            simd_features: vec!["avx2".to_string()],
-        };
-        let profile = AdaptiveProfile {
-            inference_threads: 3,
-            subagent_threads: 1,
-            subagent_mode: SubagentSchedulingMode::ReservedCoreConcurrent,
-            max_build_jobs: 2,
-            max_num_ctx: 4096,
-            max_tools_exposed: 4,
-            residency_policy: ResidencyPolicy::CoResident,
-            concurrency_gate: ConcurrencyGate::ThrottledConcurrent,
-            token_budget: TokenBudget {
-                system: 400,
-                repo_map: 500,
-                target_ast: 1000,
-                diagnostics: 400,
-                history: 1000,
-            },
-            selected_fast_model: Some("child:0.6b".to_string()),
-            selected_think_model: Some("think:7b".to_string()),
-            notes: Vec::new(),
-        };
-        let cfg = WispConfig::from_env();
-        (host, profile, cfg)
-    }
-
     #[tokio::test]
     async fn free_immediately_and_wait_for_user_lifelines_manage_eviction()
     -> Result<(), Box<dyn std::error::Error>> {
         let mgr = ChildLifecycleManager::new();
-        let (host, profile, cfg) = dummy_host_and_profile();
+        let cfg = WispConfig::baseline();
         let (rec, slots, models) = RecordingProvider::new();
         let prov: Arc<dyn InferenceProvider> = Arc::new(rec);
 
         let _acq = mgr
             .acquire_child(ChildAcquireRequest {
-                child_id: "fast_sidecar",
-                role: "fast_worker",
+                child_id: "role:fast",
+                role: "fast",
                 model: "child:0.6b",
                 slot_id: 2,
                 lifeline: ChildLifelinePolicy::FreeImmediately,
                 config: &cfg,
-                host: &host,
-                profile: &profile,
-                external_provider: Some(Arc::clone(&prov)),
+                backend: None,
+                provider: Arc::clone(&prov),
             })
             .await?;
 
         let fin = mgr
-            .finish_child("fast_sidecar", ChildLifelinePolicy::FreeImmediately)
+            .finish_child("role:fast", ChildLifelinePolicy::FreeImmediately)
             .await
             .ok_or("missing finish outcome")?;
         assert!(matches!(fin, ChildFinishOutcome::Released { .. }));
@@ -608,20 +448,19 @@ mod tests {
 
         let _acq2 = mgr
             .acquire_child(ChildAcquireRequest {
-                child_id: "fast_sidecar",
-                role: "fast_worker",
+                child_id: "role:fast",
+                role: "fast",
                 model: "child:0.6b",
                 slot_id: 1,
                 lifeline: ChildLifelinePolicy::WaitForUser,
                 config: &cfg,
-                host: &host,
-                profile: &profile,
-                external_provider: Some(Arc::clone(&prov)),
+                backend: None,
+                provider: Arc::clone(&prov),
             })
             .await?;
 
         let fin2 = mgr
-            .finish_child("fast_sidecar", ChildLifelinePolicy::WaitForUser)
+            .finish_child("role:fast", ChildLifelinePolicy::WaitForUser)
             .await
             .ok_or("missing wait finish")?;
         assert!(matches!(
@@ -635,9 +474,7 @@ mod tests {
         assert_eq!(mgr.list_children().await.len(), 1);
         assert!(mgr.list_children().await[0].waiting_for_user);
 
-        let rel = mgr
-            .release_child(Some("fast_sidecar"), "user_released")
-            .await;
+        let rel = mgr.release_child(Some("role:fast"), "user_released").await;
         assert_eq!(rel.len(), 1);
         assert_eq!(rel[0].2, "user_released");
         assert!(mgr.list_children().await.is_empty());
@@ -648,7 +485,7 @@ mod tests {
     async fn idle_ttl_and_memory_pressure_reap_waiting_children()
     -> Result<(), Box<dyn std::error::Error>> {
         let mgr = ChildLifecycleManager::new();
-        let (host, profile, cfg) = dummy_host_and_profile();
+        let cfg = WispConfig::baseline();
         let (rec, _slots, models) = RecordingProvider::new();
         let prov: Arc<dyn InferenceProvider> = Arc::new(rec);
 
@@ -659,9 +496,8 @@ mod tests {
             slot_id: 0,
             lifeline: ChildLifelinePolicy::IdleTtl { secs: 0 },
             config: &cfg,
-            host: &host,
-            profile: &profile,
-            external_provider: Some(Arc::clone(&prov)),
+            backend: None,
+            provider: Arc::clone(&prov),
         })
         .await?;
         let _ = mgr
@@ -678,9 +514,8 @@ mod tests {
             slot_id: 0,
             lifeline: ChildLifelinePolicy::WaitForUser,
             config: &cfg,
-            host: &host,
-            profile: &profile,
-            external_provider: Some(Arc::clone(&prov)),
+            backend: None,
+            provider: Arc::clone(&prov),
         })
         .await?;
         let _ = mgr

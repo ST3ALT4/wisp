@@ -41,35 +41,25 @@ require("ui")
 wisp.setup({
   profile = "daily_driver", -- "daily_driver" | "pure_ai" | "eco"
 
-  backend = {
-    kind = "llama_cpp", -- "llama_cpp" | "ollama" | "openai" | "mock"
-    -- url = "https://api.openai.com/v1",
-    -- model = "gpt-4o-mini",
-    -- api_key_env = "OPENAI_API_KEY",
-    llama = {
-      -- model = "/path/to/model.gguf",
-      ctx_size = 16384,
-      flash_attn = true,
-    },
-  },
-
+  -- where → what → who (full reference: CONFIGURATION.md)
+  backends = { laptop = { kind = "llama_cpp" } },
   models = {
-    tier = "auto",   -- "auto" | "single" | "dual"
-    warmup = "auto", -- "auto" | "off" | "on"
+    small = { file = "~/models/qwen2.5-coder-3b-q4_k_m.gguf", ctx = 16384 },
+  },
+  roles = {
+    main = "small",
+    -- advisor = { model = "big", on = { "ask", "stuck" } },
   },
 
   resources = {
     -- max_ram_pct = 65,
-    -- threads = 6,
-    -- ctx = 16384,
-    -- concurrency_gate = "conservative", -- "allow" | "conservative" | "forbid"
+    -- os_reserved_cores = 2,
+    -- min_avail_ram_mib = 2048,
   },
 
   agent = {
     max_steps = 16,
-    max_subagent_depth = 1,
-    timeout_secs = 600,
-    show_reasoning = false,
+    auto_approve = false,
   },
 })
 ```
@@ -97,9 +87,30 @@ Both `wisp.register_mode(name, spec)` and `wisp.setup({ modes = { [name] = spec 
 
 ## Hooks, Custom Tools & Harnesses
 
-- `wisp.on(event_name, fn)` — Register lifecycle hooks (`on_session_start`, `on_turn_start`, `on_tool_call`, `on_tool_result`, `on_turn_end`, `on_child_done`, `on_verify_fail`).
+- `wisp.on(event_name, fn)` — Register lifecycle hooks (`on_session_start`, `on_session_end`, `pre_prompt`, `on_context_pack`, `on_route`, `on_child_start`, `on_child_done`, `pre_tool_call`, `post_edit`, `on_verify`, `on_verify_fail`, `on_approval`, `on_compact`, `on_advice`). Payloads and return values are documented in `lua/wisp_meta.lua`. `on_advice` receives `{ trigger, model, question, advice }`; return `{ advice = "..." }` to replace the advice before the main model sees it.
+- `wisp.register_role(name, spec)` — Register a custom role (`model` = a `models` key on any backend; `main` and `advisor` are reserved).
 - `wisp.register_tool(spec)` — Register custom sandboxed Lua tools.
 - `wisp.register_harness(name, fn)` — Register custom agent loop harnesses with Host SDK access (`wisp.model.*`, `wisp.tools.*`, `wisp.child.*`, `wisp.ui.*`, `wisp.config.get()`).
+
+---
+
+## Routing and Compaction Are Lua
+
+wisp has no built-in router. Every turn runs on `main` with `low` reasoning (`high` after two failed repairs) unless a hook says otherwise. Rust supplies the roles and their servers; Lua picks.
+
+- **`on_route`** runs before each turn with `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, filetype, ... }`. Return any of `{ role, model, reasoning_effort, sampling, lifeline }`; `role` may be any registered role name (see `ev.roles`).
+- **`on_child_start` / `on_child_done`** run around turns whose role has an on-demand server (`child_id = "role:<name>"`). Return `{ cancel = true }` to run on `main` instead, or `{ action = "free" | "idle_ttl" | "wait_for_user" }` afterwards.
+- **`on_compact`** receives the messages being folded and wisp's deterministic `digest`. Return `{ summary = "..." }` to use your own, for example one written by `wisp.infer{ role = "fast" }`.
+
+```lua
+wisp.on("on_route", function(ev)
+  if ev.step == 1 and ev.prompt:lower():find("commit message", 1, true) then
+    return { role = "fast", reasoning_effort = "off" }
+  end
+end)
+```
+
+[`docs/examples/router.lua`](examples/router.lua) is a complete policy: keyword heuristics, optional GBNF triage through the `fast` role, effort escalation on repairs, and model-written compaction summaries.
 
 ---
 

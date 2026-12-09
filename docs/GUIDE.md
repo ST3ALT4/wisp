@@ -14,7 +14,7 @@ This guide walks you through installing `wisp`, connecting `llama-server` (over 
   - Any custom OpenAI-compatible HTTP/UDS server launched via `backend.exec`
 - **Lua Runtime:**
   - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for Lua configuration (`init.lua`, `lua/*.lua`), hooks, custom modes, custom tools, and custom harnesses
-  - [`wisp.nvim`](../../wisp.nvim) for Neovim (`>= 0.12.7`) sidebar UI, floating diff/approval modals, and `vim.lsp` bridge
+  - [`wisp.nvim`](../../wisp.nvim) for Neovim (`>= 0.12.7`): editor half of the CLI (native diff review, LSP, statusline, `:WispSend`, inline completion)
 
 ### Build & Install
 
@@ -52,87 +52,87 @@ wisp doctor --no-daemon
 
 ---
 
-## 3. Connecting a Model Backend
+## 3. Connecting Models
 
-### Option A: Local `llama-server` (Linux Unix Socket Default)
+Model config has three layers: **`backends`** (where models run), **`models`** (what to load), and **`roles`** (who does what). See [CONFIGURATION.md](CONFIGURATION.md) for every field.
 
-On Linux, `wisp` defaults `backend.llama.host` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (or `/tmp/wisp-llama-<user>.sock`) and connects over `unix://...` with no TCP loopback overhead.
-
-Configure your GGUF model in `~/.config/wisp/init.lua`:
+### Option A: Local GGUF, wisp manages `llama-server`
 
 ```lua
 wisp.setup({
-  backend = {
-    kind = "llama_cpp",
-    llama = {
-      model = "/models/Qwen3-4B-Q4_K_M.gguf",
-      -- Defaults to $XDG_RUNTIME_DIR/wisp-llama.sock on Linux.
-      -- Set `port = 8080` (or `host = "127.0.0.1"`) to use TCP instead.
-      flash_attn = true,
-      cache_type_k = "q8_0",
-      cache_type_v = "q8_0",
-      auto_start = true, -- wispd spawns & monitors llama-server automatically
-    },
+  backends = { laptop = { kind = "llama_cpp" } },   -- no url: wisp starts llama-server
+  models = {
+    small = { file = "~/models/Qwen3-4B-Q4_K_M.gguf" },
   },
+  roles = { main = "small" },
 })
 ```
 
-You can also inspect or manually manage the `taskset`-pinned `llama-server` command:
+On Linux each managed model listens on `unix://$XDG_RUNTIME_DIR/wisp-<key>.sock` (no TCP overhead) and is pinned to the right cores. Inspect or drive it by model key:
 
 ```bash
-wisp server cmd            # Print exact taskset-pinned launch command
-wisp server start          # Launch detached llama-server
-wisp server stop           # Stop managed llama-server
+wisp server cmd            # the exact taskset-pinned command (roles.main)
+wisp server start small    # launch detached
+wisp server stop small
+wisp server bench          # measure threads + speculative decoding; prints settings to paste
 ```
 
-### Option B: Custom Backend Launcher (`backend.exec`)
+### Option B: Small model works, big model advises (Tailscale)
 
-To launch `ollama serve`, a wrapper script, or any custom OpenAI-compatible server with explicit flags and environment variables:
-
-```lua
-wisp.setup({
-  backend = {
-    kind = "llama_cpp",
-    url = "http://127.0.0.1:8080",
-    paths = { health = "/health" },
-    exec = {
-      cmd = "llama-server",
-      args = { "-m", "/models/coder.gguf", "--host", "127.0.0.1", "--port", "8080", "--jinja" },
-      env = { OMP_NUM_THREADS = "4" },
-      ready_timeout_secs = 20,
-      auto_start = true,
-    },
-  },
-})
-```
-
-### Option C: Local `Ollama`
-
-```lua
-wisp.setup({
-  backend = {
-    kind = "ollama",
-    url = "http://127.0.0.1:11434",
-  },
-})
-```
-
-### Option D: Remote Inference over Tailscale
-
-Plain `http://` is fine inside Tailscale's WireGuard tunnel (`wisp` also speaks `https://` via `hyper-rustls` for public endpoints). Bind the remote server strictly to its Tailscale IP:
+The small model runs every step at full speed. The big one, here on another machine over Tailscale, is only asked when needed: through an `ask_advisor` tool, or automatically after repeated verify failures.
 
 ```bash
-# On remote inference box:
-llama-server --host 100.64.0.12 --port 8080 -m /models/your-model.gguf -c 16384 -fa on
+# On the remote box (bind to its Tailscale IP):
+llama-server --host 100.64.0.12 --port 8080 -m /models/qwen2.5-coder-14b.gguf -c 16384 -fa on
 ```
 
 ```lua
--- On your local laptop (~/.config/wisp/init.lua):
 wisp.setup({
-  backend = {
-    kind = "llama_cpp",
-    url = "http://100.64.0.12:8080",
+  backends = {
+    laptop = { kind = "llama_cpp" },
+    tower  = { kind = "llama_cpp", url = "http://100.64.0.12:8080" },
   },
+  models = {
+    small = { backend = "laptop", file = "~/models/qwen2.5-coder-3b-q4_k_m.gguf" },
+    big   = { backend = "tower", name = "qwen2.5-coder-14b" },
+  },
+  roles = {
+    main = "small",
+    advisor = { model = "big", on = { "ask", "stuck" }, max_calls = 3 },
+  },
+})
+```
+
+A local advisor works too (`big = { backend = "laptop", file = "..." }`). The two never decode at the same time, so both can use the P-cores.
+
+### Option C: Ollama or any OpenAI-compatible server
+
+```lua
+wisp.setup({
+  backends = {
+    ollama = { kind = "ollama", url = "http://127.0.0.1:11434" },
+    -- openai = { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY" },
+  },
+  models = { coder = { backend = "ollama", name = "qwen3:8b" } },
+  roles = { main = "coder" },
+})
+```
+
+### Option D: Custom launcher (`backends.<name>.exec`)
+
+For servers wisp doesn't know how to start, give the command:
+
+```lua
+wisp.setup({
+  backends = {
+    vllm = {
+      kind = "openai",
+      url = "http://127.0.0.1:8000/v1",
+      exec = { cmd = "vllm", args = { "serve", "Qwen/Qwen3-8B" }, ready_timeout_secs = 120, auto_start = true },
+    },
+  },
+  models = { coder = { name = "Qwen/Qwen3-8B" } },
+  roles = { main = "coder" },
 })
 ```
 
@@ -151,7 +151,7 @@ You do not need to keep everything in a single `init.lua`. `wisp-lua` supports m
     └── prompts.lua
 ```
 
-- **Deep-merging `wisp.setup({...})`:** Calling `wisp.setup` across `init.lua` and required `lua/*.lua` modules merges nested tables (`backend`, `fast_backend`, `prompt`, `sampling`, `orchestrator`, `tools`, `verify`, `ide`, `sandbox`, `modes`) instead of clobbering sibling keys.
+- **Deep-merging `wisp.setup({...})`:** Calling `wisp.setup` across `init.lua` and required `lua/*.lua` modules merges nested tables (`backends`, `models`, `roles`, `prompt`, `sampling`, `tools`, `verify`, `ide`, `sandbox`, `modes`) instead of clobbering sibling keys.
 - **Hot reload:** Edit `init.lua` or any file under `lua/` and run `wisp daemon reload`. `LuaWorker` tracks module mtimes, clears cached custom modules from `package.loaded`, and rebuilds providers if backend URLs changed.
 - **Project-local overrides:** Repository configs at `.wisp/init.lua` and `.wisp/lua/*.lua` are blocked by default until you approve their SHA-256 hash:
   ```bash
@@ -253,18 +253,30 @@ Want a stats footer, routing notes, or child-model events while `wisp run` strea
 
 ### Pairing with Neovim (`wisp.nvim`)
 
-[`wisp.nvim`](../../wisp.nvim) is a separate Neovim (`>= 0.12.7`) plugin that connects over `wisp-ide`'s Unix Domain Socket NDJSON bridge (`--ide-socket`):
-- **Zero duplicate LSP processes:** `lsp_query` (`diagnostics`, `definition`, `references`, `hover`, `symbols`) routes directly through Neovim's attached `vim.lsp` clients.
-- **Docked Sidebar & Diff Modals:** Use `:WispToggle`, `:WispRun`, `:WispAsk`, `:WispDoctor`, and review proposed hunks in floating diff previews (`[a]` apply, `[d]` deny).
-- **Automatic Buffer Reloads:** Applied edits trigger `:checktime` inside Neovim.
+wisp stays a CLI; [`wisp.nvim`](../../wisp.nvim) makes Neovim its editor half. Keep Neovim in one tmux pane and run `wisp` in another (or in `:Wisp`, a toggleable terminal):
 
-See [IDE_PROTOCOL.md](IDE_PROTOCOL.md) for the exact wire contract and [wisp.nvim README](../../wisp.nvim/README.md) for installation via `vim.pack`.
+```bash
+wisp run "make the parser accept trailing commas"   # no flags: finds the Neovim open on this project
+```
 
----
+- **Discovery:** Neovim writes `$XDG_RUNTIME_DIR/wisp/ide/<pid>.json`; `wisp run` attaches to the editor whose working directory contains yours (see [IDE_PROTOCOL.md](IDE_PROTOCOL.md#finding-the-editor)).
+- **Review in real diffs:** each proposed edit opens a tab with `:diffthis` (current vs proposed). Tweak the right side freely, then `ga` (or `:w`) to accept, `gr` / `q` to reject.
+- **Send code:** `:'<,'>WispSend` types `@src/parser.rs:40-72 ` into the wisp prompt (the `:Wisp` terminal, else your tmux pane). `wisp` expands `@path[:L-R]` mentions into the snippet.
+- **Status:** `require("wisp").statusline()` shows `wisp ▸ edit_file`, `wisp ▸ advisor (stuck)`, `wisp ✓ 18.2 tok/s`.
+- **LSP without duplicates:** `lsp_query` goes through Neovim's attached clients.
+- **Inline completion:** ghost text from a small local FIM model declared like any other model and started on demand:
+  ```lua
+  -- ~/.config/wisp/init.lua
+  models = { fim = { backend = "laptop", file = "~/models/qwen2.5-coder-1.5b-q8_0.gguf", ctx = 8192, threads = 4, preload = false } }
+  ```
+  ```lua
+  -- Neovim
+  require("wisp").setup({ complete = { model = "fim" } })   -- <Tab> accepts, <S-Tab> accepts one line
+  ```
 
 ## 8. Troubleshooting
 
-- **`wisp doctor --no-daemon` shows backend unreachable:** Check that `llama-server` / `ollama` is running or set `auto_start = true` with a valid `model` path in `init.lua`. On Linux, check `$XDG_RUNTIME_DIR/wisp-llama.sock` permissions or pass `port = 8080` to use TCP.
+- **`wisp doctor --no-daemon` shows backend unreachable:** Check that `llama-server` / `ollama` is running, or that `models.<key>.file` points to a real GGUF (`wisp server cmd` shows the launch line). On Linux, check `$XDG_RUNTIME_DIR/wisp-<key>.sock` permissions, or set `llama = { port = 8080 }` to use TCP.
 - **Lua module changes didn't apply:** Run `wisp daemon reload` (or check `wisp trust <path>` if editing workspace `.wisp/*.lua` files).
-- **High RAM / swap pressure:** Switch to `eco` or a custom `wisp.register_mode`, lower `min_avail_ram_mib` / `max_swap_used_mib`, or set `orchestrator.child_lifeline = "free_immediately"`.
-- **Neovim diagnostics/LSP issues:** Run `:checkhealth wisp` inside Neovim to verify Neovim `>= 0.12.7`, `wisp` binary resolution, socket binding, and attached LSP clients.
+- **High RAM / swap pressure:** Switch to `eco` or a custom `wisp.register_mode`, lower `min_avail_ram_mib` / `max_swap_used_mib`, or set `lifeline = "free_immediately"` on roles with on-demand servers.
+- **Neovim diagnostics/LSP issues:** Run `:checkhealth wisp` inside Neovim: it checks the `wisp` binary, the socket and lockfile, attached LSP clients, and the completion server.

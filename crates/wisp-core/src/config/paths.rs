@@ -67,6 +67,28 @@ pub(super) fn default_socket_path() -> PathBuf {
     default_runtime_socket_path("wisp.sock", "wisp")
 }
 
+/// Directory where editors announce their IDE sockets (`<pid>.json` lockfiles).
+#[must_use]
+pub fn ide_lockfile_dir() -> PathBuf {
+    if let Some(runtime_dir) = dirs::runtime_dir() {
+        return runtime_dir.join("wisp").join("ide");
+    }
+    let user = env::var("USER")
+        .or_else(|_| env::var("LOGNAME"))
+        .unwrap_or_else(|_| "user".to_string());
+    let safe_user: String = user
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    env::temp_dir().join(format!("wisp-ide-{safe_user}"))
+}
+
 /// Default Unix Domain Socket path for managed `llama-server` instances on Linux.
 #[must_use]
 pub fn default_llama_unix_socket(file_name: &str) -> PathBuf {

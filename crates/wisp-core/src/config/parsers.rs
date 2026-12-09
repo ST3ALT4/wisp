@@ -1,8 +1,7 @@
 //! Canonical configuration string parsers shared across env vars and Lua overrides.
 
 use wisp_proto::{
-    BackendKind, ChildLifelinePolicy, ConcurrencyGate, MachineProfile, ModelTier,
-    OrchestrationMode, ReasoningEffort, SubagentSchedulingMode, WarmupMode,
+    BackendKind, ChildLifelinePolicy, ConcurrencyGate, MachineProfile, ReasoningEffort, WarmupMode,
 };
 
 use super::WispConfig;
@@ -65,25 +64,6 @@ pub fn parse_concurrency_gate_strict(raw: &str) -> Option<ConcurrencyGate> {
     }
 }
 
-/// Parse a model tier (`fast` vs `think`).
-#[must_use]
-pub fn parse_model_tier(raw: &str) -> ModelTier {
-    if raw.trim().eq_ignore_ascii_case("fast") {
-        ModelTier::Fast
-    } else {
-        ModelTier::Think
-    }
-}
-
-/// Parse a subagent scheduling mode (`serialized`/`shared` vs `reserved_core`).
-#[must_use]
-pub fn parse_subagent_mode(raw: &str) -> SubagentSchedulingMode {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "serialized" | "shared" => SubagentSchedulingMode::SerializedCompute,
-        _ => SubagentSchedulingMode::ReservedCoreConcurrent,
-    }
-}
-
 /// Parse a startup warm-up mode (`prefix`, `ping`, `off`).
 #[must_use]
 pub fn parse_warmup_mode(raw: &str) -> WarmupMode {
@@ -142,16 +122,6 @@ pub fn format_cpu_list(cpus: &[usize]) -> String {
         .map(usize::to_string)
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// Parse orchestration mode text (`auto`, `single_model`, `orchestrator`).
-#[must_use]
-pub fn parse_orchestration_mode(raw: &str) -> OrchestrationMode {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "single" | "single_model" | "single-model" => OrchestrationMode::SingleModel,
-        "orchestrator" | "multi" => OrchestrationMode::Orchestrator,
-        _ => OrchestrationMode::Auto,
-    }
 }
 
 /// Parse child lifeline text (`free_immediately`, `idle_ttl[:secs]`, `wait_for_user`).

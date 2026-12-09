@@ -61,6 +61,15 @@ pub struct LspQuery {
     pub max_results: usize,
 }
 
+/// The user's decision on a proposed diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiffDecision {
+    /// The change was written (by the editor).
+    pub applied: bool,
+    /// The user modified the proposal before accepting it.
+    pub edited: bool,
+}
+
 /// Abstract asynchronous interface implemented by IDE adapters.
 #[async_trait]
 pub trait IdeBridge: Send + Sync {
@@ -73,13 +82,13 @@ pub trait IdeBridge: Send + Sync {
     /// Capture active buffer, cursor, selection, and LSP diagnostics from the IDE.
     async fn fetch_snapshot(&mut self) -> Result<EditorSnapshot, IdeError>;
 
-    /// Propose hunk-level edits to the IDE; returns `true` when applied directly in the editor.
+    /// Propose hunk-level edits; the editor applies them itself when accepted.
     async fn propose_diff(
         &mut self,
         file: &str,
         hunks: &[DiffHunk],
         auto_approve: bool,
-    ) -> Result<bool, IdeError>;
+    ) -> Result<DiffDecision, IdeError>;
 
     /// Prompt the IDE user interactively to approve an edit or command.
     async fn request_approval(
@@ -95,6 +104,12 @@ pub trait IdeBridge: Send + Sync {
     /// Ask the IDE to reload modified files from disk (`:checktime` or workspace refresh).
     async fn reload_buffers(&mut self, files: &[String]) -> Result<(), IdeError> {
         let _ = files;
+        Ok(())
+    }
+
+    /// Send a coarse run-progress event (only when the adapter declared `events`).
+    async fn notify_event(&mut self, event: &serde_json::Value) -> Result<(), IdeError> {
+        let _ = event;
         Ok(())
     }
 
@@ -146,8 +161,8 @@ impl IdeBridge for NoopIdeBridge {
         _file: &str,
         _hunks: &[DiffHunk],
         _auto_approve: bool,
-    ) -> Result<bool, IdeError> {
-        Ok(false)
+    ) -> Result<DiffDecision, IdeError> {
+        Ok(DiffDecision::default())
     }
 }
 
@@ -161,7 +176,7 @@ mod tests {
         let mut bridge: DynIdeBridge = Box::new(NoopIdeBridge::new("headless"));
         assert_eq!(bridge.ide_name(), "headless");
         assert!(!bridge.capabilities().diff_review);
-        assert!(!bridge.propose_diff("src/lib.rs", &[], false).await?);
+        assert!(!bridge.propose_diff("src/lib.rs", &[], false).await?.applied);
         assert!(!bridge.request_approval("shell", "test", "echo ok").await?);
         bridge.reload_buffers(&[]).await?;
         assert!(bridge.fetch_snapshot().await.is_err());

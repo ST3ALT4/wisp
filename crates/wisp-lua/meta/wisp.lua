@@ -14,28 +14,10 @@
 ---| "openai" # Any OpenAI-compatible HTTP/HTTPS/UDS server (vLLM, LM Studio, llamafile, SGLang, OpenRouter, LiteLLM, OpenAI, Gemini OpenAI endpoint).
 ---| "mock" # Deterministic offline in-memory mock backend for tests and dry-runs.
 
----@alias WispTier
----| "think" # Primary reasoning/coding model tier (default).
----| "fast" # Low-latency sidecar tier for summaries, commit messages, and triage.
-
----@alias WispWarmupMode
----| "prefix" # Pre-warm primary Slot 0 with static system prompt and tool schemas on daemon start (default).
----| "ping" # Send a minimal 1-token warmup ping to fault hot weight pages into RAM.
----| "off" # Disable automatic startup warmup.
-
----@alias WispSubagentMode
----| "reserved_core" # Reserve 1 physical core (+SMT) for concurrent fast subagent turns when sidecar is active (default).
----| "serialized" # Give all compute cores to primary Think model and serialize fast subagent turns.
-
----@alias WispOrchestrationMode
----| "auto" # Automatically delegate leaf tasks and compaction to `fast_backend` when healthy and within RAM headroom (default).
----| "single_model" # Pin all turns to primary `backend` with zero child offloading.
----| "orchestrator" # Always enable coordinator delegation across `fast_backend` and custom `orchestrator.roles`.
-
 ---@alias WispChildLifeline
----| "free_immediately" # Unload/erase child resources right after each completed step (default).
----| "idle_ttl" # Keep child warm for `idle_ttl_secs` before reaping.
----| "wait_for_user" # Keep child warm until `wisp status --release` or RAM pressure.
+---| "free_immediately" # Stop the role's on-demand server right after its turn (default).
+---| "idle_ttl" # Keep it warm for `idle_ttl_secs` before reaping.
+---| "wait_for_user" # Keep it warm until `wisp status --release role:<name>` or RAM pressure.
 
 ---@alias WispReasoningEffort
 ---| "off" # Disable chain-of-thought reasoning tokens.
@@ -65,17 +47,16 @@
 ---| "on_session_end"
 ---| "pre_prompt"
 ---| "on_context_pack"
----| "on_route"
----| "on_child_start"
----| "on_child_done"
+---| "on_route" # Before each turn: `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, ... }`; return `{ role?, model?, reasoning_effort?, sampling?, lifeline? }` to re-route.
+---| "on_child_start" # Before a role's on-demand server is used: `{ child_id, role, model, prompt, lifeline, step }`; return `{ cancel = true }` (run on main) or `{ model?, lifeline?, idle_ttl_secs? }`.
+---| "on_child_done" # After that turn: `{ child_id, model, duration_ms, lifeline, output }`; return `{ action = "free"|"idle_ttl"|"wait_for_user", ttl_secs? }`.
 ---| "pre_tool_call"
 ---| "post_edit"
 ---| "on_verify"
 ---| "on_verify_fail"
 ---| "on_approval"
----| "on_compact"
----| "on_adaptive_profile"
----| "on_harness_run"
+---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary = "..." }` to replace the deterministic digest.
+---| "on_advice" # After the advisor answers: `{ trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.
 
 ---@class WispBackendPaths
 ---@field chat? string Chat completion path override (default `"/v1/chat/completions"` or `"/chat/completions"` when base URL has a path; `"/api/chat"` for Ollama).
@@ -89,20 +70,19 @@
 
 ---@class WispLlamaConfig
 ---@field bin? string `llama-server` executable name or path (default `"llama-server"`).
----@field model? string Local GGUF model file path for managed `llama-server`.
----@field host? string Bind host or Unix socket path (Linux default: `$XDG_RUNTIME_DIR/wisp-llama.sock`).
----@field port? integer Bind TCP port when using TCP host (default `8080` primary, `8081` fast).
----@field ctx_size? integer Context size `-c` (`nil` = `AdaptiveProfile.max_num_ctx`).
----@field threads? integer CPU inference thread count `-t` (`nil` = `sysprobe` compute threads).
----@field parallel? integer Parallel KV slots `-np` (default `1` to avoid duplicating KV buffers).
----@field flash_attn? boolean Enable Flash Attention `-fa on` (default `true`).
+---@field host? string Bind host or Unix socket path (Linux default: `$XDG_RUNTIME_DIR/wisp-<model key>.sock`).
+---@field port? integer Bind TCP port when using a TCP host.
+---@field parallel? integer Parallel KV slots `-np` (default `1`).
+---@field flash_attn? boolean Flash Attention `-fa on` (default `true`).
 ---@field cache_type_k? string KV cache K quantization `-ctk` (default `"q8_0"`).
 ---@field cache_type_v? string KV cache V quantization `-ctv` (default `"q8_0"`).
----@field batch_size? integer Logical batch size `-b` (default `512` primary, `256` fast).
----@field ubatch_size? integer Physical ubatch size `-ub` (default `256` primary, `128` fast).
----@field lazy_mode? boolean Enable `--lazy-mode on` for mmap'd tables (default `false`).
----@field extra_args? string[] Extra CLI flags appended to `llama-server` (e.g. `{ "--jinja" }`).
----@field auto_start? boolean Auto-launch `llama-server` on `wispd` startup when unreachable (default `false`).
+---@field batch_size? integer Logical batch size `-b` (default `512`).
+---@field ubatch_size? integer Physical ubatch size `-ub` (default `256`).
+---@field lazy_mode? boolean `--lazy-mode on` (default `false`).
+---@field cache_reuse? integer Reuse cached KV chunks of at least N tokens after edits/compaction (`--cache-reuse`, default `256`, `0` = off).
+---@field load_mode? string Weight loading `-lm` (`"auto"`, `"mmap"`, `"mlock"`, `"mmap+mlock"`).
+---@field poll? integer Busy-poll level `0..100` while waiting for work (`--poll`).
+---@field extra_args? string[] Extra flags appended to `llama-server` (e.g. `{ "--jinja" }`).
 
 ---@class WispBackendExecConfig
 ---@field cmd? string Executable command or path to spawn any local backend (e.g. `"vllm"`, `"ollama"`, `"llama-server"`).
@@ -112,26 +92,58 @@
 ---@field ready_timeout_secs? integer Readiness probe timeout in seconds (default `20`).
 ---@field auto_start? boolean Automatically spawn `cmd` on `wispd` startup when unreachable (default `false`).
 
----@class WispBackendConfig
----@field kind? WispBackendKind Backend protocol kind (default `"llama_cpp"`).
----@field url? string Endpoint URL (`unix:///...`, `http://...`, `https://...`). `nil` = derived from `kind` (`llama` socket/host, `http://127.0.0.1:11434`, `http://127.0.0.1:8000`).
----@field model? string Default model identifier for this backend.
----@field api_key? string Literal Bearer token (prefer `api_key_env` so secrets stay out of Lua files).
----@field api_key_env? string Environment variable name holding the Bearer token (e.g. `"OPENAI_API_KEY"`).
+---@class WispBackendSpec
+---@field kind? WispBackendKind Protocol kind (default `"llama_cpp"`).
+---@field url? string Endpoint URL (`unix:///...`, `http://...`, `https://...`). Omit for a wisp-managed `llama_cpp` backend (wisp starts one `llama-server` per model).
+---@field api_key? string Literal Bearer token (prefer `api_key_env`).
+---@field api_key_env? string Environment variable holding the Bearer token (e.g. `"OPENAI_API_KEY"`).
 ---@field headers? table<string, string> Custom HTTP headers sent on every request.
 ---@field paths? WispBackendPaths Endpoint path overrides.
 ---@field capabilities? WispBackendCapabilities Protocol capability overrides.
----@field llama? WispLlamaConfig Managed `llama-server` options (used when `kind == "llama_cpp"`).
----@field exec? WispBackendExecConfig Generic local process launcher (overrides `llama` spawn when `cmd` is set).
+---@field exec? WispBackendExecConfig Generic local process launcher.
 
----@class WispModelsConfig
----@field default_tier? WispTier Default model tier for `ask` / `run` (default `"think"`).
----@field think? string Explicit `Think` tier model override.
----@field fast? string Explicit `Fast` tier model override.
----@field threads? integer Override adaptive inference threads (`nil` = auto from `profile` + `sysprobe`).
----@field num_ctx? integer Override adaptive `num_ctx` (`nil` = auto from RAM + model class).
----@field warmup? WispWarmupMode Startup warmup mode (default `"prefix"`).
----@field primary_slot? integer Primary KV cache slot ID for `llama_cpp` (default `0`).
+---@class WispSpeculative
+---@field type? string `--spec-type`: `"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"` (no extra RAM) or `"draft-simple"`.
+---@field draft? string Draft model GGUF path (implies `"draft-simple"`).
+---@field max? integer Max drafted tokens per step (`--spec-draft-n-max`).
+---@field min? integer Min drafted tokens per step (`--spec-draft-n-min`).
+---@field p_min? number Min draft probability (`--spec-draft-p-min`).
+---@field threads? integer Draft model threads (`-td`).
+
+---@class WispModelSpec
+---@field backend? string Name of a `backends` entry (optional when only one backend exists).
+---@field file? string GGUF path wisp loads into a managed `llama-server` (managed `llama_cpp` backends only).
+---@field name? string Model name served by the backend (remote llama-server, Ollama, OpenAI).
+---@field ctx? integer Context window (`nil` = from profile and RAM).
+---@field threads? integer Decode threads `-t` (`nil` = from profile and sysprobe).
+---@field threads_batch? integer Prompt-processing threads `-tb` (`nil` = from topology).
+---@field speculative? WispSpeculative Speculative decoding (managed models only; measure with `wisp server bench`).
+---@field preload? boolean Start this model's managed server when `wispd` starts (default `true`).
+---@field supports_tools? boolean Model handles OpenAI tool calls (default `true`).
+---@field llama? WispLlamaConfig Advanced `llama-server` flags.
+---@field placement? "main"|"side" CPU cores for a managed model: `"main"` (default) shares the inference cores; `"side"` gets a reserved core so it can run next to main.
+
+---@class WispAdvisorRole
+---@field model string Key of a `models` entry (usually a bigger model, local or remote).
+---@field on? ("ask"|"stuck")[] Triggers: `"ask"` exposes an `ask_advisor` tool, `"stuck"` consults after repeated verify failures (default both).
+---@field max_calls? integer Consultations per run (default `3`).
+---@field max_tokens? integer Advice length cap (default `512`).
+---@field reasoning? WispReasoningEffort Advisor reasoning effort (default `"high"`).
+---@field context_tokens? integer Transcript budget sent per consultation (default `4096`).
+
+---@class WispRoleSpec
+---@field model? string Key of a `models` entry (default: `roles.main`). Runs on that model's own backend; a managed model that is not preloaded is started on demand.
+---@field lifeline? WispChildLifeline What happens to an on-demand server after the role's turn (default `"free_immediately"`).
+---@field idle_ttl_secs? integer Idle TTL seconds when `lifeline == "idle_ttl"`.
+---@field system_prompt? string Optional role-specific system prompt.
+---@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
+---@field max_tokens? integer Maximum generated tokens.
+---@field temperature? number Sampling temperature.
+
+---@class WispRoles
+---@field main string|{model: string} Required: the model that runs every agent step.
+---@field advisor? string|WispAdvisorRole Optional bigger model the main model consults.
+---@field [string] string|WispRoleSpec Custom roles (e.g. `fast`, `reviewer`); pick them with `on_route` or `wisp.infer{ role = ... }`.
 
 ---@class WispResourcesConfig
 ---@field os_reserved_cores? integer Override physical cores reserved for OS/editor/LSP (`nil` = from active `profile`).
@@ -139,33 +151,12 @@
 ---@field max_ram_pct? integer Override maximum percentage (`10..=95`) of available RAM budgeted for models (`nil` = from active `profile`).
 ---@field max_swap_used_mib? integer Swap ceiling in MiB before triggering pressure compaction (default `512`; `0` = strict zero-swap).
 ---@field harness_cpus? integer[] Explicit logical CPU IDs pinned to `wispd` + tools (`nil` = auto non-inference CPUs).
----@field subagent_mode? WispSubagentMode Core allocation between primary and fast subagent (default `"reserved_core"`).
 
 ---@class WispAgentConfig
 ---@field max_steps? integer Default max steps per `wisp run` session (default `8`).
 ---@field auto_approve? boolean Auto-approve file edits and shell commands by default (default `false`).
 ---@field compaction_trigger_tokens? integer Rolling history compaction token trigger (`nil` = auto from context budget).
 ---@field default_harness? string Default custom Lua harness name or standalone `.lua` script path.
-
----@class WispRoleSpec
----@field model? string Target model identifier override for this role.
----@field tier? WispTier Base routing tier (`"fast"` or `"think"`).
----@field threads? integer CPU thread override.
----@field num_ctx? integer Context window override.
----@field lifeline? WispChildLifeline Retention policy after turn completion.
----@field idle_ttl_secs? integer Idle TTL seconds when `lifeline == "idle_ttl"`.
----@field system_prompt? string Optional role-specific system prompt.
----@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
----@field max_tokens? integer Maximum generated tokens.
----@field temperature? number Sampling temperature.
-
----@class WispOrchestratorConfig
----@field mode? WispOrchestrationMode Orchestration topology (default `"auto"`).
----@field child_lifeline? WispChildLifeline Default child lifeline policy (default `"free_immediately"`).
----@field idle_ttl_secs? integer Default grace period in seconds when `child_lifeline == "idle_ttl"` (default `30`).
----@field child_slot? integer KV cache slot ID assigned to child turns (default `0`).
----@field spawn_child_server? boolean Auto-spawn `fast_backend` server on demand when unreachable (default `false`).
----@field roles? table<string, WispRoleSpec> Named custom child/subagent roles.
 
 ---@class WispToolsConfig
 ---@field max_tools? integer Hard cap on built-in tools exposed to the model (`nil` = adaptive).
@@ -229,12 +220,11 @@
 
 ---@class WispSetupConfig
 ---@field profile? WispProfileName Active hardware/OS profile preset or custom mode name (default `"daily_driver"`, defined explicitly in `lua/profiles.lua`).
----@field backend? WispBackendConfig Primary inference backend configuration (supports `llama_cpp`, `ollama`, `openai`, `mock` over `http://`, `https://`, `unix://`).
----@field fast_backend? WispBackendConfig Optional fast/sidecar backend configuration (same fields as `backend`; used for fast tier and orchestrator workers).
----@field models? WispModelsConfig Model selection, thread, context, slot, and warmup defaults.
+---@field backends? table<string, WispBackendSpec> 1. Where models run, by name (`local` is a Lua keyword; use e.g. `laptop`).
+---@field models? table<string, WispModelSpec> 2. What to load, by key.
+---@field roles? WispRoles 3. Who does what: `main`, optional `advisor`, and custom roles.
 ---@field resources? WispResourcesConfig Hardware and OS resource guardrails overriding the active `profile`.
 ---@field agent? WispAgentConfig Multi-turn agent loop defaults (`max_steps`, `auto_approve`, compaction, default harness).
----@field orchestrator? WispOrchestratorConfig Orchestrator routing, child lifelines, and named roles.
 ---@field tools? WispToolsConfig Built-in tool exposure and timeout policy.
 ---@field verify? WispVerifyConfig Post-edit verification pipeline settings.
 ---@field ide? WispIdeConfig Universal IDE bridge (`wisp-ide`) settings.
@@ -294,7 +284,7 @@
 ---@field tool_call_id? string
 
 ---@class WispInferOpts
----@field role? string Target role (`"think"`, `"fast"`, or registered role name).
+---@field role? string Role name (default `"main"`).
 ---@field model? string Explicit model override.
 ---@field messages WispChatMessage[] Ordered chat messages.
 ---@field sampling? WispSamplingOverride Sampling overrides.
@@ -373,7 +363,7 @@
 ---@field on fun(event: WispHookEvent, fn: fun(payload: table): table?) Register a lifecycle hook callback.
 ---@field register_tool fun(spec: WispToolSpec) Register a custom Lua tool exposed to the agent.
 ---@field register_harness fun(name: string, spec: WispHarnessSpec) Register a custom execution harness (`wisp run --harness`).
----@field register_role fun(name: string, spec: WispRoleSpec) Register a named orchestrator/child role.
+---@field register_role fun(name: string, spec: WispRoleSpec) Register a custom role (same as `roles.<name>` in `wisp.setup`; `main`/`advisor` are reserved).
 ---@field register_mode fun(name: string, spec_or_fn: WispModeSpec|WispModeFactory) Register or override a machine profile/mode.
 ---@field infer fun(opts: WispInferOpts): WispInferResult Execute a streaming inference turn via the Host SDK.
 ---@field tool fun(name: string, args?: table): { output: string, truncated: boolean, summary: string } Invoke a built-in Rust tool.

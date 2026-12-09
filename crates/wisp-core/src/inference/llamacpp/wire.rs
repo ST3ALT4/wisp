@@ -29,7 +29,6 @@ pub(super) struct LlamaModelMeta {
 #[derive(Debug, Deserialize)]
 pub(super) struct LlamaPropsResponse {
     pub(super) default_generation_settings: Option<LlamaGenSettings>,
-    pub(super) total_slots: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]

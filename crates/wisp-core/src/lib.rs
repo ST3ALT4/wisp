@@ -1,6 +1,7 @@
 //! Core adaptive governor, inference providers, plain-text store, and daemon runtime for `wisp`.
 
 pub mod agent;
+pub mod bench;
 pub mod child_manager;
 pub mod config;
 pub mod context;
@@ -9,8 +10,7 @@ pub mod error;
 pub mod ide_adapters;
 pub mod inference;
 pub mod lua_bridge;
-pub mod orchestrator;
-pub mod router;
+pub mod routing;
 pub mod store;
 pub mod sysprobe;
 pub mod tools;
@@ -74,14 +74,4 @@ pub fn build_provider_for_backend(
 /// Instantiate the configured primary (`Think`) inference backend provider.
 pub fn build_provider(config: &WispConfig) -> Result<Arc<dyn InferenceProvider>, CoreError> {
     build_provider_for_backend(&config.backend)
-}
-
-/// Instantiate the optional co-resident `Fast` sidecar provider if configured.
-pub fn build_fast_provider(
-    config: &WispConfig,
-) -> Result<Option<Arc<dyn InferenceProvider>>, CoreError> {
-    match config.fast_backend.as_ref() {
-        Some(spec) => Ok(Some(build_provider_for_backend(spec)?)),
-        None => Ok(None),
-    }
 }

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
+use wisp_core::build_provider;
 use wisp_core::config::WispConfig;
 use wisp_core::daemon::{
     DaemonRuntime, bind_unix_socket, call_unix_stream_sync, serve_until_shutdown,
@@ -15,7 +16,6 @@ use wisp_core::store::EventStore;
 use wisp_core::sysprobe::{
     build_pinned_command, current_cpu_affinity_matches, probe_host_for_config, resolve_harness_cpus,
 };
-use wisp_core::{build_fast_provider, build_provider};
 use wisp_proto::{RpcMethod, RpcPayload, RpcRequest};
 
 use crate::client::{
@@ -103,17 +103,14 @@ fn run_daemon(config: WispConfig) -> Result<()> {
     rt.block_on(async move {
         let provider =
             build_provider(&config).context("failed to initialize inference provider")?;
-        let fast_provider =
-            build_fast_provider(&config).context("failed to initialize fast sidecar provider")?;
         let store = EventStore::open(&config.db_path).context("failed to open plain-text store")?;
         let socket_path = config.socket_path.clone();
         let listener = bind_unix_socket(&socket_path)
             .await
             .context("failed to bind daemon Unix socket")?;
-        let runtime = Arc::new(DaemonRuntime::with_fast_provider(
+        let runtime = Arc::new(DaemonRuntime::new(
             config,
             provider,
-            fast_provider,
             store,
             socket_path.clone(),
         ));

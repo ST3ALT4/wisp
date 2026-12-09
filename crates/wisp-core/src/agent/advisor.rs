@@ -1,0 +1,354 @@
+//! Advisor role: the main (small, fast) model consults a bigger model when it asks or gets stuck.
+//!
+//! Prefill of a big model on CPU is the expensive part of a consultation, so the advisor
+//! conversation is append-only: each consultation adds one user message (the transcript since
+//! the previous consultation plus the question) and is sent with `cache_prompt` on a fixed slot,
+//! letting `llama-server` reuse the KV cache for everything sent before.
+
+use std::sync::Arc;
+
+use tokio::sync::Semaphore;
+use wisp_proto::{InferenceStats, SamplingParams};
+
+use crate::config::AdvisorConfig;
+use crate::context::budget::truncate_tool_output;
+use crate::error::CoreError;
+use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
+
+/// Name of the tool exposed to the main model when `roles.advisor.on` includes `"ask"`.
+pub(super) const ASK_ADVISOR_TOOL: &str = "ask_advisor";
+
+/// Consecutive failed verifications on the main model that count as "stuck".
+pub(super) const STUCK_AFTER_FAILURES: u32 = 2;
+
+const ADVISOR_SYSTEM_PROMPT: &str = "\
+You are a senior engineer advising a smaller coding model that is working on a task with tools. \
+You see its transcript. Reply with concrete next steps only: what to inspect or change (files, \
+functions, lines), what to verify, and what it got wrong, if anything. At most 12 short lines. \
+Do not write whole files and do not call tools.";
+
+/// Approximate characters per token used to fit transcripts into `context_tokens`.
+const CHARS_PER_TOKEN: usize = 4;
+
+/// Why the advisor is consulted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AdviceTrigger {
+    /// The main model called `ask_advisor`.
+    Ask,
+    /// Repeated verification failures.
+    Stuck,
+}
+
+impl AdviceTrigger {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Stuck => "stuck",
+        }
+    }
+}
+
+/// Result of one consultation.
+pub(super) struct AdviceOutcome {
+    /// Advice text handed to the main model.
+    pub(super) text: String,
+    /// Advisor inference stats, when a call was made and reported them.
+    pub(super) stats: Option<InferenceStats>,
+    /// `false` when the call budget was already spent and no request was made.
+    pub(super) consulted: bool,
+}
+
+/// Per-session advisor state.
+pub(super) struct Advisor {
+    cfg: AdvisorConfig,
+    provider: Arc<dyn InferenceProvider>,
+    model: String,
+    id_slot: Option<i32>,
+    num_thread: usize,
+    history: Vec<ChatMessage>,
+    calls: u32,
+    seen: usize,
+}
+
+impl Advisor {
+    /// Build advisor state. `shares_main_server` avoids pinning a slot the main loop uses.
+    pub(super) fn new(
+        cfg: AdvisorConfig,
+        provider: Arc<dyn InferenceProvider>,
+        shares_main_server: bool,
+        num_thread: usize,
+    ) -> Self {
+        let model = cfg
+            .backend
+            .model
+            .clone()
+            .unwrap_or_else(|| cfg.model_key.clone());
+        Self {
+            cfg,
+            provider,
+            model,
+            id_slot: (!shares_main_server).then_some(0),
+            num_thread: num_thread.max(1),
+            history: Vec::new(),
+            calls: 0,
+            seen: 0,
+        }
+    }
+
+    /// Advisor model identifier.
+    pub(super) fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Whether the `ask_advisor` tool is exposed.
+    pub(super) const fn on_ask(&self) -> bool {
+        self.cfg.on_ask
+    }
+
+    /// Whether repeated verification failures trigger a consultation.
+    pub(super) fn wants_stuck_consult(&self) -> bool {
+        self.cfg.on_stuck && self.calls < self.cfg.max_calls
+    }
+
+    /// Append the next consultation turn (append-only so the advisor KV prefix stays valid).
+    fn push_consultation(&mut self, transcript: &[ChatMessage], question: &str) {
+        if self.history.is_empty() {
+            self.history
+                .push(ChatMessage::system(ADVISOR_SYSTEM_PROMPT));
+        }
+        let start = self.seen.min(transcript.len());
+        let budget_chars = usize::try_from(self.cfg.context_tokens)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(CHARS_PER_TOKEN);
+        let rendered = render_transcript(&transcript[start..], budget_chars);
+        self.seen = transcript.len();
+        let mut content = String::new();
+        if !rendered.is_empty() {
+            content.push_str(if start == 0 {
+                "Transcript so far:\n"
+            } else {
+                "Transcript since your last advice:\n"
+            });
+            content.push_str(&rendered);
+            content.push_str("\n\n");
+        }
+        content.push_str("Question: ");
+        content.push_str(question.trim());
+        self.history.push(ChatMessage::user(content));
+    }
+
+    /// Ask the advisor. Serialized with main-model turns through `inference_semaphore`.
+    pub(super) async fn consult(
+        &mut self,
+        question: &str,
+        transcript: &[ChatMessage],
+        inference_semaphore: &Semaphore,
+    ) -> Result<AdviceOutcome, CoreError> {
+        if self.calls >= self.cfg.max_calls {
+            return Ok(AdviceOutcome {
+                text: format!(
+                    "advisor budget used ({0}/{0} calls); continue on your own.",
+                    self.cfg.max_calls
+                ),
+                stats: None,
+                consulted: false,
+            });
+        }
+        self.calls += 1;
+        self.push_consultation(transcript, question);
+
+        let req = ChatRequest {
+            model: self.model.clone(),
+            messages: Arc::from(self.history.as_slice()),
+            num_ctx: self.cfg.context_tokens.saturating_mul(4).clamp(8192, 32768),
+            num_thread: self.num_thread,
+            keep_alive: None,
+            id_slot: self.id_slot,
+            cache_prompt: true,
+            reasoning_effort: Some(self.cfg.reasoning),
+            preserve_thinking: false,
+            sampling: SamplingParams {
+                temperature: 0.3,
+                top_p: 0.9,
+                max_tokens: Some(self.cfg.max_tokens),
+                ..SamplingParams::default()
+            },
+            tools: Arc::new(Vec::new()),
+            tools_raw_json: None,
+            tool_choice: None,
+            response_format: None,
+            grammar: None,
+            stop: Vec::new(),
+            chat_template_kwargs: std::collections::BTreeMap::new(),
+        };
+
+        let permit = inference_semaphore
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?;
+        let rx = self.provider.stream_chat(req).await?;
+        let collected = collect_stream_events(rx, |_| Ok(())).await?;
+        drop(permit);
+
+        let text = collected.text.trim().to_string();
+        self.history
+            .push(ChatMessage::assistant(text.clone(), None, Vec::new()));
+        Ok(AdviceOutcome {
+            text: if text.is_empty() {
+                "(the advisor returned no advice)".to_string()
+            } else {
+                text
+            },
+            stats: collected.stats,
+            consulted: true,
+        })
+    }
+}
+
+/// Render chat messages as plain text for the advisor, keeping the newest part within `budget_chars`.
+fn render_transcript(msgs: &[ChatMessage], budget_chars: usize) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        let line = match m.role.as_str() {
+            "system" => continue,
+            "tool" => {
+                let (body, _) = truncate_tool_output(&m.content, 10, 20, 2048);
+                format!("[tool result]\n{body}")
+            }
+            "assistant" => {
+                let mut out = String::new();
+                if !m.content.trim().is_empty() {
+                    out.push_str("[assistant] ");
+                    out.push_str(m.content.trim());
+                }
+                for tc in &m.tool_calls {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    let (args, _) = truncate_tool_output(&tc.arguments, 5, 5, 600);
+                    out.push_str(&format!("[call] {}({args})", tc.name));
+                }
+                out
+            }
+            role => format!("[{role}] {}", m.content.trim()),
+        };
+        if !line.is_empty() {
+            parts.push(line);
+        }
+    }
+
+    // Keep the newest messages that fit; note what was dropped.
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for p in parts.iter().rev() {
+        if used + p.len() + 1 > budget_chars && !kept.is_empty() {
+            break;
+        }
+        used += p.len() + 1;
+        kept.push(p);
+    }
+    let dropped = parts.len() - kept.len();
+    kept.reverse();
+    let mut out = String::new();
+    if dropped > 0 {
+        out.push_str(&format!("[... {dropped} earlier messages omitted]\n"));
+    }
+    out.push_str(&kept.join("\n"));
+    if out.len() > budget_chars {
+        let mut cut = budget_chars;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
+    out
+}
+
+/// JSON schema for the `ask_advisor` tool.
+pub(super) fn ask_advisor_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": ASK_ADVISOR_TOOL,
+            "description": "Ask a bigger, slower model for advice when unsure how to proceed or after repeated failures. It sees your transcript. Use sparingly.",
+            "parameters": {
+                "type": "object",
+                "required": ["question"],
+                "properties": {
+                    "question": { "type": "string", "description": "What you need help with." }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BackendConfig;
+    use crate::inference::MockProvider;
+    use wisp_proto::ReasoningEffort;
+
+    fn cfg(max_calls: u32) -> AdvisorConfig {
+        AdvisorConfig {
+            model_key: "big".to_string(),
+            backend: BackendConfig::primary_default(),
+            on_ask: true,
+            on_stuck: true,
+            max_calls,
+            max_tokens: 256,
+            reasoning: ReasoningEffort::High,
+            context_tokens: 4096,
+        }
+    }
+
+    #[tokio::test]
+    async fn consultations_are_append_only_and_budgeted() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let provider = Arc::new(MockProvider::sample(vec![
+            "check foo.rs".to_string(),
+            "run cargo test".to_string(),
+        ]));
+        let mut adv = Advisor::new(cfg(2), provider, false, 4);
+        let sem = Semaphore::new(1);
+        let mut transcript = vec![
+            ChatMessage::system("main system"),
+            ChatMessage::user("fix the bug"),
+        ];
+
+        let first = adv.consult("where is it?", &transcript, &sem).await?;
+        assert!(first.consulted);
+        assert!(!first.text.is_empty());
+        let after_first = adv.history.clone();
+        assert_eq!(after_first.len(), 3);
+        assert!(after_first[1].content.contains("[user] fix the bug"));
+        assert!(!after_first[1].content.contains("main system"));
+
+        transcript.push(ChatMessage::assistant("I edited foo.rs", None, Vec::new()));
+        let second = adv.consult("still failing", &transcript, &sem).await?;
+        assert!(second.consulted);
+        // The second request starts with exactly the messages of the first exchange.
+        assert_eq!(&adv.history[..3], after_first.as_slice());
+        assert!(adv.history[3].content.contains("since your last advice"));
+        assert!(adv.history[3].content.contains("I edited foo.rs"));
+        assert!(!adv.history[3].content.contains("fix the bug"));
+
+        let third = adv.consult("again?", &transcript, &sem).await?;
+        assert!(!third.consulted);
+        assert!(third.text.contains("budget used"));
+        assert!(!adv.wants_stuck_consult());
+        Ok(())
+    }
+
+    #[test]
+    fn transcript_rendering_keeps_newest_within_budget() {
+        let msgs: Vec<ChatMessage> = (0..50)
+            .map(|i| ChatMessage::user(format!("message number {i} {}", "x".repeat(80))))
+            .collect();
+        let out = render_transcript(&msgs, 1000);
+        assert!(out.len() <= 1000);
+        assert!(out.contains("message number 49"));
+        assert!(!out.contains("message number 0 "));
+        assert!(out.starts_with("[... "));
+    }
+}

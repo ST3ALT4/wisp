@@ -2,9 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::policy::{
-    BackendKind, ConcurrencyGate, ModelClass, ResidencyPolicy, SubagentSchedulingMode,
-};
+use crate::policy::{BackendKind, ConcurrencyGate, ModelClass};
 
 /// Live OS memory and page-cache pressure snapshot from `/proc/meminfo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -37,15 +35,19 @@ pub struct HostCapabilities {
     /// Logical CPU IDs reserved for primary `Think` inference compute cores.
     #[serde(default)]
     pub compute_cpu_ids: Vec<usize>,
-    /// Logical CPU IDs reserved for concurrent `Fast` subagent workers (e.g., 1 core + sibling).
+    /// Logical CPU IDs reserved for `placement = "side"` model servers (1 core + SMT sibling).
     #[serde(default)]
-    pub subagent_cpu_ids: Vec<usize>,
+    pub side_cpu_ids: Vec<usize>,
     /// Logical CPU IDs assigned to `wispd`, Neovim RPC, and spawned build/search tools.
     #[serde(default)]
     pub harness_cpu_ids: Vec<usize>,
     /// Logical CPU IDs strictly reserved for desktop OS, Neovim UI, and LSP (`daily_driver` / `eco`).
     #[serde(default)]
     pub os_cpu_ids: Vec<usize>,
+    /// Mid-tier efficiency cores (hybrid E-cores) usable for prompt processing; excludes
+    /// the slowest low-power tier, which only slows synchronized llama.cpp threads.
+    #[serde(default)]
+    pub efficiency_cpu_ids: Vec<usize>,
     /// Total physical RAM in MiB.
     pub total_ram_mib: u64,
     /// Live available physical RAM in MiB at probe time.
@@ -105,28 +107,21 @@ impl TokenBudget {
 pub struct AdaptiveProfile {
     /// Optimal thread count passed to the primary `Think` CPU inference backend.
     pub inference_threads: usize,
-    /// Thread count allocated to a co-resident `Fast` subagent server.
+    /// Thread count for `placement = "side"` model servers.
     #[serde(default)]
-    pub subagent_threads: usize,
-    /// Scheduling policy governing `Fast` subagent vs `Think` core allocation.
-    #[serde(default)]
-    pub subagent_mode: SubagentSchedulingMode,
+    pub side_threads: usize,
     /// Maximum parallel jobs allowed for background build/check commands.
     pub max_build_jobs: usize,
     /// Maximum active `num_ctx` requested from the backend.
     pub max_num_ctx: u32,
     /// Maximum number of tool schemas exposed in a single step.
     pub max_tools_exposed: usize,
-    /// Model residency policy derived from live RAM headroom.
-    pub residency_policy: ResidencyPolicy,
     /// Build-vs-inference concurrency gate.
     pub concurrency_gate: ConcurrencyGate,
     /// Active prompt section token budget.
     pub token_budget: TokenBudget,
-    /// Auto-selected model for the `Fast` tier, if any local model is available.
-    pub selected_fast_model: Option<String>,
-    /// Auto-selected model for the `Think` tier, if any local model is available.
-    pub selected_think_model: Option<String>,
+    /// Model the governor sized the profile for (smallest that fits, or the configured one).
+    pub selected_model: Option<String>,
     /// Human-readable rationale lines surfaced by `wisp doctor`.
     pub notes: Vec<String>,
 }

@@ -16,31 +16,40 @@ wisp.setup({
   --   "eco":          Battery & quiet — reserves up to 2 OS cores, 55% RAM cap, <=4096 ctx.
   profile = "daily_driver",
 
-  -- Primary inference backend: "llama_cpp" | "ollama" | "openai" | "mock"
-  backend = {
-    kind = "llama_cpp",
-    -- Linux default when `url` is nil: unix://$XDG_RUNTIME_DIR/wisp-llama.sock
-    -- For Ollama: { kind = "ollama", url = "http://127.0.0.1:11434", model = "qwen3:4b" }
-    -- For any OpenAI-compatible HTTP/HTTPS/UDS server (vLLM, LM Studio, OpenRouter, etc.):
-    --   { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY", model = "gpt-4o-mini" }
-    llama = {
-      -- model = "/path/to/model.gguf",
-      -- auto_start = true,
-    },
+  -- 1. Where models run. kind: "llama_cpp" | "ollama" | "openai" | "mock".
+  --    A llama_cpp backend without `url` is managed: wisp starts one llama-server per model
+  --    on unix://$XDG_RUNTIME_DIR/wisp-<model>.sock. (`local` is a Lua keyword, hence `laptop`.)
+  backends = {
+    laptop = { kind = "llama_cpp" },
+    -- tower  = { kind = "llama_cpp", url = "http://100.64.0.12:8080" },  -- another machine, e.g. over Tailscale
+    -- ollama = { kind = "ollama", url = "http://127.0.0.1:11434" },
+    -- openai = { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY" },
   },
 
-  -- Optional fast/sidecar backend (supports any backend kind, URL, auth, or local process):
-  -- fast_backend = {
-  --   kind = "ollama",
-  --   url = "http://127.0.0.1:11434",
-  --   model = "qwen2.5-coder:0.5b",
+  -- 2. What to load. `file` = GGUF wisp loads (managed llama_cpp); `name` = model the backend serves.
+  --    threads / threads_batch / ctx default to values computed from your CPU, RAM and profile.
+  -- models = {
+  --   small = {
+  --     backend = "laptop",
+  --     file = "~/models/qwen2.5-coder-3b-instruct-q4_k_m.gguf",
+  --     -- ctx = 16384,
+  --     -- speculative = { type = "ngram-mod" },   -- measure first: `wisp server bench`
+  --     -- llama = { cache_type_k = "q8_0", load_mode = "mlock" },
+  --   },
+  --   big = { backend = "tower", name = "qwen2.5-coder-14b" },
   -- },
 
-  -- Active defaults (uncomment to customize; hover any field in your editor or run `wisp config show`):
-  -- models = { default_tier = "think", warmup = "prefix", primary_slot = 0 },
-  -- resources = { max_swap_used_mib = 512, subagent_mode = "reserved_core" },
+  -- 3. Who does what. `main` runs every agent step; the others are optional.
+  -- roles = {
+  --   main = "small",
+  --   advisor = { model = "big", on = { "ask", "stuck" }, max_calls = 3 },  -- small model asks the big one
+  --   -- fast = { model = "tiny", lifeline = "idle_ttl" },                  -- custom role; route to it from Lua (docs/examples/router.lua)
+  --   -- reviewer = { model = "big", system_prompt = "Review the diff." },  -- custom role
+  -- },
+
+  -- Other defaults (hover any field in your editor or run `wisp config show`):
+  -- resources = { max_swap_used_mib = 512 },
   -- agent = { max_steps = 8, auto_approve = false },
-  -- orchestrator = { mode = "auto", child_lifeline = "free_immediately", idle_ttl_secs = 30 },
   -- verify = { auto_verify = true, lsp_diagnostics = true },
   -- ide = { adapter = "auto", max_diagnostics = 15, interactive_approval = true },
 })

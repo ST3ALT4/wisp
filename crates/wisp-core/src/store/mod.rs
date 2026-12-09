@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wisp_proto::{AgentEvent, ModelTier, SessionSummary};
+use wisp_proto::{AgentEvent, SessionSummary};
 
 use crate::error::CoreError;
 
@@ -80,8 +80,8 @@ impl EventStore {
         let mut writer = BufWriter::new(file);
         writeln!(
             writer,
-            "# session={} tier={} model={} cwd={} created_at={}",
-            summary.id, summary.tier, summary.model, summary.cwd, summary.created_at
+            "# session={} role={} model={} cwd={} created_at={}",
+            summary.id, summary.role, summary.model, summary.cwd, summary.created_at
         )?;
         writeln!(writer, "# title={}", escape_tsv(&summary.title))?;
         writeln!(writer, "[prompt] {}", escape_tsv(prompt_text.trim()))?;
@@ -99,7 +99,7 @@ impl EventStore {
             "{}\t{}\t{}\t{}\t{}\t{}\t{}",
             summary.created_at,
             escape_tsv(&summary.id),
-            summary.tier,
+            escape_tsv(&summary.role),
             escape_tsv(&summary.model),
             escape_tsv(&summary.cwd),
             escape_tsv(&summary.title),
@@ -254,10 +254,7 @@ fn parse_index_line(line: &str) -> Option<(SessionSummary, String)> {
     }
     let created_at = cols[0].parse::<i64>().ok()?;
     let id = unescape_tsv(cols[1]);
-    let tier = match cols[2] {
-        "fast" => ModelTier::Fast,
-        _ => ModelTier::Think,
-    };
+    let role = unescape_tsv(cols[2]);
     let model = unescape_tsv(cols[3]);
     let cwd = unescape_tsv(cols[4]);
     let title = unescape_tsv(cols[5]);
@@ -268,7 +265,7 @@ fn parse_index_line(line: &str) -> Option<(SessionSummary, String)> {
         SessionSummary {
             id,
             cwd,
-            tier,
+            role,
             model,
             title,
             created_at,
@@ -293,6 +290,8 @@ const fn event_kind(ev: &AgentEvent) -> &'static str {
         AgentEvent::ChildWaiting { .. } => "child_waiting",
         AgentEvent::ChildReleased { .. } => "child_released",
         AgentEvent::InferenceCompleted { .. } => "inference_completed",
+        AgentEvent::AdvisorStarted { .. } => "advisor_started",
+        AgentEvent::AdvisorConsulted { .. } => "advisor_consulted",
         AgentEvent::Notice { .. } => "notice",
         AgentEvent::SessionFinished { .. } => "session_finished",
         AgentEvent::Error { .. } => "error",
@@ -302,15 +301,13 @@ const fn event_kind(ev: &AgentEvent) -> &'static str {
 fn format_event_plain(ev: &AgentEvent) -> String {
     match ev {
         AgentEvent::SessionStarted {
-            tier, model, cwd, ..
-        } => format!("tier={tier} model={model} cwd={cwd}"),
+            role, model, cwd, ..
+        } => format!("role={role} model={model} cwd={cwd}"),
         AgentEvent::ProfileComputed { profile, .. } => format!(
-            "threads={} subagent_threads={} subagent_mode={} ctx={} residency={} gate={}",
+            "threads={} side_threads={} ctx={} gate={}",
             profile.inference_threads,
-            profile.subagent_threads,
-            profile.subagent_mode,
+            profile.side_threads,
             profile.max_num_ctx,
-            profile.residency_policy,
             profile.concurrency_gate
         ),
         AgentEvent::Delegated {
@@ -323,6 +320,20 @@ fn format_event_plain(ev: &AgentEvent) -> String {
         AgentEvent::ReasoningDelta { text, .. }
         | AgentEvent::TokenDelta { text, .. }
         | AgentEvent::Notice { text, .. } => escape_tsv(text),
+        AgentEvent::AdvisorStarted { trigger, model, .. } => {
+            format!("trigger={trigger} model={model}")
+        }
+        AgentEvent::AdvisorConsulted {
+            trigger,
+            model,
+            question,
+            advice,
+            ..
+        } => format!(
+            "trigger={trigger} model={model} question={} advice={}",
+            escape_tsv(question),
+            escape_tsv(advice)
+        ),
         AgentEvent::ToolCallObserved {
             call_id,
             name,
@@ -356,10 +367,10 @@ fn format_event_plain(ev: &AgentEvent) -> String {
             before_tokens,
             after_tokens,
             dropped_turns,
-            delegated_to_fast,
+            lua_summary,
             ..
         } => format!(
-            "before={before_tokens} after={after_tokens} dropped={dropped_turns} fast={delegated_to_fast}"
+            "before={before_tokens} after={after_tokens} dropped={dropped_turns} lua={lua_summary}"
         ),
         AgentEvent::MemoryPressure {
             available_ram_mib,
@@ -419,7 +430,7 @@ mod tests {
         let summary = SessionSummary {
             id: "sess-1".to_string(),
             cwd: "/tmp/repo".to_string(),
-            tier: ModelTier::Fast,
+            role: "main".to_string(),
             model: "qwen2.5:1.5b".to_string(),
             title: "Summarize git commit diff".to_string(),
             created_at: 100,
@@ -429,7 +440,7 @@ mod tests {
         let events = vec![
             AgentEvent::SessionStarted {
                 session_id: "sess-1".to_string(),
-                tier: ModelTier::Fast,
+                role: "main".to_string(),
                 model: "qwen2.5:1.5b".to_string(),
                 cwd: "/tmp/repo".to_string(),
             },

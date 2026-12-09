@@ -6,40 +6,43 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 use wisp_core::config::WispConfig;
-use wisp_core::inference::llamacpp::{format_launch_command, resolve_backend_launch_spec};
+use wisp_core::inference::llamacpp::{
+    ServerTarget, format_launch_command, resolve_backend_launch_spec,
+};
 
 use crate::cli::ServerAction;
-use crate::output::{CliOutput, ServerCmdReport, ServerLifecycleReport};
+use crate::output::{BenchView, CliOutput, ServerCmdReport, ServerLifecycleReport};
 
 pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOutput) -> Result<()> {
     match action {
-        ServerAction::Cmd { model, fast, raw } => {
-            let spec = resolve_backend_launch_spec(config, fast, model.as_deref())?;
+        ServerAction::Cmd { model, raw } => {
+            let label = target_label(config, model.as_deref());
+            let spec = resolve_backend_launch_spec(config, target(model.as_deref()))?;
             let command = format_launch_command(&spec.program, &spec.args);
             if raw && !out.as_json {
                 println!("{command}");
                 return Ok(());
             }
             out.emit(&ServerCmdReport {
-                target: target_label(fast),
+                target: label,
                 endpoint: spec.endpoint,
                 program: spec.program,
                 args: spec.args,
                 command,
             })
         }
-        ServerAction::Start { fast } => {
-            let spec = resolve_backend_launch_spec(config, fast, None)?;
+        ServerAction::Start { model } => {
+            let label = target_label(config, model.as_deref());
+            let spec = resolve_backend_launch_spec(config, target(model.as_deref()))?;
             let mut cmd = Command::new(&spec.program);
             cmd.args(&spec.args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let exec_cfg = if fast {
-                config.fast_backend.as_ref().map(|b| &b.exec)
-            } else {
-                Some(&config.backend.exec)
-            };
+            let exec_cfg = model
+                .as_deref()
+                .and_then(|k| config.model_endpoints.get(k))
+                .map_or(Some(&config.backend.exec), |b| Some(&b.exec));
             if let Some(exec) = exec_cfg {
                 if let Some(ref cwd) = exec.cwd {
                     cmd.current_dir(cwd);
@@ -52,26 +55,42 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOut
                 .spawn()
                 .with_context(|| format!("failed spawning {}", spec.program))?;
 
-            let pid_file = server_pid_path(fast);
+            let pid_file = server_pid_path(&label);
             if let Some(parent) = pid_file.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::write(&pid_file, child.id().to_string())?;
             out.emit(&ServerLifecycleReport {
                 action: "start",
-                target: target_label(fast),
+                target: label.clone(),
                 status: "started",
                 pid: Some(child.id()),
                 endpoint: Some(spec.endpoint),
                 pid_file: pid_file.display().to_string(),
             })
         }
-        ServerAction::Stop { fast } => {
-            let pid_file = server_pid_path(fast);
+        ServerAction::Bench { model, quick } => {
+            let rt = crate::client::build_tokio_runtime(1)?;
+            let show_progress = !out.as_json;
+            let report = rt.block_on(wisp_core::bench::run_bench(
+                config,
+                model.as_deref(),
+                wisp_core::bench::BenchOptions { quick },
+                &mut |line| {
+                    if show_progress {
+                        eprintln!("bench: {line}");
+                    }
+                },
+            ))?;
+            out.emit(&BenchView(report))
+        }
+        ServerAction::Stop { model } => {
+            let label = target_label(config, model.as_deref());
+            let pid_file = server_pid_path(&label);
             if !pid_file.exists() {
                 return out.emit(&ServerLifecycleReport {
                     action: "stop",
-                    target: target_label(fast),
+                    target: label.clone(),
                     status: "not_running",
                     pid: None,
                     endpoint: None,
@@ -93,7 +112,7 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOut
             };
             out.emit(&ServerLifecycleReport {
                 action: "stop",
-                target: target_label(fast),
+                target: label.clone(),
                 status: state,
                 pid: pid_num,
                 endpoint: None,
@@ -103,18 +122,32 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOut
     }
 }
 
-const fn target_label(fast: bool) -> &'static str {
-    if fast { "fast_backend" } else { "backend" }
+fn target(model: Option<&str>) -> ServerTarget<'_> {
+    model.map_or(ServerTarget::Main, ServerTarget::Model)
 }
 
-fn server_pid_path(fast: bool) -> PathBuf {
+/// `models` key being targeted (`roles.main` when omitted; `"main"` without any models).
+fn target_label(config: &WispConfig, model: Option<&str>) -> String {
+    model
+        .map(str::to_string)
+        .or_else(|| config.role_keys.main.clone())
+        .unwrap_or_else(|| "main".to_string())
+}
+
+fn server_pid_path(label: &str) -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    if fast {
-        base.join("wisp-fast-llama.pid")
-    } else {
-        base.join("wisp-llama.pid")
-    }
+    let safe: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    base.join(format!("wisp-{safe}-llama.pid"))
 }

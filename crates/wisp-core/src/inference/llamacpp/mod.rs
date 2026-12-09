@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::Deserialize;
 use tokio::sync::mpsc;
 use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
 pub use server::{
-    LlamaLaunchSpec, build_llama_server_argv, format_launch_command, resolve_backend_launch_spec,
+    LlamaLaunchSpec, ManagedServer, SPEC_TYPES, ServerPlacement, ServerTarget, backend_healthy,
+    build_llama_server_argv, cpu_mask_hex, format_launch_command, launch_spec_for,
+    resolve_backend_launch_spec, resolve_placement, start_managed_server,
 };
 use wire::{LlamaModelsResponse, LlamaPropsResponse, build_llama_payload};
 
@@ -102,55 +103,6 @@ impl LlamaCppProvider {
             .ok()?;
         serde_json::from_slice(&bytes).ok()
     }
-
-    /// Inspect live `llama-server` `/props` and `/slots` KV cache state.
-    pub async fn inspect_server_state(&self) -> Result<LlamaServerInfo, CoreError> {
-        let props = self.fetch_props().await;
-        let slots = match self
-            .client
-            .get_bytes("/slots", Duration::from_secs(8))
-            .await
-        {
-            Ok(bytes) => serde_json::from_slice::<Vec<LlamaSlotStatus>>(&bytes).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-
-        Ok(LlamaServerInfo {
-            n_ctx: props
-                .as_ref()
-                .and_then(|p| p.default_generation_settings.as_ref())
-                .and_then(|s| s.n_ctx),
-            total_slots: props.as_ref().and_then(|p| p.total_slots),
-            slots,
-        })
-    }
-}
-
-/// Live `llama-server` `/props` and `/slots` diagnostic summary.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LlamaServerInfo {
-    /// Configured server context length (`n_ctx`).
-    pub n_ctx: Option<u32>,
-    /// Total allocated KV slots.
-    pub total_slots: Option<u32>,
-    /// Per-slot KV status entries.
-    pub slots: Vec<LlamaSlotStatus>,
-}
-
-/// Status of a single KV cache slot reported by `llama-server /slots`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct LlamaSlotStatus {
-    /// Slot index (`0`, `1`, ...).
-    pub id: i32,
-    /// Whether the slot is currently generating.
-    #[serde(default)]
-    pub is_processing: bool,
-    /// Slot context window size.
-    #[serde(default)]
-    pub n_ctx: Option<u32>,
-    /// Number of tokens currently cached in this slot.
-    #[serde(default)]
-    pub n_past: Option<u32>,
 }
 
 #[async_trait]
@@ -384,7 +336,14 @@ mod tests {
         cfg.lazy_mode = true;
         cfg.extra_args = vec!["--jinja".to_string()];
 
-        let (prog, args) = build_llama_server_argv(&cfg, &[0, 1, 2, 3, 4], 5, 12288)?;
+        let place = |cpus: Vec<usize>, threads: usize, ctx: u32| ServerPlacement {
+            batch_cpus: cpus.clone(),
+            cpus,
+            threads,
+            threads_batch: None,
+            ctx,
+        };
+        let (prog, args) = build_llama_server_argv(&cfg, &place(vec![0, 1, 2, 3, 4], 5, 12288))?;
         let rendered = format_launch_command(&prog, &args);
         assert!(rendered.contains("-m /models/qwen4.gguf"));
         assert!(rendered.contains("-t 5"));
@@ -402,12 +361,12 @@ mod tests {
 
         let mut tcp_cfg = cfg;
         tcp_cfg.host = "127.0.0.1".to_string();
-        let (_, tcp_args) = build_llama_server_argv(&tcp_cfg, &[], 4, 4096)?;
+        let (_, tcp_args) = build_llama_server_argv(&tcp_cfg, &place(Vec::new(), 4, 4096))?;
         assert!(tcp_args.windows(2).any(|w| w == ["--port", "8080"]));
         assert_eq!(tcp_cfg.endpoint_url(), "http://127.0.0.1:8080");
 
         tcp_cfg.host = "0.0.0.0".to_string();
-        let (_, all_if_args) = build_llama_server_argv(&tcp_cfg, &[], 4, 4096)?;
+        let (_, all_if_args) = build_llama_server_argv(&tcp_cfg, &place(Vec::new(), 4, 4096))?;
         assert!(all_if_args.windows(2).any(|w| w == ["--host", "0.0.0.0"]));
         assert_eq!(tcp_cfg.endpoint_url(), "http://127.0.0.1:8080");
         Ok(())

@@ -10,8 +10,8 @@ use wisp_ide::DynIdeBridge;
 use wisp_lua::LuaRuntimeError;
 use wisp_lua::runtime::HostSdkHandler;
 use wisp_proto::{
-    AdaptiveProfile, AgentEvent, DiffHunk, HostCapabilities, ModelTier, ReasoningEffort,
-    SamplingParams, SubagentSchedulingMode,
+    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, DiffHunk, HostCapabilities, ReasoningEffort,
+    SamplingParams,
 };
 
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
@@ -22,6 +22,7 @@ use crate::inference::{
     ChatMessage, ChatRequest, CollectedDelta, InferenceProvider, ToolCall, collect_stream_events,
     pre_serialize_tools,
 };
+use crate::routing::{MAIN_ROLE, ResolvedRole, RoleRegistry};
 use crate::sysprobe::{collect_lua_sys_info, fast_available_ram_mib};
 use crate::tools::{ToolExecutor, run_bounded_shell, tool_schemas_filtered};
 
@@ -35,34 +36,32 @@ pub struct CoreSdkBridge {
     pub config: WispConfig,
     /// Host capabilities snapshot.
     pub host: HostCapabilities,
-    /// Primary `Think` provider.
-    pub think_provider: Arc<dyn InferenceProvider>,
-    /// Optional `Fast` sidecar provider.
-    pub fast_provider: Option<Arc<dyn InferenceProvider>>,
-    /// Primary model identifier.
-    pub think_model: String,
-    /// Optional `Fast` model identifier.
-    pub fast_model: Option<String>,
+    /// Every role of this run (`main` plus custom roles), resolved to providers.
+    pub roles: Arc<RoleRegistry>,
     /// Computed adaptive profile.
     pub profile: AdaptiveProfile,
-    /// Primary KV cache slot (`0`).
-    pub primary_slot: i32,
     /// Harness CPU IDs reported to `wisp.sys.cpus()`.
     pub harness_cpus: Vec<usize>,
     /// Tool executor used by `wisp.tool(...)`.
     pub executor: ToolExecutor,
     /// Shared optional IDE connection (`wisp-ide`).
     pub ide: Arc<Mutex<Option<DynIdeBridge>>>,
-    /// Orchestrator child lifecycle manager (`wisp.child.*`).
+    /// On-demand role servers (`wisp.child.*`).
     pub child_manager: Arc<ChildLifecycleManager>,
-    /// Inference semaphore for `Think` / serialized calls.
-    pub inference_semaphore: Arc<Semaphore>,
-    /// Subagent semaphore for concurrent `Fast` calls.
-    pub fast_semaphore: Arc<Semaphore>,
     /// Event stream sender forwarding streamed deltas back to CLI/IDE.
     pub event_tx: mpsc::Sender<AgentEvent>,
     /// Optional OS nice level passed to background commands.
     pub nice_level: Option<i8>,
+}
+
+/// A role's provider for one SDK call, plus the child lease to finish afterwards.
+struct RoleLease {
+    provider: Arc<dyn InferenceProvider>,
+    model: String,
+    threads: usize,
+    id_slot: i32,
+    gate: Option<Arc<Semaphore>>,
+    child: Option<(String, ChildLifelinePolicy)>,
 }
 
 #[async_trait]
@@ -95,8 +94,8 @@ impl HostSdkHandler for CoreSdkBridge {
                     .get("slot_id")
                     .and_then(Value::as_i64)
                     .and_then(|n| i32::try_from(n).ok())
-                    .unwrap_or(self.primary_slot);
-                let _ = self.think_provider.erase_slot(slot).await;
+                    .unwrap_or(self.roles.main().id_slot);
+                let _ = self.roles.main().provider.erase_slot(slot).await;
                 Ok(serde_json::json!({ "erased": slot }))
             }
             "emit" => {
@@ -131,72 +130,121 @@ impl HostSdkHandler for CoreSdkBridge {
 }
 
 impl CoreSdkBridge {
+    fn role(&self, name: &str) -> Result<&ResolvedRole, LuaRuntimeError> {
+        self.roles.get(name).ok_or_else(|| {
+            LuaRuntimeError::Runtime(format!(
+                "unknown role '{name}' (have: {})",
+                self.roles.names().join(", ")
+            ))
+        })
+    }
+
+    /// Resolve `name` to a provider, starting its on-demand server when needed. A child lease is
+    /// taken for on-demand roles, or always when `child_id` is given (`wisp.child.run`).
+    async fn lease_role(
+        &self,
+        name: &str,
+        child_id: Option<&str>,
+        lifeline: Option<ChildLifelinePolicy>,
+        slot: Option<i32>,
+    ) -> Result<RoleLease, LuaRuntimeError> {
+        let role = self.role(name)?;
+        let id_slot = slot.unwrap_or(role.id_slot);
+        if role.on_demand.is_none() && child_id.is_none() {
+            return Ok(RoleLease {
+                provider: Arc::clone(&role.provider),
+                model: role.model.clone(),
+                threads: role.threads,
+                id_slot,
+                gate: role.gate.clone(),
+                child: None,
+            });
+        }
+        let child_id = child_id.map_or_else(|| format!("role:{name}"), ToString::to_string);
+        let lifeline = lifeline.unwrap_or(role.lifeline);
+        let acq = self
+            .child_manager
+            .acquire_child(ChildAcquireRequest {
+                child_id: &child_id,
+                role: name,
+                model: &role.model,
+                slot_id: id_slot,
+                lifeline,
+                config: &self.config,
+                backend: role.on_demand.as_ref(),
+                provider: Arc::clone(&role.provider),
+            })
+            .await
+            .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
+        if acq.newly_spawned {
+            let _ = self
+                .event_tx
+                .send(AgentEvent::ChildSpawned {
+                    session_id: self.session_id.clone(),
+                    child_id: acq.child_id.clone(),
+                    role: acq.role.clone(),
+                    model: acq.model.clone(),
+                    managed_pid: acq.managed_pid,
+                })
+                .await;
+        }
+        Ok(RoleLease {
+            provider: acq.provider,
+            model: acq.model,
+            threads: role.threads,
+            id_slot,
+            gate: role.gate.clone(),
+            child: Some((acq.child_id, lifeline)),
+        })
+    }
+
+    async fn finish_lease(&self, child: Option<(String, ChildLifelinePolicy)>) {
+        let Some((child_id, lifeline)) = child else {
+            return;
+        };
+        let ev = match self.child_manager.finish_child(&child_id, lifeline).await {
+            Some(ChildFinishOutcome::Waiting { model, lifeline }) => AgentEvent::ChildWaiting {
+                session_id: self.session_id.clone(),
+                child_id,
+                model,
+                lifeline,
+            },
+            Some(ChildFinishOutcome::Released { model, reason }) => AgentEvent::ChildReleased {
+                session_id: self.session_id.clone(),
+                child_id,
+                model,
+                reason,
+            },
+            Some(ChildFinishOutcome::StillInUse) | None => return,
+        };
+        let _ = self.event_tx.send(ev).await;
+    }
+
     async fn sdk_infer(&self, params: Value) -> Result<Value, LuaRuntimeError> {
-        let role_str = params
+        let role_name = params
             .get("role")
             .and_then(Value::as_str)
-            .unwrap_or("think");
-        let role_spec = self.config.orchestrator.roles.get(role_str);
-        let use_fast = (role_str == "fast"
-            || role_spec.and_then(|r| r.tier) == Some(ModelTier::Fast))
-            && self.fast_provider.is_some()
-            && self.fast_model.is_some();
-
-        let (provider, default_model, default_threads) = if use_fast {
-            (
-                self.fast_provider
-                    .as_ref()
-                    .map(Arc::clone)
-                    .ok_or_else(|| LuaRuntimeError::Runtime("missing fast provider".to_string()))?,
-                role_spec
-                    .and_then(|r| r.model.clone())
-                    .or_else(|| self.fast_model.clone())
-                    .unwrap_or_else(|| self.think_model.clone()),
-                role_spec
-                    .and_then(|r| r.threads)
-                    .unwrap_or(self.profile.subagent_threads)
-                    .max(1),
-            )
-        } else {
-            (
-                Arc::clone(&self.think_provider),
-                role_spec
-                    .and_then(|r| r.model.clone())
-                    .unwrap_or_else(|| self.think_model.clone()),
-                role_spec
-                    .and_then(|r| r.threads)
-                    .unwrap_or(self.profile.inference_threads)
-                    .max(1),
-            )
-        };
-
-        let model = params
-            .get("model")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or(default_model);
-
+            .unwrap_or(MAIN_ROLE);
+        let role = self.role(role_name)?;
         let messages = parse_lua_messages(params.get("messages"))?;
         let reasoning_effort = params
             .get("reasoning_effort")
             .and_then(Value::as_str)
             .map(parse_reasoning_effort)
-            .or_else(|| role_spec.and_then(|r| r.reasoning_effort));
+            .or(role.reasoning_effort);
 
         let samp = params.get("sampling");
         let sampling = SamplingParams {
             temperature: samp
                 .and_then(|s| s.get("temperature"))
                 .and_then(Value::as_f64)
-                .map_or_else(
-                    || role_spec.and_then(|r| r.temperature).unwrap_or(0.7),
-                    |v| v as f32,
-                ),
+                .map_or_else(|| role.temperature.unwrap_or(0.7), |v| v as f32),
             top_p: samp
                 .and_then(|s| s.get("top_p"))
                 .and_then(Value::as_f64)
                 .map_or(0.9, |v| v as f32),
             top_k: samp
+                .and_then(|s| s.get("top_k"))
                 .and_then(|s| s.get("top_k"))
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
@@ -218,7 +266,7 @@ impl CoreSdkBridge {
                 .or_else(|| params.get("max_tokens"))
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
-                .or_else(|| role_spec.and_then(|r| r.max_tokens)),
+                .or(role.max_tokens),
         };
 
         let tools_vec = select_tools_for_lua(params.get("tools"), self.profile.max_tools_exposed);
@@ -227,7 +275,7 @@ impl CoreSdkBridge {
             .get("id_slot")
             .and_then(Value::as_i64)
             .and_then(|n| i32::try_from(n).ok())
-            .or(Some(self.primary_slot));
+            .or(Some(role.id_slot));
         let cache_prompt = params
             .get("cache_prompt")
             .and_then(Value::as_bool)
@@ -257,13 +305,16 @@ impl CoreSdkBridge {
         } else {
             stop
         };
+        let lease = self.lease_role(role_name, None, None, id_slot).await?;
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map_or_else(|| lease.model.clone(), ToString::to_string);
         let req = ChatRequest {
             model,
             messages: Arc::from(messages),
-            num_ctx: role_spec
-                .and_then(|r| r.num_ctx)
-                .unwrap_or(self.profile.max_num_ctx),
-            num_thread: default_threads,
+            num_ctx: self.profile.max_num_ctx,
+            num_thread: lease.threads,
             keep_alive: None,
             id_slot,
             cache_prompt,
@@ -279,29 +330,26 @@ impl CoreSdkBridge {
             chat_template_kwargs: self.config.prompt.chat_template_kwargs.clone(),
         };
 
-        self.execute_stream_with_semaphore(provider, use_fast, req)
-            .await
+        let res = self
+            .execute_stream_with_semaphore(Arc::clone(&lease.provider), lease.gate.clone(), req)
+            .await;
+        self.finish_lease(lease.child).await;
+        res
     }
 
     async fn execute_stream_with_semaphore(
         &self,
         provider: Arc<dyn InferenceProvider>,
-        use_fast: bool,
+        gate: Option<Arc<Semaphore>>,
         req: ChatRequest,
     ) -> Result<Value, LuaRuntimeError> {
-        let use_fast_sem = use_fast
-            && self.profile.subagent_mode == SubagentSchedulingMode::ReservedCoreConcurrent;
-        let _permit = if use_fast_sem {
-            self.fast_semaphore
-                .acquire()
-                .await
-                .map_err(|_| LuaRuntimeError::Runtime("fast semaphore closed".to_string()))?
-        } else {
-            self.inference_semaphore
-                .acquire()
-                .await
-                .map_err(|_| LuaRuntimeError::Runtime("inference semaphore closed".to_string()))?
-        };
+        let _permit =
+            match gate {
+                Some(g) => Some(g.acquire_owned().await.map_err(|_| {
+                    LuaRuntimeError::Runtime("inference semaphore closed".to_string())
+                })?),
+                None => None,
+            };
 
         let rx = provider
             .stream_chat(req)
@@ -459,11 +507,11 @@ impl CoreSdkBridge {
             .map_err(|e| LuaRuntimeError::Runtime(format!("invalid hunks: {e}")))?
             .unwrap_or_default();
 
-        let applied = bridge
+        let decision = bridge
             .propose_diff(&file, &hunks, auto_approve)
             .await
             .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
-        Ok(serde_json::json!({ "applied": applied }))
+        Ok(serde_json::json!({ "applied": decision.applied, "edited": decision.edited }))
     }
 
     async fn sdk_ide_approve(&self, params: Value) -> Result<Value, LuaRuntimeError> {
@@ -509,75 +557,24 @@ impl CoreSdkBridge {
     }
 
     async fn sdk_child_run(&self, params: Value) -> Result<Value, LuaRuntimeError> {
-        let role = params
+        let role_name = params
             .get("role")
             .and_then(Value::as_str)
-            .unwrap_or("fast_worker")
+            .unwrap_or(MAIN_ROLE)
             .to_string();
-        let role_spec = self.config.orchestrator.roles.get(&role);
+        let role = self.role(&role_name)?;
         let child_id = params
             .get("child_id")
             .and_then(Value::as_str)
-            .unwrap_or(&role)
-            .to_string();
-
-        let lifeline = match params.get("lifeline").and_then(Value::as_str) {
-            Some(raw) => {
-                let ttl = params.get("idle_ttl_secs").and_then(Value::as_u64);
-                parse_child_lifeline(raw, ttl)
-            }
-            None => role_spec
-                .and_then(|r| r.lifeline)
-                .unwrap_or(self.config.orchestrator.child_lifeline),
-        };
-
-        let model = params
-            .get("model")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .or_else(|| role_spec.and_then(|r| r.model.clone()))
-            .or_else(|| self.fast_model.clone())
-            .unwrap_or_else(|| self.think_model.clone());
-
-        let slot_id = params
+            .map_or_else(|| format!("role:{role_name}"), ToString::to_string);
+        let lifeline = params.get("lifeline").and_then(Value::as_str).map(|raw| {
+            let ttl = params.get("idle_ttl_secs").and_then(Value::as_u64);
+            parse_child_lifeline(raw, ttl)
+        });
+        let slot = params
             .get("id_slot")
             .and_then(Value::as_i64)
-            .and_then(|n| i32::try_from(n).ok())
-            .unwrap_or(self.config.orchestrator.child_slot);
-
-        let ext_provider = self
-            .fast_provider
-            .clone()
-            .unwrap_or_else(|| Arc::clone(&self.think_provider));
-
-        let acq = self
-            .child_manager
-            .acquire_child(ChildAcquireRequest {
-                child_id: &child_id,
-                role: &role,
-                model: &model,
-                slot_id,
-                lifeline,
-                config: &self.config,
-                host: &self.host,
-                profile: &self.profile,
-                external_provider: Some(ext_provider),
-            })
-            .await
-            .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
-
-        if acq.newly_spawned {
-            let _ = self
-                .event_tx
-                .send(AgentEvent::ChildSpawned {
-                    session_id: self.session_id.clone(),
-                    child_id: acq.child_id.clone(),
-                    role: acq.role.clone(),
-                    model: acq.model.clone(),
-                    managed_pid: acq.managed_pid,
-                })
-                .await;
-        }
+            .and_then(|n| i32::try_from(n).ok());
 
         let messages = if params.get("messages").is_some() {
             parse_lua_messages(params.get("messages"))?
@@ -586,7 +583,7 @@ impl CoreSdkBridge {
             if let Some(sys) = params
                 .get("system_prompt")
                 .and_then(Value::as_str)
-                .or_else(|| role_spec.and_then(|r| r.system_prompt.as_deref()))
+                .or(role.system_prompt.as_deref())
             {
                 list.push(ChatMessage::system(sys));
             }
@@ -594,31 +591,34 @@ impl CoreSdkBridge {
             list.push(ChatMessage::user(prompt));
             list
         };
+        let reasoning_effort = role.reasoning_effort.or(Some(ReasoningEffort::Off));
+        let temperature = role.temperature.unwrap_or(0.3);
+        let max_tokens = params
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .or(role.max_tokens);
 
+        let lease = self
+            .lease_role(&role_name, Some(&child_id), lifeline, slot)
+            .await?;
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map_or_else(|| lease.model.clone(), ToString::to_string);
         let req = ChatRequest {
-            model: acq.model.clone(),
+            model,
             messages: Arc::from(messages),
-            num_ctx: role_spec
-                .and_then(|r| r.num_ctx)
-                .unwrap_or(self.profile.max_num_ctx),
-            num_thread: role_spec
-                .and_then(|r| r.threads)
-                .unwrap_or(self.profile.subagent_threads)
-                .max(1),
+            num_ctx: self.profile.max_num_ctx,
+            num_thread: lease.threads,
             keep_alive: None,
-            id_slot: Some(slot_id),
+            id_slot: Some(lease.id_slot),
             cache_prompt: true,
-            reasoning_effort: role_spec
-                .and_then(|r| r.reasoning_effort)
-                .or(Some(ReasoningEffort::Off)),
+            reasoning_effort,
             preserve_thinking: false,
             sampling: SamplingParams {
-                temperature: role_spec.and_then(|r| r.temperature).unwrap_or(0.3),
-                max_tokens: params
-                    .get("max_tokens")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .or_else(|| role_spec.and_then(|r| r.max_tokens)),
+                temperature,
+                max_tokens,
                 ..SamplingParams::default()
             },
             tools: Arc::new(Vec::new()),
@@ -632,42 +632,11 @@ impl CoreSdkBridge {
             stop: self.config.prompt.stop.clone(),
             chat_template_kwargs: self.config.prompt.chat_template_kwargs.clone(),
         };
-
-        let infer_res = self
-            .execute_stream_with_semaphore(Arc::clone(&acq.provider), true, req)
+        let res = self
+            .execute_stream_with_semaphore(Arc::clone(&lease.provider), lease.gate.clone(), req)
             .await;
-        if let Some(outcome) = self
-            .child_manager
-            .finish_child(&acq.child_id, lifeline)
-            .await
-        {
-            match outcome {
-                ChildFinishOutcome::Waiting { model, lifeline } => {
-                    let _ = self
-                        .event_tx
-                        .send(AgentEvent::ChildWaiting {
-                            session_id: self.session_id.clone(),
-                            child_id: acq.child_id,
-                            model,
-                            lifeline,
-                        })
-                        .await;
-                }
-                ChildFinishOutcome::Released { model, reason } => {
-                    let _ = self
-                        .event_tx
-                        .send(AgentEvent::ChildReleased {
-                            session_id: self.session_id.clone(),
-                            child_id: acq.child_id,
-                            model,
-                            reason,
-                        })
-                        .await;
-                }
-                ChildFinishOutcome::StillInUse => {}
-            }
-        }
-        infer_res
+        self.finish_lease(lease.child).await;
+        res
     }
 
     async fn sdk_child_release(&self, params: Value) -> Result<Value, LuaRuntimeError> {
@@ -692,16 +661,21 @@ impl CoreSdkBridge {
 
     async fn sdk_models_list(&self) -> Result<Value, LuaRuntimeError> {
         let mut list = self
-            .think_provider
+            .roles
+            .main()
+            .provider
             .discover_models()
             .await
             .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
-        if let Some(fast) = &self.fast_provider
-            && let Ok(extra) = fast.discover_models().await
-        {
-            for m in extra {
-                if !list.iter().any(|x| x.name == m.name) {
-                    list.push(m);
+        for name in self.roles.names() {
+            if let Some(role) = self.roles.get(&name)
+                && !role.on_main_server
+                && let Ok(extra) = role.provider.discover_models().await
+            {
+                for m in extra {
+                    if !list.iter().any(|x| x.name == m.name) {
+                        list.push(m);
+                    }
                 }
             }
         }
@@ -709,14 +683,12 @@ impl CoreSdkBridge {
     }
 
     async fn sdk_models_unload(&self, params: Value) -> Result<Value, LuaRuntimeError> {
+        let main = self.roles.main();
         let model = params
             .get("model")
             .and_then(Value::as_str)
-            .unwrap_or(&self.think_model);
-        let _ = self.think_provider.unload_model(model).await;
-        if let Some(fast) = &self.fast_provider {
-            let _ = fast.unload_model(model).await;
-        }
+            .unwrap_or(&main.model);
+        let _ = main.provider.unload_model(model).await;
         Ok(serde_json::json!({ "unloaded": model }))
     }
 
@@ -744,26 +716,16 @@ impl CoreSdkBridge {
     }
 
     fn sdk_config_get(&self) -> Value {
-        let role_names: Vec<&str> = self
-            .config
-            .orchestrator
-            .roles
-            .keys()
-            .map(String::as_str)
-            .collect();
         serde_json::json!({
             "profile": self.config.active_mode_name(),
             "profile_description": self.config.active_profile_description(),
             "backend_kind": self.config.backend.kind.to_string(),
             "backend_url": self.config.active_backend_url(),
-            "fast_backend_url": self.config.fast_backend_url(),
-            "orchestration_mode": self.config.orchestrator.mode.to_string(),
-            "child_lifeline": self.config.orchestrator.child_lifeline.to_string(),
-            "think_model": self.think_model,
-            "fast_model": self.fast_model,
+            "child_lifeline": self.config.roles.lifeline.to_string(),
+            "main_model": self.roles.main().model,
             "max_num_ctx": self.profile.max_num_ctx,
             "inference_threads": self.profile.inference_threads,
-            "roles": role_names,
+            "roles": self.roles.names(),
             "verify_command": self.config.verify.command,
             "ide_adapter": self.config.ide.adapter,
         })

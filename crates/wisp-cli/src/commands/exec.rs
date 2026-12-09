@@ -24,10 +24,10 @@ pub(crate) struct RunArgs {
 pub(crate) fn cmd_ask(config: &WispConfig, opts: PromptExecArgs, out: &CliOutput) -> Result<()> {
     let (prompt, context) = resolve_prompt_and_stdin(opts.prompt, opts.no_stdin)?;
     let cwd = current_cwd_string();
+    let prompt = wisp_core::context::mentions::expand_mentions(&prompt, std::path::Path::new(&cwd));
     let ask_req = AskRequest {
         prompt,
         stdin_context: context,
-        tier: None,
         model_override: opts.model,
         cwd,
     };
@@ -38,15 +38,14 @@ pub(crate) fn cmd_ask(config: &WispConfig, opts: PromptExecArgs, out: &CliOutput
 pub(crate) fn cmd_run(config: &WispConfig, opts: RunArgs, out: &CliOutput) -> Result<()> {
     let (prompt, context) = resolve_prompt_and_stdin(opts.exec.prompt, opts.exec.no_stdin)?;
     let cwd = current_cwd_string();
+    let prompt = wisp_core::context::mentions::expand_mentions(&prompt, std::path::Path::new(&cwd));
     let run_req = RunRequest {
         prompt,
         stdin_context: context,
         cwd,
         ide_socket: opts.ide_socket.or_else(|| config.ide.socket.clone()),
-        tier: None,
         model_override: opts.exec.model,
         reasoning_override: None,
-        orchestration_mode: None,
         child_lifeline: None,
         harness: opts.harness,
         auto_approve: opts.auto_approve,

@@ -11,7 +11,7 @@ crates/
 ├── wisp-proto/     # Pure DTOs, UDS NDJSON frames, AgentEvent, MachineProfile, MAX_RPC_LINE_BYTES
 ├── wisp-ide/       # Editor-agnostic IdeBridge trait, SocketIdeBridge (NDJSON UDS), LspQuery, IdeCapabilities
 ├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, modular lua/ require loader, Host SDK RPC
-├── wisp-core/      # sysprobe, AdaptiveProfile, hyper-backed LocalHttpClient, Orchestrator, ChildLifecycleManager,
+├── wisp-core/      # sysprobe, AdaptiveProfile, hyper-backed LocalHttpClient, RoleRegistry, ChildLifecycleManager,
 │                   # PrefixManager/ContextBudgeter, ToolExecutor (with dev-env tools), EventStore, UDS DaemonRuntime
 └── wisp-cli/       # Fast `wisp` binary entrypoint, sync UDS client, terminal-width UI renderer, daemon auto-spawner
 ```
@@ -24,7 +24,7 @@ flowchart LR
     Daemon -->|"SocketIdeBridge (wisp-ide)"| ExtIDE["External IDE (wisp.nvim / IDE LSP + Diff Review)"]
     Daemon -->|"Bitmask Hooks / SDK Stdio"| Lua["Sandboxed /usr/bin/luajit (wisp-lua)"]
     Daemon -->|"UDS / HTTP/1.1 / HTTPS (hyper)"| Primary["llama-server / Ollama / OpenAI-compatible"]
-    Daemon -->|"ChildLifecycleManager"| Sidecar["Fast Sidecar / Role Server (Child Slot)"]
+    Daemon -->|"ChildLifecycleManager"| Sidecar["On-demand Role Server (role:name)"]
     Daemon -->|"Append-only Logs"| Store["Plain-Text Store (index.tsv + *.log)"]
 ```
 
@@ -34,7 +34,7 @@ flowchart LR
 
 At daemon startup and before each session turn, `wisp-core::sysprobe` computes an [`AdaptiveProfile`](../crates/wisp-proto/src/hardware.rs):
 1. **CPU Topology & OS Headroom:** Probes physical/logical core counts and L3 cache groups. Under `MachineProfile::DailyDriver` and `Eco`, reserves physical cores for desktop responsiveness and pins `wisp` + tool/build subprocesses onto reserved non-inference cores with optional OS `nice`. `MachineProfile::PureAi` opens all physical cores and inference headroom.
-2. **Memory & Swap Ceiling:** Reads live `/proc/meminfo` (`MemAvailable`, `SwapTotal - SwapFree`). Scales `max_num_ctx`, residency policy (`CoResident`, `SwapOnTierChange`, `SingleModelOnly`), and enforces background RAM/swap watchdog checks.
+2. **Memory & Swap Ceiling:** Reads live `/proc/meminfo` (`MemAvailable`, `SwapTotal - SwapFree`). Scales `max_num_ctx`, picks the main model that fits the RAM budget, and enforces background RAM/swap watchdog checks.
 3. **Model Footprint Inspection:** Queries `/v1/models` and `/props` (on `llama-server`) or `/api/tags` + `/api/show` (on `Ollama`), preferring tool-capable models cleanly when running `wisp run`.
 
 ---
@@ -48,14 +48,24 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 ---
 
-## 4. Orchestrator, Child Lifelines & Layered Configuration
+## 4. Mechanisms in Rust, Policy in Lua
+
+wisp's defining feature is that the harness is programmable end to end. Rust supplies the mechanisms (providers, KV slots, CPU placement, on-demand servers, lifelines, compaction, the tool loop); Lua decides how to use them.
+
+- **Roles (`routing.rs` `RoleRegistry`):** `main`, `advisor` and every custom role resolve to a provider built from *their own* model's backend. Roles on main's server share main's provider and inference semaphore; other servers get their own cached provider. There is no built-in "fast" tier: `fast` is just a custom role.
+- **Default route:** every turn runs on `main`. Reasoning effort is the explicit override, else the role's `reasoning_effort`, else `high` after two failed repairs, else `low`.
+- **`on_route`:** sees `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, ... }` and may return `{ role, model, reasoning_effort, sampling, lifeline }`. Keyword routing or model triage are a few lines of Lua; see [`examples/router.lua`](examples/router.lua).
+- **`on_compact`:** history is folded into a deterministic digest unless the hook returns `{ summary = "..." }` (for example from `wisp.infer{ role = "fast" }`).
+- **Harnesses:** `wisp.register_harness` replaces the whole agent loop; `wisp.infer`, `wisp.child.run`, `wisp.tool` and `wisp.verify` expose the same mechanisms.
+
+### Configuration & role lifecycles
 
 1. **Layered Configuration (`config/` + `lua_bridge/`):**
    - Built-in adaptive defaults -> `WISP_*` env vars -> `~/.config/wisp/init.lua` + `lua/profiles.lua` (`wisp.setup`, `wisp.register_mode`, plus LuaLS `lua/wisp_meta.lua` + `.luarc.json`) -> workspace `$PWD/.wisp/init.lua` (SHA-256 trust gated) -> CLI flags.
-   - `wisp daemon reload` hot-reloads Lua config, modules, hooks, harnesses, and tools, clears caches, and rebuilds active backend/sidecar HTTP providers live when backend kind or endpoint URLs change.
-2. **Orchestration Modes & `ChildLifecycleManager`:**
-   - `OrchestrationMode::{Auto, SingleModel, Orchestrator}` lets users run a single primary model or coordinate fast/named worker roles.
-   - `ChildLifecycleManager` enforces `FreeImmediately` (unload/kill immediately after step), `IdleTtl` (keep warm up to `idle_ttl_secs`), or `WaitForUser` (`wisp status` / `wisp status --release` or RAM-pressure eviction).
+   - `wisp daemon reload` hot-reloads Lua config, modules, hooks, harnesses, and tools, clears caches, and rebuilds the main HTTP provider and releases role servers live when backend kind or endpoint URLs change.
+2. **On-demand role servers (`ChildLifecycleManager`):**
+   - A role whose model is wisp-managed (`file = ...` or `exec.cmd`) and not preloaded is started on its first routed turn and tracked as `role:<name>`. `placement = "side"` puts it on a reserved core next to main.
+   - `on_child_start` can cancel or patch the start; `on_child_done` can change the lifeline afterwards. `ChildLifecycleManager` enforces `FreeImmediately` (unload/kill immediately after step), `IdleTtl` (keep warm up to `idle_ttl_secs`), or `WaitForUser` (`wisp status` / `wisp status --release` or RAM-pressure eviction).
 
 ---
 

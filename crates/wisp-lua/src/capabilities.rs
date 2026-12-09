@@ -18,7 +18,7 @@ pub enum HookEvent {
     OnContextPack,
     /// Runs before turn routing to customize `role`, `model`, `reasoning_effort`, or `sampling`.
     OnRoute,
-    /// Runs right before an orchestrator child model/server executes a subtask.
+    /// Runs right before a turn on a role whose model server wisp starts on demand.
     OnChildStart,
     /// Runs right after a child completes; can override `"free"`, `"keep"`, or `"idle_ttl"`.
     OnChildDone,
@@ -32,12 +32,10 @@ pub enum HookEvent {
     OnVerifyFail,
     /// Runs before asking the user for interactive diff or command approval.
     OnApproval,
-    /// Runs before history compaction to produce a custom digest.
+    /// Runs before history compaction; may return `{ summary = "..." }` to replace the digest.
     OnCompact,
-    /// Runs after `sysprobe` computes the hardware- and model-adaptive profile.
-    OnAdaptiveProfile,
-    /// Marks custom harness execution entrypoint.
-    OnHarnessRun,
+    /// Runs after the advisor answers; may replace `advice`.
+    OnAdvice,
 }
 
 impl HookEvent {
@@ -58,8 +56,7 @@ impl HookEvent {
             Self::OnVerifyFail => "on_verify_fail",
             Self::OnApproval => "on_approval",
             Self::OnCompact => "on_compact",
-            Self::OnAdaptiveProfile => "on_adaptive_profile",
-            Self::OnHarnessRun => "on_harness_run",
+            Self::OnAdvice => "on_advice",
         }
     }
 
@@ -80,8 +77,7 @@ impl HookEvent {
             "on_verify_fail" => Some(Self::OnVerifyFail),
             "on_approval" => Some(Self::OnApproval),
             "on_compact" => Some(Self::OnCompact),
-            "on_adaptive_profile" => Some(Self::OnAdaptiveProfile),
-            "on_harness_run" => Some(Self::OnHarnessRun),
+            "on_advice" => Some(Self::OnAdvice),
             _ => None,
         }
     }
@@ -103,8 +99,7 @@ impl HookEvent {
             Self::OnVerifyFail => 1 << 10,
             Self::OnApproval => 1 << 11,
             Self::OnCompact => 1 << 12,
-            Self::OnAdaptiveProfile => 1 << 13,
-            Self::OnHarnessRun => 1 << 14,
+            Self::OnAdvice => 1 << 15,
         }
     }
 }

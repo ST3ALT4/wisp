@@ -7,16 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::timeout;
 use wisp_ide::DynIdeBridge;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{
-    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorSnapshot, HostCapabilities,
-    OrchestrationMode, RunRequest,
+    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorSnapshot, HostCapabilities, RunRequest,
 };
 
+use super::advisor::{Advisor, ask_advisor_schema};
 use super::verify::{SdkDrain, build_suffix, call_hook_draining};
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
@@ -25,7 +25,7 @@ use crate::context::prefix::{DEFAULT_AGENT_SYSTEM_PROMPT, PrefixManager};
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, InferenceProvider};
 use crate::lua_bridge::CoreSdkBridge;
-use crate::orchestrator::{Orchestrator, OrchestratorPolicy};
+use crate::routing::RoleRegistry;
 use crate::sysprobe::build_pinned_command_with_nice;
 use crate::tools::{ToolExecutor, build_tool_executor, tool_schemas_filtered};
 
@@ -37,12 +37,14 @@ pub(super) struct PreparedSession {
     pub(super) prefix: PrefixManager,
     pub(super) budgeter: ContextBudgeter,
     pub(super) messages: Vec<ChatMessage>,
-    pub(super) orchestrator: Orchestrator,
+    pub(super) roles: Arc<RoleRegistry>,
     pub(super) sdk_bridge: Arc<CoreSdkBridge>,
     pub(super) sdk_rx: mpsc::Receiver<AgentEvent>,
-    pub(super) default_child_lifeline: ChildLifelinePolicy,
+    /// `RunRequest.child_lifeline`: overrides every role's lifeline for this run.
+    pub(super) lifeline_override: Option<ChildLifelinePolicy>,
     pub(super) max_steps: u32,
-    pub(super) force_think: bool,
+    pub(super) advisor: Option<Advisor>,
+    pub(super) verify_fail_streak: u32,
     pub(super) initial_language_id: Option<String>,
     pub(super) log_events: Vec<AgentEvent>,
 }
@@ -54,12 +56,8 @@ pub(super) struct PrepareSessionParams<'a> {
     pub(super) host: &'a HostCapabilities,
     pub(super) profile: &'a AdaptiveProfile,
     pub(super) harness_cpus: &'a [usize],
-    pub(super) think_provider: Arc<dyn InferenceProvider>,
-    pub(super) fast_provider: Option<Arc<dyn InferenceProvider>>,
-    pub(super) think_model: String,
-    pub(super) fast_model: Option<String>,
-    pub(super) inference_semaphore: Arc<Semaphore>,
-    pub(super) fast_semaphore: Arc<Semaphore>,
+    pub(super) roles: Arc<RoleRegistry>,
+    pub(super) advisor_provider: Option<Arc<dyn InferenceProvider>>,
     pub(super) lua_worker: Option<&'a Arc<LuaWorker>>,
     pub(super) ide: Arc<Mutex<Option<DynIdeBridge>>>,
     pub(super) child_manager: Arc<ChildLifecycleManager>,
@@ -80,17 +78,26 @@ where
         host,
         profile,
         harness_cpus,
-        think_provider,
-        fast_provider,
-        think_model,
-        fast_model,
-        inference_semaphore,
-        fast_semaphore,
+        roles,
+        advisor_provider,
         lua_worker,
         ide,
         child_manager,
         initial_snap,
     } = params;
+
+    let advisor = match (config.advisor.as_ref(), advisor_provider) {
+        (Some(acfg), Some(provider)) => {
+            let shares_main = config.role_keys.main.as_deref() == Some(acfg.model_key.as_str());
+            Some(Advisor::new(
+                acfg.clone(),
+                provider,
+                shares_main,
+                profile.inference_threads,
+            ))
+        }
+        _ => None,
+    };
 
     let has_lsp_diagnostics = initial_snap.is_some_and(|s| !s.diagnostics.is_empty());
     let initial_language_id = initial_snap.and_then(|s| s.language_id.clone());
@@ -108,6 +115,9 @@ where
         config.tools.enabled.as_deref(),
         &config.tools.disabled,
     );
+    if advisor.as_ref().is_some_and(Advisor::on_ask) {
+        tools.push(ask_advisor_schema());
+    }
     let mut lua_tool_names = BTreeSet::new();
     if let Some(worker) = lua_worker {
         let state = worker.loaded_state().await;
@@ -140,18 +150,12 @@ where
         cwd: req.cwd.clone(),
         config: config.clone(),
         host: host.clone(),
-        think_provider: Arc::clone(&think_provider),
-        fast_provider: fast_provider.clone(),
-        think_model: think_model.clone(),
-        fast_model: fast_model.clone(),
+        roles: Arc::clone(&roles),
         profile: profile.clone(),
-        primary_slot: config.models.primary_slot,
         harness_cpus: harness_cpus.to_vec(),
         executor: executor.clone(),
         ide,
         child_manager,
-        inference_semaphore,
-        fast_semaphore,
         event_tx: sdk_tx,
         nice_level,
     });
@@ -249,36 +253,12 @@ where
         last_msg.content = user_override.to_string();
     }
 
-    let effective_mode = req
-        .orchestration_mode
-        .unwrap_or_else(|| config.effective_orchestration_mode(fast_provider.is_some()));
-    let default_child_lifeline = req
-        .child_lifeline
-        .unwrap_or(config.orchestrator.child_lifeline);
-    let mem_reserve_mib = config.effective_min_avail_ram_mib(0);
-    let orchestrator = Orchestrator::with_policy(
-        think_provider,
-        fast_provider,
-        think_model,
-        fast_model,
-        profile.clone(),
-        OrchestratorPolicy {
-            primary_slot: config.models.primary_slot,
-            min_avail_ram_mib: mem_reserve_mib,
-            mode: effective_mode,
-            roles: config.orchestrator.roles.clone(),
-        },
-    );
-
     let requested_steps = if req.max_steps == 0 {
         config.agent.max_steps
     } else {
         req.max_steps
     };
     let max_steps = requested_steps.clamp(1, 24);
-    let force_think = effective_mode == OrchestrationMode::SingleModel
-        || req.tier == Some(wisp_proto::ModelTier::Think)
-        || req.model_override.is_some();
 
     Ok(PreparedSession {
         has_lsp_diagnostics,
@@ -288,12 +268,13 @@ where
         prefix,
         budgeter,
         messages,
-        orchestrator,
+        roles,
         sdk_bridge,
         sdk_rx,
-        default_child_lifeline,
+        lifeline_override: req.child_lifeline,
         max_steps,
-        force_think,
+        advisor,
+        verify_fail_streak: 0,
         initial_language_id,
         log_events,
     })

@@ -1,34 +1,29 @@
-//! Per-step memory mitigation, turn routing, child worker acquisition, and streamed inference.
+//! Per-step memory mitigation, compaction, role routing, on-demand role servers, and streamed inference.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
-use tokio::sync::Semaphore;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
-use wisp_proto::{
-    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, DelegationRole, HostCapabilities, RunRequest,
-    SubagentSchedulingMode,
-};
+use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, RunRequest};
 
 use super::setup::PreparedSession;
 use super::verify::{RouteHookInput, SdkDrain, apply_lua_route_hook, call_hook_draining};
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
 use crate::config::parsers::parse_child_lifeline;
+use crate::context::budget::{apply_compaction, deterministic_digest, split_for_compaction};
 use crate::error::CoreError;
-use crate::inference::{
-    ChatRequest, CollectedDelta, CollectedTurn, InferenceProvider, collect_stream_events,
-};
-use crate::orchestrator::WorkerAssignment;
+use crate::inference::{ChatRequest, CollectedDelta, CollectedTurn, collect_stream_events};
+use crate::routing::{MAIN_ROLE, TurnAssignment};
 use crate::sysprobe::probe_memory_snapshot;
 
 pub(super) async fn mitigate_memory_and_compact<F>(
     session_id: &str,
     config: &WispConfig,
     profile: &AdaptiveProfile,
-    think_provider: &Arc<dyn InferenceProvider>,
+    lua_worker: Option<&Arc<LuaWorker>>,
     child_mgr: &ChildLifecycleManager,
     sess: &mut PreparedSession,
     emit: &mut F,
@@ -53,21 +48,7 @@ where
         };
         sess.budgeter
             .clamp_max_ctx((profile.max_num_ctx / 2).max(2048));
-        if let Some((before, after, dropped, delegated_to_fast)) = sess
-            .orchestrator
-            .compact_if_needed(&sess.budgeter, &mut sess.messages, 2, true)
-            .await
-        {
-            let ev_comp = AgentEvent::ContextCompacted {
-                session_id: session_id.to_string(),
-                before_tokens: before,
-                after_tokens: after,
-                dropped_turns: dropped,
-                delegated_to_fast,
-            };
-            emit(ev_comp.clone())?;
-            sess.log_events.push(ev_comp);
-        }
+        compact_history(session_id, lua_worker, sess, 2, true, emit).await?;
         for (cid, cmodel, reason) in child_mgr.reap_idle_and_pressure(true).await {
             let ev_rel = AgentEvent::ChildReleased {
                 session_id: session_id.to_string(),
@@ -79,7 +60,8 @@ where
             sess.log_events.push(ev_rel);
         }
         if under_ram_pressure && mem.available_mib < active_floor.saturating_sub(512).max(1024) {
-            let _ = think_provider.erase_slot(config.models.primary_slot).await;
+            let main = sess.roles.main();
+            let _ = main.provider.erase_slot(main.id_slot).await;
             action.push_str("+erase_slot");
         }
         let ev_mem = AgentEvent::MemoryPressure {
@@ -92,21 +74,78 @@ where
         sess.log_events.push(ev_mem);
     }
 
-    if let Some((before, after, dropped, delegated_to_fast)) = sess
-        .orchestrator
-        .compact_if_needed(&sess.budgeter, &mut sess.messages, 4, false)
-        .await
-    {
-        let ev_comp = AgentEvent::ContextCompacted {
-            session_id: session_id.to_string(),
-            before_tokens: before,
-            after_tokens: after,
-            dropped_turns: dropped,
-            delegated_to_fast,
-        };
-        emit(ev_comp.clone())?;
-        sess.log_events.push(ev_comp);
+    compact_history(session_id, lua_worker, sess, 4, false, emit).await
+}
+
+/// Fold older turns into one summary message when the budget says so (or `force`).
+///
+/// The summary is a deterministic digest unless a Lua `on_compact` hook returns
+/// `{ summary = "..." }` (for example from `wisp.infer{ role = "fast", ... }`).
+async fn compact_history<F>(
+    session_id: &str,
+    lua_worker: Option<&Arc<LuaWorker>>,
+    sess: &mut PreparedSession,
+    keep_recent: usize,
+    force: bool,
+    emit: &mut F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    if !force && !sess.budgeter.should_compact(&sess.messages) {
+        return Ok(());
     }
+    let before = sess.budgeter.estimate_tokens(&sess.messages);
+    let Some((_, middle, _)) = split_for_compaction(&sess.messages, keep_recent) else {
+        return Ok(());
+    };
+    let digest = deterministic_digest(middle);
+    let payload = serde_json::json!({
+        "messages": middle
+            .iter()
+            .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+            .collect::<Vec<_>>(),
+        "digest": digest,
+        "before_tokens": before,
+        "forced": force,
+    });
+
+    let mut summary = digest;
+    let mut lua_summary = false;
+    if let Some(worker) = lua_worker
+        && worker.has_hook(HookEvent::OnCompact)
+        && let Ok(Some(patch)) = call_hook_draining(
+            worker,
+            HookEvent::OnCompact,
+            payload,
+            sess.sdk_bridge.as_ref(),
+            &mut SdkDrain {
+                rx: &mut sess.sdk_rx,
+                emit,
+                log_events: &mut sess.log_events,
+            },
+        )
+        .await
+        && let Some(text) = patch.get("summary").and_then(Value::as_str)
+        && !text.trim().is_empty()
+    {
+        summary = text.to_string();
+        lua_summary = true;
+    }
+
+    let dropped = apply_compaction(&mut sess.messages, &summary, keep_recent);
+    if dropped == 0 {
+        return Ok(());
+    }
+    let ev = AgentEvent::ContextCompacted {
+        session_id: session_id.to_string(),
+        before_tokens: before,
+        after_tokens: sess.budgeter.estimate_tokens(&sess.messages),
+        dropped_turns: dropped,
+        lua_summary,
+    };
+    emit(ev.clone())?;
+    sess.log_events.push(ev);
     Ok(())
 }
 
@@ -116,45 +155,45 @@ pub(super) struct TurnExecutionInput<'a> {
     pub(super) repair_attempt: u32,
     pub(super) req: &'a RunRequest,
     pub(super) config: &'a WispConfig,
-    pub(super) host: &'a HostCapabilities,
-    pub(super) profile: &'a AdaptiveProfile,
     pub(super) lua_worker: Option<&'a Arc<LuaWorker>>,
     pub(super) child_mgr: &'a ChildLifecycleManager,
-    pub(super) inference_semaphore: &'a Arc<Semaphore>,
-    pub(super) fast_semaphore: &'a Arc<Semaphore>,
-    pub(super) last_role: &'a mut Option<DelegationRole>,
+    pub(super) last_role: &'a mut Option<String>,
 }
 
+/// An on-demand role server leased for one turn.
+struct ChildLease {
+    child_id: String,
+    started_at: Instant,
+    lifeline: ChildLifelinePolicy,
+}
+
+/// Run one turn on `main`, or on whichever role Lua's `on_route` picks.
 pub(super) async fn execute_routed_turn<F>(
     input: TurnExecutionInput<'_>,
     sess: &mut PreparedSession,
     emit: &mut F,
-) -> Result<(DelegationRole, CollectedTurn), CoreError>
+) -> Result<(String, CollectedTurn), CoreError>
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
-    let mut assignment = sess
-        .orchestrator
-        .assign_turn(
-            &input.req.prompt,
-            input.req.stdin_context.as_deref(),
-            sess.has_lsp_diagnostics,
-            input.repair_attempt,
-            input.req.reasoning_override,
-            sess.force_think,
-        )
-        .await;
-
-    let mut step_lifeline = sess.default_child_lifeline;
+    let roles = Arc::clone(&sess.roles);
+    let mut assignment = roles.assign(
+        roles.main(),
+        input.req.reasoning_override,
+        input.repair_attempt,
+    );
+    let mut lifeline = None;
     if let Some(worker) = input.lua_worker
         && worker.has_hook(HookEvent::OnRoute)
-        && let Some(life_override) = apply_lua_route_hook(
+    {
+        lifeline = apply_lua_route_hook(
             worker,
-            &sess.orchestrator,
+            &roles,
             &mut assignment,
             RouteHookInput {
                 prompt: &input.req.prompt,
                 step: input.step,
+                repair_attempt: input.repair_attempt,
                 has_lsp_diagnostics: sess.has_lsp_diagnostics,
                 language_id: sess.initial_language_id.as_deref(),
             },
@@ -165,22 +204,19 @@ where
                 log_events: &mut sess.log_events,
             },
         )
-        .await
-    {
-        step_lifeline = life_override;
+        .await;
     }
 
-    let active_child_id =
-        maybe_acquire_fast_child(&input, &mut assignment, &mut step_lifeline, sess, emit).await?;
+    let lease = maybe_acquire_role_server(&input, &mut assignment, lifeline, sess, emit).await?;
 
-    if *input.last_role != Some(assignment.role) {
-        *input.last_role = Some(assignment.role);
+    if input.last_role.as_deref() != Some(assignment.role.as_str()) {
+        *input.last_role = Some(assignment.role.clone());
         let ev_del = AgentEvent::Delegated {
             session_id: input.session_id.to_string(),
-            role: assignment.role,
+            role: assignment.role.clone(),
             model: assignment.model.clone(),
-            reasoning: assignment.decision.effort,
-            reason: assignment.decision.reason.clone(),
+            reasoning: assignment.effort,
+            reason: assignment.reason.clone(),
         };
         emit(ev_del.clone())?;
         sess.log_events.push(ev_del);
@@ -194,12 +230,9 @@ where
         keep_alive: None,
         id_slot: assignment.id_slot,
         cache_prompt: true,
-        reasoning_effort: Some(assignment.decision.effort),
+        reasoning_effort: Some(assignment.effort),
         preserve_thinking: true,
-        sampling: input
-            .config
-            .sampling
-            .apply(assignment.decision.effort, assignment.decision.sampling),
+        sampling: assignment.sampling,
         tools: sess.prefix.tools_arc(),
         tools_raw_json: sess.prefix.tools_raw_json(),
         tool_choice: None,
@@ -209,22 +242,14 @@ where
         chat_template_kwargs: input.config.prompt.chat_template_kwargs.clone(),
     };
 
-    let use_fast_sem = assignment.role == DelegationRole::FastWorker
-        && input.profile.subagent_mode == SubagentSchedulingMode::ReservedCoreConcurrent;
-    let _permit = if use_fast_sem {
-        input
-            .fast_semaphore
-            .acquire()
-            .await
-            .map_err(|_| CoreError::Internal("fast semaphore closed".to_string()))?
-    } else {
-        input
-            .inference_semaphore
-            .acquire()
-            .await
-            .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?
+    let permit = match assignment.gate.as_ref() {
+        Some(gate) => Some(
+            gate.acquire()
+                .await
+                .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?,
+        ),
+        None => None,
     };
-
     let rx = assignment.provider.stream_chat(chat_req).await?;
     let sid = input.session_id;
     let collected = collect_stream_events(rx, |delta| match delta {
@@ -238,53 +263,59 @@ where
         }),
     })
     .await?;
-    drop(_permit);
+    drop(permit);
 
-    if let Some((cid, started_at, final_lifeline)) = active_child_id {
-        finish_child_after_turn(
-            input.session_id,
-            cid,
-            started_at,
-            final_lifeline,
+    if let Some(lease) = lease {
+        finish_role_server(
+            &input,
+            lease,
             &assignment.model,
             &collected.text,
-            input.lua_worker,
-            input.child_mgr,
             sess,
             emit,
         )
         .await?;
     }
-
     Ok((assignment.role, collected))
 }
 
-async fn maybe_acquire_fast_child<F>(
+/// Start (or reuse) the routed role's own server when wisp manages it on demand.
+///
+/// `on_child_start` may patch `model`/`lifeline`, or return `{ cancel = true }` to run the turn
+/// on `main` instead.
+async fn maybe_acquire_role_server<F>(
     input: &TurnExecutionInput<'_>,
-    assignment: &mut WorkerAssignment,
-    step_lifeline: &mut ChildLifelinePolicy,
+    assignment: &mut TurnAssignment,
+    route_lifeline: Option<ChildLifelinePolicy>,
     sess: &mut PreparedSession,
     emit: &mut F,
-) -> Result<Option<(String, Instant, ChildLifelinePolicy)>, CoreError>
+) -> Result<Option<ChildLease>, CoreError>
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
-    if assignment.role != DelegationRole::FastWorker {
+    let roles = Arc::clone(&sess.roles);
+    let Some(role) = roles.get(&assignment.role) else {
         return Ok(None);
-    }
+    };
+    let Some(backend) = role.on_demand.as_ref() else {
+        return Ok(None);
+    };
+    let child_id = format!("role:{}", role.name);
+    let mut lifeline = route_lifeline
+        .or(sess.lifeline_override)
+        .unwrap_or(role.lifeline);
 
-    let mut cancel_child = false;
     if let Some(worker) = input.lua_worker
         && worker.has_hook(HookEvent::OnChildStart)
         && let Ok(Some(patch)) = call_hook_draining(
             worker,
             HookEvent::OnChildStart,
             serde_json::json!({
-                "child_id": "fast_sidecar",
-                "role": "fast_worker",
+                "child_id": child_id,
+                "role": role.name,
                 "model": assignment.model,
                 "prompt": input.req.prompt,
-                "lifeline": step_lifeline.to_string(),
+                "lifeline": lifeline.to_string(),
                 "step": input.step,
             }),
             sess.sdk_bridge.as_ref(),
@@ -297,44 +328,34 @@ where
         .await
     {
         if patch.get("cancel").and_then(Value::as_bool) == Some(true) {
-            cancel_child = true;
-        }
-        if let Some(raw_life) = patch.get("lifeline").and_then(Value::as_str) {
-            let ttl = patch.get("idle_ttl_secs").and_then(Value::as_u64);
-            *step_lifeline = parse_child_lifeline(raw_life, ttl);
-        }
-        if let Some(model_over) = patch.get("model").and_then(Value::as_str) {
-            assignment.model = model_over.to_string();
-        }
-    }
-
-    if cancel_child {
-        *assignment = sess
-            .orchestrator
-            .assign_turn(
-                &input.req.prompt,
-                input.req.stdin_context.as_deref(),
-                sess.has_lsp_diagnostics,
-                input.repair_attempt,
+            *assignment = roles.assign(
+                roles.main(),
                 input.req.reasoning_override,
-                true,
-            )
-            .await;
-        return Ok(None);
+                input.repair_attempt,
+            );
+            assignment.reason = format!("on_child_start cancelled role {}", role.name);
+            return Ok(None);
+        }
+        if let Some(raw) = patch.get("lifeline").and_then(Value::as_str) {
+            let ttl = patch.get("idle_ttl_secs").and_then(Value::as_u64);
+            lifeline = parse_child_lifeline(raw, ttl);
+        }
+        if let Some(model) = patch.get("model").and_then(Value::as_str) {
+            assignment.model = model.to_string();
+        }
     }
 
     let acq = input
         .child_mgr
         .acquire_child(ChildAcquireRequest {
-            child_id: "fast_sidecar",
-            role: "fast_worker",
+            child_id: &child_id,
+            role: &role.name,
             model: &assignment.model,
-            slot_id: input.config.orchestrator.child_slot,
-            lifeline: *step_lifeline,
+            slot_id: role.id_slot,
+            lifeline,
             config: input.config,
-            host: input.host,
-            profile: input.profile,
-            external_provider: Some(Arc::clone(&assignment.provider)),
+            backend: Some(backend),
+            provider: Arc::clone(&assignment.provider),
         })
         .await?;
     assignment.provider = acq.provider;
@@ -349,35 +370,40 @@ where
         emit(ev_spawn.clone())?;
         sess.log_events.push(ev_spawn);
     }
-    Ok(Some((acq.child_id, Instant::now(), *step_lifeline)))
+    Ok(Some(ChildLease {
+        child_id: acq.child_id,
+        started_at: Instant::now(),
+        lifeline,
+    }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn finish_child_after_turn<F>(
-    session_id: &str,
-    cid: String,
-    started_at: Instant,
-    mut final_lifeline: ChildLifelinePolicy,
+/// Apply the lifeline (possibly changed by `on_child_done`) once the turn finished.
+async fn finish_role_server<F>(
+    input: &TurnExecutionInput<'_>,
+    lease: ChildLease,
     model: &str,
     output_text: &str,
-    lua_worker: Option<&Arc<LuaWorker>>,
-    child_mgr: &ChildLifecycleManager,
     sess: &mut PreparedSession,
     emit: &mut F,
 ) -> Result<(), CoreError>
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
-    if let Some(worker) = lua_worker
+    let ChildLease {
+        child_id,
+        started_at,
+        mut lifeline,
+    } = lease;
+    if let Some(worker) = input.lua_worker
         && worker.has_hook(HookEvent::OnChildDone)
         && let Ok(Some(decision)) = call_hook_draining(
             worker,
             HookEvent::OnChildDone,
             serde_json::json!({
-                "child_id": cid,
+                "child_id": child_id,
                 "model": model,
                 "duration_ms": u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "lifeline": final_lifeline.to_string(),
+                "lifeline": lifeline.to_string(),
                 "output": output_text,
             }),
             sess.sdk_bridge.as_ref(),
@@ -391,33 +417,30 @@ where
         && let Some(action) = decision.get("action").and_then(Value::as_str)
     {
         let ttl = decision.get("ttl_secs").and_then(Value::as_u64);
-        final_lifeline = parse_child_lifeline(action, ttl);
+        lifeline = parse_child_lifeline(action, ttl);
     }
 
-    if let Some(outcome) = child_mgr.finish_child(&cid, final_lifeline).await {
-        match outcome {
-            ChildFinishOutcome::Waiting { model, lifeline } => {
-                let ev_wait = AgentEvent::ChildWaiting {
-                    session_id: session_id.to_string(),
-                    child_id: cid,
-                    model,
-                    lifeline,
-                };
-                emit(ev_wait.clone())?;
-                sess.log_events.push(ev_wait);
-            }
-            ChildFinishOutcome::Released { model, reason } => {
-                let ev_rel = AgentEvent::ChildReleased {
-                    session_id: session_id.to_string(),
-                    child_id: cid,
-                    model,
-                    reason,
-                };
-                emit(ev_rel.clone())?;
-                sess.log_events.push(ev_rel);
-            }
-            ChildFinishOutcome::StillInUse => {}
-        }
-    }
+    let ev = match input.child_mgr.finish_child(&child_id, lifeline).await {
+        Some(ChildFinishOutcome::Waiting { model, lifeline }) => AgentEvent::ChildWaiting {
+            session_id: input.session_id.to_string(),
+            child_id,
+            model,
+            lifeline,
+        },
+        Some(ChildFinishOutcome::Released { model, reason }) => AgentEvent::ChildReleased {
+            session_id: input.session_id.to_string(),
+            child_id,
+            model,
+            reason,
+        },
+        Some(ChildFinishOutcome::StillInUse) | None => return Ok(()),
+    };
+    emit(ev.clone())?;
+    sess.log_events.push(ev);
     Ok(())
+}
+
+/// Whether `role` is the main role.
+pub(super) fn is_main(role: &str) -> bool {
+    role == MAIN_ROLE
 }

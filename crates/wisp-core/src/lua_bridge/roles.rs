@@ -1,0 +1,713 @@
+//! Lowers the three-layer Lua config (`backends` → `models` → `roles`) onto [`WispConfig`].
+//!
+//! Every `models` entry is resolved into a [`BackendConfig`] endpoint. `roles.main` becomes
+//! `cfg.backend` and `roles.advisor` becomes `cfg.advisor`. Any other `roles` key (or
+//! `wisp.register_role`) is a custom role that keeps its own model's endpoint, so Lua can route
+//! a turn to any model on any backend.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+use wisp_lua::{
+    LlamaOverrides, LuaAdvisorRole, LuaBackendSpec, LuaConfigOverrides, LuaModelSpec, LuaRoleSpec,
+};
+use wisp_proto::{BackendKind, ReasoningEffort, WarmupMode};
+
+use crate::config::parsers::{
+    normalize_http_url, parse_backend_kind, parse_child_lifeline, parse_reasoning_effort,
+};
+use crate::config::paths::default_llama_unix_socket;
+use crate::config::{
+    AdvisorConfig, BackendConfig, BackendExecConfig, LlamaServerConfig, RoleConfig, RoleKeys,
+    SpeculativeConfig, WispConfig,
+};
+use crate::error::CoreError;
+
+/// Old `models.*` keys that are now expressed through `models.<key>` + `roles`.
+const OLD_MODELS_KEYS: &[&str] = &[
+    "think",
+    "fast",
+    "default_tier",
+    "threads",
+    "num_ctx",
+    "warmup",
+    "primary_slot",
+];
+
+/// Built-in role names that `wisp.register_role` cannot redefine.
+const RESERVED_ROLES: &[&str] = &["main", "advisor"];
+
+/// Resolved model plus the bits of its spec that roles need.
+struct ResolvedModel {
+    endpoint: BackendConfig,
+    preload: bool,
+}
+
+/// Resolve `backends` / `models` / `roles` (plus `wisp.register_role` roles) onto `cfg`.
+///
+/// A config without any of the three sections keeps the baseline single `llama_cpp` endpoint.
+///
+/// # Errors
+/// Returns [`CoreError::Config`] naming the offending key for bad references or shapes.
+pub fn resolve_roles(
+    cfg: &mut WispConfig,
+    over: &LuaConfigOverrides,
+    registered: &BTreeMap<String, LuaRoleSpec>,
+) -> Result<(), CoreError> {
+    if over.models.is_empty() && over.roles.is_empty() {
+        // No models declared: keep the baseline endpoint; custom roles run on it.
+        cfg.roles.custom.clear();
+        for (name, spec) in registered {
+            if RESERVED_ROLES.contains(&name.as_str()) || spec.model.is_some() {
+                return Err(cfg_err(format!(
+                    "wisp.register_role(\"{name}\"): define `models` and `roles.main` first"
+                )));
+            }
+            cfg.roles
+                .custom
+                .insert(name.clone(), custom_role(spec, None, None));
+        }
+        return Ok(());
+    }
+
+    let backends: BTreeMap<&str, BackendConfig> = over
+        .backends
+        .iter()
+        .map(|(name, spec)| (name.as_str(), backend_from_spec(spec)))
+        .collect();
+
+    let mut models: BTreeMap<String, ResolvedModel> = BTreeMap::new();
+    for (key, raw) in &over.models {
+        models.insert(key.clone(), resolve_model(key, raw, &backends)?);
+    }
+    let have_models = join_keys(models.keys().map(String::as_str));
+
+    let main_raw = over.roles.get("main").ok_or_else(|| {
+        cfg_err(format!(
+            "roles.main is required: the model that runs every step (have models: {have_models})"
+        ))
+    })?;
+    let main_key = role_model_key("main", main_raw, &[])?;
+    let main = lookup(&models, "main", &main_key, &have_models)?;
+
+    cfg.model_endpoints = models
+        .iter()
+        .map(|(k, m)| (k.clone(), m.endpoint.clone()))
+        .collect();
+    cfg.backend = main.endpoint.clone();
+    cfg.models.main = main.endpoint.model.clone();
+    cfg.models.threads = main.endpoint.llama.threads;
+    cfg.models.num_ctx = main.endpoint.llama.ctx_size;
+    if !main.preload {
+        cfg.models.warmup = WarmupMode::Off;
+    }
+
+    cfg.advisor = None;
+    let mut advisor_key = None;
+    if let Some(raw) = over.roles.get("advisor") {
+        let key = role_model_key(
+            "advisor",
+            raw,
+            &[
+                "on",
+                "max_calls",
+                "max_tokens",
+                "reasoning",
+                "context_tokens",
+            ],
+        )?;
+        let spec: LuaAdvisorRole = role_table("advisor", raw)?;
+        let adv = lookup(&models, "advisor", &key, &have_models)?;
+        cfg.advisor = Some(advisor_from_spec(&key, adv, &spec)?);
+        advisor_key = Some(key);
+    }
+
+    cfg.role_keys = RoleKeys {
+        main: Some(main_key.clone()),
+        advisor: advisor_key,
+    };
+
+    // Custom roles: setup `roles.<name>` tables plus `wisp.register_role`.
+    let mut custom: BTreeMap<String, LuaRoleSpec> = BTreeMap::new();
+    for (name, raw) in &over.roles {
+        if RESERVED_ROLES.contains(&name.as_str()) {
+            continue;
+        }
+        let spec: LuaRoleSpec = match raw {
+            Value::String(key) => LuaRoleSpec {
+                model: Some(key.clone()),
+                ..Default::default()
+            },
+            other => role_table(name, other)?,
+        };
+        custom.insert(name.clone(), spec);
+    }
+    for (name, spec) in registered {
+        if RESERVED_ROLES.contains(&name.as_str()) {
+            return Err(cfg_err(format!(
+                "wisp.register_role(\"{name}\"): `{name}` is a built-in role; set roles.{name} in wisp.setup"
+            )));
+        }
+        custom.insert(name.clone(), spec.clone());
+    }
+    cfg.roles.custom.clear();
+    for (name, spec) in &custom {
+        let key = spec.model.clone().unwrap_or_else(|| main_key.clone());
+        let model = lookup(&models, name, &key, &have_models)?;
+        let own = (key != main_key).then_some(model);
+        cfg.roles
+            .custom
+            .insert(name.clone(), custom_role(spec, Some(&key), own));
+    }
+    Ok(())
+}
+
+fn cfg_err(msg: String) -> CoreError {
+    CoreError::Config(msg)
+}
+
+fn join_keys<'a>(keys: impl Iterator<Item = &'a str>) -> String {
+    let v: Vec<&str> = keys.collect();
+    if v.is_empty() {
+        "none".to_string()
+    } else {
+        v.join(", ")
+    }
+}
+
+fn lookup<'a>(
+    models: &'a BTreeMap<String, ResolvedModel>,
+    role: &str,
+    key: &str,
+    have: &str,
+) -> Result<&'a ResolvedModel, CoreError> {
+    models.get(key).ok_or_else(|| {
+        cfg_err(format!(
+            "roles.{role} = \"{key}\": no models.{key} (have: {have})"
+        ))
+    })
+}
+
+/// Read the model key of a role given as `"key"` or `{ model = "key", ... }`.
+fn role_model_key(role: &str, raw: &Value, extra_fields: &[&str]) -> Result<String, CoreError> {
+    match raw {
+        Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        Value::Object(map) => {
+            for k in map.keys() {
+                if k != "model" && !extra_fields.contains(&k.as_str()) {
+                    let allowed = std::iter::once("model")
+                        .chain(extra_fields.iter().copied())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(cfg_err(format!(
+                        "roles.{role}: unknown field `{k}` (allowed: {allowed})"
+                    )));
+                }
+            }
+            map.get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| cfg_err(format!("roles.{role}: needs `model = \"<models key>\"`")))
+        }
+        _ => Err(cfg_err(format!(
+            "roles.{role}: expected a models key string or a table with `model`"
+        ))),
+    }
+}
+
+/// Decode a role table (a bare string decodes as the default spec).
+fn role_table<T: serde::de::DeserializeOwned + Default>(
+    role: &str,
+    raw: &Value,
+) -> Result<T, CoreError> {
+    match raw {
+        Value::String(_) => Ok(T::default()),
+        other => {
+            serde_json::from_value(other.clone()).map_err(|e| cfg_err(format!("roles.{role}: {e}")))
+        }
+    }
+}
+
+fn backend_from_spec(spec: &LuaBackendSpec) -> BackendConfig {
+    let mut dst = BackendConfig::primary_default();
+    if let Some(ref k) = spec.kind {
+        dst.kind = parse_backend_kind(k);
+    }
+    if let Some(u) = spec.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        dst.url = Some(normalize_http_url(u));
+    }
+    dst.api_key = non_empty(spec.api_key.as_deref());
+    dst.api_key_env = non_empty(spec.api_key_env.as_deref());
+    dst.headers.clone_from(&spec.headers);
+    if let Some(ref paths) = spec.paths {
+        dst.paths.chat = non_empty(paths.chat.as_deref());
+        dst.paths.models = non_empty(paths.models.as_deref());
+        dst.paths.health = non_empty(paths.health.as_deref());
+    }
+    if let Some(ref caps) = spec.capabilities {
+        if let Some(st) = caps.supports_tools {
+            dst.capabilities.supports_tools = st;
+        }
+        dst.capabilities.send_llama_fields = caps.send_llama_fields;
+        dst.capabilities.send_reasoning_effort = caps.send_reasoning_effort;
+    }
+    if let Some(ref exec) = spec.exec {
+        apply_exec(&mut dst.exec, exec);
+    }
+    dst
+}
+
+fn non_empty(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn apply_exec(dst: &mut BackendExecConfig, be: &wisp_lua::LuaBackendExecOverrides) {
+    if let Some(cmd) = non_empty(be.cmd.as_deref()) {
+        dst.cmd = Some(cmd);
+    }
+    if let Some(ref args) = be.args {
+        dst.args.clone_from(args);
+    }
+    for (k, v) in &be.env {
+        dst.env.insert(k.clone(), v.clone());
+    }
+    if let Some(cwd) = non_empty(be.cwd.as_deref()) {
+        dst.cwd = Some(cwd);
+    }
+    if let Some(secs) = be.ready_timeout_secs
+        && secs > 0
+    {
+        dst.ready_timeout_secs = secs;
+    }
+    if let Some(auto) = be.auto_start {
+        dst.auto_start = auto;
+    }
+}
+
+fn resolve_model(
+    key: &str,
+    raw: &Value,
+    backends: &BTreeMap<&str, BackendConfig>,
+) -> Result<ResolvedModel, CoreError> {
+    if !raw.is_object() {
+        let hint = if OLD_MODELS_KEYS.contains(&key) {
+            " (old `models.think/fast/threads/...` keys are gone: define `models.<name> = { backend = ..., file = ... | name = ... }` and pick it with `roles.main = \"<name>\"`)"
+        } else {
+            ""
+        };
+        return Err(cfg_err(format!(
+            "models.{key}: expected a table {{ backend = ..., file = ... | name = ... }}{hint}"
+        )));
+    }
+    let spec: LuaModelSpec =
+        serde_json::from_value(raw.clone()).map_err(|e| cfg_err(format!("models.{key}: {e}")))?;
+
+    let have_backends = join_keys(backends.keys().copied());
+    let backend_name = match spec.backend.as_deref() {
+        Some(name) => name.to_string(),
+        None if backends.len() == 1 => backends
+            .keys()
+            .next()
+            .map(|s| (*s).to_string())
+            .unwrap_or_default(),
+        None => {
+            return Err(cfg_err(format!(
+                "models.{key}.backend is required (have backends: {have_backends})"
+            )));
+        }
+    };
+    let mut endpoint = backends.get(backend_name.as_str()).cloned().ok_or_else(|| {
+        cfg_err(format!(
+            "models.{key}.backend = \"{backend_name}\": no backends.{backend_name} (have: {have_backends})"
+        ))
+    })?;
+
+    let managed = endpoint.kind == BackendKind::LlamaCpp && endpoint.url.is_none();
+    if cfg!(target_os = "linux") {
+        endpoint.llama.host = default_llama_unix_socket(&format!("wisp-{key}.sock"))
+            .display()
+            .to_string();
+    }
+    let preload = spec.preload.unwrap_or(true);
+
+    match (spec.file.as_deref(), spec.name.as_deref()) {
+        (Some(_), Some(_)) => {
+            return Err(cfg_err(format!(
+                "models.{key}: set `file` (wisp loads a GGUF) or `name` (served by the backend), not both"
+            )));
+        }
+        (Some(file), None) => {
+            if !managed {
+                return Err(cfg_err(format!(
+                    "models.{key}.file: backends.{backend_name} is not a wisp-managed llama_cpp backend (it has a url or another kind); use `name = \"...\"` for a model it already serves"
+                )));
+            }
+            endpoint.llama.model = Some(expand_home(file));
+            endpoint.llama.auto_start = preload;
+        }
+        (None, Some(name)) => endpoint.model = Some(name.trim().to_string()),
+        (None, None) => {
+            if managed {
+                return Err(cfg_err(format!(
+                    "models.{key}: needs `file = \"/path/model.gguf\"` (backends.{backend_name} is wisp-managed llama_cpp)"
+                )));
+            }
+        }
+    }
+
+    if let Some(c) = spec.ctx {
+        if c < 256 {
+            return Err(cfg_err(format!("models.{key}.ctx: must be >= 256")));
+        }
+        endpoint.llama.ctx_size = Some(c);
+    }
+    endpoint.llama.threads = spec.threads.filter(|t| *t > 0);
+    endpoint.llama.threads_batch = spec.threads_batch.filter(|t| *t > 0);
+    if let Some(st) = spec.supports_tools {
+        endpoint.capabilities.supports_tools = st;
+    }
+    if let Some(ref sp) = spec.speculative {
+        if !managed {
+            return Err(cfg_err(format!(
+                "models.{key}.speculative: only for wisp-managed llama_cpp models (`file = ...`)"
+            )));
+        }
+        endpoint.llama.speculative = Some(SpeculativeConfig {
+            kind: non_empty(sp.kind.as_deref()),
+            draft: sp.draft.as_deref().map(expand_home),
+            max: sp.max,
+            min: sp.min,
+            p_min: sp.p_min,
+            threads: sp.threads,
+        });
+    }
+    if let Some(ref placement) = spec.placement {
+        endpoint.llama.side = match placement.trim() {
+            "main" => false,
+            "side" if managed => true,
+            "side" => {
+                return Err(cfg_err(format!(
+                    "models.{key}.placement: only for wisp-managed llama_cpp models (`file = ...`)"
+                )));
+            }
+            other => {
+                return Err(cfg_err(format!(
+                    "models.{key}.placement: unknown `{other}` (use \"main\" or \"side\")"
+                )));
+            }
+        };
+    }
+    if let Some(ref llama) = spec.llama {
+        apply_llama(&mut endpoint.llama, llama);
+    }
+    Ok(ResolvedModel { endpoint, preload })
+}
+
+fn apply_llama(dst: &mut LlamaServerConfig, src: &LlamaOverrides) {
+    if let Some(ref v) = src.bin {
+        dst.bin.clone_from(v);
+    }
+    if let Some(ref v) = src.host {
+        dst.host.clone_from(v);
+    }
+    if let Some(v) = src.port {
+        dst.port = v;
+        if src.host.is_none() && (dst.host.starts_with('/') || dst.host.starts_with("unix://")) {
+            dst.host = "127.0.0.1".to_string();
+        }
+    }
+    if let Some(v) = src.parallel {
+        dst.parallel = v;
+    }
+    if let Some(v) = src.flash_attn {
+        dst.flash_attn = v;
+    }
+    if let Some(ref v) = src.cache_type_k {
+        dst.cache_type_k = Some(v.clone());
+    }
+    if let Some(ref v) = src.cache_type_v {
+        dst.cache_type_v = Some(v.clone());
+    }
+    if let Some(v) = src.batch_size {
+        dst.batch_size = Some(v);
+    }
+    if let Some(v) = src.ubatch_size {
+        dst.ubatch_size = Some(v);
+    }
+    if let Some(v) = src.lazy_mode {
+        dst.lazy_mode = v;
+    }
+    if let Some(v) = src.cache_reuse {
+        dst.cache_reuse = v;
+    }
+    if let Some(ref v) = src.load_mode {
+        dst.load_mode = non_empty(Some(v));
+    }
+    if let Some(v) = src.poll {
+        dst.poll = Some(v.min(100));
+    }
+    if !src.extra_args.is_empty() {
+        dst.extra_args.clone_from(&src.extra_args);
+    }
+}
+
+fn expand_home(path: &str) -> String {
+    let p = path.trim();
+    if let Some(rest) = p.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest).display().to_string();
+    }
+    p.to_string()
+}
+
+fn advisor_from_spec(
+    key: &str,
+    model: &ResolvedModel,
+    spec: &LuaAdvisorRole,
+) -> Result<AdvisorConfig, CoreError> {
+    let (mut on_ask, mut on_stuck) = (true, true);
+    if let Some(ref list) = spec.on {
+        on_ask = false;
+        on_stuck = false;
+        for t in list {
+            match t.trim().to_ascii_lowercase().as_str() {
+                "ask" => on_ask = true,
+                "stuck" => on_stuck = true,
+                other => {
+                    return Err(cfg_err(format!(
+                        "roles.advisor.on: unknown trigger `{other}` (use \"ask\", \"stuck\")"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(AdvisorConfig {
+        model_key: key.to_string(),
+        backend: model.endpoint.clone(),
+        on_ask,
+        on_stuck,
+        max_calls: spec.max_calls.unwrap_or(3),
+        max_tokens: spec.max_tokens.unwrap_or(512).max(32),
+        reasoning: spec
+            .reasoning
+            .as_deref()
+            .map_or(ReasoningEffort::High, parse_reasoning_effort),
+        context_tokens: spec.context_tokens.unwrap_or(4096).max(512),
+    })
+}
+
+/// Lower a custom role; `own` is its model when that differs from main's.
+fn custom_role(spec: &LuaRoleSpec, key: Option<&str>, own: Option<&ResolvedModel>) -> RoleConfig {
+    RoleConfig {
+        model_key: key.map(ToString::to_string),
+        backend: own.map(|m| m.endpoint.clone()),
+        model: own.and_then(|m| m.endpoint.model.clone()),
+        lifeline: spec
+            .lifeline
+            .as_deref()
+            .map(|raw| parse_child_lifeline(raw, spec.idle_ttl_secs)),
+        system_prompt: spec.system_prompt.clone(),
+        reasoning_effort: spec.reasoning_effort.as_deref().map(parse_reasoning_effort),
+        max_tokens: spec.max_tokens,
+        temperature: spec.temperature,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn overrides(v: Value) -> Result<LuaConfigOverrides, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_value(v)?)
+    }
+
+    fn resolve(v: Value) -> Result<WispConfig, Box<dyn std::error::Error>> {
+        let mut cfg = WispConfig::baseline();
+        resolve_roles(&mut cfg, &overrides(v)?, &BTreeMap::new())?;
+        Ok(cfg)
+    }
+
+    fn resolve_err(v: Value) -> Result<String, Box<dyn std::error::Error>> {
+        let mut cfg = WispConfig::baseline();
+        match resolve_roles(&mut cfg, &overrides(v)?, &BTreeMap::new()) {
+            Ok(()) => Err("expected an error".into()),
+            Err(e) => Ok(e.to_string()),
+        }
+    }
+
+    #[test]
+    fn empty_config_keeps_baseline_endpoint() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = resolve(json!({}))?;
+        let base = WispConfig::baseline();
+        assert_eq!(cfg.backend, base.backend);
+        assert!(cfg.roles.custom.is_empty());
+        assert!(cfg.role_keys.main.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn string_and_table_roles_resolve_main_custom_and_advisor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = resolve(json!({
+            "backends": {
+                "laptop": { "kind": "llama_cpp" },
+                "tower": { "kind": "llama_cpp", "url": "http://100.64.0.12:8080" }
+            },
+            "models": {
+                "small": { "backend": "laptop", "file": "/m/3b.gguf", "ctx": 16384,
+                           "threads": 6, "speculative": { "type": "ngram-mod" } },
+                "tiny": { "backend": "laptop", "file": "/m/0.5b.gguf" },
+                "big": { "backend": "tower", "name": "qwen-14b" }
+            },
+            "roles": {
+                "main": "small",
+                "fast": { "model": "tiny", "lifeline": "idle_ttl", "idle_ttl_secs": 30 },
+                "advisor": { "model": "big", "on": ["stuck"], "max_calls": 2 }
+            }
+        }))?;
+        assert_eq!(cfg.backend.llama.model.as_deref(), Some("/m/3b.gguf"));
+        assert_eq!(cfg.backend.llama.ctx_size, Some(16384));
+        assert_eq!(cfg.models.threads, Some(6));
+        assert_eq!(
+            cfg.backend
+                .llama
+                .speculative
+                .as_ref()
+                .and_then(|s| s.kind.as_deref()),
+            Some("ngram-mod")
+        );
+        assert!(cfg.backend.llama.host.ends_with("wisp-small.sock") || !cfg!(target_os = "linux"));
+        let fast = cfg.roles.custom.get("fast").ok_or("fast missing")?;
+        let fast_ep = fast.backend.as_ref().ok_or("fast endpoint missing")?;
+        assert_eq!(fast_ep.llama.model.as_deref(), Some("/m/0.5b.gguf"));
+        assert!(fast_ep.llama.host.ends_with("wisp-tiny.sock") || !cfg!(target_os = "linux"));
+        assert_eq!(
+            fast.lifeline,
+            Some(wisp_proto::ChildLifelinePolicy::IdleTtl { secs: 30 })
+        );
+        let adv = cfg.advisor.as_ref().ok_or("advisor missing")?;
+        assert_eq!(adv.model_key, "big");
+        assert_eq!(adv.backend.model.as_deref(), Some("qwen-14b"));
+        assert_eq!(adv.backend.effective_url(), "http://100.64.0.12:8080");
+        assert!(!adv.on_ask && adv.on_stuck);
+        assert_eq!(adv.max_calls, 2);
+        assert_eq!(cfg.role_keys.main.as_deref(), Some("small"));
+        assert_eq!(cfg.model_endpoints.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn role_sharing_main_model_reuses_main_endpoint() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = resolve(json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "small": { "file": "/m/3b.gguf" } },
+            "roles": { "main": "small", "fast": "small" }
+        }))?;
+        let fast = cfg.roles.custom.get("fast").ok_or("fast missing")?;
+        assert!(fast.backend.is_none());
+        assert_eq!(fast.model_key.as_deref(), Some("small"));
+        Ok(())
+    }
+
+    #[test]
+    fn side_placement_only_for_managed_models() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = resolve(json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "small": { "file": "/m/3b.gguf" },
+                        "tiny": { "file": "/m/0.5b.gguf", "placement": "side" } },
+            "roles": { "main": "small" }
+        }))?;
+        assert!(cfg.has_side_models());
+        let e = resolve_err(json!({
+            "backends": { "r": { "kind": "llama_cpp", "url": "http://h:8080" } },
+            "models": { "m": { "name": "q", "placement": "side" } },
+            "roles": { "main": "m" }
+        }))?;
+        assert!(e.contains("placement: only for wisp-managed"), "{e}");
+        Ok(())
+    }
+
+    #[test]
+    fn bad_references_and_old_keys_give_helpful_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let base = json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "small": { "file": "/m/3b.gguf" }, "big": { "file": "/m/7b.gguf" } }
+        });
+        let mut v = base.clone();
+        v["roles"] = json!({ "main": "smal" });
+        let e = resolve_err(v)?;
+        assert!(
+            e.contains("roles.main = \"smal\": no models.smal (have: big, small)"),
+            "{e}"
+        );
+
+        let mut v = base.clone();
+        v["roles"] = json!({ "advisor": "big" });
+        assert!(resolve_err(v)?.contains("roles.main is required"));
+
+        let e = resolve_err(json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "small": { "backend": "lap", "file": "/m/3b.gguf" } },
+            "roles": { "main": "small" }
+        }))?;
+        assert!(e.contains("no backends.lap (have: laptop)"), "{e}");
+
+        let e = resolve_err(json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "think": "qwen" },
+            "roles": { "main": "think" }
+        }))?;
+        assert!(e.contains("old `models.think"), "{e}");
+
+        let e = resolve_err(json!({
+            "backends": { "o": { "kind": "openai", "url": "https://x/v1" } },
+            "models": { "m": { "file": "/m.gguf" } },
+            "roles": { "main": "m" }
+        }))?;
+        assert!(e.contains("not a wisp-managed llama_cpp backend"), "{e}");
+
+        let mut v = base;
+        v["roles"] = json!({ "main": { "model": "small", "tier": "think" } });
+        assert!(resolve_err(v)?.contains("unknown field `tier`"));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_roles_keep_their_own_backend_and_reject_reserved_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let v = json!({
+            "backends": {
+                "ollama": { "kind": "ollama" },
+                "tower": { "kind": "openai", "url": "http://100.64.0.12:8000/v1" }
+            },
+            "models": {
+                "coder": { "backend": "ollama", "name": "qwen3:8b" },
+                "big": { "backend": "tower", "name": "qwen-32b" }
+            },
+            "roles": { "main": "coder", "reviewer": { "model": "big", "system_prompt": "review" } }
+        });
+        let cfg = resolve(v.clone())?;
+        let reviewer = cfg.roles.custom.get("reviewer").ok_or("no reviewer")?;
+        assert_eq!(reviewer.model.as_deref(), Some("qwen-32b"));
+        let ep = reviewer
+            .backend
+            .as_ref()
+            .ok_or("reviewer endpoint missing")?;
+        assert_eq!(ep.kind, BackendKind::OpenAi);
+        assert_eq!(ep.effective_url(), "http://100.64.0.12:8000/v1");
+
+        let mut cfg = WispConfig::baseline();
+        let registered = BTreeMap::from([("advisor".to_string(), LuaRoleSpec::default())]);
+        let err = resolve_roles(&mut cfg, &overrides(v)?, &registered)
+            .err()
+            .ok_or("expected error")?;
+        assert!(err.to_string().contains("built-in role"));
+        Ok(())
+    }
+}

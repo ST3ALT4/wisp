@@ -4,14 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::PROTOCOL_VERSION;
 use crate::hardware::{AdaptiveProfile, HostCapabilities, InferenceStats, ModelProfile};
-use crate::policy::{
-    BackendKind, ChildLifelinePolicy, DelegationRole, ModelTier, OrchestrationMode, ReasoningEffort,
-};
+use crate::policy::{BackendKind, ChildLifelinePolicy, ReasoningEffort};
 
-/// Live status of a warm or managed orchestrator child worker inside `wispd`.
+/// Live status of a role's managed model server inside `wispd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildStatus {
-    /// Unique logical child identifier (e.g., `fast_sidecar`, `role:reviewer`).
+    /// Logical child identifier (`role:<name>`, or a `wisp.child.run` `child_id`).
     pub child_id: String,
     /// Role handled by this child worker.
     pub role: String,
@@ -36,10 +34,7 @@ pub struct AskRequest {
     pub prompt: String,
     /// Optional piped stdin context (e.g., git diff or compiler output).
     pub stdin_context: Option<String>,
-    /// Optional explicit routing tier override (`fast` or `think`); falls back to `default_tier` when `None`.
-    #[serde(default)]
-    pub tier: Option<ModelTier>,
-    /// Explicit model override bypassing tier routing.
+    /// Explicit model override (a `models` key or a model name main's backend serves).
     pub model_override: Option<String>,
     /// Working directory where the request originated.
     pub cwd: String,
@@ -57,15 +52,10 @@ pub struct RunRequest {
     /// Optional generic IDE RPC socket path.
     #[serde(default)]
     pub ide_socket: Option<String>,
-    /// Optional explicit tier override (`fast` or `think`).
-    pub tier: Option<ModelTier>,
-    /// Explicit model override bypassing orchestrator tier routing.
+    /// Explicit model override (a `models` key or a model name main's backend serves).
     pub model_override: Option<String>,
     /// Optional reasoning effort override.
     pub reasoning_override: Option<ReasoningEffort>,
-    /// Optional explicit orchestration mode (`auto`, `single_model`, `orchestrator`).
-    #[serde(default)]
-    pub orchestration_mode: Option<OrchestrationMode>,
     /// Optional child lifeline override (`free_immediately`, `idle_ttl`, `wait_for_user`).
     #[serde(default)]
     pub child_lifeline: Option<ChildLifelinePolicy>,
@@ -85,8 +75,8 @@ pub struct SessionSummary {
     pub id: String,
     /// Working directory associated with the session.
     pub cwd: String,
-    /// Model tier used when starting the session.
-    pub tier: ModelTier,
+    /// Role that ran the session (`main` unless Lua routed elsewhere).
+    pub role: String,
     /// Resolved model name.
     pub model: String,
     /// Short session title derived from the initial prompt.
@@ -141,8 +131,8 @@ pub enum AgentEvent {
     SessionStarted {
         /// Unique session ID.
         session_id: String,
-        /// Active routing tier.
-        tier: ModelTier,
+        /// Role running the session (`main` unless routed elsewhere).
+        role: String,
         /// Selected model identifier.
         model: String,
         /// Working directory.
@@ -155,12 +145,12 @@ pub enum AgentEvent {
         /// Computed adaptive profile used for execution.
         profile: AdaptiveProfile,
     },
-    /// Emitted when the orchestrator routes a turn or subtask to `Fast` vs `Think`.
+    /// Emitted when a turn runs on a different role than the previous one.
     Delegated {
         /// Unique session ID.
         session_id: String,
-        /// Target worker role.
-        role: DelegationRole,
+        /// Role name (`main`, `advisor`, or a custom role).
+        role: String,
         /// Selected model identifier.
         model: String,
         /// Selected reasoning effort level.
@@ -229,8 +219,8 @@ pub enum AgentEvent {
         after_tokens: u32,
         /// Number of historical messages compacted.
         dropped_turns: usize,
-        /// Whether summarization was offloaded to the `Fast` sidecar model.
-        delegated_to_fast: bool,
+        /// Whether a Lua `on_compact` hook supplied the summary.
+        lua_summary: bool,
     },
     /// Emitted when the memory watchdog detects low `MemAvailable` and trims context/slots.
     MemoryPressure {
@@ -243,7 +233,7 @@ pub enum AgentEvent {
         /// Remediation action taken.
         action_taken: String,
     },
-    /// Emitted when an orchestrator child model or server is acquired/started.
+    /// Emitted when a role's managed model server is started on demand.
     ChildSpawned {
         /// Unique session ID.
         session_id: String,
@@ -284,6 +274,30 @@ pub enum AgentEvent {
         session_id: String,
         /// Token and timing statistics.
         stats: InferenceStats,
+    },
+    /// The main model is consulting the advisor (`trigger`: `"ask"` or `"stuck"`).
+    AdvisorStarted {
+        /// Unique session ID.
+        session_id: String,
+        /// What triggered the consultation (`"ask"` or `"stuck"`).
+        trigger: String,
+        /// Advisor model identifier.
+        model: String,
+    },
+    /// The advisor answered.
+    AdvisorConsulted {
+        /// Unique session ID.
+        session_id: String,
+        /// What triggered the consultation (`"ask"` or `"stuck"`).
+        trigger: String,
+        /// Advisor model identifier.
+        model: String,
+        /// Question passed to the advisor.
+        question: String,
+        /// Advice returned to the main model.
+        advice: String,
+        /// Advisor inference statistics, if reported.
+        stats: Option<InferenceStats>,
     },
     /// User-facing notice text emitted by Lua (`wisp.notify`), rendered on stderr by the CLI.
     Notice {
@@ -327,9 +341,9 @@ pub enum RpcMethod {
         /// Maximum number of rows to return.
         limit: usize,
     },
-    /// List active or waiting orchestrator child workers managed by `wispd`.
+    /// List role model servers `wispd` started on demand.
     ListChildren,
-    /// Explicitly unload/stop one or all warm orchestrator child workers.
+    /// Stop one or all idle on-demand role model servers.
     ReleaseChild {
         /// Optional specific child ID to release (`None` = release all).
         child_id: Option<String>,
@@ -453,7 +467,6 @@ mod tests {
             RpcMethod::Ask(AskRequest {
                 prompt: "explain diff".to_string(),
                 stdin_context: Some("+fn main() {}".to_string()),
-                tier: Some(ModelTier::Fast),
                 model_override: None,
                 cwd: "/tmp/project".to_string(),
             }),
@@ -503,19 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn orchestration_child_lifeline_and_editor_dto_roundtrip()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let modes = [
-            OrchestrationMode::Auto,
-            OrchestrationMode::SingleModel,
-            OrchestrationMode::Orchestrator,
-        ];
-        for m in modes {
-            let encoded = serde_json::to_string(&m)?;
-            let decoded: OrchestrationMode = serde_json::from_str(&encoded)?;
-            assert_eq!(decoded, m);
-        }
-
+    fn child_lifeline_and_editor_dto_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
         let policies = [
             ChildLifelinePolicy::FreeImmediately,
             ChildLifelinePolicy::IdleTtl { secs: 45 },
@@ -551,7 +552,7 @@ mod tests {
         let release = RpcRequest::new(
             "rel-1",
             RpcMethod::ReleaseChild {
-                child_id: Some("fast_sidecar".to_string()),
+                child_id: Some("role:reviewer".to_string()),
             },
         );
         let rel_json = serde_json::to_string(&release)?;

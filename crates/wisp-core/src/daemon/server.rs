@@ -51,11 +51,14 @@ pub async fn serve_until_shutdown(
         Ok(state) => {
             let prev = runtime.config.read().await.clone();
             let mut next = prev.clone();
-            apply_lua_state(&mut next, &state);
-            if let Err(err) = runtime.rebuild_providers_if_changed(&prev, &next).await {
-                tracing::warn!(error = %err, "failed updating providers from Lua startup config");
+            if let Err(err) = apply_lua_state(&mut next, &state) {
+                tracing::warn!(error = %err, "invalid Lua startup config");
+            } else {
+                if let Err(err) = runtime.rebuild_providers_if_changed(&prev, &next).await {
+                    tracing::warn!(error = %err, "failed updating providers from Lua startup config");
+                }
+                *runtime.config.write().await = next;
             }
-            *runtime.config.write().await = next;
         }
         Err(err) => {
             tracing::warn!(error = %err, "failed loading Lua startup config");
@@ -145,7 +148,7 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                     }
 
                     if (critical_ram || swap_crit)
-                        && let Ok(_permit) = rt_watch.inference_semaphore.try_acquire()
+                        && let Ok(_permit) = rt_watch.gates.main.try_acquire()
                     {
                         let provider = rt_watch.primary_provider().await;
                         let _ = provider.erase_slot(slot).await;

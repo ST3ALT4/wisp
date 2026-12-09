@@ -12,7 +12,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::timeout;
 use wisp_proto::{DiffHunk, EditorSnapshot, IdeCapabilities};
 
-use crate::{IdeBridge, IdeError, LspQuery};
+use crate::{DiffDecision, IdeBridge, IdeError, LspQuery};
 
 /// Maximum single NDJSON response line accepted from an IDE socket (1 MiB).
 const MAX_IDE_LINE_BYTES: usize = 1024 * 1024;
@@ -154,6 +154,9 @@ impl SocketIdeBridge {
     }
 }
 
+/// How long a human may take to review a diff or approval in the editor.
+const REVIEW_TIMEOUT: Duration = Duration::from_secs(600);
+
 #[async_trait]
 impl IdeBridge for SocketIdeBridge {
     fn ide_name(&self) -> &str {
@@ -176,9 +179,9 @@ impl IdeBridge for SocketIdeBridge {
         file: &str,
         hunks: &[DiffHunk],
         auto_approve: bool,
-    ) -> Result<bool, IdeError> {
+    ) -> Result<DiffDecision, IdeError> {
         if !self.capabilities.diff_review {
-            return Ok(false);
+            return Ok(DiffDecision::default());
         }
         let val = self
             .call(
@@ -188,13 +191,16 @@ impl IdeBridge for SocketIdeBridge {
                     "hunks": hunks,
                     "auto_approve": auto_approve,
                 }),
-                Duration::from_secs(60),
+                REVIEW_TIMEOUT,
             )
             .await?;
-        Ok(val
-            .as_bool()
-            .or_else(|| val.get("applied").and_then(Value::as_bool))
-            .unwrap_or(false))
+        Ok(DiffDecision {
+            applied: val
+                .as_bool()
+                .or_else(|| val.get("applied").and_then(Value::as_bool))
+                .unwrap_or(false),
+            edited: val.get("edited").and_then(Value::as_bool).unwrap_or(false),
+        })
     }
 
     async fn request_approval(
@@ -214,7 +220,7 @@ impl IdeBridge for SocketIdeBridge {
                     "summary": summary,
                     "detail": detail,
                 }),
-                Duration::from_secs(60),
+                REVIEW_TIMEOUT,
             )
             .await?;
         Ok(val
@@ -233,6 +239,16 @@ impl IdeBridge for SocketIdeBridge {
                 json!({ "files": files }),
                 Duration::from_secs(5),
             )
+            .await?;
+        Ok(())
+    }
+
+    async fn notify_event(&mut self, event: &Value) -> Result<(), IdeError> {
+        if !self.capabilities.events {
+            return Ok(());
+        }
+        let _ = self
+            .call("event", event.clone(), Duration::from_secs(1))
             .await?;
         Ok(())
     }
@@ -301,7 +317,7 @@ mod tests {
                         "cursor_col": 4,
                         "diagnostics": []
                     }),
-                    "propose_diff" => json!({ "applied": true }),
+                    "propose_diff" => json!({ "applied": true, "edited": true }),
                     "request_approval" => json!({ "approved": true }),
                     "reload_buffers" => json!({ "ok": true }),
                     "lsp_query" => json!({ "output": "src/lib.rs:12:4" }),
@@ -322,7 +338,8 @@ mod tests {
         assert_eq!(snap.active_file.as_deref(), Some("src/lib.rs"));
         assert_eq!(snap.cursor_line, 12);
 
-        assert!(bridge.propose_diff("src/lib.rs", &[], false).await?);
+        let decision = bridge.propose_diff("src/lib.rs", &[], false).await?;
+        assert!(decision.applied && decision.edited);
         assert!(bridge.request_approval("shell", "test", "echo ok").await?);
         bridge.reload_buffers(&["src/lib.rs".to_string()]).await?;
 

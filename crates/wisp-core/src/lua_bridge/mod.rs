@@ -2,6 +2,7 @@
 
 mod config_mapper;
 mod harness;
+mod roles;
 mod sdk;
 
 pub use config_mapper::{apply_lua_overrides, apply_lua_state, build_lua_runtime_config};

@@ -56,11 +56,7 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua harness descriptor: {e}")))?
         .unwrap_or_default();
 
-    let mut roles = config
-        .orchestrator
-        .as_ref()
-        .map(|o| o.roles.clone())
-        .unwrap_or_default();
+    let mut roles = BTreeMap::new();
     if let Some(extra_roles) = val
         .get("roles")
         .cloned()

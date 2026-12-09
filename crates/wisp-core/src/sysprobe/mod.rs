@@ -4,7 +4,7 @@ mod governor;
 mod memory;
 mod topology;
 
-use wisp_proto::{HostCapabilities, SubagentSchedulingMode};
+use wisp_proto::HostCapabilities;
 
 use crate::config::WispConfig;
 
@@ -17,14 +17,9 @@ pub use topology::{
 
 use self::memory::fast_load_avg_1m;
 use self::topology::{
-    count_preferred_cores, partition_cpu_samples, partition_uniform_fallback, static_topology,
+    count_preferred_cores, efficiency_cpu_ids, partition_cpu_samples, partition_uniform_fallback,
+    static_topology,
 };
-
-/// Probe live memory, load average, and CPU partition using default (`daily_driver`) profile.
-#[must_use]
-pub fn probe_host() -> HostCapabilities {
-    probe_host_for_config(&WispConfig::baseline())
-}
 
 /// Collect minimal raw numeric hardware metrics for Lua `wisp.sys.info()`.
 #[must_use]
@@ -63,19 +58,18 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
         count_preferred_cores(&topo.cpu_samples)
     };
     let os_reserved = config.effective_os_reserved_cores(preferred_raw);
-    let reserve_subagent = config.has_fast_sidecar()
-        && config.resources.subagent_mode == SubagentSchedulingMode::ReservedCoreConcurrent;
+    let reserve_side = config.has_side_models();
 
-    let (preferred_inference_cores, compute_cpu_ids, subagent_cpu_ids, harness_cpu_ids, os_cpu_ids) =
+    let (preferred_inference_cores, compute_cpu_ids, side_cpu_ids, harness_cpu_ids, os_cpu_ids) =
         if topo.cpu_samples.is_empty() {
             partition_uniform_fallback(
                 topo.logical_cpus,
                 topo.physical_cores,
                 os_reserved,
-                reserve_subagent,
+                reserve_side,
             )
         } else {
-            partition_cpu_samples(&topo.cpu_samples, os_reserved, reserve_subagent)
+            partition_cpu_samples(&topo.cpu_samples, os_reserved, reserve_side)
         };
 
     HostCapabilities {
@@ -85,9 +79,10 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
         physical_cores: topo.physical_cores,
         preferred_inference_cores,
         compute_cpu_ids,
-        subagent_cpu_ids,
+        side_cpu_ids,
         harness_cpu_ids,
         os_cpu_ids,
+        efficiency_cpu_ids: efficiency_cpu_ids(&topo.cpu_samples),
         total_ram_mib: mem.total_mib.max(topo.total_ram_mib),
         available_ram_mib: mem.available_mib,
         load_avg_1m,
@@ -97,9 +92,7 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
 
 #[cfg(test)]
 mod tests {
-    use wisp_proto::{
-        BackendKind, ConcurrencyGate, MachineProfile, ModelClass, ModelProfile, ResidencyPolicy,
-    };
+    use wisp_proto::{BackendKind, ConcurrencyGate, MachineProfile, ModelClass, ModelProfile};
 
     use super::topology::{
         CpuTopologySample, estimate_preferred_cores_from_samples, partition_cpu_samples,
@@ -127,9 +120,10 @@ mod tests {
             physical_cores: phys,
             preferred_inference_cores: pref,
             compute_cpu_ids: (0..pref).collect(),
-            subagent_cpu_ids: Vec::new(),
+            side_cpu_ids: Vec::new(),
             harness_cpu_ids: (pref..(phys * 2)).collect(),
             os_cpu_ids: Vec::new(),
+            efficiency_cpu_ids: Vec::new(),
             total_ram_mib: avail_mib + 2048,
             available_ram_mib: avail_mib,
             load_avg_1m: load,
@@ -147,16 +141,14 @@ mod tests {
         let cfg = WispConfig::default();
         let profile = compute_adaptive_profile(&h, &models, &cfg, None);
 
-        assert_eq!(profile.selected_fast_model.as_deref(), Some("tiny:1.5b"));
-        assert_eq!(profile.selected_think_model.as_deref(), Some("tiny:1.5b"));
-        assert_eq!(profile.residency_policy, ResidencyPolicy::SingleModelOnly);
+        assert_eq!(profile.selected_model.as_deref(), Some("tiny:1.5b"));
         assert_eq!(profile.concurrency_gate, ConcurrencyGate::MutualExclusion);
         assert!(profile.max_num_ctx <= 2048);
         assert_eq!(profile.max_tools_exposed, 4);
     }
 
     #[test]
-    fn workstation_unlocks_coresident_and_parallel_budget_in_pure_ai() {
+    fn workstation_picks_largest_fitting_model_and_parallel_budget_in_pure_ai() {
         let h = host(32, 32, 48000, 1.0);
         let models = vec![
             sample_model("small:3b", 3.0, 2200),
@@ -168,7 +160,7 @@ mod tests {
         };
         let profile = compute_adaptive_profile(&h, &models, &cfg, None);
 
-        assert_eq!(profile.residency_policy, ResidencyPolicy::CoResident);
+        assert_eq!(profile.selected_model.as_deref(), Some("coder:14b"));
         assert_eq!(profile.concurrency_gate, ConcurrencyGate::ParallelBudgeted);
         assert_eq!(profile.max_num_ctx, 16384);
         assert_eq!(profile.max_tools_exposed, 8);
@@ -207,10 +199,10 @@ mod tests {
             });
         }
 
-        let (pref, compute, subagent, harness, os) = partition_cpu_samples(&samples, 1, true);
+        let (pref, compute, side, harness, os) = partition_cpu_samples(&samples, 1, true);
         assert_eq!(pref, 6);
         assert_eq!(compute, vec![0, 1, 2, 3]);
-        assert_eq!(subagent, vec![4, 10]);
+        assert_eq!(side, vec![4, 10]);
         assert_eq!(os, vec![5, 11]);
         assert_eq!(harness, vec![6, 7, 8, 9]);
 
@@ -226,6 +218,43 @@ mod tests {
         assert_eq!(sub_ai, vec![5, 11]);
         assert!(os_ai.is_empty());
         assert_eq!(harness_ai, vec![6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn hybrid_tiers_keep_e_cores_and_drop_low_power_cores() {
+        // 155H-like: 6 P-cores with SMT (4.8/4.5 GHz), 8 E-cores (3.8), 2 LP-E (2.5).
+        let mut samples = Vec::new();
+        for core in 0..6u32 {
+            let score = if core < 2 { 4_800_000 } else { 4_500_000 };
+            for sib in 0..2 {
+                samples.push(CpuTopologySample {
+                    logical_id: (core * 2 + sib) as usize,
+                    pkg_id: 0,
+                    core_id: core * 8,
+                    score,
+                });
+            }
+        }
+        for i in 0..8u32 {
+            samples.push(CpuTopologySample {
+                logical_id: 12 + i as usize,
+                pkg_id: 0,
+                core_id: 100 + i,
+                score: 3_800_000,
+            });
+        }
+        for i in 0..2u32 {
+            samples.push(CpuTopologySample {
+                logical_id: 20 + i as usize,
+                pkg_id: 0,
+                core_id: 200 + i,
+                score: 2_500_000,
+            });
+        }
+        let e = super::topology::efficiency_cpu_ids(&samples);
+        assert_eq!(e, (12..20).collect::<Vec<_>>());
+        let (pref, ..) = partition_cpu_samples(&samples, 0, false);
+        assert_eq!(pref, 6);
     }
 
     #[test]
@@ -273,9 +302,10 @@ mod tests {
             physical_cores: 8,
             preferred_inference_cores: 8,
             compute_cpu_ids: vec![0, 1, 2, 3],
-            subagent_cpu_ids: Vec::new(),
+            side_cpu_ids: Vec::new(),
             harness_cpu_ids: vec![4, 5],
             os_cpu_ids: vec![6, 7],
+            efficiency_cpu_ids: Vec::new(),
             total_ram_mib: 16384,
             available_ram_mib: 12288,
             load_avg_1m: 0.4,

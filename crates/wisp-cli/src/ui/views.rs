@@ -8,7 +8,9 @@ use super::layout::{
     section_banner, status_lines, wrap_plain,
 };
 use super::{UiContext, style_err, style_muted, style_ok, style_title, style_warn};
-use crate::output::{ConfigBackendView, ConfigShowReport, StatusReport, StatusTone};
+use crate::output::{
+    ConfigBackendView, ConfigRoleView, ConfigShowReport, StatusReport, StatusTone,
+};
 
 /// Muted hint pointing at the full machine-readable view.
 const JSON_HINT: &str = "full detail: add --json";
@@ -73,18 +75,13 @@ impl UiContext {
             self.style(false, reach_style, reach_plain)
         );
 
-        let think = p.selected_think_model.as_deref().unwrap_or("-");
-        let fast = p.selected_fast_model.as_deref().unwrap_or("-");
-        let models = if report.models.is_empty() && think == "-" {
-            "none found".to_string()
-        } else if fast == "-" || fast == think {
-            format!("{think} ({} found)", report.models.len())
-        } else {
-            format!(
-                "{think} {} fast {fast} ({} found)",
-                g.bullet,
+        let models = match p.selected_model.as_deref() {
+            None if report.models.is_empty() => "none found".to_string(),
+            selected => format!(
+                "{} ({} found)",
+                selected.unwrap_or("-"),
                 report.models.len()
-            )
+            ),
         };
 
         let mut rows = vec![
@@ -167,10 +164,10 @@ impl UiContext {
         let g = self.glyphs();
         let max_w = self.layout_width();
         let id_w = 8;
-        let tier_w = 5;
+        let role_w = 8;
         let model_w = if max_w >= 100 { 22 } else { 18 };
         let title_w = max_w
-            .saturating_sub(2 + id_w + tier_w + model_w + 6)
+            .saturating_sub(2 + id_w + role_w + model_w + 6)
             .max(12);
 
         let cols = [
@@ -179,8 +176,8 @@ impl UiContext {
                 width: id_w,
             },
             TableCol {
-                header: "TIER",
-                width: tier_w,
+                header: "ROLE",
+                width: role_w,
             },
             TableCol {
                 header: "MODEL",
@@ -196,21 +193,20 @@ impl UiContext {
             .iter()
             .map(|s| {
                 let short_id = &s.id[..s.id.len().min(8)];
-                let tier_text = s.tier.to_string();
-                let tier_styled = if tier_text == "fast" {
-                    self.style(false, style_warn(), &tier_text)
+                let role_styled = if s.role == "main" {
+                    self.style(false, style_ok(), &s.role)
                 } else {
-                    self.style(false, style_ok(), &tier_text)
+                    self.style(false, style_warn(), &s.role)
                 };
                 TableRowSpec {
                     card_title: format!(
                         "{short_id} {} {} {} {}",
-                        g.bullet, s.tier, g.bullet, s.model
+                        g.bullet, s.role, g.bullet, s.model
                     ),
                     card_meta: s.title.clone(),
                     cells: vec![
                         TableCell::styled(short_id, self.style(false, style_title(), short_id)),
-                        TableCell::styled(tier_text, tier_styled),
+                        TableCell::styled(&s.role, role_styled),
                         TableCell::plain(&s.model),
                         TableCell::plain(&s.title),
                     ],
@@ -277,15 +273,92 @@ impl UiContext {
         let g = self.glyphs();
         let mut rows = vec![
             KvRow::plain("profile", cfg.profile.as_str()),
-            KvRow::plain("backend", format_backend_summary(&cfg.backend, g.bullet)),
+            KvRow::plain("main", format_role_summary(&cfg.roles.main, g.bullet)),
         ];
-        if let Some(ref fb) = cfg.fast_backend {
-            rows.push(KvRow::plain("fast", format_backend_summary(fb, g.bullet)));
+        if let Some(ref r) = cfg.roles.advisor {
+            rows.push(KvRow::plain("advisor", format_role_summary(r, g.bullet)));
+        }
+        for (name, r) in &cfg.roles.custom {
+            rows.push(KvRow::plain(
+                name.as_str(),
+                format_role_summary(r, g.bullet),
+            ));
         }
         rows.push(KvRow::plain("init", cfg.init_lua.as_str()));
         let mut lines = Vec::new();
         push_kv_block(self, &mut lines, &rows);
         lines.push(format!("  {}", self.style(false, style_muted(), JSON_HINT)));
+        lines.join("\n")
+    }
+
+    /// Render `wisp server bench`: one row per measurement, then the settings to paste.
+    #[must_use]
+    pub fn render_bench(&self, r: &wisp_core::bench::BenchReport) -> String {
+        let fmt = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |x| format!("{x:.1}"));
+        let mut lines = vec![format!(
+            "  {} {}",
+            r.model_key,
+            self.style(false, style_muted(), &r.model_file)
+        )];
+        lines.push(String::new());
+        lines.push(format!(
+            "  {:<14} {:>10} {:>10}",
+            "threads", "prefill", "decode"
+        ));
+        for t in &r.threads {
+            let label = format!("{} ({})", t.candidate.label, t.candidate.threads);
+            match t.error.as_deref() {
+                Some(e) => lines.push(format!(
+                    "  {label:<14} {}",
+                    self.style(false, style_warn(), e)
+                )),
+                None => lines.push(format!(
+                    "  {label:<14} {:>10} {:>10}",
+                    fmt(t.prefill_tps),
+                    fmt(t.decode_tps)
+                )),
+            }
+        }
+        lines.push(String::new());
+        lines.push(format!(
+            "  {:<14} {:>10} {:>10}",
+            "speculative", "decode", "accepted"
+        ));
+        for s in &r.spec {
+            match s.error.as_deref() {
+                Some(e) => lines.push(format!(
+                    "  {:<14} {}",
+                    s.spec,
+                    self.style(false, style_warn(), e)
+                )),
+                None => {
+                    let acc = match (s.draft_n, s.draft_accepted) {
+                        (Some(n), Some(a)) if n > 0 => format!("{}%", a * 100 / n),
+                        _ => "-".to_string(),
+                    };
+                    lines.push(format!(
+                        "  {:<14} {:>10} {:>10}",
+                        s.spec,
+                        fmt(s.decode_tps),
+                        acc
+                    ));
+                }
+            }
+        }
+        lines.push(String::new());
+        if r.snippet.is_empty() {
+            lines.push(format!(
+                "  {}",
+                self.style(false, style_muted(), "no usable measurements")
+            ));
+        } else {
+            lines.push(format!("  paste into models.{}:", r.model_key));
+            lines.push(format!("    {},", r.snippet));
+        }
+        lines.push(format!(
+            "  {}",
+            self.style(false, style_muted(), "tok/s; full detail: add --json")
+        ));
         lines.join("\n")
     }
 
@@ -297,6 +370,14 @@ impl UiContext {
             text.push_str(&format!(", harnesses: {}", harnesses.join(", ")));
         }
         self.render_line(StatusTone::Ok, &text)
+    }
+}
+
+fn format_role_summary(r: &ConfigRoleView, bullet: &str) -> String {
+    let summary = format_backend_summary(&r.endpoint, bullet);
+    match r.model.as_deref() {
+        Some(key) => format!("{key} {bullet} {summary}"),
+        None => summary,
     }
 }
 

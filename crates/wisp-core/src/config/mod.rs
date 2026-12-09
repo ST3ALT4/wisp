@@ -19,27 +19,23 @@ pub use lua_init::{
 pub use parsers::{
     apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind,
     parse_backend_kind_strict, parse_child_lifeline, parse_concurrency_gate_strict, parse_cpu_list,
-    parse_machine_profile_strict, parse_model_tier, parse_orchestration_mode,
-    parse_reasoning_effort, parse_subagent_mode, parse_warmup_mode,
+    parse_machine_profile_strict, parse_reasoning_effort, parse_warmup_mode,
 };
 pub use paths::{
     ConfigSupportPaths, default_config_dir, default_llama_unix_socket, default_lua_init_path,
     default_trust_path, support_paths_for_init,
 };
 pub use types::{
-    AgentPolicyConfig, BackendCapabilitiesConfig, BackendConfig, BackendExecConfig,
-    BackendPathsConfig, IdeConfig, LlamaServerConfig, ModeSpec, ModelsConfig, OrchestratorConfig,
-    PromptConfig, ResourcePolicyConfig, RoleConfig, SamplingOverride, SamplingProfilesConfig,
-    SandboxConfig, ToolPolicyConfig, VerifyConfig,
+    AdvisorConfig, AgentPolicyConfig, BackendCapabilitiesConfig, BackendConfig, BackendExecConfig,
+    BackendPathsConfig, IdeConfig, LlamaServerConfig, ModeSpec, ModelsConfig, PromptConfig,
+    ResourcePolicyConfig, RoleConfig, RoleKeys, RolesConfig, SamplingOverride,
+    SamplingProfilesConfig, SandboxConfig, SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
 };
 
 use self::paths::{default_sessions_dir, default_socket_path};
 
 /// Default Ollama HTTP endpoint.
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
-
-/// Default `llama-server` HTTP endpoint for TCP configurations.
-pub const DEFAULT_LLAMACPP_URL: &str = "http://127.0.0.1:8080";
 
 /// Default generic OpenAI-compatible HTTP endpoint when `backend.url` is omitted.
 pub const DEFAULT_OPENAI_URL: &str = "http://127.0.0.1:8000";
@@ -62,18 +58,22 @@ pub struct WispConfig {
     pub active_mode: Option<String>,
     /// Explicit machine mode definitions populated from `lua/profiles.lua` and `wisp.register_mode`.
     pub modes: BTreeMap<String, ModeSpec>,
-    /// Primary inference backend configuration (any protocol, URL, auth, and optional launcher).
+    /// Endpoint of `roles.main` (runs every agent step).
     pub backend: BackendConfig,
-    /// Optional co-resident fast/sidecar backend configuration.
-    pub fast_backend: Option<BackendConfig>,
-    /// Model selection, threading, context, and warmup configuration.
+    /// Main model name, threads, context, and warmup, derived from `roles.main`.
     pub models: ModelsConfig,
     /// Hardware and OS safety overrides layered over the active `profile`.
     pub resources: ResourcePolicyConfig,
     /// Multi-turn agent defaults (`max_steps`, `auto_approve`, compaction, default harness).
     pub agent: AgentPolicyConfig,
-    /// Single-model vs orchestrator routing and child lifeline configuration.
-    pub orchestrator: OrchestratorConfig,
+    /// Custom roles and on-demand server lifelines, derived from `roles`.
+    pub roles: RolesConfig,
+    /// Every `models` entry resolved to an endpoint, by key.
+    pub model_endpoints: BTreeMap<String, BackendConfig>,
+    /// `models` keys bound to `roles.main` / `roles.advisor`.
+    pub role_keys: RoleKeys,
+    /// Optional advisor role.
+    pub advisor: Option<AdvisorConfig>,
     /// Built-in tool filter and timeout policy.
     pub tools: ToolPolicyConfig,
     /// Post-edit verification pipeline settings.
@@ -107,11 +107,13 @@ impl WispConfig {
             active_mode: None,
             modes: BTreeMap::new(),
             backend: BackendConfig::primary_default(),
-            fast_backend: None,
             models: ModelsConfig::default(),
             resources: ResourcePolicyConfig::default(),
             agent: AgentPolicyConfig::default(),
-            orchestrator: OrchestratorConfig::default(),
+            roles: RolesConfig::default(),
+            model_endpoints: BTreeMap::new(),
+            role_keys: RoleKeys::default(),
+            advisor: None,
             tools: ToolPolicyConfig::default(),
             verify: VerifyConfig::default(),
             ide: IdeConfig::default(),
@@ -356,31 +358,10 @@ impl WispConfig {
         raw.clamp(10, 95)
     }
 
-    /// Return whether a co-resident `Fast` sidecar endpoint or model is configured and enabled.
+    /// Whether any model asks for `placement = "side"` (reserves side cores in topology).
     #[must_use]
-    pub fn has_fast_sidecar(&self) -> bool {
-        self.orchestrator.mode != wisp_proto::OrchestrationMode::SingleModel
-            && self.fast_backend.is_some()
-    }
-
-    /// Resolve effective orchestration mode given configured settings and available fast sidecar.
-    #[must_use]
-    pub fn effective_orchestration_mode(&self, has_sidecar: bool) -> wisp_proto::OrchestrationMode {
-        match self.orchestrator.mode {
-            wisp_proto::OrchestrationMode::SingleModel => {
-                wisp_proto::OrchestrationMode::SingleModel
-            }
-            wisp_proto::OrchestrationMode::Orchestrator => {
-                wisp_proto::OrchestrationMode::Orchestrator
-            }
-            wisp_proto::OrchestrationMode::Auto => {
-                if has_sidecar {
-                    wisp_proto::OrchestrationMode::Orchestrator
-                } else {
-                    wisp_proto::OrchestrationMode::SingleModel
-                }
-            }
-        }
+    pub fn has_side_models(&self) -> bool {
+        self.model_endpoints.values().any(|ep| ep.llama.side)
     }
 
     /// Return Tokio daemon worker thread count matched to active mode or `profile`.
@@ -420,29 +401,36 @@ impl WispConfig {
         self.backend.effective_url()
     }
 
-    /// Return the configured base URL for `fast_backend` if configured.
-    #[must_use]
-    pub fn fast_backend_url(&self) -> Option<String> {
-        self.fast_backend.as_ref().map(BackendConfig::effective_url)
+    /// Resolve a `--model` argument: a `models` key served by main's server becomes its served
+    /// model name; any other string is passed through as a served model name.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::CoreError::Config`] when the key names a model on a different server.
+    pub fn resolve_model_arg(&self, raw: &str) -> Result<Option<String>, crate::error::CoreError> {
+        let raw = raw.trim();
+        let Some(ep) = self.model_endpoints.get(raw) else {
+            return Ok(Some(raw.to_string()).filter(|s| !s.is_empty()));
+        };
+        let is_main = self.role_keys.main.as_deref() == Some(raw);
+        let same_server = ep.llama.model.is_none()
+            && self.backend.llama.model.is_none()
+            && ep.kind == self.backend.kind
+            && ep.effective_url() == self.backend.effective_url();
+        if is_main || same_server {
+            return Ok(ep.model.clone());
+        }
+        Err(crate::error::CoreError::Config(format!(
+            "--model {raw}: models.{raw} runs on its own server; set roles.main = \"{raw}\" to use it"
+        )))
     }
 
-    /// Return explicit `Think` model override (`models.think` or fallback `backend.model`).
+    /// Served model name of `roles.main` (`models.<key>.name`), if configured.
     #[must_use]
-    pub fn effective_think_model_override(&self) -> Option<&str> {
+    pub fn main_model_override(&self) -> Option<&str> {
         self.models
-            .think
+            .main
             .as_deref()
             .or(self.backend.model.as_deref())
-    }
-
-    /// Return explicit `Fast` model override (`models.fast` or fallback `fast_backend.model`).
-    #[must_use]
-    pub fn effective_fast_model_override(&self) -> Option<&str> {
-        self.models.fast.as_deref().or_else(|| {
-            self.fast_backend
-                .as_ref()
-                .and_then(|fb| fb.model.as_deref())
-        })
     }
 }
 

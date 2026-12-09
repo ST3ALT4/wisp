@@ -6,7 +6,6 @@ mod state;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
@@ -38,7 +37,7 @@ pub struct LoadedLuaState {
     pub tools: Vec<LuaToolDescriptor>,
     /// Registered custom Lua harnesses.
     pub harnesses: Vec<HarnessDescriptor>,
-    /// Named custom child/subagent roles (`setup.orchestrator.roles` + `wisp.register_role`).
+    /// Custom roles registered with `wisp.register_role`.
     pub roles: BTreeMap<String, LuaRoleSpec>,
     /// Custom or overridden machine mode specs (`setup.modes` + `wisp.register_mode`).
     pub modes: BTreeMap<String, LuaModeSpec>,
@@ -349,9 +348,6 @@ pub fn default_worker_capabilities() -> CapabilitySet {
     CapabilitySet::from_iter_caps([Capability::FsRead, Capability::IdeRpc, Capability::Infer])
 }
 
-/// Wrapper sharing a [`LuaWorker`] safely across tasks.
-pub type SharedLuaWorker = Arc<LuaWorker>;
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -418,11 +414,11 @@ end)
 
 wisp.setup({
   profile = "gaming",
-  backend = {
-    kind = "llama_cpp",
-    llama = { port = 8095, lazy_mode = true, extra_args = { "--jinja" } },
+  backends = { laptop = { kind = "llama_cpp" } },
+  models = {
+    small = { file = "/m/3b.gguf", llama = { port = 8095, lazy_mode = true, extra_args = { "--jinja" } } },
   },
-  models = { warmup = "ping" },
+  roles = { main = "small" },
   modes = {
     gaming = { max_ram_pct = 55 },
   },
@@ -479,22 +475,18 @@ wisp.register_harness("mini_custom", {
         assert!(!worker.has_hook(HookEvent::PreToolCall));
         assert_eq!(state.tools.len(), 1);
         assert_eq!(state.harnesses.len(), 1);
-        assert_eq!(
+        let small: crate::LuaModelSpec = serde_json::from_value(
             state
                 .config
                 .models
-                .as_ref()
-                .and_then(|m| m.warmup.as_deref()),
-            Some("ping")
-        );
+                .get("small")
+                .cloned()
+                .ok_or("missing models.small")?,
+        )?;
+        assert_eq!(small.llama.and_then(|l| l.port), Some(8095));
         assert_eq!(
-            state
-                .config
-                .backend
-                .as_ref()
-                .and_then(|b| b.llama.as_ref())
-                .and_then(|l| l.port),
-            Some(8095)
+            state.config.roles.get("main"),
+            Some(&serde_json::json!("small"))
         );
         let gaming = state
             .modes
@@ -586,10 +578,12 @@ wisp.setup({
 local b = require("backend_mod")
 require("sampling_mod")
 wisp.setup({
-  backend = {
-    kind = "openai",
-    url = "https://api.example.com/v1",
-    exec = b,
+  backends = {
+    api = {
+      kind = "openai",
+      url = "https://api.example.com/v1",
+      exec = b,
+    },
   },
   tools = { command_timeout_secs = 45 },
   prompt = {
@@ -612,8 +606,8 @@ wisp.setup({
         assert_eq!(
             state
                 .config
-                .backend
-                .as_ref()
+                .backends
+                .get("api")
                 .and_then(|b| b.exec.as_ref())
                 .and_then(|e| e.cmd.as_deref()),
             Some("llama-server")
@@ -621,8 +615,8 @@ wisp.setup({
         assert_eq!(
             state
                 .config
-                .backend
-                .as_ref()
+                .backends
+                .get("api")
                 .and_then(|b| b.exec.as_ref())
                 .and_then(|e| e.auto_start),
             Some(true)
@@ -661,8 +655,8 @@ return {
         assert_eq!(
             reloaded
                 .config
-                .backend
-                .as_ref()
+                .backends
+                .get("api")
                 .and_then(|b| b.exec.as_ref())
                 .and_then(|e| e.cmd.as_deref()),
             Some("ollama")
@@ -674,7 +668,7 @@ return {
     fn embedded_luals_meta_stub_is_valid_and_documents_core_api() {
         assert!(crate::WISP_META_LUA.starts_with("---@meta wisp"));
         assert!(crate::WISP_META_LUA.contains("daily_driver"));
-        assert!(crate::WISP_META_LUA.contains("WispBackendConfig"));
+        assert!(crate::WISP_META_LUA.contains("WispBackendSpec"));
         assert!(crate::WISP_META_LUA.contains("wisp.setup"));
     }
 }

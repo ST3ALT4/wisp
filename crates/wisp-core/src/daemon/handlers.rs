@@ -8,8 +8,8 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 use uuid::Uuid;
 use wisp_proto::{
-    AgentEvent, AskRequest, MAX_RPC_LINE_BYTES, ModelTier, PROTOCOL_VERSION, ReasoningEffort,
-    ResidencyPolicy, RpcMethod, RpcPayload, RpcRequest, RpcResponse, RunRequest, SessionSummary,
+    AgentEvent, AskRequest, MAX_RPC_LINE_BYTES, PROTOCOL_VERSION, RpcMethod, RpcPayload,
+    RpcRequest, RpcResponse, RunRequest, SessionSummary,
 };
 
 use super::ipc::{send_error, send_event, send_frame};
@@ -17,8 +17,9 @@ use super::runtime::DaemonRuntime;
 use crate::agent::{AgentLoopContext, run_agent_loop};
 use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
+use crate::inference::sampling::sampling_for_effort;
 use crate::inference::{ChatMessage, ChatRequest, CollectedDelta, collect_stream_events};
-use crate::router::TurnRouter;
+use crate::routing::{MAIN_ROLE, default_effort};
 use crate::store::unix_epoch_secs;
 use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config, resolve_harness_cpus};
 
@@ -149,35 +150,35 @@ async fn send_result(
 async fn handle_ask(
     rt: &Arc<DaemonRuntime>,
     req_id: &str,
-    ask: AskRequest,
+    mut ask: AskRequest,
     framed: &mut Framed<UnixStream, LinesCodec>,
 ) -> Result<(), CoreError> {
     let _infer_permit = rt
-        .inference_semaphore
+        .gates
+        .main
         .acquire()
         .await
         .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?;
 
     let cfg = rt.config.read().await.clone();
+    if let Some(raw) = ask.model_override.take() {
+        ask.model_override = cfg.resolve_model_arg(&raw)?;
+    }
     let host = probe_host_for_config(&cfg);
-    let (models, _) = rt.discover_models_cached(false).await?;
+    let models = rt.discover_models_cached(false).await?;
     if models.is_empty() && ask.model_override.is_none() {
         return Err(CoreError::NoModelsAvailable);
     }
 
-    let tier = ask.tier.unwrap_or(cfg.models.default_tier);
     let profile = compute_adaptive_profile(&host, &models, &cfg, ask.model_override.as_deref());
     let model = ask
         .model_override
         .clone()
-        .or_else(|| match tier {
-            ModelTier::Fast => profile.selected_fast_model.clone(),
-            ModelTier::Think => profile.selected_think_model.clone(),
-        })
+        .or_else(|| profile.selected_model.clone())
         .ok_or(CoreError::NoModelsAvailable)?;
 
     let primary_provider = rt.primary_provider().await;
-    if profile.residency_policy != ResidencyPolicy::CoResident {
+    {
         let mut active = rt.active_model.lock().await;
         if let Some(prev) = active.as_deref()
             && prev != model
@@ -192,7 +193,7 @@ async fn handle_ask(
     let summary = SessionSummary {
         id: session_id.clone(),
         cwd: ask.cwd.clone(),
-        tier,
+        role: MAIN_ROLE.to_string(),
         model: model.clone(),
         title: derive_title(&ask.prompt),
         created_at: unix_epoch_secs(),
@@ -200,22 +201,7 @@ async fn handle_ask(
     let mut log_events =
         begin_rpc_session(rt, framed, req_id, &summary, &full_prompt, &profile).await?;
 
-    let route = TurnRouter::route(
-        &ask.prompt,
-        ask.stdin_context.as_deref(),
-        false,
-        0,
-        if tier == ModelTier::Fast {
-            Some(ReasoningEffort::Off)
-        } else {
-            None
-        },
-    );
-
-    let keep_alive = Some(match profile.residency_policy {
-        ResidencyPolicy::CoResident => "5m".to_string(),
-        ResidencyPolicy::SwapOnTierChange | ResidencyPolicy::SingleModelOnly => "2m".to_string(),
-    });
+    let effort = default_effort(None, None, 0);
 
     let sys_prompt = cfg.prompt.system.clone().unwrap_or_else(|| {
         "You are wisp, a concise, accurate coding assistant. Answer directly without fluff."
@@ -230,12 +216,12 @@ async fn handle_ask(
         ]),
         num_ctx: profile.max_num_ctx,
         num_thread: profile.inference_threads,
-        keep_alive,
+        keep_alive: None,
         id_slot: Some(cfg.models.primary_slot),
         cache_prompt: true,
-        reasoning_effort: Some(route.effort),
+        reasoning_effort: Some(effort),
         preserve_thinking: false,
-        sampling: cfg.sampling.apply(route.effort, route.sampling),
+        sampling: sampling_for_effort(effort, None, &cfg.sampling),
         tools: Arc::new(Vec::new()),
         tools_raw_json: None,
         tool_choice: None,
@@ -297,7 +283,7 @@ async fn handle_ask(
 async fn handle_run(
     rt: &Arc<DaemonRuntime>,
     req_id: &str,
-    run_req: RunRequest,
+    mut run_req: RunRequest,
     framed: &mut Framed<UnixStream, LinesCodec>,
 ) -> Result<(), CoreError> {
     let mut cfg = rt.config.read().await.clone();
@@ -306,33 +292,28 @@ async fn handle_run(
     let lua_worker = rt
         .resolve_lua_worker_for_cwd(Path::new(&run_req.cwd), &mut cfg, &harness_cpus)
         .await?;
+    if let Some(raw) = run_req.model_override.take() {
+        run_req.model_override = cfg.resolve_model_arg(&raw)?;
+    }
 
-    let (models, fast_discovered_model) = rt.discover_models_cached(false).await?;
+    let models = rt.discover_models_cached(false).await?;
     if models.is_empty() && run_req.model_override.is_none() {
         return Err(CoreError::NoModelsAvailable);
     }
 
     let profile = compute_adaptive_profile(&host, &models, &cfg, run_req.model_override.as_deref());
-    let think_model = run_req
+    let main_model = run_req
         .model_override
         .clone()
-        .or_else(|| profile.selected_think_model.clone())
-        .or_else(|| profile.selected_fast_model.clone())
+        .or_else(|| profile.selected_model.clone())
         .ok_or(CoreError::NoModelsAvailable)?;
 
-    let fast_model = cfg
-        .effective_fast_model_override()
-        .map(ToString::to_string)
-        .or(fast_discovered_model)
-        .or_else(|| profile.selected_fast_model.clone());
-
     let session_id = Uuid::new_v4().to_string();
-    let tier = run_req.tier.unwrap_or(cfg.models.default_tier);
     let summary = SessionSummary {
         id: session_id.clone(),
         cwd: run_req.cwd.clone(),
-        tier,
-        model: think_model.clone(),
+        role: MAIN_ROLE.to_string(),
+        model: main_model.clone(),
         title: derive_title(&run_req.prompt),
         created_at: unix_epoch_secs(),
     };
@@ -341,7 +322,13 @@ async fn handle_run(
 
     let (tx, rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
     let primary_provider = rt.primary_provider().await;
-    let fast_provider = rt.sidecar_provider().await;
+    let advisor_provider = match cfg.advisor.as_ref() {
+        Some(a) if cfg.role_keys.main.as_deref() == Some(a.model_key.as_str()) => {
+            Some(Arc::clone(&primary_provider))
+        }
+        Some(a) => Some(crate::build_provider_for_backend(&a.backend)?),
+        None => None,
+    };
 
     let run_future = run_agent_loop(
         AgentLoopContext {
@@ -350,12 +337,10 @@ async fn handle_run(
             config: &cfg,
             profile: &profile,
             harness_cpus: &harness_cpus,
-            think_provider: primary_provider,
-            fast_provider,
-            think_model,
-            fast_model,
-            inference_semaphore: Arc::clone(&rt.inference_semaphore),
-            fast_semaphore: Arc::clone(&rt.fast_semaphore),
+            main_provider: primary_provider,
+            main_model,
+            advisor_provider,
+            gates: rt.gates.clone(),
             lua_worker: Some(lua_worker),
             child_manager: Some(Arc::clone(&rt.child_manager)),
         },
@@ -396,7 +381,7 @@ async fn begin_rpc_session(
 
     let ev_started = AgentEvent::SessionStarted {
         session_id: summary.id.clone(),
-        tier: summary.tier,
+        role: summary.role.clone(),
         model: summary.model.clone(),
         cwd: summary.cwd.clone(),
     };
@@ -419,12 +404,16 @@ where
     Fut: std::future::Future<Output = Result<T, CoreError>>,
 {
     tokio::pin!(fut);
+    // Once every sender is gone `recv()` is instantly `None`; keep selecting on it and the
+    // biased loop would spin forever without polling `fut` again.
+    let mut rx_open = true;
     loop {
         tokio::select! {
             biased;
-            maybe_ev = rx.recv() => {
-                if let Some(ev) = maybe_ev {
-                    send_event(framed, req_id, &ev).await?;
+            maybe_ev = rx.recv(), if rx_open => {
+                match maybe_ev {
+                    Some(ev) => send_event(framed, req_id, &ev).await?,
+                    None => rx_open = false,
                 }
             }
             res = &mut fut => {
@@ -481,5 +470,31 @@ fn derive_title(prompt: &str) -> String {
         "Untitled session".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_completes_after_event_senders_drop_early()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (a, _b) = UnixStream::pair()?;
+        let mut framed = Framed::new(a, LinesCodec::new());
+        let (tx, rx) = tokio::sync::mpsc::channel::<AgentEvent>(4);
+        let fut = async move {
+            drop(tx);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok::<u32, CoreError>(7)
+        };
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream_rpc_events(fut, rx, &mut framed, "r"),
+        )
+        .await??;
+        assert_eq!(out, 7);
+        Ok(())
     }
 }

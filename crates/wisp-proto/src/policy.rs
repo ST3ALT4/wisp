@@ -4,26 +4,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// User-facing inference routing tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelTier {
-    /// Low-latency tier for quick summaries, commit messages, and inline completions.
-    Fast,
-    /// Higher-capability tier for multi-step coding, patching, and verification.
-    #[default]
-    Think,
-}
-
-impl fmt::Display for ModelTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fast => f.write_str("fast"),
-            Self::Think => f.write_str("think"),
-        }
-    }
-}
-
 /// Model capability bucket derived from parameter count and footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,28 +67,6 @@ impl fmt::Display for BackendKind {
             Self::LlamaCpp => f.write_str("llama_cpp"),
             Self::OpenAi => f.write_str("openai"),
             Self::Mock => f.write_str("mock"),
-        }
-    }
-}
-
-/// Memory residency strategy for local models across `Fast` and `Think` tiers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResidencyPolicy {
-    /// Keep only a single lightest-viable model loaded across tiers.
-    SingleModelOnly,
-    /// Unload the inactive tier model before loading the other to avoid swap thrashing.
-    SwapOnTierChange,
-    /// Enough RAM headroom exists to keep both tier models warm simultaneously.
-    CoResident,
-}
-
-impl fmt::Display for ResidencyPolicy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SingleModelOnly => f.write_str("single_model_only"),
-            Self::SwapOnTierChange => f.write_str("swap_on_tier_change"),
-            Self::CoResident => f.write_str("co_resident"),
         }
     }
 }
@@ -193,45 +151,6 @@ impl Default for SamplingParams {
     }
 }
 
-/// CPU core scheduling policy between `Think` and co-resident `Fast` subagents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubagentSchedulingMode {
-    /// Reserve one physical core + SMT sibling(s) for concurrent `Fast` subagents.
-    #[default]
-    ReservedCoreConcurrent,
-    /// Give `Think` all primary compute cores and serialize `Fast` + `Think` calls.
-    SerializedCompute,
-}
-
-impl fmt::Display for SubagentSchedulingMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ReservedCoreConcurrent => f.write_str("reserved_core"),
-            Self::SerializedCompute => f.write_str("serialized"),
-        }
-    }
-}
-
-/// Orchestrator delegation target role.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DelegationRole {
-    /// Lightweight `0.5B-1B` worker for triage, compaction, and leaf tasks.
-    FastWorker,
-    /// Primary high-capability model pinned to Slot 0.
-    ThinkPrimary,
-}
-
-impl fmt::Display for DelegationRole {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::FastWorker => f.write_str("fast_worker"),
-            Self::ThinkPrimary => f.write_str("think_primary"),
-        }
-    }
-}
-
 /// Startup warm-up mode for pre-faulting mmap'd weights/n-gram pages and Slot 0 KV cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -296,30 +215,7 @@ impl fmt::Display for MachineProfile {
     }
 }
 
-/// Orchestration topology governing single-model vs coordinator + child execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrchestrationMode {
-    /// Automatically delegate leaf/compaction tasks when a sidecar/child model fits RAM headroom.
-    #[default]
-    Auto,
-    /// Run strictly on the primary active model with zero child offload or model swapping.
-    SingleModel,
-    /// Always run as a coordinator delegating leaf/role tasks to configured child workers.
-    Orchestrator,
-}
-
-impl fmt::Display for OrchestrationMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => f.write_str("auto"),
-            Self::SingleModel => f.write_str("single_model"),
-            Self::Orchestrator => f.write_str("orchestrator"),
-        }
-    }
-}
-
-/// Resource lifetime policy applied after an orchestrator child worker finishes a turn.
+/// Resource lifetime policy applied after a managed role server finishes a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildLifelinePolicy {

@@ -58,6 +58,9 @@ pub struct IdeCapabilities {
     pub diagnostics: bool,
     /// Adapter can reload open buffers after on-disk edits.
     pub buffer_reload: bool,
+    /// Adapter wants coarse run-progress `event` notifications (statusline, notifications).
+    #[serde(default)]
+    pub events: bool,
 }
 
 /// Editor-agnostic context snapshot extracted from the connected IDE.

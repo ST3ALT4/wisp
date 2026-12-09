@@ -9,7 +9,7 @@
 | Guide | What You'll Learn |
 | :--- | :--- |
 | **[Complete User & Developer Guide](docs/GUIDE.md)** | End-to-end setup, local UDS `llama-server`, `backend.exec`, modular Lua, custom `sysinfo` modes, prompt/sampling tuning, and Neovim usage |
-| **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, orchestrator & child lifelines, and `WISP_*` env vars |
+| **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, `backends` → `models` → `roles`, the advisor, and `WISP_*` env vars |
 | **[CLI Reference](docs/CLI_REFERENCE.md)** | The 9 `wisp` commands, `--json` / `--color` rules, and the 9 built-in tools |
 | **[LuaJIT & Modular Config Guide](docs/LUA_GUIDE.md)** | Minimal `init.lua`, `lua/*.lua` (`require`), `wisp trust`, `wisp.register_mode` + `wisp.sys.info()`, lifecycle hooks, custom roles/tools/harnesses, and Host SDK |
 | **[Universal IDE Protocol](docs/IDE_PROTOCOL.md)** | NDJSON over Unix Domain Socket contract (`SocketIdeBridge`) for connecting any external editor |
@@ -24,7 +24,7 @@
 ### Requirements
 - **Rust toolchain** (`>= 1.89`, Edition `2024`) to build `wisp`
 - **Inference backend** running locally (Unix socket / TCP) or on a Tailscale machine:
-  - [`llama.cpp` (`llama-server`)](https://github.com/ggml-org/llama.cpp) *(recommended for KV slot pinning, speculative decoding, and `wisp server` / `auto_start` management)*, or
+  - [`llama.cpp` (`llama-server`)](https://github.com/ggml-org/llama.cpp) *(recommended for KV slot pinning, speculative decoding, and `wisp server` management)*, or
   - [Ollama](https://ollama.com/), or
   - Any OpenAI-compatible server launched via `backend.exec` in Lua
 - **Optional:**
@@ -83,43 +83,47 @@ wisp doctor --no-daemon
 
 ### Step 3 — Connect Your Model Backend
 
-#### Option A: Local `llama-server` (Linux Unix Socket Default)
-On Linux, `wisp` defaults `backend.url` to `$XDG_RUNTIME_DIR/wisp-llama.sock` (`unix://...`) when `backend.kind = "llama_cpp"`. Set `backend.model` in `~/.config/wisp/init.lua`, and let `wisp` pin `-t`, `-c`, `-fa`, and `taskset` CPU affinity:
-
-```bash
-# Inspect the generated launch command
-wisp server cmd --model /path/to/model.gguf
-
-# Launch detached llama-server manually (or set `backend.llama.auto_start = true` in init.lua)
-wisp server start
-```
-
-#### Option B: `Ollama`, OpenAI-Compatible, or Custom Backend Runner (`backend.exec`)
-In `~/.config/wisp/init.lua`:
+#### Option A: Local GGUF (wisp manages `llama-server`)
+Config has three layers: `backends` (where), `models` (what), `roles` (who does what). In `~/.config/wisp/init.lua`:
 
 ```lua
 wisp.setup({
-  profile = "daily_driver", -- defined explicitly in lua/profiles.lua
-  backend = {
-    kind = "openai", -- "llama_cpp" | "ollama" | "openai" | "mock"
-    url = "https://api.openai.com/v1",
-    model = "gpt-4o-mini",
-    api_key_env = "OPENAI_API_KEY",
-    -- Or use `exec = { cmd = "...", args = {...}, auto_start = true }` for any local server
-  },
+  backends = { laptop = { kind = "llama_cpp" } },
+  models = { small = { file = "~/models/qwen2.5-coder-3b-q4_k_m.gguf" } },
+  roles = { main = "small" },
 })
 ```
 
-#### Option C: Remote Machine over Tailscale
-Expose `llama-server`, `Ollama`, or any OpenAI-compatible server on the remote host's Tailscale interface (`100.x.y.z` or MagicDNS hostname), then point `wisp` to that `http://` or `https://` URL (`wisp` uses HTTP/1.1 `TCP_NODELAY`, `30s` keepalive, `hyper-rustls` for TLS, and `5s`/`8s` timeouts):
+wisp starts a core-pinned `llama-server` per model on `unix://$XDG_RUNTIME_DIR/wisp-<key>.sock`:
+
+```bash
+wisp server cmd      # print the exact launch command
+wisp server bench    # measure threads + speculative decoding, print settings to paste
+```
+
+#### Option B: Small model works, big model advises
+The small model runs every step. A bigger one, local or on another machine over Tailscale, is consulted through an `ask_advisor` tool, or automatically when verification keeps failing:
 
 ```lua
 wisp.setup({
-  profile = "daily_driver",
-  backend = {
-    kind = "llama_cpp",
-    url = "http://my-workstation.tailnet-abc.ts.net:8080",
+  backends = {
+    laptop = { kind = "llama_cpp" },
+    tower  = { kind = "llama_cpp", url = "http://my-workstation.tailnet-abc.ts.net:8080" },
   },
+  models = {
+    small = { backend = "laptop", file = "~/models/qwen2.5-coder-3b-q4_k_m.gguf" },
+    big   = { backend = "tower", name = "qwen2.5-coder-14b" },
+  },
+  roles = { main = "small", advisor = "big" },
+})
+```
+
+#### Option C: Ollama / OpenAI-compatible
+```lua
+wisp.setup({
+  backends = { api = { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY" } },
+  models = { mini = { name = "gpt-4o-mini" } },
+  roles = { main = "mini" },
 })
 ```
 
@@ -146,7 +150,7 @@ wisp run --auto-approve --max-steps 4 "Refactor parse_config"
 wisp run --harness quick_ask "What does ChildLifecycleManager do?"
 ```
 
-Orchestration mode, child lifelines, reasoning effort, and tiers live in `init.lua`, not in flags. Extra output such as the stats footer comes from `lua/ui.lua` (see the [Lua guide](docs/LUA_GUIDE.md#cli-output-is-yours-lua-ui)).
+Roles, routing, role-server lifelines and reasoning effort live in `init.lua`, not in flags. Extra output such as the stats footer comes from `lua/ui.lua` (see the [Lua guide](docs/LUA_GUIDE.md#cli-output-is-yours-lua-ui)).
 
 ### Daemon & Sessions
 
@@ -171,7 +175,7 @@ Neovim integration lives in the standalone [`wisp.nvim`](../wisp.nvim) repositor
 | [`crates/wisp-proto`](crates/wisp-proto) | Pure DTOs, UDS NDJSON RPC protocol frames, telemetry structs, and error codes |
 | [`crates/wisp-ide`](crates/wisp-ide) | Editor-agnostic `IdeBridge` trait, `SocketIdeBridge` (UDS NDJSON), `LspQuery` contract, and capability flags |
 | [`crates/wisp-lua`](crates/wisp-lua) | Out-of-process sandboxed `/usr/bin/luajit` worker, modular `lua/*.lua` loader, bitmask hooks, and SDK RPC bridge |
-| [`crates/wisp-core`](crates/wisp-core) | `sysprobe`, `AdaptiveProfile`, `hyper` HTTP/1.1 + UDS client, orchestrator, `ChildLifecycleManager`, 9 dev-env/file tools, verify pipeline, plain-text store, and daemon |
+| [`crates/wisp-core`](crates/wisp-core) | `sysprobe`, `AdaptiveProfile`, `hyper` HTTP/1.1 + UDS client, role registry, `ChildLifecycleManager`, 9 dev-env/file tools, verify pipeline, plain-text store, and daemon |
 | [`crates/wisp-cli`](crates/wisp-cli) | `wisp` binary entrypoint, sync UDS client, daemon spawner, server manager, and adaptive terminal UI |
 
 Run the offline verification suite anytime (all HTTP/UDS/Lua tests use deterministic mocks and temporary directories):

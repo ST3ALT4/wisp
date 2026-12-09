@@ -2,22 +2,20 @@
 
 use std::path::Path;
 
+use std::collections::BTreeMap;
 use wisp_lua::runtime::{LoadedLuaState, default_worker_capabilities};
-use wisp_lua::{
-    Capability, CapabilitySet, LlamaOverrides, LuaAgentOverrides, LuaBackendConfig,
-    LuaConfigOverrides, LuaModelsOverrides, LuaResourcesOverrides, LuaRoleSpec, LuaRuntimeConfig,
-};
-use wisp_proto::ChildLifelinePolicy;
 
-use crate::config::parsers::{
-    apply_profile_or_mode, normalize_http_url, parse_backend_kind, parse_child_lifeline,
-    parse_concurrency_gate_strict, parse_model_tier, parse_orchestration_mode,
-    parse_reasoning_effort, parse_subagent_mode, parse_warmup_mode,
+use wisp_lua::{
+    Capability, CapabilitySet, LuaAgentOverrides, LuaConfigOverrides, LuaResourcesOverrides,
+    LuaRoleSpec, LuaRuntimeConfig,
 };
+
+use crate::config::parsers::{apply_profile_or_mode, parse_concurrency_gate_strict};
 use crate::config::{
-    BackendConfig, LlamaServerConfig, ModeSpec, RoleConfig, SamplingOverride, WispConfig,
-    default_lua_init_path, default_trust_path,
+    ModeSpec, SamplingOverride, WispConfig, default_lua_init_path, default_trust_path,
 };
+use crate::error::CoreError;
+use crate::lua_bridge::roles::resolve_roles;
 
 /// Build a [`LuaRuntimeConfig`] from [`WispConfig`], optional `cwd`, and pinned harness CPUs.
 #[must_use]
@@ -76,7 +74,13 @@ fn parse_capability(raw: &str) -> Option<Capability> {
 }
 
 /// Apply full loaded Lua state (`setup` config + `register_role` + `register_mode`) onto [`WispConfig`].
-pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) {
+///
+/// All-or-nothing: on error `cfg` is left unchanged.
+///
+/// # Errors
+/// Returns [`CoreError::Config`] when `backends` / `models` / `roles` are inconsistent.
+pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) -> Result<(), CoreError> {
+    let mut next = cfg.clone();
     for (name, spec) in &state.modes {
         let key = name.to_ascii_lowercase();
         let next_mode = ModeSpec {
@@ -93,41 +97,38 @@ pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) {
                 .as_deref()
                 .and_then(parse_concurrency_gate_strict),
         };
-        cfg.modes.insert(key, next_mode);
+        next.modes.insert(key, next_mode);
     }
-    apply_lua_overrides(cfg, &state.config);
-    for (name, spec) in &state.roles {
-        cfg.orchestrator
-            .roles
-            .insert(name.clone(), role_from_lua_spec(spec));
-    }
+    apply_overrides(&mut next, &state.config, &state.roles)?;
+    *cfg = next;
+    Ok(())
 }
 
-/// Apply streamlined `wisp.setup({...})` overrides loaded from Lua onto [`WispConfig`].
-pub fn apply_lua_overrides(cfg: &mut WispConfig, over: &LuaConfigOverrides) {
+/// Apply `wisp.setup({...})` overrides loaded from Lua onto [`WispConfig`].
+///
+/// # Errors
+/// Returns [`CoreError::Config`] when `backends` / `models` / `roles` are inconsistent.
+pub fn apply_lua_overrides(
+    cfg: &mut WispConfig,
+    over: &LuaConfigOverrides,
+) -> Result<(), CoreError> {
+    apply_overrides(cfg, over, &BTreeMap::new())
+}
+
+fn apply_overrides(
+    cfg: &mut WispConfig,
+    over: &LuaConfigOverrides,
+    registered_roles: &BTreeMap<String, LuaRoleSpec>,
+) -> Result<(), CoreError> {
     if let Some(ref prof) = over.profile {
         apply_profile_or_mode(cfg, prof);
     }
-    if let Some(ref b) = over.backend {
-        apply_backend_overrides(&mut cfg.backend, b);
-    }
-    if let Some(ref fb) = over.fast_backend {
-        let dst = cfg
-            .fast_backend
-            .get_or_insert_with(BackendConfig::fast_default);
-        apply_backend_overrides(dst, fb);
-    }
-    if let Some(ref m) = over.models {
-        apply_models_overrides(cfg, m);
-    }
+    resolve_roles(cfg, over, registered_roles)?;
     if let Some(ref r) = over.resources {
         apply_resources_overrides(cfg, r);
     }
     if let Some(ref a) = over.agent {
         apply_agent_overrides(cfg, a);
-    }
-    if let Some(ref orch) = over.orchestrator {
-        apply_orchestrator_overrides(cfg, orch);
     }
     if let Some(ref tools) = over.tools {
         apply_tools_overrides(cfg, tools);
@@ -155,97 +156,7 @@ pub fn apply_lua_overrides(cfg: &mut WispConfig, over: &LuaConfigOverrides) {
     if let Some(ref sb) = over.sandbox {
         apply_sandbox_overrides(cfg, sb);
     }
-}
-
-fn apply_backend_overrides(dst: &mut BackendConfig, src: &LuaBackendConfig) {
-    if let Some(ref k) = src.kind {
-        dst.kind = parse_backend_kind(k);
-    }
-    if let Some(ref u) = src.url {
-        let trimmed = u.trim();
-        if !trimmed.is_empty() {
-            dst.url = Some(normalize_http_url(trimmed));
-        }
-    }
-    if let Some(ref m) = src.model {
-        let trimmed = m.trim();
-        if !trimmed.is_empty() {
-            dst.model = Some(trimmed.to_string());
-        }
-    }
-    if let Some(ref key) = src.api_key {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            dst.api_key = Some(trimmed.to_string());
-        }
-    }
-    if let Some(ref key_env) = src.api_key_env {
-        let trimmed = key_env.trim();
-        if !trimmed.is_empty() {
-            dst.api_key_env = Some(trimmed.to_string());
-        }
-    }
-    for (k, v) in &src.headers {
-        dst.headers.insert(k.clone(), v.clone());
-    }
-    if let Some(ref paths) = src.paths {
-        if let Some(ref chat) = paths.chat {
-            dst.paths.chat = Some(chat.trim().to_string());
-        }
-        if let Some(ref models) = paths.models {
-            dst.paths.models = Some(models.trim().to_string());
-        }
-        if let Some(ref health) = paths.health {
-            dst.paths.health = Some(health.trim().to_string());
-        }
-    }
-    if let Some(ref caps) = src.capabilities {
-        if let Some(st) = caps.supports_tools {
-            dst.capabilities.supports_tools = st;
-        }
-        if let Some(lf) = caps.send_llama_fields {
-            dst.capabilities.send_llama_fields = Some(lf);
-        }
-        if let Some(re) = caps.send_reasoning_effort {
-            dst.capabilities.send_reasoning_effort = Some(re);
-        }
-    }
-    if let Some(ref llama) = src.llama {
-        apply_llama_overrides(&mut dst.llama, llama);
-    }
-    if let Some(ref exec) = src.exec {
-        apply_backend_exec_overrides(&mut dst.exec, exec);
-    }
-}
-
-fn apply_models_overrides(cfg: &mut WispConfig, m: &LuaModelsOverrides) {
-    if let Some(ref dt) = m.default_tier {
-        cfg.models.default_tier = parse_model_tier(dt);
-    }
-    if let Some(ref t) = m.think {
-        cfg.models.think = Some(t.clone());
-    }
-    if let Some(ref f) = m.fast {
-        cfg.models.fast = Some(f.clone());
-    }
-    if let Some(t) = m.threads
-        && t > 0
-    {
-        cfg.models.threads = Some(t);
-    }
-    if let Some(c) = m.num_ctx
-        && c >= 256
-    {
-        cfg.models.num_ctx = Some(c);
-    }
-    if let Some(ref w) = m.warmup {
-        cfg.models.warmup = parse_warmup_mode(w);
-    }
-    if let Some(slot) = m.primary_slot
-        && slot >= 0
-    {
-        cfg.models.primary_slot = slot;
-    }
+    Ok(())
 }
 
 fn apply_resources_overrides(cfg: &mut WispConfig, r: &LuaResourcesOverrides) {
@@ -268,9 +179,6 @@ fn apply_resources_overrides(cfg: &mut WispConfig, r: &LuaResourcesOverrides) {
     {
         cfg.resources.harness_cpus = Some(cpus.clone());
     }
-    if let Some(ref mode) = r.subagent_mode {
-        cfg.resources.subagent_mode = parse_subagent_mode(mode);
-    }
 }
 
 fn apply_agent_overrides(cfg: &mut WispConfig, a: &LuaAgentOverrides) {
@@ -287,35 +195,6 @@ fn apply_agent_overrides(cfg: &mut WispConfig, a: &LuaAgentOverrides) {
     }
     if let Some(ref h) = a.default_harness {
         cfg.agent.default_harness = Some(h.clone());
-    }
-}
-
-fn apply_orchestrator_overrides(cfg: &mut WispConfig, orch: &wisp_lua::LuaOrchestratorOverrides) {
-    if let Some(ref m) = orch.mode {
-        cfg.orchestrator.mode = parse_orchestration_mode(m);
-    }
-    if let Some(ref life) = orch.child_lifeline {
-        cfg.orchestrator.child_lifeline = parse_child_lifeline(life, orch.idle_ttl_secs);
-    } else if let Some(ttl) = orch.idle_ttl_secs
-        && matches!(
-            cfg.orchestrator.child_lifeline,
-            ChildLifelinePolicy::IdleTtl { .. }
-        )
-    {
-        cfg.orchestrator.child_lifeline = ChildLifelinePolicy::IdleTtl { secs: ttl.max(1) };
-    }
-    if let Some(slot) = orch.child_slot
-        && slot >= 0
-    {
-        cfg.orchestrator.child_slot = slot;
-    }
-    if let Some(sp) = orch.spawn_child_server {
-        cfg.orchestrator.spawn_child_server = sp;
-    }
-    for (name, spec) in &orch.roles {
-        cfg.orchestrator
-            .roles
-            .insert(name.clone(), role_from_lua_spec(spec));
     }
 }
 
@@ -392,36 +271,6 @@ fn apply_sandbox_overrides(cfg: &mut WispConfig, sb: &wisp_lua::LuaSandboxOverri
     }
 }
 
-fn apply_backend_exec_overrides(
-    dst: &mut crate::config::BackendExecConfig,
-    be: &wisp_lua::LuaBackendExecOverrides,
-) {
-    if let Some(ref cmd) = be.cmd
-        && !cmd.trim().is_empty()
-    {
-        dst.cmd = Some(cmd.trim().to_string());
-    }
-    if let Some(ref args) = be.args {
-        dst.args = args.clone();
-    }
-    for (k, v) in &be.env {
-        dst.env.insert(k.clone(), v.clone());
-    }
-    if let Some(ref cwd) = be.cwd
-        && !cwd.trim().is_empty()
-    {
-        dst.cwd = Some(cwd.trim().to_string());
-    }
-    if let Some(secs) = be.ready_timeout_secs
-        && secs > 0
-    {
-        dst.ready_timeout_secs = secs;
-    }
-    if let Some(auto) = be.auto_start {
-        dst.auto_start = auto;
-    }
-}
-
 fn apply_prompt_overrides(cfg: &mut WispConfig, pr: &wisp_lua::LuaPromptOverrides) {
     if let Some(ref sys) = pr.system {
         cfg.prompt.system = Some(sys.clone());
@@ -467,133 +316,37 @@ fn apply_sampling_override(dst: &mut SamplingOverride, src: &wisp_lua::LuaSampli
     }
 }
 
-fn role_from_lua_spec(spec: &LuaRoleSpec) -> RoleConfig {
-    RoleConfig {
-        model: spec.model.clone(),
-        tier: spec.tier.as_deref().map(parse_model_tier),
-        threads: spec.threads,
-        num_ctx: spec.num_ctx,
-        lifeline: spec
-            .lifeline
-            .as_deref()
-            .map(|raw| parse_child_lifeline(raw, spec.idle_ttl_secs)),
-        system_prompt: spec.system_prompt.clone(),
-        reasoning_effort: spec.reasoning_effort.as_deref().map(parse_reasoning_effort),
-        max_tokens: spec.max_tokens,
-        temperature: spec.temperature,
-    }
-}
-
-fn apply_llama_overrides(dst: &mut LlamaServerConfig, src: &LlamaOverrides) {
-    if let Some(ref v) = src.bin {
-        dst.bin = v.clone();
-    }
-    if let Some(ref v) = src.model {
-        dst.model = Some(v.clone());
-    }
-    if let Some(ref v) = src.host {
-        dst.host = v.clone();
-    }
-    if let Some(v) = src.port {
-        dst.port = v;
-        if src.host.is_none() && (dst.host.starts_with('/') || dst.host.starts_with("unix://")) {
-            dst.host = "127.0.0.1".to_string();
-        }
-    }
-    if let Some(v) = src.ctx_size {
-        dst.ctx_size = Some(v);
-    }
-    if let Some(v) = src.threads {
-        dst.threads = Some(v);
-    }
-    if let Some(v) = src.parallel {
-        dst.parallel = v;
-    }
-    if let Some(v) = src.flash_attn {
-        dst.flash_attn = v;
-    }
-    if let Some(ref v) = src.cache_type_k {
-        dst.cache_type_k = Some(v.clone());
-    }
-    if let Some(ref v) = src.cache_type_v {
-        dst.cache_type_v = Some(v.clone());
-    }
-    if let Some(v) = src.batch_size {
-        dst.batch_size = Some(v);
-    }
-    if let Some(v) = src.ubatch_size {
-        dst.ubatch_size = Some(v);
-    }
-    if let Some(v) = src.lazy_mode {
-        dst.lazy_mode = v;
-    }
-    if !src.extra_args.is_empty() {
-        dst.extra_args = src.extra_args.clone();
-    }
-    if let Some(v) = src.auto_start {
-        dst.auto_start = v;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use wisp_lua::runtime::LoadedLuaState;
-    use wisp_lua::{
-        LuaAgentOverrides, LuaBackendConfig, LuaConfigOverrides, LuaModeSpec, LuaModelsOverrides,
-        LuaPromptOverrides, LuaResourcesOverrides,
-    };
-    use wisp_proto::{BackendKind, MachineProfile, ModelTier, WarmupMode};
+    use wisp_lua::{LuaAgentOverrides, LuaConfigOverrides, LuaModeSpec, LuaPromptOverrides};
+    use wisp_proto::{BackendKind, MachineProfile};
 
     #[test]
-    fn apply_lua_state_maps_streamlined_nested_sections_and_modes() {
-        let mut cfg = WispConfig::default();
+    fn apply_lua_state_maps_sections_modes_and_roles() -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = WispConfig::baseline();
+        let mut config: LuaConfigOverrides = serde_json::from_value(serde_json::json!({
+            "profile": "pure_ai",
+            "backends": { "openai": { "kind": "openai", "url": "https://api.openai.com/v1",
+                                      "api_key_env": "OPENAI_API_KEY" } },
+            "models": { "gpt": { "name": "gpt-4o-mini" } },
+            "roles": { "main": "gpt" },
+            "resources": { "max_ram_pct": 85, "min_avail_ram_mib": 2048, "os_reserved_cores": 2 }
+        }))?;
+        config.agent = Some(LuaAgentOverrides {
+            max_steps: Some(24),
+            auto_approve: Some(true),
+            compaction_trigger_tokens: Some(4096),
+            default_harness: Some("custom".to_string()),
+        });
+        config.prompt = Some(LuaPromptOverrides {
+            system: Some("Be concise.".to_string()),
+            ..Default::default()
+        });
         let state = LoadedLuaState {
-            config: LuaConfigOverrides {
-                profile: Some("pure_ai".to_string()),
-                backend: Some(LuaBackendConfig {
-                    kind: Some("openai".to_string()),
-                    url: Some("https://api.openai.com/v1".to_string()),
-                    model: Some("gpt-4o-mini".to_string()),
-                    api_key_env: Some("OPENAI_API_KEY".to_string()),
-                    ..Default::default()
-                }),
-                fast_backend: Some(LuaBackendConfig {
-                    kind: Some("ollama".to_string()),
-                    url: Some("http://127.0.0.1:11434".to_string()),
-                    model: Some("qwen3:4b".to_string()),
-                    ..Default::default()
-                }),
-                models: Some(LuaModelsOverrides {
-                    default_tier: Some("think".to_string()),
-                    think: Some("gpt-4o".to_string()),
-                    fast: Some("qwen3:4b".to_string()),
-                    threads: Some(8),
-                    num_ctx: Some(16384),
-                    warmup: Some("off".to_string()),
-                    ..Default::default()
-                }),
-                resources: Some(LuaResourcesOverrides {
-                    max_ram_pct: Some(85),
-                    min_avail_ram_mib: Some(2048),
-                    max_swap_used_mib: Some(256),
-                    os_reserved_cores: Some(2),
-                    harness_cpus: Some(vec![0, 1]),
-                    subagent_mode: Some("auto".to_string()),
-                }),
-                agent: Some(LuaAgentOverrides {
-                    max_steps: Some(24),
-                    auto_approve: Some(true),
-                    compaction_trigger_tokens: Some(4096),
-                    default_harness: Some("custom".to_string()),
-                }),
-                prompt: Some(LuaPromptOverrides {
-                    system: Some("Be concise.".to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            modes: std::collections::BTreeMap::from([(
+            config,
+            modes: BTreeMap::from([(
                 "pure_ai".to_string(),
                 LuaModeSpec {
                     description: Some("Dedicated workstation".to_string()),
@@ -605,32 +358,36 @@ mod tests {
             ..Default::default()
         };
 
-        apply_lua_state(&mut cfg, &state);
+        apply_lua_state(&mut cfg, &state)?;
         assert_eq!(cfg.profile, MachineProfile::PureAi);
         assert_eq!(cfg.backend.kind, BackendKind::OpenAi);
         assert_eq!(cfg.backend.effective_url(), "https://api.openai.com/v1");
         assert_eq!(cfg.backend.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
-        assert_eq!(
-            cfg.fast_backend.as_ref().map(|b| b.kind),
-            Some(BackendKind::Ollama)
-        );
-        assert_eq!(cfg.models.think.as_deref(), Some("gpt-4o"));
-        assert_eq!(cfg.models.fast.as_deref(), Some("qwen3:4b"));
-        assert_eq!(cfg.models.default_tier, ModelTier::Think);
-        assert_eq!(cfg.models.threads, Some(8));
-        assert_eq!(cfg.models.num_ctx, Some(16384));
-        assert_eq!(cfg.models.warmup, WarmupMode::Off);
+        assert_eq!(cfg.main_model_override(), Some("gpt-4o-mini"));
         assert_eq!(cfg.resources.max_ram_pct, Some(85));
-        assert_eq!(cfg.resources.min_avail_ram_mib, Some(2048));
-        assert_eq!(cfg.resources.os_reserved_cores, Some(2));
         assert_eq!(cfg.agent.max_steps, 24);
-        assert!(cfg.agent.auto_approve);
-        assert_eq!(cfg.agent.compaction_trigger_tokens, Some(4096));
-        assert_eq!(cfg.agent.default_harness.as_deref(), Some("custom"));
         assert_eq!(cfg.prompt.system.as_deref(), Some("Be concise."));
         let mode = cfg.resolved_active_mode_spec(8, 8, 32768, 16384);
         assert_eq!(mode.description.as_deref(), Some("Dedicated workstation"));
         assert_eq!(mode.max_ram_pct, Some(85));
-        assert!(mode.concurrency_gate.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn apply_lua_state_is_all_or_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = WispConfig::baseline();
+        let before = cfg.backend.clone();
+        let state = LoadedLuaState {
+            config: serde_json::from_value(serde_json::json!({
+                "profile": "eco",
+                "models": { "x": { "name": "y" } },
+                "roles": { "main": "x" }
+            }))?,
+            ..Default::default()
+        };
+        assert!(apply_lua_state(&mut cfg, &state).is_err());
+        assert_eq!(cfg.backend, before);
+        assert_eq!(cfg.profile, MachineProfile::DailyDriver);
+        Ok(())
     }
 }

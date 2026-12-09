@@ -68,22 +68,16 @@ pub struct LuaBackendCapabilitiesOverrides {
     pub send_reasoning_effort: Option<bool>,
 }
 
-/// `llama-server` process flags nested inside `backend.llama` / `fast_backend.llama`.
+/// Advanced `llama-server` flags for one managed model (`models.<key>.llama`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlamaOverrides {
     /// Binary path or name.
     pub bin: Option<String>,
-    /// GGUF model file path.
-    pub model: Option<String>,
-    /// Bind host address or Unix socket path.
+    /// Bind host address or Unix socket path (default: per-model Unix socket).
     pub host: Option<String>,
     /// Bind TCP port.
     pub port: Option<u16>,
-    /// Context size (`-c`).
-    pub ctx_size: Option<u32>,
-    /// Thread count (`-t`).
-    pub threads: Option<usize>,
     /// Parallel slots (`-np`).
     pub parallel: Option<u32>,
     /// Enable Flash Attention (`-fa`).
@@ -98,14 +92,18 @@ pub struct LlamaOverrides {
     pub ubatch_size: Option<u32>,
     /// Enable `--lazy-mode on`.
     pub lazy_mode: Option<bool>,
+    /// Reuse KV chunks of at least this many tokens after edits (`--cache-reuse`, default 256, 0 = off).
+    pub cache_reuse: Option<u32>,
+    /// Weight loading mode (`-lm`: `"auto"`, `"mmap"`, `"mlock"`, `"mmap+mlock"`, ...).
+    pub load_mode: Option<String>,
+    /// Busy-poll level `0..=100` while waiting for work (`--poll`).
+    pub poll: Option<u32>,
     /// Arbitrary extra flags passed to `llama-server`.
     #[serde(default, deserialize_with = "deserialize_lua_list")]
     pub extra_args: Vec<String>,
-    /// Auto-launch `llama-server` when unreachable.
-    pub auto_start: Option<bool>,
 }
 
-/// Generic local backend process launcher (`backend.exec` / `fast_backend.exec`).
+/// Generic local backend process launcher (`backends.<name>.exec`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaBackendExecOverrides {
@@ -125,16 +123,14 @@ pub struct LuaBackendExecOverrides {
     pub auto_start: Option<bool>,
 }
 
-/// Unified primary or fast/sidecar backend configuration (`wisp.setup({ backend = ... })`).
+/// Where models run (`wisp.setup({ backends = { <name> = ... } })`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LuaBackendConfig {
-    /// Protocol kind (`"llama_cpp"`, `"ollama"`, `"openai"`, `"mock"`, or aliases like `"vllm"`, `"lmstudio"`, `"openrouter"`, `"custom"`).
+pub struct LuaBackendSpec {
+    /// Protocol kind (`"llama_cpp"`, `"ollama"`, `"openai"`, `"mock"`, or aliases like `"vllm"`, `"lmstudio"`, `"openrouter"`).
     pub kind: Option<String>,
-    /// Endpoint URL (`unix:///...`, `http://...`, `https://...`).
+    /// Endpoint URL (`unix:///...`, `http://...`, `https://...`); omit for wisp-managed `llama_cpp`.
     pub url: Option<String>,
-    /// Default model identifier served by this backend.
-    pub model: Option<String>,
     /// Optional literal Bearer API key (prefer `api_key_env`).
     pub api_key: Option<String>,
     /// Environment variable name holding the Bearer API key.
@@ -146,30 +142,56 @@ pub struct LuaBackendConfig {
     pub paths: Option<LuaBackendPathsOverrides>,
     /// Protocol capability flags.
     pub capabilities: Option<LuaBackendCapabilitiesOverrides>,
-    /// Managed `llama-server` flags (when `kind == "llama_cpp"`).
-    pub llama: Option<LlamaOverrides>,
     /// Generic backend process launcher (works with any backend kind).
     pub exec: Option<LuaBackendExecOverrides>,
 }
 
-/// Model routing, threading, context, and warmup overrides (`wisp.setup({ models = ... })`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Speculative decoding settings for one managed model (`models.<key>.speculative`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LuaModelsOverrides {
-    /// Default model tier (`"think"` or `"fast"`).
-    pub default_tier: Option<String>,
-    /// Explicit `Think` tier model identifier override.
-    pub think: Option<String>,
-    /// Explicit `Fast` tier model identifier override.
-    pub fast: Option<String>,
-    /// Primary inference CPU thread count override.
+pub struct LuaSpeculativeSpec {
+    /// `--spec-type` (`"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"`, `"draft-simple"`, ...).
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    /// Draft model GGUF path (`--spec-draft-model`; implies `draft-simple`).
+    pub draft: Option<String>,
+    /// Maximum drafted tokens per step (`--spec-draft-n-max`).
+    pub max: Option<u32>,
+    /// Minimum drafted tokens per step (`--spec-draft-n-min`).
+    pub min: Option<u32>,
+    /// Minimum draft probability to keep drafting (`--spec-draft-p-min`).
+    pub p_min: Option<f32>,
+    /// Draft model thread count (`-td`).
     pub threads: Option<usize>,
-    /// Context window (`num_ctx`) override.
-    pub num_ctx: Option<u32>,
-    /// Startup warm-up mode (`"prefix"`, `"ping"`, `"off"`).
-    pub warmup: Option<String>,
-    /// Primary KV cache slot ID (`0`).
-    pub primary_slot: Option<i32>,
+}
+
+/// What to load (`wisp.setup({ models = { <key> = ... } })`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaModelSpec {
+    /// Name of the `backends` entry this model runs on.
+    pub backend: Option<String>,
+    /// GGUF file wisp loads into a managed `llama-server` (`llama_cpp` backends without `url`).
+    pub file: Option<String>,
+    /// Model name served by the backend (remote/Ollama/OpenAI).
+    pub name: Option<String>,
+    /// Context window (`-c` / `num_ctx`); default from profile.
+    pub ctx: Option<u32>,
+    /// Decode threads (`-t`); default from profile and sysprobe.
+    pub threads: Option<usize>,
+    /// Prompt-processing threads (`-tb`); default from profile and sysprobe.
+    pub threads_batch: Option<usize>,
+    /// Speculative decoding (managed `llama_cpp` only).
+    pub speculative: Option<LuaSpeculativeSpec>,
+    /// Start this model's managed server when `wispd` starts (default `true`).
+    pub preload: Option<bool>,
+    /// Whether the model handles OpenAI tool calls (default `true`).
+    pub supports_tools: Option<bool>,
+    /// CPU placement of a wisp-managed server: `"main"` (compute cores, default) or `"side"`
+    /// (one reserved core + SMT sibling, so it can run alongside main).
+    pub placement: Option<String>,
+    /// Advanced `llama-server` flags.
+    pub llama: Option<LlamaOverrides>,
 }
 
 /// Hardware and OS safety overrides layered over `profile` (`wisp.setup({ resources = ... })`).
@@ -187,8 +209,6 @@ pub struct LuaResourcesOverrides {
     /// Explicit logical CPU list pinned to `wispd` + tools.
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub harness_cpus: Option<Vec<usize>>,
-    /// Subagent core policy (`"reserved_core"` or `"serialized"`).
-    pub subagent_mode: Option<String>,
 }
 
 /// Multi-turn agent execution defaults (`wisp.setup({ agent = ... })`).
@@ -205,18 +225,12 @@ pub struct LuaAgentOverrides {
     pub default_harness: Option<String>,
 }
 
-/// Custom named agent/child role declared from Lua (`wisp.setup` or `wisp.register_role`).
+/// Custom named role (`roles.<name> = {...}` or `wisp.register_role`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaRoleSpec {
-    /// Target model identifier override.
+    /// Key of the `models` entry this role uses (default: `roles.main`).
     pub model: Option<String>,
-    /// Base tier (`"fast"` or `"think"`).
-    pub tier: Option<String>,
-    /// CPU thread count override.
-    pub threads: Option<usize>,
-    /// Context window override.
-    pub num_ctx: Option<u32>,
     /// Lifeline after completion (`"free_immediately"`, `"idle_ttl"`, `"wait_for_user"`).
     pub lifeline: Option<String>,
     /// Idle TTL in seconds when `lifeline == "idle_ttl"`.
@@ -231,23 +245,23 @@ pub struct LuaRoleSpec {
     pub temperature: Option<f32>,
 }
 
-/// Orchestrator and child-lifeline overrides declared inside `wisp.setup({ orchestrator = ... })`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Bigger model consulted by `roles.main` (`roles.advisor`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LuaOrchestratorOverrides {
-    /// Orchestration mode (`"auto"`, `"single_model"`, `"orchestrator"`).
-    pub mode: Option<String>,
-    /// Default child lifeline policy (`"free_immediately"`, `"idle_ttl"`, `"wait_for_user"`).
-    pub child_lifeline: Option<String>,
-    /// Idle timeout in seconds when `child_lifeline == "idle_ttl"`.
-    pub idle_ttl_secs: Option<u64>,
-    /// KV slot ID assigned to child turns (`0`).
-    pub child_slot: Option<i32>,
-    /// Auto-start and manage a dedicated child server from `fast_backend` on demand.
-    pub spawn_child_server: Option<bool>,
-    /// Named custom child/subagent role definitions.
-    #[serde(default)]
-    pub roles: BTreeMap<String, LuaRoleSpec>,
+pub struct LuaAdvisorRole {
+    /// Key of the `models` entry.
+    pub model: Option<String>,
+    /// Triggers: `"ask"` (an `ask_advisor` tool) and/or `"stuck"` (repeated verify failures). Default both.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub on: Option<Vec<String>>,
+    /// Maximum consultations per run (default 3).
+    pub max_calls: Option<u32>,
+    /// Advice length cap in tokens (default 512).
+    pub max_tokens: Option<u32>,
+    /// Advisor reasoning effort (`"off"`, `"low"`, `"high"`; default `"high"`).
+    pub reasoning: Option<String>,
+    /// Transcript token budget sent per consultation (default 4096).
+    pub context_tokens: Option<u32>,
 }
 
 /// Tool exposure and execution policy overrides declared in `wisp.setup({ tools = ... })`.
@@ -413,18 +427,20 @@ pub struct LuaModeSpec {
 pub struct LuaConfigOverrides {
     /// Active machine profile preset (`"daily_driver"`, `"pure_ai"`, `"eco"`) or custom mode name.
     pub profile: Option<String>,
-    /// Primary inference backend configuration (`kind`, `url`, `model`, auth, `llama`, `exec`).
-    pub backend: Option<LuaBackendConfig>,
-    /// Optional co-resident fast/sidecar backend configuration.
-    pub fast_backend: Option<LuaBackendConfig>,
-    /// Model selection, threading, context window, and warmup defaults.
-    pub models: Option<LuaModelsOverrides>,
+    /// Where models run, by name.
+    #[serde(default)]
+    pub backends: BTreeMap<String, LuaBackendSpec>,
+    /// What to load, by key. Kept raw so the mapper can give precise errors.
+    #[serde(default)]
+    pub models: BTreeMap<String, serde_json::Value>,
+    /// Who does what: `main` (required), `advisor`, and any custom roles.
+    /// Values are a model key string or a table; kept raw for precise errors.
+    #[serde(default)]
+    pub roles: BTreeMap<String, serde_json::Value>,
     /// Hardware and OS safety overrides layered over `profile`.
     pub resources: Option<LuaResourcesOverrides>,
     /// Multi-turn agent execution defaults (`max_steps`, `auto_approve`, compaction, default harness).
     pub agent: Option<LuaAgentOverrides>,
-    /// Orchestration and child-lifeline overrides.
-    pub orchestrator: Option<LuaOrchestratorOverrides>,
     /// Tool allowlist/denylist overrides.
     pub tools: Option<LuaToolsOverrides>,
     /// Verification pipeline overrides.
@@ -516,70 +532,55 @@ mod tests {
     }
 
     #[test]
-    fn setup_config_decodes_streamlined_nested_schema_and_rejects_legacy_keys()
+    fn setup_config_decodes_backends_models_roles_and_rejects_old_keys()
     -> Result<(), Box<dyn std::error::Error>> {
         let val = serde_json::json!({
             "profile": "daily_driver",
-            "backend": {
-                "kind": "openai",
-                "url": "https://api.openai.com/v1",
-                "api_key_env": "OPENAI_API_KEY",
-                "model": "gpt-4o-mini",
-                "headers": { "X-Custom": "1" },
-                "paths": { "chat": "/chat/completions", "models": "/models" },
-                "capabilities": { "supports_tools": true, "send_llama_fields": false },
-                "exec": { "cmd": "vllm", "args": {}, "auto_start": false }
+            "backends": {
+                "laptop": { "kind": "llama_cpp" },
+                "openai": {
+                    "kind": "openai",
+                    "url": "https://api.openai.com/v1",
+                    "api_key_env": "OPENAI_API_KEY",
+                    "headers": { "X-Custom": "1" },
+                    "paths": { "chat": "/chat/completions" },
+                    "capabilities": { "supports_tools": true },
+                    "exec": { "cmd": "vllm", "args": {}, "auto_start": false }
+                }
             },
-            "models": { "threads": 6, "warmup": "ping" },
+            "models": {
+                "small": { "backend": "laptop", "file": "/m/3b.gguf",
+                           "speculative": { "type": "ngram-mod" } },
+                "big": { "backend": "openai", "name": "gpt-4o" }
+            },
+            "roles": {
+                "main": "small",
+                "advisor": { "model": "big", "on": ["ask"] }
+            },
             "resources": { "harness_cpus": {} },
-            "agent": { "max_steps": 10, "auto_approve": false },
-            "orchestrator": {
-                "mode": "orchestrator",
-                "child_lifeline": "wait_for_user",
-                "idle_ttl_secs": 45,
-                "spawn_child_server": true,
-                "roles": {
-                    "triage": { "model": "qwen:0.6b", "lifeline": "free_immediately" }
-                }
-            },
             "tools": { "max_tools": 4, "disabled": {}, "find_ignore": [".git", "target"] },
-            "verify": { "auto_verify": true, "command": "cargo check" },
-            "ide": { "adapter": "auto", "interactive_approval": true },
-            "prompt": { "system": "custom sys", "append": "keep minimal", "stop": {} },
-            "sandbox": { "capabilities": ["fs_read", "ide_rpc", "infer"] },
-            "modes": {
-                "daily_driver": {
-                    "description": "Balanced workstation default",
-                    "concurrency_gate": "throttled_concurrent"
-                }
-            }
+            "prompt": { "system": "custom sys", "stop": {} },
+            "modes": { "daily_driver": { "description": "Balanced" } }
         });
         let parsed: LuaConfigOverrides = serde_json::from_value(val)?;
-        assert_eq!(parsed.profile.as_deref(), Some("daily_driver"));
+        assert_eq!(parsed.backends.len(), 2);
+        assert_eq!(parsed.models.len(), 2);
+        assert_eq!(parsed.roles.get("main"), Some(&serde_json::json!("small")));
+        let small: LuaModelSpec = serde_json::from_value(parsed.models["small"].clone())?;
         assert_eq!(
-            parsed.backend.as_ref().and_then(|b| b.kind.as_deref()),
-            Some("openai")
-        );
-        assert_eq!(parsed.models.as_ref().and_then(|m| m.threads), Some(6));
-        assert_eq!(
-            parsed
-                .resources
-                .as_ref()
-                .and_then(|r| r.harness_cpus.as_ref())
-                .map(Vec::len),
-            Some(0)
+            small.speculative.and_then(|s| s.kind).as_deref(),
+            Some("ngram-mod")
         );
         assert_eq!(parsed.tools.as_ref().map(|t| t.disabled.len()), Some(0));
-        assert_eq!(
-            parsed
-                .modes
-                .get("daily_driver")
-                .and_then(|m| m.description.as_deref()),
-            Some("Balanced workstation default")
-        );
 
-        let legacy = serde_json::json!({ "llamacpp_url": "http://127.0.0.1:8080" });
-        assert!(serde_json::from_value::<LuaConfigOverrides>(legacy).is_err());
+        for old in [
+            serde_json::json!({ "backend": { "kind": "ollama" } }),
+            serde_json::json!({ "fast_backend": { "kind": "ollama" } }),
+            serde_json::json!({ "orchestrator": { "mode": "auto" } }),
+            serde_json::json!({ "llamacpp_url": "http://127.0.0.1:8080" }),
+        ] {
+            assert!(serde_json::from_value::<LuaConfigOverrides>(old).is_err());
+        }
         Ok(())
     }
 }

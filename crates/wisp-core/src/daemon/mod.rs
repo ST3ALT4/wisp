@@ -19,8 +19,8 @@ mod tests {
     use tokio::net::UnixStream;
     use tokio::sync::watch;
     use wisp_proto::{
-        AgentEvent, AskRequest, BackendKind, ModelTier, PROTOCOL_VERSION, RpcMethod, RpcPayload,
-        RpcRequest, WarmupMode,
+        AgentEvent, AskRequest, BackendKind, PROTOCOL_VERSION, RpcMethod, RpcPayload, RpcRequest,
+        WarmupMode,
     };
 
     use super::*;
@@ -100,7 +100,6 @@ mod tests {
                 RpcMethod::Ask(AskRequest {
                     prompt: "summarize diff".to_string(),
                     stdin_context: Some("+let x = 1;".to_string()),
-                    tier: Some(ModelTier::Fast),
                     model_override: None,
                     cwd: "/tmp/repo".to_string(),
                 }),
@@ -183,21 +182,20 @@ mod tests {
             runtime.primary_provider().await.base_url(),
             "http://127.0.0.1:8080"
         );
-        assert!(runtime.sidecar_provider().await.is_none());
 
         fs::write(
             &init_lua,
             r#"
 wisp.setup({
-  backend = {
-    kind = "ollama",
-    url = "http://127.0.0.1:11435",
+  backends = {
+    ollama = { kind = "ollama", url = "http://127.0.0.1:11435" },
+    api = { kind = "openai", url = "https://api.example.com/v1" },
   },
-  fast_backend = {
-    kind = "openai",
-    url = "https://api.example.com/v1",
-    model = "fast-mini",
+  models = {
+    coder = { backend = "ollama", name = "qwen3:8b" },
+    mini = { backend = "api", name = "fast-mini" },
   },
+  roles = { main = "coder", fast = "mini" },
 })
 "#,
         )?;
@@ -208,12 +206,15 @@ wisp.setup({
             runtime.primary_provider().await.base_url(),
             "http://127.0.0.1:11435"
         );
-        let sidecar = runtime
-            .sidecar_provider()
-            .await
-            .ok_or("expected fast sidecar provider after reload")?;
-        assert_eq!(sidecar.kind(), BackendKind::OpenAi);
-        assert_eq!(sidecar.base_url(), "https://api.example.com/v1");
+        let cfg = runtime.config.read().await.clone();
+        let fast = cfg
+            .roles
+            .custom
+            .get("fast")
+            .ok_or("fast role after reload")?;
+        let ep = fast.backend.as_ref().ok_or("fast endpoint")?;
+        assert_eq!(ep.kind, BackendKind::OpenAi);
+        assert_eq!(ep.effective_url(), "https://api.example.com/v1");
         Ok(())
     }
 }

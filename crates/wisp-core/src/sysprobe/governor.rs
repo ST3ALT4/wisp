@@ -2,13 +2,10 @@
 
 use wisp_proto::{
     AdaptiveProfile, ConcurrencyGate, HostCapabilities, MachineProfile, ModelClass, ModelProfile,
-    ResidencyPolicy, SubagentSchedulingMode, TokenBudget,
+    TokenBudget,
 };
 
 use crate::config::WispConfig;
-
-/// Minimum memory headroom (MiB) reserved before allowing co-resident large+fast models.
-const CO_RESIDENT_RESERVE_MIB: u64 = 4096;
 
 /// Compute a deterministic, hardware-, model-, and `profile`-adaptive execution policy.
 #[must_use]
@@ -39,41 +36,20 @@ pub fn compute_adaptive_profile(
     let abs_budget = host.available_ram_mib.saturating_sub(reserve_mib);
     let safe_model_budget_mib = pct_budget.min(abs_budget).max(512);
 
-    let (selected_fast, selected_think) = select_tier_models(
+    let selected = select_model(
         &sorted_models,
         safe_model_budget_mib,
-        config.effective_fast_model_override(),
-        config.effective_think_model_override(),
+        config.main_model_override(),
         &mut notes,
     );
 
     let active_model = override_model
         .and_then(|name| sorted_models.iter().copied().find(|m| m.name == name))
-        .or(selected_think)
-        .or(selected_fast);
+        .or(selected);
 
     let model_class = active_model.map_or(ModelClass::Small, |m| m.class);
 
-    let residency_policy = compute_residency_policy(
-        host.available_ram_mib,
-        safe_model_budget_mib,
-        selected_fast,
-        selected_think,
-        &mut notes,
-    );
-
-    let subagent_mode = config.resources.subagent_mode;
-    let subagent_threads = match subagent_mode {
-        SubagentSchedulingMode::ReservedCoreConcurrent if !host.subagent_cpu_ids.is_empty() => {
-            host.subagent_cpu_ids.len().clamp(1, 4)
-        }
-        SubagentSchedulingMode::ReservedCoreConcurrent => 1,
-        SubagentSchedulingMode::SerializedCompute => host
-            .compute_cpu_ids
-            .len()
-            .max(host.preferred_inference_cores)
-            .clamp(1, 8),
-    };
+    let side_threads = host.side_cpu_ids.len().clamp(1, 4);
 
     let base_threads = if !host.compute_cpu_ids.is_empty() {
         host.compute_cpu_ids.len()
@@ -90,7 +66,7 @@ pub fn compute_adaptive_profile(
         ));
     } else {
         notes.push(format!(
-            "profile={} | inference_threads={inference_threads} | os_reserved={:?} | subagent_threads={subagent_threads} ({subagent_mode})",
+            "profile={} | inference_threads={inference_threads} | os_reserved={:?} | side_threads={side_threads}",
             config.active_mode_name(),
             host.os_cpu_ids
         ));
@@ -138,108 +114,48 @@ pub fn compute_adaptive_profile(
 
     AdaptiveProfile {
         inference_threads,
-        subagent_threads,
-        subagent_mode,
+        side_threads,
         max_build_jobs,
         max_num_ctx,
         max_tools_exposed,
-        residency_policy,
         concurrency_gate,
         token_budget,
-        selected_fast_model: selected_fast.map(|m| m.name.clone()),
-        selected_think_model: selected_think.map(|m| m.name.clone()),
+        selected_model: selected.map(|m| m.name.clone()),
         notes,
     }
 }
 
-fn select_tier_models<'a>(
+/// The configured model if discovered, else the largest one that fits the RAM budget, else the smallest.
+fn select_model<'a>(
     sorted_models: &[&'a ModelProfile],
     safe_budget_mib: u64,
-    fast_override: Option<&str>,
-    think_override: Option<&str>,
+    configured: Option<&str>,
     notes: &mut Vec<String>,
-) -> (Option<&'a ModelProfile>, Option<&'a ModelProfile>) {
+) -> Option<&'a ModelProfile> {
     if sorted_models.is_empty() {
         notes.push(
             "no models discovered yet; profile computed from host capabilities only".to_string(),
         );
-        return (None, None);
+        return None;
     }
-
-    let find_named = |name: &str| sorted_models.iter().copied().find(|m| m.name == name);
-
-    let selected_fast = fast_override
-        .and_then(find_named)
-        .or_else(|| {
-            sorted_models
-                .iter()
-                .copied()
-                .find(|m| m.size_mib <= safe_budget_mib)
-        })
-        .or_else(|| sorted_models.first().copied());
-
-    let selected_think = think_override
-        .and_then(find_named)
+    let selected = configured
+        .and_then(|name| sorted_models.iter().copied().find(|m| m.name == name))
         .or_else(|| {
             sorted_models
                 .iter()
                 .copied()
                 .rfind(|m| m.size_mib <= safe_budget_mib)
         })
-        .or(selected_fast);
-
-    if let Some(think) = selected_think
-        && think.size_mib > safe_budget_mib
+        .or_else(|| sorted_models.first().copied());
+    if let Some(m) = selected
+        && m.size_mib > safe_budget_mib
     {
         notes.push(format!(
-            "warning: lightest available model '{}' ({} MiB) exceeds safe RAM budget ({safe_budget_mib} MiB)",
-            think.name, think.size_mib
+            "warning: model '{}' ({} MiB) exceeds safe RAM budget ({safe_budget_mib} MiB)",
+            m.name, m.size_mib
         ));
     }
-
-    (selected_fast, selected_think)
-}
-
-fn compute_residency_policy(
-    available_ram_mib: u64,
-    safe_budget_mib: u64,
-    fast: Option<&ModelProfile>,
-    think: Option<&ModelProfile>,
-    notes: &mut Vec<String>,
-) -> ResidencyPolicy {
-    let (Some(fast_m), Some(think_m)) = (fast, think) else {
-        return if available_ram_mib <= 7168 {
-            ResidencyPolicy::SingleModelOnly
-        } else {
-            ResidencyPolicy::SwapOnTierChange
-        };
-    };
-
-    if fast_m.name == think_m.name || available_ram_mib <= 6144 {
-        notes.push(
-            "residency=single_model_only (single active model keeps RAM predictable)".to_string(),
-        );
-        return ResidencyPolicy::SingleModelOnly;
-    }
-
-    let combined = fast_m.size_mib.saturating_add(think_m.size_mib);
-    if available_ram_mib >= 12288
-        && combined.saturating_add(CO_RESIDENT_RESERVE_MIB) <= available_ram_mib
-    {
-        notes.push(format!(
-            "residency=co_resident (fast+think={} MiB + {} MiB reserve <= {} MiB avail)",
-            combined, CO_RESIDENT_RESERVE_MIB, available_ram_mib
-        ));
-        ResidencyPolicy::CoResident
-    } else if think_m.size_mib <= safe_budget_mib {
-        notes.push(format!(
-            "residency=swap_on_tier_change (unloads inactive tier model; avail={} MiB)",
-            available_ram_mib
-        ));
-        ResidencyPolicy::SwapOnTierChange
-    } else {
-        ResidencyPolicy::SingleModelOnly
-    }
+    selected
 }
 
 fn compute_inference_threads(preferred_cores: usize, machine_profile: MachineProfile) -> usize {

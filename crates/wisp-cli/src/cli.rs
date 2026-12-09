@@ -99,7 +99,7 @@ pub(crate) struct PromptExecArgs {
     /// The prompt; if omitted, read from stdin.
     #[arg(trailing_var_arg = true)]
     pub(crate) prompt: Vec<String>,
-    /// Use this model instead of the configured one.
+    /// Run with this `models` key (or a model name main's backend serves).
     #[arg(long)]
     pub(crate) model: Option<String>,
     /// Ignore piped stdin.
@@ -148,27 +148,29 @@ pub(crate) enum ConfigAction {
 pub(crate) enum ServerAction {
     /// Print the llama-server command wisp would run.
     Cmd {
-        /// Use this GGUF model path.
-        #[arg(long)]
+        /// `models` key (default: `roles.main`).
         model: Option<String>,
-        /// Target the fast sidecar server.
-        #[arg(long)]
-        fast: bool,
         /// Print only the shell command.
         #[arg(long)]
         raw: bool,
     },
-    /// Start llama-server in the background.
+    /// Start a model's llama-server in the background.
     Start {
-        /// Start the fast sidecar server.
-        #[arg(long)]
-        fast: bool,
+        /// `models` key (default: `roles.main`).
+        model: Option<String>,
     },
-    /// Stop the managed llama-server.
+    /// Stop a model's llama-server started with `wisp server start`.
     Stop {
-        /// Stop the fast sidecar server.
+        /// `models` key (default: `roles.main`).
+        model: Option<String>,
+    },
+    /// Measure threads and speculative decoding for a model; prints settings to paste.
+    Bench {
+        /// `models` key (default: `roles.main`).
+        model: Option<String>,
+        /// Fewer repetitions (faster, noisier).
         #[arg(long)]
-        fast: bool,
+        quick: bool,
     },
 }
 
@@ -219,16 +221,15 @@ mod tests {
             })
         ));
 
-        let srv = Cli::try_parse_from(["wisp", "server", "cmd", "--fast", "--model", "m.gguf"])?;
+        let srv = Cli::try_parse_from(["wisp", "server", "cmd", "small", "--raw"])?;
         assert!(matches!(
             srv.command,
             Some(Commands::Server {
                 action: ServerAction::Cmd {
-                    fast: true,
-                    raw: false,
-                    ..
+                    model: Some(ref key),
+                    raw: true,
                 }
-            })
+            }) if key == "small"
         ));
 
         let sess_bare =
@@ -251,10 +252,10 @@ mod tests {
             release_all.command,
             Some(Commands::Status { release: Some(ref id) }) if id.is_empty()
         ));
-        let release_one = Cli::try_parse_from(["wisp", "status", "--release", "fast_sidecar"])?;
+        let release_one = Cli::try_parse_from(["wisp", "status", "--release", "role:fast"])?;
         assert!(matches!(
             release_one.command,
-            Some(Commands::Status { release: Some(ref id) }) if id == "fast_sidecar"
+            Some(Commands::Status { release: Some(ref id) }) if id == "role:fast"
         ));
 
         for (args, expected) in [

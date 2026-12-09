@@ -254,36 +254,44 @@ pub(crate) struct ConfigModeView {
     pub(crate) concurrency_gate: Option<String>,
 }
 
+/// One role binding in `wisp config show`: the `models` key and its resolved endpoint.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigRoleView {
+    /// `models` key (`None` when no `models` are declared and the baseline endpoint is used).
+    pub(crate) model: Option<String>,
+    pub(crate) endpoint: ConfigBackendView,
+}
+
+/// Role bindings in `wisp config show`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigRolesView {
+    pub(crate) main: ConfigRoleView,
+    pub(crate) advisor: Option<ConfigRoleView>,
+    /// Lua-defined roles (`roles.<name>`), by name.
+    pub(crate) custom: std::collections::BTreeMap<String, ConfigRoleView>,
+}
+
 /// Full resolved configuration emitted by `wisp config show` (`--json` prints every field).
 #[derive(Debug, Serialize)]
 pub(crate) struct ConfigShowReport {
     pub(crate) profile: String,
     pub(crate) profile_description: String,
     pub(crate) active_mode: ConfigModeView,
-    pub(crate) backend: ConfigBackendView,
-    pub(crate) fast_backend: Option<ConfigBackendView>,
-    pub(crate) default_tier: String,
-    pub(crate) think_model: Option<String>,
-    pub(crate) fast_model: Option<String>,
+    pub(crate) roles: ConfigRolesView,
+    pub(crate) models: Vec<String>,
     pub(crate) threads: Option<usize>,
     pub(crate) num_ctx: Option<u32>,
     pub(crate) warmup: String,
-    pub(crate) primary_slot: i32,
     pub(crate) os_reserved_cores: usize,
     pub(crate) min_avail_ram_mib: u64,
     pub(crate) max_ram_pct: u64,
     pub(crate) max_swap_used_mib: u64,
     pub(crate) harness_cpus: Option<Vec<usize>>,
-    pub(crate) subagent_mode: String,
     pub(crate) max_steps: u32,
     pub(crate) auto_approve: bool,
     pub(crate) compaction_trigger_tokens: Option<u32>,
     pub(crate) default_harness: Option<String>,
-    pub(crate) orchestration_mode: String,
     pub(crate) child_lifeline: String,
-    pub(crate) child_slot: i32,
-    pub(crate) spawn_child_server: bool,
-    pub(crate) roles: Vec<String>,
     pub(crate) tools_max: Option<usize>,
     pub(crate) tools_enabled: Option<Vec<String>>,
     pub(crate) tools_disabled: Vec<String>,
@@ -321,7 +329,7 @@ impl Renderable for ConfigShowReport {
 /// Report emitted by `wisp server cmd`.
 #[derive(Debug, Serialize)]
 pub(crate) struct ServerCmdReport {
-    pub(crate) target: &'static str,
+    pub(crate) target: String,
     pub(crate) endpoint: String,
     pub(crate) program: String,
     pub(crate) args: Vec<String>,
@@ -345,7 +353,7 @@ impl Renderable for ServerCmdReport {
 #[derive(Debug, Serialize)]
 pub(crate) struct ServerLifecycleReport {
     pub(crate) action: &'static str,
-    pub(crate) target: &'static str,
+    pub(crate) target: String,
     pub(crate) status: &'static str,
     pub(crate) pid: Option<u32>,
     pub(crate) endpoint: Option<String>,
@@ -438,5 +446,16 @@ impl Serialize for SessionTranscriptReport {
 impl Renderable for SessionTranscriptReport {
     fn render_human(&self, ui: &UiContext) -> String {
         ui.render_session_transcript(&self.session_id, &self.lines)
+    }
+}
+
+/// Report emitted by `wisp server bench` (`--json` prints every measurement).
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub(crate) struct BenchView(pub(crate) wisp_core::bench::BenchReport);
+
+impl Renderable for BenchView {
+    fn render_human(&self, ui: &UiContext) -> String {
+        ui.render_bench(&self.0)
     }
 }

@@ -13,18 +13,18 @@ use wisp_proto::{
     SamplingParams, WarmupMode,
 };
 
+use crate::build_provider;
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
 use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
-use crate::inference::llamacpp::resolve_backend_launch_spec;
-use crate::inference::local_http::LocalHttpClient;
+use crate::inference::llamacpp::{ManagedServer, backend_healthy, start_managed_server};
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, pre_serialize_tools};
 use crate::lua_bridge::{apply_lua_state, build_lua_runtime_config};
+use crate::routing::InferenceGates;
 use crate::store::EventStore;
 use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config, resolve_harness_cpus};
 use crate::tools::tool_schemas;
-use crate::{build_fast_provider, build_provider};
 
 /// Maximum concurrent client socket connections accepted by `wispd`.
 pub(super) const MAX_CONCURRENT_CONNECTIONS: usize = 32;
@@ -36,26 +36,14 @@ const MODEL_CACHE_TTL: Duration = Duration::from_secs(30);
 pub(super) struct ModelCache {
     fetched_at: Option<Instant>,
     models: Vec<ModelProfile>,
-    fast_model: Option<String>,
 }
 
 type WorkspaceWorkerCache = HashMap<PathBuf, (Option<SystemTime>, Arc<LuaWorker>)>;
-
-pub(super) struct ManagedPrimaryServer {
-    child: tokio::process::Child,
-}
-
-impl Drop for ManagedPrimaryServer {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
 
 /// Shared daemon state handling RPC connections, warm-up, watchdog, and cached workers.
 pub struct DaemonRuntime {
     pub(super) config: RwLock<WispConfig>,
     provider: RwLock<Arc<dyn InferenceProvider>>,
-    fast_provider: RwLock<Option<Arc<dyn InferenceProvider>>>,
     pub(super) child_manager: Arc<ChildLifecycleManager>,
     pub(super) lua_worker: Arc<LuaWorker>,
     workspace_workers: Mutex<WorkspaceWorkerCache>,
@@ -64,10 +52,11 @@ pub struct DaemonRuntime {
     started_at: Instant,
     pub(super) socket_path: PathBuf,
     pub(super) conn_semaphore: Arc<Semaphore>,
-    pub(super) inference_semaphore: Arc<Semaphore>,
-    pub(super) fast_semaphore: Arc<Semaphore>,
+    /// Daemon-wide inference permits (main cores, side core).
+    pub(super) gates: InferenceGates,
     pub(super) active_model: Mutex<Option<String>>,
-    managed_primary: Mutex<Option<ManagedPrimaryServer>>,
+    managed_primary: Mutex<Option<ManagedServer>>,
+    managed_advisor: Mutex<Option<ManagedServer>>,
     /// Signalled by the `Shutdown` RPC to stop `serve_until_shutdown`.
     pub(super) shutdown_signal: tokio::sync::Notify,
 }
@@ -81,18 +70,6 @@ impl DaemonRuntime {
         store: EventStore,
         socket_path: PathBuf,
     ) -> Self {
-        Self::with_fast_provider(config, provider, None, store, socket_path)
-    }
-
-    /// Construct a daemon runtime with an optional co-resident `Fast` (`0.5B-1B`) sidecar provider.
-    #[must_use]
-    pub fn with_fast_provider(
-        config: WispConfig,
-        provider: Arc<dyn InferenceProvider>,
-        fast_provider: Option<Arc<dyn InferenceProvider>>,
-        store: EventStore,
-        socket_path: PathBuf,
-    ) -> Self {
         let host = probe_host_for_config(&config);
         let harness_cpus = resolve_harness_cpus(&host, &config);
         let lua_cfg = build_lua_runtime_config(&config, None, &harness_cpus, true);
@@ -100,7 +77,6 @@ impl DaemonRuntime {
         Self {
             config: RwLock::new(config),
             provider: RwLock::new(provider),
-            fast_provider: RwLock::new(fast_provider),
             child_manager: Arc::new(ChildLifecycleManager::new()),
             lua_worker,
             workspace_workers: Mutex::new(HashMap::new()),
@@ -109,10 +85,10 @@ impl DaemonRuntime {
             started_at: Instant::now(),
             socket_path,
             conn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
-            inference_semaphore: Arc::new(Semaphore::new(1)),
-            fast_semaphore: Arc::new(Semaphore::new(1)),
+            gates: InferenceGates::default(),
             active_model: Mutex::new(None),
             managed_primary: Mutex::new(None),
+            managed_advisor: Mutex::new(None),
             shutdown_signal: tokio::sync::Notify::new(),
         }
     }
@@ -122,12 +98,7 @@ impl DaemonRuntime {
         Arc::clone(&*self.provider.read().await)
     }
 
-    /// Snapshot the currently configured fast sidecar inference provider, if any.
-    pub async fn sidecar_provider(&self) -> Option<Arc<dyn InferenceProvider>> {
-        self.fast_provider.read().await.clone()
-    }
-
-    /// Rebuild active primary/sidecar providers when backend configuration changes.
+    /// Rebuild the main provider when its endpoint changes.
     pub async fn rebuild_providers_if_changed(
         &self,
         prev: &WispConfig,
@@ -137,14 +108,10 @@ impl DaemonRuntime {
             let fresh = build_provider(next)?;
             *self.provider.write().await = fresh;
         }
-        if prev.fast_backend != next.fast_backend {
-            let fresh_fast = build_fast_provider(next)?;
-            *self.fast_provider.write().await = fresh_fast;
-        }
         Ok(())
     }
 
-    /// Access the orchestrator child lifecycle manager.
+    /// On-demand role servers shared by every run.
     #[must_use]
     pub fn child_manager(&self) -> &Arc<ChildLifecycleManager> {
         &self.child_manager
@@ -172,15 +139,30 @@ impl DaemonRuntime {
             .lua_worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
             .await?;
-        apply_lua_state(&mut next, &state);
+        apply_lua_state(&mut next, &state)?;
         let hooks = state.hook_count;
         let tools = state.tools.len();
         let harnesses = state.harnesses.into_iter().map(|h| h.name).collect();
 
         self.rebuild_providers_if_changed(&prev, &next).await?;
-        let backend_launch_changed =
-            prev.backend.llama != next.backend.llama || prev.backend.exec != next.backend.exec;
+        let backend_launch_changed = prev.backend.llama != next.backend.llama
+            || prev.backend.exec != next.backend.exec
+            || prev
+                .advisor
+                .as_ref()
+                .map(|a| (&a.backend.llama, &a.backend.exec))
+                != next
+                    .advisor
+                    .as_ref()
+                    .map(|a| (&a.backend.llama, &a.backend.exec));
+        let roles_changed = prev.roles != next.roles;
         *self.config.write().await = next;
+        if roles_changed {
+            let _ = self
+                .child_manager
+                .release_child(None, "config_reloaded")
+                .await;
+        }
         if backend_launch_changed {
             self.stop_managed_primary().await;
             self.ensure_primary_backend_started().await;
@@ -189,46 +171,33 @@ impl DaemonRuntime {
     }
 
     async fn stop_managed_primary(&self) {
-        let mut guard = self.managed_primary.lock().await;
-        if let Some(mut existing) = guard.take() {
-            let _ = existing.child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(3), existing.child.wait()).await;
+        for slot in [&self.managed_primary, &self.managed_advisor] {
+            let mut guard = slot.lock().await;
+            if let Some(existing) = guard.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), existing.stop()).await;
+            }
         }
     }
 
     pub(super) async fn discover_models_cached(
         &self,
         force_refresh: bool,
-    ) -> Result<(Vec<ModelProfile>, Option<String>), CoreError> {
+    ) -> Result<Vec<ModelProfile>, CoreError> {
         if !force_refresh {
             let guard = self.model_cache.lock().await;
             if let Some(ts) = guard.fetched_at
                 && ts.elapsed() < MODEL_CACHE_TTL
                 && !guard.models.is_empty()
             {
-                return Ok((guard.models.clone(), guard.fast_model.clone()));
+                return Ok(guard.models.clone());
             }
         }
 
-        let provider = self.primary_provider().await;
-        let mut models = provider.discover_models().await?;
-        let mut fast_discovered_model = None;
-        if let Some(fast) = self.sidecar_provider().await
-            && let Ok(fast_list) = fast.discover_models().await
-        {
-            fast_discovered_model = fast_list.first().map(|m| m.name.clone());
-            for fm in fast_list {
-                if !models.iter().any(|m| m.name == fm.name) {
-                    models.push(fm);
-                }
-            }
-        }
-
+        let models = self.primary_provider().await.discover_models().await?;
         let mut guard = self.model_cache.lock().await;
         guard.fetched_at = Some(Instant::now());
         guard.models = models.clone();
-        guard.fast_model = fast_discovered_model.clone();
-        Ok((models, fast_discovered_model))
+        Ok(models)
     }
 
     pub(super) async fn resolve_lua_worker_for_cwd(
@@ -243,7 +212,7 @@ impl DaemonRuntime {
                 .lua_worker
                 .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
                 .await?;
-            apply_lua_state(cfg, &state);
+            apply_lua_state(cfg, &state)?;
             return Ok(Arc::clone(&self.lua_worker));
         }
 
@@ -256,7 +225,7 @@ impl DaemonRuntime {
                 let (state, _) = cached
                     .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
                     .await?;
-                apply_lua_state(cfg, &state);
+                apply_lua_state(cfg, &state)?;
                 return Ok(Arc::clone(cached));
             }
         }
@@ -266,7 +235,7 @@ impl DaemonRuntime {
         let state = worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
             .await?;
-        apply_lua_state(cfg, &state);
+        apply_lua_state(cfg, &state)?;
 
         let mut cache = self.workspace_workers.lock().await;
         cache.insert(cwd.to_path_buf(), (mtime, Arc::clone(&worker)));
@@ -279,7 +248,7 @@ impl DaemonRuntime {
         let host = probe_host_for_config(&cfg);
         let (backend_reachable, backend_error, models) =
             match self.discover_models_cached(true).await {
-                Ok((list, _)) => (true, None, list),
+                Ok(list) => (true, None, list),
                 Err(err) => (false, Some(err.to_string()), Vec::new()),
             };
         let profile = compute_adaptive_profile(&host, &models, &cfg, None);
@@ -299,11 +268,7 @@ impl DaemonRuntime {
     pub async fn build_status(&self) -> DaemonStatus {
         let cfg = self.config.read().await.clone();
         let host = probe_host_for_config(&cfg);
-        let models = self
-            .discover_models_cached(false)
-            .await
-            .map(|(m, _)| m)
-            .unwrap_or_default();
+        let models = self.discover_models_cached(false).await.unwrap_or_default();
         let profile = compute_adaptive_profile(&host, &models, &cfg, None);
         DaemonStatus {
             pid: std::process::id(),
@@ -322,16 +287,12 @@ impl DaemonRuntime {
         if cfg.models.warmup == WarmupMode::Off {
             return;
         }
-        let Ok((models, _)) = self.discover_models_cached(true).await else {
+        let Ok(models) = self.discover_models_cached(true).await else {
             return;
         };
         let host = probe_host_for_config(&cfg);
         let profile = compute_adaptive_profile(&host, &models, &cfg, None);
-        let Some(model) = profile
-            .selected_think_model
-            .clone()
-            .or(profile.selected_fast_model.clone())
-        else {
+        let Some(model) = profile.selected_model.clone() else {
             return;
         };
 
@@ -348,7 +309,7 @@ impl DaemonRuntime {
         };
         let tools_raw_json = pre_serialize_tools(&tools_vec);
 
-        let Ok(_permit) = self.inference_semaphore.acquire().await else {
+        let Ok(_permit) = self.gates.main.acquire().await else {
             return;
         };
         let req = ChatRequest {
@@ -381,89 +342,39 @@ impl DaemonRuntime {
         }
     }
 
-    /// Spawn the primary backend process when `backend.llama.auto_start` or `backend.exec.auto_start` is enabled and unreachable.
+    /// Spawn managed model servers (`roles.main`, and a local `roles.advisor`) whose
+    /// `preload` / `exec.auto_start` is set and that are not already reachable.
     pub async fn ensure_primary_backend_started(&self) {
         let cfg = self.config.read().await.clone();
-        let should_auto = cfg.backend.exec.auto_start
-            || (cfg.backend.kind == BackendKind::LlamaCpp && cfg.backend.llama.auto_start);
-        if !should_auto {
-            return;
-        }
-        let endpoint = cfg.active_backend_url();
-        let health_path = cfg.backend.effective_health_path();
-        let headers = cfg.backend.resolved_headers().unwrap_or_default();
-        if let Ok(http) = LocalHttpClient::with_headers(&endpoint, Duration::from_secs(2), &headers)
-            && http
-                .get_bytes(&health_path, Duration::from_secs(2))
-                .await
-                .is_ok()
+        Self::ensure_server_started(&cfg, &cfg.backend, &self.managed_primary).await;
+        if let Some(adv) = cfg.advisor.as_ref()
+            && cfg.role_keys.main.as_deref() != Some(adv.model_key.as_str())
         {
+            Self::ensure_server_started(&cfg, &adv.backend, &self.managed_advisor).await;
+        }
+    }
+
+    async fn ensure_server_started(
+        cfg: &WispConfig,
+        backend: &crate::config::BackendConfig,
+        slot: &Mutex<Option<ManagedServer>>,
+    ) {
+        let should_auto = backend.exec.auto_start
+            || (backend.kind == BackendKind::LlamaCpp && backend.llama.auto_start);
+        if !should_auto || !backend.is_wisp_managed() || backend_healthy(backend).await {
             return;
         }
-
-        let mut guard = self.managed_primary.lock().await;
-        if let Some(existing) = guard.as_mut()
-            && existing.child.try_wait().ok().flatten().is_none()
-        {
+        let mut guard = slot.lock().await;
+        if guard.as_mut().is_some_and(ManagedServer::is_running) {
             return;
         }
-
-        if cfg.backend.exec.cmd.is_none()
-            && !(cfg.backend.kind == BackendKind::LlamaCpp && cfg.backend.llama.model.is_some())
-        {
-            return;
-        }
-
-        let spec = match resolve_backend_launch_spec(&cfg, false, None) {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(error = %err, "cannot auto-start primary backend");
-                return;
+        match start_managed_server(cfg, backend).await {
+            Ok(server) => {
+                tracing::info!(endpoint = %backend.effective_url(), "auto-started model server ready");
+                *guard = Some(server);
             }
-        };
-
-        let mut cmd = tokio::process::Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        if let Some(ref cwd) = cfg.backend.exec.cwd {
-            cmd.current_dir(cwd);
+            Err(err) => tracing::warn!(error = %err, "cannot auto-start model server"),
         }
-        if !cfg.backend.exec.env.is_empty() {
-            cmd.envs(&cfg.backend.exec.env);
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                tracing::warn!(program = %spec.program, error = %err, "failed spawning primary backend");
-                return;
-            }
-        };
-
-        let deadline =
-            Instant::now() + Duration::from_secs(cfg.backend.exec.ready_timeout_secs.clamp(1, 120));
-        if let Ok(http) = LocalHttpClient::with_headers(&endpoint, Duration::from_secs(2), &headers)
-        {
-            while Instant::now() < deadline {
-                if let Ok(Some(status)) = child.try_wait() {
-                    tracing::warn!(program = %spec.program, %status, "auto-started backend exited early");
-                    return;
-                }
-                if http
-                    .get_bytes(&health_path, Duration::from_secs(2))
-                    .await
-                    .is_ok()
-                {
-                    tracing::info!(program = %spec.program, %endpoint, "auto-started primary backend ready");
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-        *guard = Some(ManagedPrimaryServer { child });
     }
 }
 

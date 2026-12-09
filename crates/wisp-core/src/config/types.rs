@@ -1,19 +1,33 @@
-//! Configuration sub-structures for unified backends, models, resources, agent, orchestrator, tools, verify, prompt, sampling, IDE, and sandbox.
+//! Configuration sub-structures for unified backends, models, resources, agent, roles, tools, verify, prompt, sampling, IDE, and sandbox.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use wisp_proto::{
-    BackendKind, ChildLifelinePolicy, ConcurrencyGate, ModelTier, OrchestrationMode,
-    ReasoningEffort, SubagentSchedulingMode, WarmupMode,
-};
+use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort, WarmupMode};
 
 use super::paths::default_llama_unix_socket;
 use super::{DEFAULT_MAX_SWAP_USED_MIB, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL};
 use crate::error::CoreError;
 
-/// User-configurable `llama-server` process launch settings nested under `backend.llama`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Speculative decoding flags for a managed `llama-server` (`models.<key>.speculative`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeculativeConfig {
+    /// `--spec-type` value (`ngram-mod`, `draft-simple`, ...); `None` with `draft` set means `draft-simple`.
+    pub kind: Option<String>,
+    /// Draft model GGUF path (`--spec-draft-model`).
+    pub draft: Option<String>,
+    /// `--spec-draft-n-max`.
+    pub max: Option<u32>,
+    /// `--spec-draft-n-min`.
+    pub min: Option<u32>,
+    /// `--spec-draft-p-min`.
+    pub p_min: Option<f32>,
+    /// Draft model threads (`-td`).
+    pub threads: Option<usize>,
+}
+
+/// Managed `llama-server` launch settings for one model (`models.<key>` in Lua).
+#[derive(Debug, Clone, PartialEq)]
 pub struct LlamaServerConfig {
     /// Binary path or name (`llama-server`).
     pub bin: String,
@@ -27,6 +41,16 @@ pub struct LlamaServerConfig {
     pub ctx_size: Option<u32>,
     /// Optional thread count (`-t`); uses `sysprobe` core count when `None`.
     pub threads: Option<usize>,
+    /// Optional prompt-processing thread count (`-tb`); derived from topology when `None`.
+    pub threads_batch: Option<usize>,
+    /// Optional speculative decoding settings.
+    pub speculative: Option<SpeculativeConfig>,
+    /// `--cache-reuse` chunk size (`0` = off).
+    pub cache_reuse: u32,
+    /// Optional weight loading mode (`-lm`).
+    pub load_mode: Option<String>,
+    /// Optional busy-poll level (`--poll`).
+    pub poll: Option<u32>,
     /// Parallel KV slots (`-np`); `1` avoids duplicating KV buffers.
     pub parallel: u32,
     /// Enable Flash Attention (`-fa on`).
@@ -45,6 +69,8 @@ pub struct LlamaServerConfig {
     pub extra_args: Vec<String>,
     /// Automatically launch `llama-server` when unreachable if `model` is set.
     pub auto_start: bool,
+    /// Run on the reserved side cores (`placement = "side"`) instead of the main compute cores.
+    pub side: bool,
 }
 
 impl LlamaServerConfig {
@@ -82,6 +108,11 @@ impl LlamaServerConfig {
             port: 8080,
             ctx_size: None,
             threads: None,
+            threads_batch: None,
+            speculative: None,
+            cache_reuse: 256,
+            load_mode: None,
+            poll: None,
             parallel: 1,
             flash_attn: true,
             cache_type_k: Some("q8_0".to_string()),
@@ -91,35 +122,7 @@ impl LlamaServerConfig {
             lazy_mode: false,
             extra_args: Vec::new(),
             auto_start: false,
-        }
-    }
-
-    /// Default configuration for an optional `0.5B-1B` `Fast` sidecar `llama-server`.
-    #[must_use]
-    pub fn fast_default() -> Self {
-        let host = if cfg!(target_os = "linux") {
-            default_llama_unix_socket("wisp-fast-llama.sock")
-                .display()
-                .to_string()
-        } else {
-            "127.0.0.1".to_string()
-        };
-        Self {
-            bin: "llama-server".to_string(),
-            model: None,
-            host,
-            port: 8081,
-            ctx_size: Some(2048),
-            threads: None,
-            parallel: 1,
-            flash_attn: true,
-            cache_type_k: Some("q8_0".to_string()),
-            cache_type_v: Some("q8_0".to_string()),
-            batch_size: Some(256),
-            ubatch_size: Some(128),
-            lazy_mode: false,
-            extra_args: Vec::new(),
-            auto_start: false,
+            side: false,
         }
     }
 }
@@ -186,8 +189,8 @@ impl Default for BackendExecConfig {
     }
 }
 
-/// Unified primary or fast/sidecar inference backend configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One resolved model endpoint: backend protocol/auth plus its served model and managed server flags.
+#[derive(Debug, Clone, PartialEq)]
 pub struct BackendConfig {
     /// Active protocol kind (`LlamaCpp`, `Ollama`, `OpenAi`, `Mock`).
     pub kind: BackendKind,
@@ -225,23 +228,6 @@ impl BackendConfig {
             paths: BackendPathsConfig::default(),
             capabilities: BackendCapabilitiesConfig::default(),
             llama: LlamaServerConfig::primary_default(),
-            exec: BackendExecConfig::default(),
-        }
-    }
-
-    /// Baseline optional fast sidecar backend defaults (`llama_cpp` sidecar defaults).
-    #[must_use]
-    pub fn fast_default() -> Self {
-        Self {
-            kind: BackendKind::LlamaCpp,
-            url: None,
-            model: None,
-            api_key: None,
-            api_key_env: None,
-            headers: BTreeMap::new(),
-            paths: BackendPathsConfig::default(),
-            capabilities: BackendCapabilitiesConfig::default(),
-            llama: LlamaServerConfig::fast_default(),
             exec: BackendExecConfig::default(),
         }
     }
@@ -343,14 +329,17 @@ impl BackendConfig {
         }
     }
 
-    /// Resolve whether a fast sidecar backend has actionable target settings.
+    /// Whether wisp launches this model's server itself (`file = ...` GGUF or `exec.cmd`).
     #[must_use]
-    pub fn is_configured_sidecar(&self) -> bool {
-        self.url.is_some()
-            || self.model.is_some()
-            || self.llama.model.is_some()
-            || self.exec.cmd.is_some()
-            || self.kind != BackendKind::LlamaCpp
+    pub fn is_wisp_managed(&self) -> bool {
+        self.exec.cmd.is_some()
+            || (self.kind == BackendKind::LlamaCpp && self.llama.model.is_some())
+    }
+
+    /// Whether two endpoints reach the same server (same kind and URL).
+    #[must_use]
+    pub fn same_server(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.effective_url() == other.effective_url()
     }
 
     /// Resolve final HTTP headers including optional `Authorization: Bearer ...` from `api_key` or `api_key_env`.
@@ -428,15 +417,11 @@ fn normalize_rel_path(raw: &str) -> String {
     }
 }
 
-/// Model tier, routing, thread/context override, and warmup configuration (`models` in Lua).
+/// Main model name, thread/context override, and warmup, derived from `roles.main`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelsConfig {
-    /// Default model tier for `ask` / `run`.
-    pub default_tier: ModelTier,
-    /// Explicit model override for the `Think` tier.
-    pub think: Option<String>,
-    /// Explicit model override for the `Fast` tier.
-    pub fast: Option<String>,
+    /// Served model name of `roles.main` (`None` = whatever the backend serves).
+    pub main: Option<String>,
     /// Explicit CPU inference thread count override.
     pub threads: Option<usize>,
     /// Explicit context window (`num_ctx`) override.
@@ -450,9 +435,7 @@ pub struct ModelsConfig {
 impl Default for ModelsConfig {
     fn default() -> Self {
         Self {
-            default_tier: ModelTier::Think,
-            think: None,
-            fast: None,
+            main: None,
             threads: None,
             num_ctx: None,
             warmup: WarmupMode::Prefix,
@@ -474,8 +457,6 @@ pub struct ResourcePolicyConfig {
     pub max_swap_used_mib: u64,
     /// Optional explicit list of logical CPU IDs for `wispd` + tools (`WISP_HARNESS_CPUS`).
     pub harness_cpus: Option<Vec<usize>>,
-    /// Subagent CPU core allocation policy (`reserved_core` vs `serialized`).
-    pub subagent_mode: SubagentSchedulingMode,
 }
 
 impl Default for ResourcePolicyConfig {
@@ -486,7 +467,6 @@ impl Default for ResourcePolicyConfig {
             max_ram_pct: None,
             max_swap_used_mib: DEFAULT_MAX_SWAP_USED_MIB,
             harness_cpus: None,
-            subagent_mode: SubagentSchedulingMode::ReservedCoreConcurrent,
         }
     }
 }
@@ -562,18 +542,16 @@ pub struct ModeSpec {
     pub concurrency_gate: Option<ConcurrencyGate>,
 }
 
-/// Custom named role specification configurable via `wisp.setup({ orchestrator = { roles = ... } })` or `wisp.register_role`.
+/// A custom role (`roles.<name>` or `wisp.register_role`), resolved to its model's endpoint.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RoleConfig {
-    /// Target model identifier override.
+    /// `models` key this role runs (`None` = main's model).
+    pub model_key: Option<String>,
+    /// Endpoint of that model (`None` = main's endpoint).
+    pub backend: Option<BackendConfig>,
+    /// Served model name (`None` = main's).
     pub model: Option<String>,
-    /// Base routing tier override.
-    pub tier: Option<ModelTier>,
-    /// CPU inference thread override.
-    pub threads: Option<usize>,
-    /// Context window override.
-    pub num_ctx: Option<u32>,
-    /// Optional explicit lifeline override for this role.
+    /// What happens to an on-demand server after a turn (`None` = `roles` default).
     pub lifeline: Option<ChildLifelinePolicy>,
     /// Optional role-specific system prompt.
     pub system_prompt: Option<String>,
@@ -585,29 +563,53 @@ pub struct RoleConfig {
     pub temperature: Option<f32>,
 }
 
-/// Orchestration topology and child model lifeline configuration (`orchestrator` in Lua).
+/// Advisor role (`roles.advisor`): a bigger model the main model consults.
 #[derive(Debug, Clone, PartialEq)]
-pub struct OrchestratorConfig {
-    /// Active orchestration mode (`auto`, `single_model`, `orchestrator`).
-    pub mode: OrchestrationMode,
-    /// Resource lifetime policy applied once a child finishes a turn.
-    pub child_lifeline: ChildLifelinePolicy,
-    /// KV cache slot ID assigned to child turns (`0`).
-    pub child_slot: i32,
-    /// Automatically spawn/manage `fast_backend` on demand and reap per `child_lifeline`.
-    pub spawn_child_server: bool,
-    /// Custom named agent/child roles declared in Lua.
-    pub roles: BTreeMap<String, RoleConfig>,
+pub struct AdvisorConfig {
+    /// `models` key of the advisor.
+    pub model_key: String,
+    /// Resolved endpoint of the advisor model.
+    pub backend: BackendConfig,
+    /// Expose the `ask_advisor` tool to the main model.
+    pub on_ask: bool,
+    /// Consult automatically after repeated verify failures.
+    pub on_stuck: bool,
+    /// Maximum consultations per run.
+    pub max_calls: u32,
+    /// Advice length cap in tokens.
+    pub max_tokens: u32,
+    /// Advisor reasoning effort.
+    pub reasoning: ReasoningEffort,
+    /// Transcript token budget per consultation.
+    pub context_tokens: u32,
 }
 
-impl Default for OrchestratorConfig {
+/// `models` keys bound to the built-in roles.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleKeys {
+    /// Key of `roles.main`.
+    pub main: Option<String>,
+    /// Key of `roles.advisor`.
+    pub advisor: Option<String>,
+}
+
+/// Custom roles and their on-demand server defaults, derived from `roles`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RolesConfig {
+    /// Lifeline for on-demand role servers when a role sets none.
+    pub lifeline: ChildLifelinePolicy,
+    /// KV cache slot ID used for turns on a role's own server.
+    pub child_slot: i32,
+    /// Custom roles by name (`main` and `advisor` live elsewhere).
+    pub custom: BTreeMap<String, RoleConfig>,
+}
+
+impl Default for RolesConfig {
     fn default() -> Self {
         Self {
-            mode: OrchestrationMode::Auto,
-            child_lifeline: ChildLifelinePolicy::FreeImmediately,
+            lifeline: ChildLifelinePolicy::FreeImmediately,
             child_slot: 0,
-            spawn_child_server: false,
-            roles: BTreeMap::new(),
+            custom: BTreeMap::new(),
         }
     }
 }

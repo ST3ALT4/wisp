@@ -194,17 +194,17 @@ fn collect_target_spec<R: BufRead, W: Write>(
             };
             if !model.is_empty() {
                 spec.llama_model = Some(model);
-                let Some(auto_start) = prompt_yes_no(
+                let Some(preload) = prompt_yes_no(
                     ui,
                     reader,
                     writer,
-                    "  Auto-start llama-server with wispd? [Y/n]: ",
+                    "  Start llama-server with wispd? [Y/n]: ",
                     true,
                 )?
                 else {
                     return Ok(None);
                 };
-                spec.llama_auto_start = auto_start;
+                spec.preload = preload;
             }
         }
         BackendChoice::RemoteLlamaCpp => {
@@ -408,9 +408,10 @@ mod tests {
             physical_cores: 6,
             preferred_inference_cores: 6,
             compute_cpu_ids: vec![0, 1, 2, 3],
-            subagent_cpu_ids: vec![4],
+            side_cpu_ids: vec![4],
             harness_cpu_ids: vec![5],
             os_cpu_ids: vec![],
+            efficiency_cpu_ids: Vec::new(),
             total_ram_mib: 16384,
             available_ram_mib: 10240,
             load_avg_1m: 0.25,

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tokio::net::UnixStream as AsyncUnixStream;
+use wisp_core::build_provider;
 use wisp_core::config::{MAX_STDIN_CONTEXT_BYTES, WispConfig};
 use wisp_core::daemon::{
     DaemonRuntime, call_unix_stream, call_unix_stream_sync, serve_single_stream,
@@ -16,7 +17,6 @@ use wisp_core::daemon::{
 use wisp_core::lua_bridge::{apply_lua_state, build_lua_runtime_config};
 use wisp_core::store::EventStore;
 use wisp_core::sysprobe::{probe_host_for_config, resolve_harness_cpus};
-use wisp_core::{build_fast_provider, build_provider};
 use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{AgentEvent, RpcPayload, RpcRequest};
 
@@ -43,11 +43,13 @@ pub(crate) fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtim
 pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
     let lua_cfg = build_lua_runtime_config(config, None, &[], false);
     let worker = LuaWorker::new(lua_cfg);
-    match worker
+    let applied = worker
         .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))
         .await
-    {
-        Ok(state) => apply_lua_state(config, &state),
+        .map_err(|e| e.to_string())
+        .and_then(|state| apply_lua_state(config, &state).map_err(|e| e.to_string()));
+    match applied {
+        Ok(()) => {}
         Err(err) => {
             // Several code paths load the config in one process; warn only once.
             static WARNED: AtomicBool = AtomicBool::new(false);
@@ -138,13 +140,11 @@ pub(crate) async fn build_inprocess_runtime(
     effective_cfg: WispConfig,
 ) -> Result<Arc<DaemonRuntime>> {
     let provider = build_provider(&effective_cfg)?;
-    let fast_provider = build_fast_provider(&effective_cfg)?;
     let store = EventStore::open(&effective_cfg.db_path)?;
     let socket_path = effective_cfg.socket_path.clone();
-    Ok(Arc::new(DaemonRuntime::with_fast_provider(
+    Ok(Arc::new(DaemonRuntime::new(
         effective_cfg,
         provider,
-        fast_provider,
         store,
         socket_path,
     )))

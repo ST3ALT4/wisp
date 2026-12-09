@@ -30,3 +30,8 @@ end)
 -- wisp.on("on_child_done", function(ev)
 --   wisp.notify("child " .. tostring(ev.child_id) .. " done")
 -- end)
+--
+-- wisp.on("on_advice", function(ev)
+--   wisp.notify("advisor (" .. ev.trigger .. "): " .. ev.advice:gsub("\n.*", "") .. " …")
+--   -- return { advice = ev.advice .. "\nKeep the diff minimal." }  -- rewrite before main sees it
+-- end)

@@ -15,7 +15,7 @@ use crate::cli::ConfigAction;
 use crate::client::apply_user_lua_setup_for_cli;
 use crate::output::{
     CliOutput, ConfigBackendView, ConfigFileInitStatus, ConfigInitReport, ConfigModeView,
-    ConfigPathsReport, ConfigShowReport,
+    ConfigPathsReport, ConfigRoleView, ConfigRolesView, ConfigShowReport,
 };
 use crate::ui::run_interactive_bootstrap;
 
@@ -115,42 +115,53 @@ pub(crate) fn build_config_show_report(
         modes.insert(name.clone(), mode_view_from_spec(spec));
     }
 
-    let backend = ConfigBackendView::from_config(&cfg.backend);
-    let fast_backend = cfg
-        .fast_backend
-        .as_ref()
-        .map(ConfigBackendView::from_config);
+    let main = ConfigRoleView {
+        model: cfg.role_keys.main.clone(),
+        endpoint: ConfigBackendView::from_config(&cfg.backend),
+    };
+    // A custom role sharing main's model has no separate endpoint; show it on main's.
+    let custom = cfg
+        .roles
+        .custom
+        .iter()
+        .map(|(name, r)| {
+            let view = ConfigRoleView {
+                model: r.model_key.clone(),
+                endpoint: ConfigBackendView::from_config(
+                    r.backend.as_ref().unwrap_or(&cfg.backend),
+                ),
+            };
+            (name.clone(), view)
+        })
+        .collect();
+    let advisor = cfg.advisor.as_ref().map(|a| ConfigRoleView {
+        model: Some(a.model_key.clone()),
+        endpoint: ConfigBackendView::from_config(&a.backend),
+    });
 
     ConfigShowReport {
         profile: cfg.active_mode_name(),
         profile_description: cfg.active_profile_description(),
         active_mode: mode_view_from_spec(&active_spec),
-        backend,
-        fast_backend,
-        default_tier: cfg.models.default_tier.to_string(),
-        think_model: cfg
-            .effective_think_model_override()
-            .map(ToString::to_string),
-        fast_model: cfg.effective_fast_model_override().map(ToString::to_string),
+        roles: ConfigRolesView {
+            main,
+            advisor,
+            custom,
+        },
+        models: cfg.model_endpoints.keys().cloned().collect(),
         threads: cfg.models.threads,
         num_ctx: cfg.models.num_ctx,
         warmup: cfg.models.warmup.to_string(),
-        primary_slot: cfg.models.primary_slot,
         os_reserved_cores: cfg.effective_os_reserved_cores(host.preferred_inference_cores),
         min_avail_ram_mib: cfg.effective_min_avail_ram_mib(host.total_ram_mib),
         max_ram_pct: cfg.effective_max_ram_pct(),
         max_swap_used_mib: cfg.resources.max_swap_used_mib,
         harness_cpus: cfg.resources.harness_cpus.clone(),
-        subagent_mode: cfg.resources.subagent_mode.to_string(),
         max_steps: cfg.agent.max_steps,
         auto_approve: cfg.agent.auto_approve,
         compaction_trigger_tokens: cfg.agent.compaction_trigger_tokens,
         default_harness: cfg.agent.default_harness.clone(),
-        orchestration_mode: cfg.orchestrator.mode.to_string(),
-        child_lifeline: cfg.orchestrator.child_lifeline.to_string(),
-        child_slot: cfg.orchestrator.child_slot,
-        spawn_child_server: cfg.orchestrator.spawn_child_server,
-        roles: cfg.orchestrator.roles.keys().cloned().collect(),
+        child_lifeline: cfg.roles.lifeline.to_string(),
         tools_max: cfg.tools.max_tools,
         tools_enabled: cfg.tools.enabled.clone(),
         tools_disabled: cfg.tools.disabled.clone(),

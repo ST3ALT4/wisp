@@ -28,8 +28,8 @@ pub struct InitLuaBootstrapSpec {
     pub profile: MachineProfile,
     /// Optional local GGUF model path for managed `llama-server`.
     pub llama_model: Option<String>,
-    /// Whether `wispd` should auto-start and manage `llama-server`.
-    pub llama_auto_start: bool,
+    /// Whether `wispd` starts the managed `llama-server` on startup (`models.main.preload`).
+    pub preload: bool,
     /// Optional explicit backend endpoint URL (`http://`, `https://`, `unix://`).
     pub backend_url: Option<String>,
     /// Optional default model identifier for non-managed or remote backends.
@@ -44,7 +44,7 @@ impl Default for InitLuaBootstrapSpec {
             backend: BackendKind::LlamaCpp,
             profile: MachineProfile::DailyDriver,
             llama_model: None,
-            llama_auto_start: false,
+            preload: true,
             backend_url: None,
             model: None,
             api_key_env: None,
@@ -95,48 +95,75 @@ pub fn render_luarc_json() -> String {
         .to_string()
 }
 
-/// Render a concise tailored `init.lua` matching the essential selections in `spec`.
+/// Render a concise tailored `init.lua` (`backends` → `models` → `roles`) from `spec`.
 #[must_use]
 pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
     let mut out = String::from(
         "-- ~/.config/wisp/init.lua — Wisp configuration entrypoint\n\
          -- LuaLS type-checking and hover docs: `.luarc.json` + `lua/wisp_meta.lua`\n\
-         -- Inspect all resolved defaults & active profile settings anytime: `wisp config show`\n\n\
+         -- `wisp config show` prints the essentials.\n\n\
          require(\"profiles\")\n\
          require(\"ui\") -- extra run output (footer); delete for silent runs\n\n\
          wisp.setup({\n",
     );
     let _ = writeln!(out, "  -- {}", spec.profile.description());
     let _ = writeln!(out, "  profile = \"{}\",\n", spec.profile);
-    out.push_str("  backend = {\n");
-    let _ = writeln!(out, "    kind = \"{}\",", spec.backend);
 
+    let managed = spec.backend == BackendKind::LlamaCpp && spec.backend_url.is_none();
+    let name = match spec.backend {
+        BackendKind::LlamaCpp if managed => "laptop",
+        BackendKind::LlamaCpp => "server",
+        BackendKind::Ollama => "ollama",
+        BackendKind::OpenAi => "api",
+        BackendKind::Mock => "mock",
+    };
+
+    out.push_str("  -- 1. Where models run\n  backends = {\n");
+    let _ = write!(out, "    {name} = {{ kind = \"{}\"", spec.backend);
     if let Some(ref url) = spec.backend_url {
-        let _ = writeln!(out, "    url = \"{}\",", escape_lua_string(url));
-    }
-    if let Some(ref model) = spec.model {
-        let _ = writeln!(out, "    model = \"{}\",", escape_lua_string(model));
+        let _ = write!(out, ", url = \"{}\"", escape_lua_string(url));
     }
     if let Some(ref env_var) = spec.api_key_env {
-        let _ = writeln!(out, "    api_key_env = \"{}\",", escape_lua_string(env_var));
+        let _ = write!(out, ", api_key_env = \"{}\"", escape_lua_string(env_var));
     }
+    out.push_str(" },\n  },\n\n");
 
-    if spec.backend == BackendKind::LlamaCpp {
-        if let Some(ref model) = spec.llama_model {
-            out.push_str("    llama = {\n");
-            let _ = writeln!(out, "      model = \"{}\",", escape_lua_string(model));
-            if spec.llama_auto_start {
-                out.push_str("      auto_start = true,\n");
-            }
-            out.push_str("    },\n");
-        } else if spec.backend_url.is_none() {
-            out.push_str(
-                "    -- llama = { model = \"/path/to/model.gguf\", auto_start = true },\n",
+    let model_line = if managed {
+        spec.llama_model.as_ref().map(|file| {
+            let preload = if spec.preload {
+                ""
+            } else {
+                ", preload = false"
+            };
+            format!(
+                "main = {{ backend = \"{name}\", file = \"{}\"{preload} }}",
+                escape_lua_string(file)
+            )
+        })
+    } else {
+        Some(match spec.model {
+            Some(ref m) => format!(
+                "main = {{ backend = \"{name}\", name = \"{}\" }}",
+                escape_lua_string(m)
+            ),
+            None => format!("main = {{ backend = \"{name}\" }} -- served model auto-detected"),
+        })
+    };
+    out.push_str("  -- 2. What to load\n");
+    match model_line {
+        Some(line) => {
+            let _ = writeln!(out, "  models = {{\n    {line},\n  }},\n");
+            out.push_str("  -- 3. Who does what\n  roles = { main = \"main\" },\n");
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "  -- models = {{\n  --   main = {{ backend = \"{name}\", file = \"~/models/model.gguf\" }},\n  -- }},\n"
             );
+            out.push_str("  -- 3. Who does what\n  -- roles = { main = \"main\" },\n");
         }
     }
-
-    out.push_str("  },\n})\n");
+    out.push_str("})\n");
     out
 }
 
@@ -265,7 +292,8 @@ mod tests {
         let content = fs::read_to_string(&lua_path)?;
         assert!(content.contains("require(\"profiles\")"));
         assert!(content.contains("profile = \"daily_driver\""));
-        assert!(content.contains("backend = {"));
+        assert!(content.contains("backends = {"));
+        assert!(content.contains("-- roles = {"));
 
         let support = support_paths_for_init(&lua_path);
         assert!(support.profiles_lua.is_file());
@@ -281,15 +309,16 @@ mod tests {
             backend: BackendKind::LlamaCpp,
             profile: MachineProfile::PureAi,
             llama_model: Some(r#"C:\models\qwen-"4b".gguf"#.to_string()),
-            llama_auto_start: true,
+            preload: false,
             backend_url: None,
             model: None,
             api_key_env: None,
         });
-        assert!(local.contains("kind = \"llama_cpp\""));
+        assert!(local.contains("laptop = { kind = \"llama_cpp\" }"));
         assert!(local.contains("profile = \"pure_ai\""));
-        assert!(local.contains(r#"model = "C:\\models\\qwen-\"4b\".gguf""#));
-        assert!(local.contains("auto_start = true"));
+        assert!(local.contains(r#"file = "C:\\models\\qwen-\"4b\".gguf""#));
+        assert!(local.contains("preload = false"));
+        assert!(local.contains("roles = { main = \"main\" }"));
 
         let openai = render_minimal_init_lua(&InitLuaBootstrapSpec {
             backend: BackendKind::OpenAi,
@@ -299,10 +328,10 @@ mod tests {
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             ..Default::default()
         });
-        assert!(openai.contains("kind = \"openai\""));
-        assert!(openai.contains("url = \"https://api.openai.com/v1\""));
-        assert!(openai.contains("model = \"gpt-4o-mini\""));
-        assert!(openai.contains("api_key_env = \"OPENAI_API_KEY\""));
+        assert!(openai.contains(
+            "api = { kind = \"openai\", url = \"https://api.openai.com/v1\", api_key_env = \"OPENAI_API_KEY\" }"
+        ));
+        assert!(openai.contains("main = { backend = \"api\", name = \"gpt-4o-mini\" }"));
         Ok(())
     }
 }

@@ -3,19 +3,19 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use wisp_ide::DynIdeBridge;
 use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{
-    AdaptiveProfile, AgentEvent, DelegationRole, EditorSnapshot, HostCapabilities, InferenceStats,
-    ReasoningEffort, RunRequest,
+    AdaptiveProfile, AgentEvent, EditorSnapshot, HostCapabilities, InferenceStats, ReasoningEffort,
+    RunRequest,
 };
 
 use super::sdk::CoreSdkBridge;
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
 use crate::error::CoreError;
-use crate::inference::InferenceProvider;
+use crate::routing::{MAIN_ROLE, RoleRegistry};
 use crate::tools::build_tool_executor;
 
 /// Result returned from a custom Lua harness run.
@@ -45,23 +45,13 @@ pub struct CustomHarnessRequest<'a> {
     pub profile: &'a AdaptiveProfile,
     /// Logical CPU IDs pinned to harness/tool workloads.
     pub harness_cpus: &'a [usize],
-    /// Primary `Think` provider.
-    pub think_provider: Arc<dyn InferenceProvider>,
-    /// Optional `Fast` sidecar provider.
-    pub fast_provider: Option<Arc<dyn InferenceProvider>>,
-    /// Primary `Think` model name.
-    pub think_model: String,
-    /// Optional `Fast` model name.
-    pub fast_model: Option<String>,
-    /// Inference semaphore for `Think` calls.
-    pub inference_semaphore: Arc<Semaphore>,
-    /// Subagent semaphore for concurrent `Fast` calls.
-    pub fast_semaphore: Arc<Semaphore>,
+    /// Every role of this run, resolved to providers.
+    pub roles: Arc<RoleRegistry>,
     /// Loaded Lua worker handle.
     pub worker: Arc<LuaWorker>,
     /// Shared connected IDE bridge.
     pub ide: Arc<Mutex<Option<DynIdeBridge>>>,
-    /// Orchestrator child lifecycle manager.
+    /// On-demand role servers.
     pub child_manager: Arc<ChildLifecycleManager>,
     /// Initial editor snapshot captured at session start, if any.
     pub initial_snap: Option<&'a EditorSnapshot>,
@@ -116,12 +106,7 @@ where
         host,
         profile,
         harness_cpus,
-        think_provider,
-        fast_provider,
-        think_model,
-        fast_model,
-        inference_semaphore,
-        fast_semaphore,
+        roles,
         worker,
         ide,
         child_manager,
@@ -143,26 +128,20 @@ where
         cwd: run_req.cwd.clone(),
         config: config.clone(),
         host: host.clone(),
-        think_provider,
-        fast_provider,
-        think_model: think_model.clone(),
-        fast_model,
+        roles: Arc::clone(&roles),
         profile: profile.clone(),
-        primary_slot: config.models.primary_slot,
         harness_cpus: harness_cpus.to_vec(),
         executor,
         ide,
         child_manager,
-        inference_semaphore,
-        fast_semaphore,
         event_tx: tx,
         nice_level,
     };
 
     let ev_del = AgentEvent::Delegated {
         session_id: session_id.to_string(),
-        role: DelegationRole::ThinkPrimary,
-        model: think_model,
+        role: MAIN_ROLE.to_string(),
+        model: roles.main().model.clone(),
         reasoning: run_req.reasoning_override.unwrap_or(ReasoningEffort::Low),
         reason: format!("custom Lua harness '{harness_name}'"),
     };
@@ -177,6 +156,7 @@ where
         "auto_approve": run_req.auto_approve || config.agent.auto_approve,
         "max_steps": run_req.max_steps,
         "editor": initial_snap,
+        "roles": roles.names(),
     });
 
     let out = drain_sdk_events(

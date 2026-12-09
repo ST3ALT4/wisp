@@ -308,6 +308,30 @@ pub(super) fn group_preferred_cores(
     (preferred_cores, secondary_cpus)
 }
 
+/// Logical CPUs of the mid performance tier: below the preferred (P-core) cutoff but at least
+/// 60% of the fastest core. The slowest tier (e.g. Intel LP-E cores) is left out.
+pub(super) fn efficiency_cpu_ids(samples: &[CpuTopologySample]) -> Vec<usize> {
+    let target_pkg = samples.iter().map(|s| s.pkg_id).min().unwrap_or(0);
+    let max_score = samples
+        .iter()
+        .filter(|s| s.pkg_id == target_pkg)
+        .map(|s| s.score)
+        .max()
+        .unwrap_or(0);
+    if max_score == 0 {
+        return Vec::new();
+    }
+    let preferred_cut = (max_score * 85) / 100;
+    let low_cut = (max_score * 60) / 100;
+    let mut ids: Vec<usize> = samples
+        .iter()
+        .filter(|s| s.pkg_id == target_pkg && s.score < preferred_cut && s.score >= low_cut)
+        .map(|s| s.logical_id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 pub(super) fn count_preferred_cores(samples: &[CpuTopologySample]) -> usize {
     let (preferred, _) = group_preferred_cores(samples);
     preferred.len().max(1)
@@ -317,7 +341,7 @@ pub(super) fn partition_uniform_fallback(
     logical_cpus: usize,
     physical_cores: usize,
     os_reserved_cores: usize,
-    reserve_subagent: bool,
+    reserve_side: bool,
 ) -> (usize, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
     let phys = physical_cores.max(1);
     let logical = logical_cpus.max(phys);
@@ -330,20 +354,20 @@ pub(super) fn partition_uniform_fallback(
             score: 100,
         });
     }
-    partition_cpu_samples(&samples, os_reserved_cores, reserve_subagent)
+    partition_cpu_samples(&samples, os_reserved_cores, reserve_side)
 }
 
-/// Partition CPUs into `(preferred_count, compute_cpu_ids, subagent_cpu_ids, harness_cpu_ids, os_cpu_ids)`.
+/// Partition CPUs into `(preferred_count, compute_cpu_ids, side_cpu_ids, harness_cpu_ids, os_cpu_ids)`.
 pub(super) fn partition_cpu_samples(
     samples: &[CpuTopologySample],
     os_reserved_cores: usize,
-    reserve_subagent: bool,
+    reserve_side: bool,
 ) -> (usize, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
     let (mut preferred_cores, secondary_cpus) = group_preferred_cores(samples);
     let preferred_count = preferred_cores.len().max(1);
 
     let mut compute_cpu_ids = Vec::new();
-    let mut subagent_cpu_ids = Vec::new();
+    let mut side_cpu_ids = Vec::new();
     let mut harness_cpu_ids = secondary_cpus;
     let mut os_cpu_ids = Vec::new();
 
@@ -355,12 +379,12 @@ pub(super) fn partition_cpu_samples(
         }
     }
 
-    // 2. Carve out 1 physical core + SMT sibling(s) for Fast subagent ONLY when sidecar is active.
-    if reserve_subagent
+    // 2. Carve out 1 physical core + SMT sibling(s) for `placement = "side"` models, only when one is configured.
+    if reserve_side
         && preferred_cores.len() >= 3
         && let Some(sub_cpus) = preferred_cores.pop()
     {
-        subagent_cpu_ids.extend(sub_cpus);
+        side_cpu_ids.extend(sub_cpus);
     }
 
     // 3. Remaining preferred physical cores go to Think compute; their SMT siblings run wisp harness.
@@ -372,7 +396,7 @@ pub(super) fn partition_cpu_samples(
     }
 
     compute_cpu_ids.sort_unstable();
-    subagent_cpu_ids.sort_unstable();
+    side_cpu_ids.sort_unstable();
     harness_cpu_ids.sort_unstable();
     harness_cpu_ids.dedup();
     os_cpu_ids.sort_unstable();
@@ -380,7 +404,7 @@ pub(super) fn partition_cpu_samples(
     (
         preferred_count,
         compute_cpu_ids,
-        subagent_cpu_ids,
+        side_cpu_ids,
         harness_cpu_ids,
         os_cpu_ids,
     )
