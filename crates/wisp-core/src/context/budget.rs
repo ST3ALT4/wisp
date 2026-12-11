@@ -268,6 +268,8 @@ fn is_plain_prompt(m: &ChatMessage) -> bool {
         && !m.content.starts_with(HISTORY_HEADER)
         && !m.content.starts_with(TASK_HEADER)
         && !m.content.starts_with("[assistant]")
+        // Tool results fed back as text (`on_response` text mode) are not prompts.
+        && !m.content.starts_with("<tool_response")
 }
 
 /// Apply a produced compaction summary back onto `messages`, returning count of dropped messages.
@@ -308,39 +310,29 @@ pub fn apply_compaction(
     dropped
 }
 
-/// Build a zero-LLM deterministic digest of older turns (used as fallback or under memory pressure).
+/// Build a zero-LLM structured digest of older turns: files edited and read, commands with
+/// exit codes, open problems, earlier requests and the agent's latest notes. An earlier
+/// compaction summary inside `middle` is merged rather than repeated (see
+/// [`super::digest::WorkDigest`]).
 #[must_use]
 pub fn deterministic_digest(middle: &[ChatMessage]) -> String {
-    let mut lines = Vec::new();
-    for msg in middle {
-        // A previous compaction summary: keep its digest lines instead of only its header.
-        if msg.role == "user"
-            && let Some(pos) = msg.content.find(HISTORY_HEADER)
-        {
-            lines.extend(msg.content[pos..].lines().skip(1).map(str::to_owned));
-            continue;
-        }
-        let snippet: String = msg
-            .content
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(140)
-            .collect();
-        if !msg.tool_calls.is_empty() {
-            let names: Vec<&str> = msg.tool_calls.iter().map(|t| t.name.as_str()).collect();
-            lines.push(format!("- assistant called: {}", names.join(", ")));
-        } else if !snippet.is_empty() {
-            lines.push(format!("- {}: {}", msg.role, snippet));
-        }
+    work_digest(middle).render()
+}
+
+/// The structured digest of `middle`, for callers that add notes before rendering.
+#[must_use]
+pub fn work_digest(middle: &[ChatMessage]) -> super::digest::WorkDigest {
+    super::digest::WorkDigest::from_messages(middle, summary_body, is_plain_prompt)
+}
+
+/// The summary text of an earlier compaction message (after its header line).
+fn summary_body(m: &ChatMessage) -> Option<&str> {
+    if m.role != "user" {
+        return None;
     }
-    if lines.len() > 16 {
-        let omitted = lines.len() - 16;
-        lines.drain(..omitted);
-        lines.insert(0, format!("- [... {omitted} earlier turns omitted ...]"));
-    }
-    lines.join("\n")
+    let pos = m.content.find(HISTORY_HEADER)?;
+    let after = &m.content[pos..];
+    Some(after.split_once('\n').map_or("", |(_, body)| body))
 }
 
 #[cfg(test)]
