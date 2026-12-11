@@ -54,32 +54,38 @@ wisp doctor --no-daemon
 
 ## 3. Connecting Models
 
-Model config has three layers: **`backends`** (where models run), **`models`** (what to load), and **`roles`** (who does what). See [CONFIGURATION.md](CONFIGURATION.md) for every field.
+Model config answers three questions: **`backends`** (where models live), **`models`** (how each runs; optional), and **`roles`** (who does what). See [CONFIGURATION.md](CONFIGURATION.md) for every field.
 
-### Option A: Local GGUF, wisp manages `llama-server`
+### Option A: Local GGUFs, wisp manages `llama-server`
 
 ```lua
 wisp.setup({
-  backends = { laptop = { kind = "llama_cpp" } },   -- no url: wisp starts llama-server
-  models = {
-    small = { file = "~/models/Qwen3-4B-Q4_K_M.gguf" },
-  },
-  roles = { main = "small" },
+  backends = { laptop = { dirs = { "~/models" } } },   -- every *.gguf here is a model; wisp runs it
 })
 ```
 
-On Linux each managed model listens on `unix://$XDG_RUNTIME_DIR/wisp-<key>.sock` (no TCP overhead) and is pinned to the right cores. Inspect or drive it by model key:
+With one model in the folder that is all: it becomes `main`. With several, pick one (any unique part of the file name works) and tune it if you like:
 
-```bash
-wisp server cmd            # the exact taskset-pinned command (roles.main)
-wisp server start small    # launch detached
-wisp server stop small
-wisp server bench          # measure threads + speculative decoding; prints settings to paste
+```lua
+wisp.setup({
+  backends = { laptop = { dirs = { "~/models" } } },
+  models = { ["qwen3-4b"] = { ctx = 16384 } },
+  roles = { main = "qwen3-4b" },
+})
 ```
 
-### Option B: Small model works, big model advises (Tailscale)
+`wisp config show` lists every model it found, which roles use it, and whether it loads at start. On Linux each managed model listens on `unix://$XDG_RUNTIME_DIR/wisp-<model>.sock` (no TCP overhead) and is pinned to the right cores. Inspect or drive it by model name:
 
-The small model runs every step at full speed. The big one, here on another machine over Tailscale, is only asked when needed: through an `ask_advisor` tool, or automatically after repeated verify failures.
+```bash
+wisp server cmd                     # the exact taskset-pinned command (roles.main)
+wisp server start qwen3-4b-q4_k_m   # launch detached
+wisp server stop qwen3-4b-q4_k_m
+wisp server bench                   # measure threads + speculative decoding; prints settings to paste
+```
+
+### Option B: Two models: a thinker or a worker next to main (Tailscale)
+
+The small model runs every step at full speed. The big one, here on another machine over Tailscale, is the `assistant` as a `thinker`: asked only when needed, through an `ask_assistant` tool, or automatically after repeated verify failures. (Flip it around with `works_as = "worker"`: a big `main` plans and hands tasks to a small, fast assistant through a `delegate` tool.)
 
 ```bash
 # On the remote box (bind to its Tailscale IP):
@@ -89,21 +95,17 @@ llama-server --host 100.64.0.12 --port 8080 -m /models/qwen2.5-coder-14b.gguf -c
 ```lua
 wisp.setup({
   backends = {
-    laptop = { kind = "llama_cpp" },
+    laptop = { dirs = { "~/models" } },
     tower  = { kind = "llama_cpp", url = "http://100.64.0.12:8080" },
   },
-  models = {
-    small = { backend = "laptop", file = "~/models/qwen2.5-coder-3b-q4_k_m.gguf" },
-    big   = { backend = "tower", name = "qwen2.5-coder-14b" },
-  },
   roles = {
-    main = "small",
-    advisor = { model = "big", on = { "ask", "stuck" }, max_calls = 3 },
+    main = "coder-3b",
+    assistant = { model = "tower/qwen2.5-coder-14b", works_as = "thinker", max_calls = 3 },
   },
 })
 ```
 
-A local advisor works too (`big = { backend = "laptop", file = "..." }`). The two never decode at the same time, so both can use the P-cores.
+A local assistant works too: put its GGUF in `~/models` and name it (`model = "coder-14b"`). The two never decode at the same time, so both can use the P-cores. Add `after = "unload"` to start the assistant only when it is called and free its RAM right after (or `"keep_warm"` / `"keep"`). To try another model without editing the config: `wisp run --role assistant=27b ...` (or `:Wisp model assistant 27b` in Neovim) unloads the old one and loads the new one.
 
 ### Option C: Ollama or any OpenAI-compatible server
 
@@ -188,7 +190,7 @@ wisp.register_mode("gaming", function(sys)
 end)
 
 wisp.setup({
-  profile = "gaming", -- or set WISP_PROFILE=gaming
+  machine = "gaming", -- or set WISP_PROFILE=gaming
 })
 ```
 
@@ -216,6 +218,29 @@ wisp.setup({
 })
 ```
 
+### Project Instructions (`AGENTS.md`)
+
+Every `ask` and `run` folds project instruction files into the system prompt, the same convention Codex, Claude Code and others use:
+
+1. `~/.config/wisp/AGENTS.md` (your global rules), then
+2. one file per directory from the **git root down to the working directory**: the first of `AGENTS.md`, `CLAUDE.md` that exists in each directory. Without a git root only the working directory is checked.
+
+Files appear general-to-specific, so rules nearer your working directory come last and win. They sit in the static system prompt, so llama.cpp keeps them in the cached KV prefix instead of re-reading them every turn. The total is capped at `instructions_max_bytes` (default 32 KiB) **and** at a quarter of the model's context window, so a 3B model with a 4K context gets about 3 KiB. The budget goes to the most specific files first; a cut file ends with a note telling the model to `read_file` the rest.
+
+The run prints a muted `instructions AGENTS.md, crates/core/AGENTS.md` line; `--json` emits an `instructions_loaded` event.
+
+```lua
+wisp.setup({
+  prompt = {
+    instruction_files = { "AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md" },
+    instructions_max_bytes = 16384,
+    -- instruction_files = {},  -- turn project instructions off
+  },
+})
+```
+
+> Instruction files come from the repository. Like any repo content they can carry prompt injection, so review `AGENTS.md` in untrusted checkouts before running with `--auto-approve`.
+
 ---
 
 ## 7. Everyday Workflows (Terminal & Neovim)
@@ -238,7 +263,7 @@ wisp run --auto-approve "Format and verify error paths"
 wisp run --harness quick_ask "Summarize README.md"
 ```
 
-Built-in tools are token-compact and workspace-bounded (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`). You can restrict or tune them in Lua via `wisp.setup({ tools = { max_tools = ..., enabled = ..., disabled = ..., find_ignore = ..., git_diff_context = ... } })`.
+Built-in tools are token-compact and workspace-bounded (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`). File tools refuse paths outside the workspace (absolute paths elsewhere, `..`, or symlinks pointing out) unless you set `tools.allow_outside_workspace = true`. `read_file`, `edit_file`, `write_file`, `grep_search` and `run_command` are always offered; `max_tools` only caps the optional ones. You can restrict or tune them in Lua via `wisp.setup({ tools = { max_tools = ..., enabled = ..., disabled = ..., find_ignore = ..., git_diff_context = ..., allow_outside_workspace = ... } })`.
 
 ### Inspecting Sessions & Daemon Health
 
@@ -262,7 +287,7 @@ wisp run "make the parser accept trailing commas"   # no flags: finds the Neovim
 - **Discovery:** Neovim writes `$XDG_RUNTIME_DIR/wisp/ide/<pid>.json`; `wisp run` attaches to the editor whose working directory contains yours (see [IDE_PROTOCOL.md](IDE_PROTOCOL.md#finding-the-editor)).
 - **Review in real diffs:** each proposed edit opens a tab with `:diffthis` (current vs proposed). Tweak the right side freely, then `ga` (or `:w`) to accept, `gr` / `q` to reject.
 - **Send code:** `:'<,'>WispSend` types `@src/parser.rs:40-72 ` into the wisp prompt (the `:Wisp` terminal, else your tmux pane). `wisp` expands `@path[:L-R]` mentions into the snippet.
-- **Status:** `require("wisp").statusline()` shows `wisp ▸ edit_file`, `wisp ▸ advisor (stuck)`, `wisp ✓ 18.2 tok/s`.
+- **Status:** `require("wisp").statusline()` shows `wisp ▸ edit_file`, `wisp ▸ assistant (stuck)`, `wisp ✓ 18.2 tok/s`.
 - **LSP without duplicates:** `lsp_query` goes through Neovim's attached clients.
 - **Inline completion:** ghost text from a small local FIM model declared like any other model and started on demand:
   ```lua
@@ -278,5 +303,5 @@ wisp run "make the parser accept trailing commas"   # no flags: finds the Neovim
 
 - **`wisp doctor --no-daemon` shows backend unreachable:** Check that `llama-server` / `ollama` is running, or that `models.<key>.file` points to a real GGUF (`wisp server cmd` shows the launch line). On Linux, check `$XDG_RUNTIME_DIR/wisp-<key>.sock` permissions, or set `llama = { port = 8080 }` to use TCP.
 - **Lua module changes didn't apply:** Run `wisp daemon reload` (or check `wisp trust <path>` if editing workspace `.wisp/*.lua` files).
-- **High RAM / swap pressure:** Switch to `eco` or a custom `wisp.register_mode`, lower `min_avail_ram_mib` / `max_swap_used_mib`, or set `lifeline = "free_immediately"` on roles with on-demand servers.
+- **High RAM / swap pressure:** Switch to `eco` or a custom `wisp.register_mode`, lower `machine.keep_free_ram_mib` / `machine.max_swap_used_mib`, or set `after = "unload"` on roles with on-demand servers.
 - **Neovim diagnostics/LSP issues:** Run `:checkhealth wisp` inside Neovim: it checks the `wisp` binary, the socket and lockfile, attached LSP clients, and the completion server.

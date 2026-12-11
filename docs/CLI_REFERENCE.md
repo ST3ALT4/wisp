@@ -54,8 +54,9 @@ Multi-step coding agent with tools, KV prefix caching, and verification.
 | `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run |
 | `--harness <NAME\|PATH>` | Run a Lua harness (`wisp.register_harness`) or a standalone `.lua` script |
 | `--ide-socket <PATH>` | Connect to an editor bridge ([IDE_PROTOCOL.md](IDE_PROTOCOL.md)) |
-| `--auto-approve` | Apply edits and safe commands without asking |
+| `--auto-approve` | Apply every edit and run every shell command without asking. Commands are **not** filtered, so use it only in a disposable or version-controlled workspace |
 | `--max-steps <1..24>` | Stop after this many agent steps |
+| `--plan` | Plan mode: read and explain only. Edit tools are hidden and refused; only `tools.allow_commands` may run |
 | `--no-stdin` | Ignore piped stdin |
 | `--no-daemon` | Run in-process without the daemon |
 
@@ -76,6 +77,73 @@ Models, roles (`main`, `advisor`, custom roles), routing and reasoning are confi
 ### Editor attachment
 
 `wisp run` connects to an editor automatically: `--ide-socket`, else `WISP_IDE_SOCKET`, else the editor whose lockfile names a directory containing yours ([IDE_PROTOCOL.md](IDE_PROTOCOL.md#finding-the-editor)).
+
+### Approving edits and commands in the terminal
+
+Without an editor to review changes, and without `--auto-approve`, `wisp run` asks in the terminal before each file write or shell command:
+
+```text
+→ apply edit? edit_file src/lib.rs (1 hunks)
+  --- src/lib.rs
+  +++ src/lib.rs
+  @@ -12,1 +12,1 @@
+  -    let x = parse(input).unwrap();
+  +    let x = parse(input)?;
+  [y]es  [n]o  [a]lways allow edits this run >
+```
+
+- `y` applies this one, `n` (or Enter, or anything else) refuses it, and the model is told so.
+- `a` allows this and every later action **of the same kind** (edits, or commands) for the rest of the run.
+- Answers are read from `/dev/tty`, so prompting works even when the prompt itself was piped in on stdin.
+- There is no prompt with `--json` (scripts can't answer), or when no terminal is attached. Edits are then skipped and commands refused, as before.
+- Ctrl-C during a run stops it. What happened so far is saved, so `--continue <id>` picks it up.
+
+Rules in `init.lua` skip the question for commands you always or never want:
+
+```lua
+wisp.setup({
+  tools = {
+    allow_commands = { "cargo test*", "cargo check*", "git status*", "git diff*" },  -- run without asking
+    deny_commands  = { "git push*", "rm -rf *" },                                   -- never run, even with --auto-approve
+  },
+})
+```
+
+- `*` matches anything. Deny is checked first.
+- An allow rule only applies to a **simple** command. Anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks, so `cargo test; rm -rf ~` can't ride on `cargo test*`.
+- Deny rules are best effort (a command can be rephrased); approvals remain the real guard.
+- Shell commands never see secret-looking environment variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, `*_PASSWORD`, ...) from wisp's environment. List any your commands need in `tools.keep_env`.
+
+Clients other than the CLI can opt in too: set `interactive_approval: true` in the `run` request, answer each `approval_requested` event (`{ approval_id, kind, summary, detail }`) with `{"id":…,"version":…,"method":"approval_reply","params":{"approval_id":…,"decision":"allow"|"allow_always"|"deny"}}` on the same connection.
+
+---
+
+## `wisp chat [--auto-approve] [--max-steps N] [--continue ID] [--no-daemon]`
+
+A continuous conversation in the terminal. Every message is a normal `wisp run` that continues the previous one, so terminal approvals, `wisp undo`, `AGENTS.md`, `@path` mentions and the session log all work the same.
+
+```text
+wisp chat · /help for commands · Ctrl-D to quit
+wisp> why does parse() panic on empty input?
+...
+wisp> /model qwen-14b
+main → qwen-14b (from the next message)
+wisp> fix it then
+```
+
+| Command | What it does |
+| :--- | :--- |
+| `/model <model>` or `/model <role>=<model>` | Switch a role's model from the next message. The old model is unloaded, the new one loaded, and the chat so far is folded into a summary first. |
+| `/assistant thinker\|worker` | How the assistant helps `main` |
+| `/plan` (or `/plan on|off`) | Toggle plan mode: no edits, only allow-listed commands. The prompt shows `plan>` while it is on (`wisp chat --plan` starts in it) |
+| `/undo` | Revert the files the last reply changed |
+| `/new` | Start a fresh chat |
+| `/session` | Show the current session id (use it with `wisp run --continue`) |
+| `/exit` | Quit (also Ctrl-D) |
+
+- End a line with `\` to continue the message on the next line.
+- **Ctrl-C** while a reply is running stops just that reply; what was said so far is kept and the chat continues from it. At an empty prompt Ctrl-C quits. With `--no-daemon`, Ctrl-C always quits.
+- `wisp chat` needs a terminal and has no `--json` mode; scripts use `wisp run`.
 
 ---
 
@@ -144,6 +212,25 @@ Record the SHA-256 of a project `.wisp/*.lua` file so it is allowed to run.
 
 ---
 
+## `wisp undo [SESSION_ID] [--dry-run] [--force]`
+
+Revert every file a run wrote, newest first. Without an id it picks the newest run in the current directory that still has edits to undo.
+
+```bash
+wisp undo --dry-run      # show what would be restored or removed
+wisp undo                # undo the last run here
+wisp undo 3f2a… --force  # a specific session, even over later changes
+```
+
+- Every write (auto-approved, approved in the terminal, or applied by your editor) is journaled in `<session>.undo.jsonl` next to the session log, with the file's previous contents.
+- Files the run **created** are deleted; edited files get their previous contents back.
+- A file you changed after wisp wrote it is left alone and listed as *changed since*. Older writes to that file are kept too, so your edits are never overwritten by an intermediate state. `--force` reverts it anyway.
+- After a complete undo the journal is retired (`.undone.jsonl`), so the same undo cannot run twice. A partial one keeps it, so `--force` can finish later.
+- Each `--continue` run is its own session; undo them one at a time, newest first.
+- Previous contents larger than 8 MiB or not UTF-8 are not kept and are reported as *not kept*.
+
+---
+
 ## `wisp daemon <start [--detach] | stop | reload>`
 
 ```bash
@@ -156,13 +243,13 @@ wisp daemon stop
 
 ## Built-In Agent Tools
 
-`wisp run` exposes up to `profile.max_tools_exposed` of these (filter them with `wisp.setup({ tools = ... })`):
+`wisp run` always offers the five core tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `run_command`) and adds optional ones up to `profile.max_tools_exposed` (filter them with `wisp.setup({ tools = ... })`). File tools are confined to the workspace unless `tools.allow_outside_workspace = true`:
 
-- **`read_file`**: up to 120 lines per call (`path`, optional `start_line`, `end_line`).
+- **`read_file`**: up to 120 lines per call (`path`, optional `start_line`, `end_line`); says where to continue when the file is longer.
 - **`edit_file`**: targeted `SEARCH/REPLACE` blocks, via the connected IDE's diff review when available.
 - **`write_file`**: create or atomically overwrite a file.
 - **`grep_search`**: bounded workspace substring search.
-- **`find_files`**: list workspace files, skipping `tools.find_ignore` (default `.git`, `target`, `node_modules`).
+- **`find_files`**: list workspace files in sorted order (reporting how many were cut), filtered by a glob (`*.rs`, `src/**/mod.rs`; `*` stays in one directory, `**` crosses them) or a plain substring, skipping `tools.find_ignore` (default `.git`, `target`, `node_modules`).
 - **`lsp_query`**: `diagnostics`, `definition`, `references`, `hover`, `symbols` through the IDE's LSP.
 - **`git_status`** / **`git_diff`**: compact, bounded git views.
-- **`run_command`**: shell commands pinned to harness CPUs, output truncated head+tail to 8 KiB.
+- **`run_command`**: shell commands pinned to harness CPUs (timeout up to 300 s; on timeout the whole process group is killed), output truncated head+tail to 8 KiB.

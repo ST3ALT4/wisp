@@ -2,6 +2,8 @@
 
 `wisp` uses a sandboxed out-of-process **LuaJIT** worker (`wisp-lua`) for configuration, custom workload profiles, lifecycle hooks, custom tools, and custom agent harnesses.
 
+> **Sandbox:** config, hooks, tools and harnesses run without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile` or `os.execute` (`os.time`, `os.clock`, `os.date`, `os.difftime` and `os.getenv` remain). `require` still loads your `lua/*.lua` modules. Reach files, shells and models through the capability-gated `wisp.*` SDK instead. `print` goes to stderr.
+
 ---
 
 ## LuaLS (`lua_ls`) IDE Support
@@ -39,22 +41,16 @@ require("profiles")
 require("ui")
 
 wisp.setup({
-  profile = "daily_driver", -- "daily_driver" | "pure_ai" | "eco"
+  -- machine → where models live → how they run → who does what (full reference: CONFIGURATION.md)
+  machine = "daily_driver", -- or { preset = "daily_driver", reserve_cores = 2, max_ram_pct = 65 }
 
-  -- where → what → who (full reference: CONFIGURATION.md)
-  backends = { laptop = { kind = "llama_cpp" } },
+  backends = { laptop = { dirs = { "~/models" } } },  -- every *.gguf here is a model
   models = {
-    small = { file = "~/models/qwen2.5-coder-3b-q4_k_m.gguf", ctx = 16384 },
+    ["coder-3b"] = { ctx = 16384 },                    -- a file name, or a unique part of one
   },
   roles = {
-    main = "small",
-    -- advisor = { model = "big", on = { "ask", "stuck" } },
-  },
-
-  resources = {
-    -- max_ram_pct = 65,
-    -- os_reserved_cores = 2,
-    -- min_avail_ram_mib = 2048,
+    main = "coder-3b",                                 -- optional with a single model
+    -- assistant = { model = "coder-14b", works_as = "thinker", after = "unload" },
   },
 
   agent = {
@@ -87,10 +83,10 @@ Both `wisp.register_mode(name, spec)` and `wisp.setup({ modes = { [name] = spec 
 
 ## Hooks, Custom Tools & Harnesses
 
-- `wisp.on(event_name, fn)` — Register lifecycle hooks (`on_session_start`, `on_session_end`, `pre_prompt`, `on_context_pack`, `on_route`, `on_child_start`, `on_child_done`, `pre_tool_call`, `post_edit`, `on_verify`, `on_verify_fail`, `on_approval`, `on_compact`, `on_advice`). Payloads and return values are documented in `lua/wisp_meta.lua`. `on_advice` receives `{ trigger, model, question, advice }`; return `{ advice = "..." }` to replace the advice before the main model sees it.
-- `wisp.register_role(name, spec)` — Register a custom role (`model` = a `models` key on any backend; `main` and `advisor` are reserved).
+- `wisp.on(event_name, fn)` — Register lifecycle hooks (`on_session_start`, `on_session_end`, `pre_prompt`, `on_context_pack`, `on_route`, `on_child_start`, `on_child_done`, `pre_tool_call`, `post_edit`, `on_verify`, `on_verify_fail`, `on_approval` (reserved: declared but not fired yet), `on_compact`, `on_assistant`, `on_response`). Payloads and return values are documented in `lua/wisp_meta.lua`. `on_assistant` (older name `on_advice`) receives `{ works_as, trigger, model, question, advice }`; return `{ advice = "..." }` to replace the advice before the main model sees it.
+- `wisp.register_role(name, spec)` — Register a custom role (`model` = a `models` key on any backend; `main` and `assistant` are reserved).
 - `wisp.register_tool(spec)` — Register custom sandboxed Lua tools.
-- `wisp.register_harness(name, fn)` — Register custom agent loop harnesses with Host SDK access (`wisp.model.*`, `wisp.tools.*`, `wisp.child.*`, `wisp.ui.*`, `wisp.config.get()`).
+- `wisp.register_harness(name, { run = fn })` — Replace the whole agent loop. Harnesses use the Host SDK: `wisp.infer`, `wisp.tool(name, args)` (built-in tools, with the same workspace confinement, terminal approvals and `wisp undo` journal as the built-in loop), `wisp.child.*`, `wisp.models.*`, `wisp.verify.run`, `wisp.config.get`, `wisp.context.*`, `wisp.sys.*`, `wisp.ide.*`, `wisp.notify`. Prefer a hook when you only need to change one step: a harness also replaces verify, compaction, routing and the assistant.
 
 ---
 
@@ -98,15 +94,33 @@ Both `wisp.register_mode(name, spec)` and `wisp.setup({ modes = { [name] = spec 
 
 wisp has no built-in router. Every turn runs on `main` with `low` reasoning (`high` after two failed repairs) unless a hook says otherwise. Rust supplies the roles and their servers; Lua picks.
 
-- **`on_route`** runs before each turn with `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, filetype, ... }`. Return any of `{ role, model, reasoning_effort, sampling, lifeline }`; `role` may be any registered role name (see `ev.roles`).
+- **`on_route`** runs before each turn with `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, filetype, ... }`. Return any of `{ role, model, reasoning_effort, sampling, lifeline }` (`lifeline` takes the same values as `after`); `role` may be any registered role name (see `ev.roles`).
 - **`on_child_start` / `on_child_done`** run around turns whose role has an on-demand server (`child_id = "role:<name>"`). Return `{ cancel = true }` to run on `main` instead, or `{ action = "free" | "idle_ttl" | "wait_for_user" }` afterwards.
 - **`on_compact`** receives the messages being folded and wisp's deterministic `digest`. Return `{ summary = "..." }` to use your own, for example one written by `wisp.infer{ role = "fast" }`.
+- **`on_response`** runs after every model turn of the built-in loop, before its tool calls run, with `{ text, tool_calls, native_tool_calls, role, step }`. Return `{ tool_calls = { { name, arguments, id? }, ... } }` to replace the calls and/or `{ text = "..." }` to replace the reply. Calls you supply for a turn without native ones run in *text mode*: the turn stays plain text in history and the results come back as one user message (`result_template`, default `<tool_response name="{name}">\n{output}\n</tool_response>`), so models without tool support work. [`examples/text_tools.lua`](examples/text_tools.lua) parses `<tool_call>{...}</tool_call>` blocks this way.
 
 ```lua
 wisp.on("on_route", function(ev)
   if ev.step == 1 and ev.prompt:lower():find("commit message", 1, true) then
     return { role = "fast", reasoning_effort = "off" }
   end
+end)
+```
+
+`roles` in `wisp.setup` is only the default assignment, so changing who does what per task or per stage is a few lines of `on_route`. Give the other model a role, then pick it:
+
+```lua
+wisp.setup({
+  roles = {
+    main    = "coder-3b",
+    planner = { model = "coder-14b", after = "keep_warm", keep_warm_secs = 300 },
+    review  = { model = "coder-14b", system_prompt = "Review the change; list concrete problems." },
+  },
+})
+
+wisp.on("on_route", function(ev)
+  if ev.prompt:lower():find("review", 1, true) then return { role = "review" } end  -- per task
+  if ev.step <= 2 then return { role = "planner" } end                               -- per stage: plan big, then execute small
 end)
 ```
 

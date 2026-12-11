@@ -13,7 +13,7 @@ This document defines the target Service Level Objectives (SLOs), reproducible m
 | CLI cold startup (`wisp --version`) | `< 10 ms` | `hyperfine` |
 | UDS client round-trip (`wisp status` warm daemon) | `< 10 ms` | `hyperfine` + internal timer |
 | Daemon idle RSS (no active inference) | `< 25 MiB` | `/proc/<pid>/statm` / `/usr/bin/time -v` |
-| `tree-sitter` repo-map indexing throughput *(Phase 2)* | `> 1,000 files/s` | `criterion` |
+| `tree-sitter` repo-map indexing throughput *(planned, not implemented)* | `> 1,000 files/s` | `criterion` |
 | Deterministic event replay throughput *(Phase 5)* | `> 50,000 events/s` | `criterion` |
 
 ---
@@ -32,7 +32,7 @@ Every streamed completion records exact backend timings in `InferenceStats` and 
 To quantify how much `wisp`'s systems pipeline improves local CPU coding agents over a naive harness:
 
 1. **Baseline Mode:** Raw whole-file prompt stuffing + unconstrained JSON tool calls + no automated compile/LSP verify loop.
-2. **Full `wisp` Mode:** `AdaptiveProfile` thread/KV governor + `tree-sitter` AST context packer + KV-prefix stabilization + constrained tool schema + fuzzy hunk patcher + automatic `cargo check` / `tree-sitter` verify-repair loop.
+2. **Full `wisp` Mode:** `AdaptiveProfile` thread/KV governor + *(planned)* `tree-sitter` AST context packer + KV-prefix stabilization + constrained tool schema + fuzzy hunk patcher + automatic `verify.command` (e.g. `cargo check`) verify-repair loop.
 
 Metrics evaluated across `Micro` (`<= 2B`), `Small` (`3B–6B`), and `Medium` (`7B–14B`) local models:
 - **Pass@1 (%)** on curated Rust/Lua coding tasks
@@ -56,7 +56,7 @@ Why the default placement splits cores: decode is memory-bandwidth bound and wai
 
 In rough order of impact:
 
-- **Model size dominates decode speed.** Each decoded token streams every active weight from RAM. Use the smallest model that does the job as `roles.main` and keep a big one as `roles.advisor`. MoE models (e.g. ~3B active parameters) decode like small dense models but need RAM for all experts.
+- **Model size dominates decode speed.** Each decoded token streams every active weight from RAM. Use the smallest model that does the job as `roles.main` and keep a big one as `roles.assistant`. MoE models (e.g. ~3B active parameters) decode like small dense models but need RAM for all experts.
 - **Quantization:** Q4_0 / IQ4_XS are usually fastest on x86 (Q4_0 gets online repacking for AVX2/VNNI). Q4_K_M is a good quality default. Avoid Q8 for decode-bound use unless quality demands it.
 - **Speculation is free speed for edits:** `speculative = { type = "ngram-mod" }` uses no extra RAM. A same-family 0.5B draft (`draft = ...`) helps more on novel text.
 - **Fewer tokens beats faster tokens:** short system prompts and tool schemas (less prefill), `reasoning = "off"` for executor turns, tight `max_tokens`, tool-output truncation.

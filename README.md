@@ -1,6 +1,6 @@
 # `wisp` — CPU-First Extensible Agent Harness
 
-`wisp` is a local-first Rust coding agent harness built for **CPU-bound workstations, daily-driver laptops, and remote Tailscale inference servers**. It dynamically inspects host CPU topology and live free RAM, keeps daemon overhead minimal (`< 25 MiB` idle RSS, `< 10 ms` CLI round-trip), defaults to Unix Domain Sockets on Linux for `llama-server` IPC, decouples editors behind `wisp-ide` (`--ide-socket`), and exposes an out-of-process sandboxed LuaJIT control plane.
+`wisp` is a local-first Rust coding agent harness built for **CPU-bound workstations, daily-driver laptops, and remote Tailscale inference servers**. It dynamically inspects host CPU topology and live free RAM, aims for minimal daemon overhead (targets: `< 25 MiB` idle RSS, `< 10 ms` CLI round-trip; see [BENCHMARKS.md](docs/BENCHMARKS.md)), defaults to Unix Domain Sockets on Linux for `llama-server` IPC, decouples editors behind `wisp-ide` (`--ide-socket`), and exposes an out-of-process sandboxed LuaJIT control plane.
 
 ---
 
@@ -9,8 +9,8 @@
 | Guide | What You'll Learn |
 | :--- | :--- |
 | **[Complete User & Developer Guide](docs/GUIDE.md)** | End-to-end setup, local UDS `llama-server`, `backend.exec`, modular Lua, custom `sysinfo` modes, prompt/sampling tuning, and Neovim usage |
-| **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, `backends` → `models` → `roles`, the advisor, and `WISP_*` env vars |
-| **[CLI Reference](docs/CLI_REFERENCE.md)** | The 9 `wisp` commands, `--json` / `--color` rules, and the 9 built-in tools |
+| **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, `backends` → `models` → `roles`, the assistant (thinker or worker), switching models per run, and `WISP_*` env vars |
+| **[CLI Reference](docs/CLI_REFERENCE.md)** | The 11 `wisp` commands, `--json` / `--color` rules, and the 9 built-in tools |
 | **[LuaJIT & Modular Config Guide](docs/LUA_GUIDE.md)** | Minimal `init.lua`, `lua/*.lua` (`require`), `wisp trust`, `wisp.register_mode` + `wisp.sys.info()`, lifecycle hooks, custom roles/tools/harnesses, and Host SDK |
 | **[Universal IDE Protocol](docs/IDE_PROTOCOL.md)** | NDJSON over Unix Domain Socket contract (`SocketIdeBridge`) for connecting any external editor |
 | **[System Architecture](docs/ARCHITECTURE.md)** | Five-crate layout, adaptive hardware governor, `hyper` HTTP/1.1 + UDS client, KV prefix pinning, and IPC invariants |
@@ -101,8 +101,8 @@ wisp server cmd      # print the exact launch command
 wisp server bench    # measure threads + speculative decoding, print settings to paste
 ```
 
-#### Option B: Small model works, big model advises
-The small model runs every step. A bigger one, local or on another machine over Tailscale, is consulted through an `ask_advisor` tool, or automatically when verification keeps failing:
+#### Option B: Two models: main plus an assistant
+The small model runs every step. A bigger one, local or on another machine over Tailscale, is the `assistant`: as a `thinker` it is asked through an `ask_assistant` tool, or automatically when verification keeps failing; as a `worker` (`works_as = "worker"`) main hands it tasks instead:
 
 ```lua
 wisp.setup({
@@ -114,7 +114,7 @@ wisp.setup({
     small = { backend = "laptop", file = "~/models/qwen2.5-coder-3b-q4_k_m.gguf" },
     big   = { backend = "tower", name = "qwen2.5-coder-14b" },
   },
-  roles = { main = "small", advisor = "big" },
+  roles = { main = "small", assistant = "big" },
 })
 ```
 
