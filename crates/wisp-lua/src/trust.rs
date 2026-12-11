@@ -38,6 +38,12 @@ impl TrustRegistry {
 
     /// Verify that `script_path` matches a trusted digest, returning `UntrustedWorkspaceScript` if not.
     pub fn verify_trusted(&self, script_path: &Path) -> Result<(), LuaRuntimeError> {
+        self.read_trusted(script_path).map(drop)
+    }
+
+    /// Read `script_path` once and return exactly the bytes whose digest was checked, so the
+    /// caller runs what was verified rather than re-reading a file that may have changed since.
+    pub fn read_trusted(&self, script_path: &Path) -> Result<Vec<u8>, LuaRuntimeError> {
         let canonical = fs::canonicalize(script_path).map_err(|_| {
             LuaRuntimeError::UntrustedWorkspaceScript(script_path.display().to_string())
         })?;
@@ -49,7 +55,7 @@ impl TrustRegistry {
         let entries = self.load_map()?;
         let key = canonical.display().to_string();
         if entries.get(&key).is_some_and(|saved| saved == &digest) {
-            Ok(())
+            Ok(bytes)
         } else {
             Err(LuaRuntimeError::UntrustedWorkspaceScript(key))
         }

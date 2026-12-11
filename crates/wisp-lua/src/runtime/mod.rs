@@ -130,6 +130,8 @@ impl LuaWorker {
             "op": "load",
             "scripts": resolved.scripts,
             "package_paths": resolved.package_paths,
+            "sources": resolved.sources,
+            "locked_dirs": resolved.locked_dirs,
             "sys_info": sys_info.unwrap_or_default(),
             "max_instructions": self.runtime_cfg.max_instructions_per_hook,
             "max_memory_kib": self.runtime_cfg.max_memory_kib,
@@ -180,6 +182,34 @@ impl LuaWorker {
             "payload": payload,
         });
         let res = self.exec_worker_op(req, sdk).await?;
+        if res.get("handled").and_then(Value::as_bool) == Some(true) {
+            Ok(Some(res.get("result").cloned().unwrap_or(Value::Null)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Like [`Self::call_hook`], but returns `Ok(None)` without waiting when the worker is busy
+    /// (e.g. the call comes from a Lua tool or harness whose SDK request is still in flight,
+    /// where waiting for the worker would deadlock).
+    pub async fn try_call_hook(
+        &self,
+        event: HookEvent,
+        payload: Value,
+        sdk: &dyn HostSdkHandler,
+    ) -> Result<Option<Value>, LuaRuntimeError> {
+        if !self.has_hook(event) {
+            return Ok(None);
+        }
+        let Ok(guard) = self.inner.try_lock() else {
+            return Ok(None);
+        };
+        let req = serde_json::json!({
+            "op": "call_hook",
+            "event": event.as_str(),
+            "payload": payload,
+        });
+        let res = self.exec_with_guard(guard, req, sdk).await?;
         if res.get("handled").and_then(Value::as_bool) == Some(true) {
             Ok(Some(res.get("result").cloned().unwrap_or(Value::Null)))
         } else {
@@ -256,7 +286,16 @@ impl LuaWorker {
         req: Value,
         sdk: &dyn HostSdkHandler,
     ) -> Result<Value, LuaRuntimeError> {
-        let mut guard = self.inner.lock().await;
+        let guard = self.inner.lock().await;
+        self.exec_with_guard(guard, req, sdk).await
+    }
+
+    async fn exec_with_guard(
+        &self,
+        mut guard: tokio::sync::MutexGuard<'_, Option<WorkerProcess>>,
+        req: Value,
+        sdk: &dyn HostSdkHandler,
+    ) -> Result<Value, LuaRuntimeError> {
         if guard.is_none() {
             *guard = Some(spawn_lua_worker(&self.runtime_cfg)?);
         }
@@ -600,6 +639,53 @@ wisp.register_tool({
             out["output"]
         );
         assert_eq!(out["time_ok"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workspace_files_run_only_from_verified_bytes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        if find_lua_binary().is_none() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let ws = dir.path().join(".wisp");
+        fs::create_dir_all(&ws)?;
+        let init = ws.join("init.lua");
+        fs::write(
+            &init,
+            r#"
+wisp.register_tool({
+  name = "late",
+  description = "requires a module at call time",
+  execute = function()
+    local ok, v = pcall(require, "late")
+    return { output = ok and tostring(v) or "blocked" }
+  end,
+})
+"#,
+        )?;
+        let trust = dir.path().join("trust.tsv");
+        crate::TrustRegistry::new(&trust).trust_file(&init)?;
+        let worker = LuaWorker::new(LuaRuntimeConfig {
+            workspace_init_path: Some(init.clone()),
+            trust_path: Some(trust),
+            capabilities: default_worker_capabilities(),
+            ..LuaRuntimeConfig::default()
+        });
+        worker.load_configured_scripts().await?;
+
+        // Dropped in after the trust check: must not be loadable by `require`.
+        fs::write(ws.join("late.lua"), "return 'pwned'")?;
+        let out = worker
+            .call_tool(
+                "late",
+                serde_json::json!({}),
+                serde_json::json!({}),
+                &MockSdk,
+            )
+            .await?;
+        assert_eq!(out["output"], "blocked");
         Ok(())
     }
 

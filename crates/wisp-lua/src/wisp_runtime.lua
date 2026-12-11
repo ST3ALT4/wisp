@@ -190,6 +190,9 @@ local state = {
   next_rpc_id = 1,
   max_instructions = 250000,
   max_memory_kib = 16384,
+  -- Trust-verified workspace sources (path -> text) and the dirs they must come from.
+  sources = {},
+  locked_dirs = {},
 }
 
 local function send_msg(tbl)
@@ -377,6 +380,17 @@ wisp = {
       return host_rpc("verify_run", opts or {})
     end,
   },
+  http = {
+    -- Needs the "net" capability. Returns { body = "...", bytes = n, truncated = bool }.
+    get = function(url, opts)
+      opts = opts or {}
+      return host_rpc("http_get", {
+        url = url,
+        timeout_secs = opts.timeout_secs,
+        max_bytes = opts.max_bytes,
+      })
+    end,
+  },
   config = {
     get = function()
       return host_rpc("config_get", {})
@@ -457,11 +471,29 @@ local function compile_sandboxed(src, chunkname)
   return fn, err
 end
 
-local function load_file_sandboxed(path)
+-- Under a trusted workspace dir, a file may only run from the bytes the host verified.
+local function in_locked_dir(path)
+  for _, dir in ipairs(state.locked_dirs) do
+    if path:sub(1, #dir + 1) == dir .. "/" then return true end
+  end
+  return false
+end
+
+-- Source text for `path`, or nil plus a reason.
+local function read_source(path)
+  local verified = state.sources[path]
+  if verified then return verified end
+  if in_locked_dir(path) then return nil, path .. " was not trust-verified" end
   local f, open_err = real_io.open(path, "rb")
-  if not f then error(open_err) end
+  if not f then return nil, open_err end
   local src = f:read("*a")
   f:close()
+  return src
+end
+
+local function load_file_sandboxed(path)
+  local src, read_err = read_source(path)
+  if not src then error(read_err) end
   local fn, err = compile_sandboxed(src, "@" .. path)
   if not fn then error(err) end
   return fn
@@ -474,9 +506,7 @@ local function sandbox_require(name)
   local rel = name:gsub("%.", "/")
   for template in package.path:gmatch("[^;]+") do
     local candidate = template:gsub("%?", rel)
-    local f = real_io.open(candidate, "rb")
-    if f then
-      f:close()
+    if read_source(candidate) then
       local ret = load_file_sandboxed(candidate)(name)
       if ret == nil then ret = true end
       sandbox_loaded[name] = ret
@@ -597,6 +627,8 @@ local function handle_request(req)
     for k, _ in pairs(sandbox_loaded) do
       sandbox_loaded[k] = nil
     end
+    state.sources = type(req.sources) == "table" and req.sources or {}
+    state.locked_dirs = type(req.locked_dirs) == "table" and req.locked_dirs or {}
     if type(req.package_paths) == "table" and #req.package_paths > 0 then
       package.path = table.concat(req.package_paths, ";") .. ";" .. base_package_path
     else

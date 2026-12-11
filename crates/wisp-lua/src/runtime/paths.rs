@@ -1,5 +1,6 @@
 //! Script, `lua/*.lua` module, and trust-verification path resolution.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -10,6 +11,12 @@ pub(super) struct ResolvedLuaPaths {
     pub(super) scripts: Vec<String>,
     pub(super) package_paths: Vec<String>,
     pub(super) watched_paths: Vec<String>,
+    /// Verified contents of every workspace script and module, keyed by path. The worker runs
+    /// these bytes instead of re-reading the files, so a file swapped after the trust check
+    /// is never executed.
+    pub(super) sources: BTreeMap<String, String>,
+    /// Workspace directories whose `.lua` files may only come from `sources`.
+    pub(super) locked_dirs: Vec<String>,
 }
 
 pub(super) fn resolve_script_paths(
@@ -18,6 +25,8 @@ pub(super) fn resolve_script_paths(
     let mut scripts = Vec::new();
     let mut package_paths = Vec::new();
     let mut watched_paths = Vec::new();
+    let mut sources = BTreeMap::new();
+    let mut locked_dirs = Vec::new();
 
     if let Some(user_path) = &cfg.user_init_path {
         if let Some(user_dir) = user_path.parent() {
@@ -46,8 +55,8 @@ pub(super) fn resolve_script_paths(
             LuaRuntimeError::UntrustedWorkspaceScript(ws_path.display().to_string())
         })?;
         let registry = TrustRegistry::new(trust_file);
-        registry.verify_trusted(ws_path)?;
         let s = ws_path.display().to_string();
+        sources.insert(s.clone(), trusted_source(&registry, ws_path)?);
         scripts.push(s.clone());
         watched_paths.push(s);
 
@@ -55,7 +64,7 @@ pub(super) fn resolve_script_paths(
         let mut ws_mods = Vec::new();
         collect_lua_files_recursive(&ws_lua_dir, &mut ws_mods);
         for m in &ws_mods {
-            registry.verify_trusted(Path::new(m))?;
+            sources.insert(m.clone(), trusted_source(&registry, Path::new(m))?);
             watched_paths.push(m.clone());
         }
         // `.wisp/?.lua` is on the require path too, so modules next to init.lua must be
@@ -71,19 +80,30 @@ pub(super) fn resolve_script_paths(
             .unwrap_or_default();
         siblings.sort();
         for m in &siblings {
-            registry.verify_trusted(m)?;
-            watched_paths.push(m.display().to_string());
+            let s = m.display().to_string();
+            sources.insert(s.clone(), trusted_source(&registry, m)?);
+            watched_paths.push(s);
         }
         package_paths.push(format!("{}/?.lua", ws_dir.display()));
         package_paths.push(format!("{}/?.lua", ws_lua_dir.display()));
         package_paths.push(format!("{}/?/init.lua", ws_lua_dir.display()));
+        locked_dirs.push(ws_dir.display().to_string());
     }
 
     Ok(ResolvedLuaPaths {
         scripts,
         package_paths,
         watched_paths,
+        sources,
+        locked_dirs,
     })
+}
+
+/// Read a workspace script through the trust check and return it as source text.
+fn trusted_source(registry: &TrustRegistry, path: &Path) -> Result<String, LuaRuntimeError> {
+    let bytes = registry.read_trusted(path)?;
+    String::from_utf8(bytes)
+        .map_err(|_| LuaRuntimeError::Runtime(format!("{} is not UTF-8 text", path.display())))
 }
 
 pub(super) fn collect_lua_files_recursive(dir: &Path, out: &mut Vec<String>) {
