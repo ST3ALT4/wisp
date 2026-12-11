@@ -94,23 +94,27 @@ wisp.on("on_route", function(ev)
   return nil -- default: main, low effort
 end)
 
--- 3. Compaction: replace the deterministic digest with a summary written by `fast`.
+-- 3. Compaction: keep wisp's deterministic digest (files, commands, problems) and let `fast`
+--    add notes on top. `agent = { compaction_summarizer = "fast" }` does the same without a
+--    hook; this shows how to customize the prompt.
 wisp.on("on_compact", function(ev)
   local parts = {}
   for _, m in ipairs(ev.messages) do
-    parts[#parts + 1] = m.role .. ": " .. m.content:sub(1, 600)
+    if m.role == "assistant" and m.content ~= "" then
+      parts[#parts + 1] = "- " .. m.content:sub(1, 400)
+    end
   end
   local ok, res = pcall(wisp.infer, {
     role = "fast",
     reasoning_effort = "off",
     sampling = { max_tokens = 256 },
     messages = {
-      { role = "system", content = "Summarize this agent transcript: files touched, decisions, open problems. Be terse." },
-      { role = "user", content = table.concat(parts, "\n") },
+      { role = "system", content = "Given an agent's recorded facts and recent messages, write at most 5 terse bullets: decisions, current plan, what is left. Do not repeat files or commands." },
+      { role = "user", content = ev.digest .. "\n\nRecent agent messages:\n" .. table.concat(parts, "\n") },
     },
   })
   if ok and res and res.text and res.text ~= "" then
-    return { summary = res.text }
+    return { summary = ev.digest .. "\nNotes:\n" .. res.text }
   end
   return nil -- keep wisp's deterministic digest
 end)

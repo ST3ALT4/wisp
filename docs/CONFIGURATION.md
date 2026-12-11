@@ -191,6 +191,35 @@ Programs that talk to a model's server directly (not through wisp, e.g. another 
 
 Every run saves its chat. `wisp run --continue <session_id> "..."` puts the earlier turns before the new prompt; `--compact` first folds them into one summary (your `on_compact` hook writes it if you have one). Neovim does this for you, and compacts after a model switch.
 
+### Context compaction
+
+When the history nears the context limit (about 75% of `num_ctx`, or `agent.compaction_trigger_tokens`), older turns are folded into one summary. The task you gave is carried forward word for word, and the summary is a structured digest built from the tool calls themselves, with no model involved:
+
+```
+Files edited (re-read before editing again):
+- src/parse.rs (3 hunks)
+Files read:
+- Cargo.toml
+Commands run:
+- `cargo test` -> exit 101
+Open problems:
+- `cargo test` failed (exit 101): error[E0308]: mismatched types
+Agent's latest notes:
+- The test fails on a type mismatch; next I will fix the return type.
+```
+
+Repeated compactions merge into the same lists, and a command that passes later clears its earlier failure. The digest is free and instant, and the same history always gives the same summary.
+
+To also keep the *why* (decisions, the current plan), name a role whose model adds a few lines of notes:
+
+```lua
+wisp.setup({
+  agent = { compaction_summarizer = "fast", compaction_timeout_secs = 120 },
+})
+```
+
+The summarizer reads the digest plus the agent's last few messages (about 1-2k tokens, never the raw transcript), and its bullets go under `Notes:`. The file, command and problem lists stay deterministic, so the model cannot invent them. If it fails or takes longer than the timeout, wisp keeps the digest and prints a notice. It is never used for emergency compaction under memory pressure. An `on_compact` Lua hook that returns `{ summary = "..." }` overrides both.
+
 ### Rules
 - With no `models` and no `roles`, wisp uses a default `llama_cpp` endpoint on `unix://$XDG_RUNTIME_DIR/wisp-llama.sock`.
 - wisp runs one `llama-server` per model it manages, on `unix://$XDG_RUNTIME_DIR/wisp-<model>.sock`, pinned to the right cores. Roles that name the same model share it.
