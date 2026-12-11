@@ -83,6 +83,7 @@ impl HostSdkHandler for CoreSdkBridge {
             "models_list" => self.sdk_models_list().await,
             "models_unload" => self.sdk_models_unload(params).await,
             "verify_run" => self.sdk_verify_run(params).await,
+            "http_get" => sdk_http_get(&params).await,
             "config_get" => Ok(self.sdk_config_get()),
             "truncate" => Ok(self.sdk_truncate(params)),
             "estimate_tokens" => Ok(self.sdk_estimate_tokens(params)),
@@ -824,4 +825,91 @@ fn select_tools_for_lua(val: Option<&Value>, max_tools: usize) -> Vec<Value> {
             .collect();
     }
     arr.clone()
+}
+
+/// Default and largest body handed back to Lua by `wisp.http.get`.
+const HTTP_GET_DEFAULT_BYTES: usize = 256 * 1024;
+const HTTP_GET_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// `wisp.http.get(url, { timeout_secs, max_bytes })` for Lua tools granted `net`.
+///
+/// Plain `http://` / `https://` GET only; non-2xx answers are errors, the body is cut to
+/// `max_bytes` (default 256 KiB, max 2 MiB) and returned as lossy UTF-8.
+async fn sdk_http_get(params: &Value) -> Result<Value, LuaRuntimeError> {
+    let err = |m: String| LuaRuntimeError::Runtime(m);
+    let url = params
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("http_get needs a url".to_string()))?
+        .trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(err(format!(
+            "http_get only fetches http:// or https:// URLs, not '{url}'"
+        )));
+    }
+    let uri: hyper::Uri = url
+        .parse()
+        .map_err(|e| err(format!("invalid URL '{url}': {e}")))?;
+    let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+        return Err(err(format!("URL '{url}' has no host")));
+    };
+    let base = format!("{scheme}://{authority}");
+    let path = uri.path_and_query().map_or("/", |p| p.as_str());
+    let secs = params
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .clamp(1, 120);
+    let max_bytes = params
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(HTTP_GET_DEFAULT_BYTES)
+        .clamp(1, HTTP_GET_MAX_BYTES);
+    let timeout = std::time::Duration::from_secs(secs);
+    let client = crate::inference::local_http::LocalHttpClient::new(&base, timeout)
+        .map_err(|e| err(e.to_string()))?;
+    let bytes = client
+        .get_bytes(path, timeout)
+        .await
+        .map_err(|e| err(format!("GET {url}: {e}")))?;
+    let truncated = bytes.len() > max_bytes;
+    let body = String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).into_owned();
+    Ok(serde_json::json!({ "body": body, "bytes": bytes.len(), "truncated": truncated }))
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn http_get_fetches_and_truncates() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = "hello from the web";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let out = sdk_http_get(&serde_json::json!({
+            "url": format!("http://{addr}/page?q=1"),
+            "max_bytes": 5,
+        }))
+        .await?;
+        assert_eq!(out["body"], "hello");
+        assert_eq!(out["truncated"], true);
+        assert_eq!(out["bytes"], 18);
+
+        let bad = sdk_http_get(&serde_json::json!({ "url": "file:///etc/passwd" })).await;
+        assert!(bad.is_err());
+        Ok(())
+    }
 }

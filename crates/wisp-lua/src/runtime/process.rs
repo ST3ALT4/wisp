@@ -42,6 +42,7 @@ pub(super) fn required_capability_for_sdk(method: &str, params: &Value) -> Optio
             Some(Capability::IdeRpc)
         }
         "verify_run" => Some(Capability::Shell),
+        "http_get" => Some(Capability::Net),
         "tool" => match params.get("name").and_then(Value::as_str) {
             Some("edit_file" | "write_file") => Some(Capability::FsWrite),
             Some("run_command") => Some(Capability::Shell),
@@ -142,4 +143,27 @@ fn find_binary_in_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_calls_map_to_their_capability() {
+        let none = Value::Null;
+        assert_eq!(
+            required_capability_for_sdk("http_get", &none),
+            Some(Capability::Net)
+        );
+        assert_eq!(
+            required_capability_for_sdk("verify_run", &none),
+            Some(Capability::Shell)
+        );
+        assert_eq!(
+            required_capability_for_sdk("tool", &serde_json::json!({"name": "write_file"})),
+            Some(Capability::FsWrite)
+        );
+        assert_eq!(required_capability_for_sdk("ram_mib", &none), None);
+    }
 }
