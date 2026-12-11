@@ -54,7 +54,7 @@
 ---| "fs_read" # Allow reading workspace files via `wisp.tool`.
 ---| "fs_write" # Allow editing/writing workspace files via `wisp.tool`.
 ---| "shell" # Allow spawning bounded shell commands (`run_command`, `wisp.verify.run`).
----| "net" # Allow outbound network calls from Lua tools.
+---| "net" # Allow `wisp.http.get` (outbound HTTP/HTTPS). Not granted by default; list it in `sandbox.capabilities`.
 ---| "ide_rpc" # Allow `wisp.ide.*` RPC calls.
 ---| "infer" # Allow `wisp.infer`, `wisp.child`, `wisp.models`, and `wisp.llama.erase_slot`.
 
@@ -70,7 +70,7 @@
 ---| "post_edit"
 ---| "on_verify"
 ---| "on_verify_fail"
----| "on_approval" # Reserved: declared but not fired yet.
+---| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `"allow"`, `"deny"`, a boolean, or `{ action, reason }`; `nil` asks the user as usual. SDK calls are unavailable here.
 ---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary = "..." }` to replace the deterministic digest.
 ---| "on_assistant" # After a thinker assistant answers: `{ works_as, trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.
 ---| "on_advice" # Older name for "on_assistant".
@@ -384,6 +384,9 @@
 ---@class WispVerifyApi
 ---@field run fun(opts?: { command?: string, timeout_secs?: integer }): { ok: boolean, exit_code: integer, output: string } Run bounded verification shell command.
 
+---@class WispHttpApi
+---@field get fun(url: string, opts?: { timeout_secs?: integer, max_bytes?: integer }): { body: string, bytes: integer, truncated: boolean } GET an http(s) URL (needs the `net` capability). Non-2xx answers raise an error; `max_bytes` defaults to 256 KiB (max 2 MiB), `timeout_secs` to 30 (max 120).
+
 ---@class WispIdeApi
 ---@field snapshot fun(): WispIdeSnapshot Fetch active IDE snapshot and LSP diagnostics.
 ---@field propose_diff fun(file: string, hunks: table[], auto_approve?: boolean): { applied: boolean } Propose file hunks via IDE diff UI.
@@ -415,6 +418,7 @@
 ---@field child WispChildApi
 ---@field models WispModelsApi
 ---@field verify WispVerifyApi
+---@field http WispHttpApi
 ---@field config { get: fun(): table } Read sanitized runtime configuration snapshot.
 ---@field ide WispIdeApi
 ---@field context WispContextApi

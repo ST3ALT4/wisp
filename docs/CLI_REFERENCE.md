@@ -114,6 +114,18 @@ wisp.setup({
 - Deny rules are best effort (a command can be rephrased); approvals remain the real guard.
 - Shell commands never see secret-looking environment variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, `*_PASSWORD`, ...) from wisp's environment. List any your commands need in `tools.keep_env`.
 
+For decisions that need logic, a Lua `on_approval` hook is asked before you are, for both edits and commands:
+
+```lua
+wisp.on("on_approval", function(ev)  -- ev = { kind = "edit"|"shell", summary, detail }
+  if ev.kind == "edit" and ev.summary:match("%.md ") then return "allow" end      -- docs edits: no prompt
+  if ev.kind == "shell" and ev.detail:match("sudo") then
+    return { action = "deny", reason = "no sudo" }
+  end
+  -- return nil to ask as usual
+end)
+```
+
 Clients other than the CLI can opt in too: set `interactive_approval: true` in the `run` request, answer each `approval_requested` event (`{ approval_id, kind, summary, detail }`) with `{"id":…,"version":…,"method":"approval_reply","params":{"approval_id":…,"decision":"allow"|"allow_always"|"deny"}}` on the same connection.
 
 ---
@@ -248,7 +260,7 @@ wisp daemon stop
 - **`read_file`**: up to 120 lines per call (`path`, optional `start_line`, `end_line`); says where to continue when the file is longer.
 - **`edit_file`**: targeted `SEARCH/REPLACE` blocks, via the connected IDE's diff review when available.
 - **`write_file`**: create or atomically overwrite a file.
-- **`grep_search`**: bounded workspace substring search.
+- **`grep_search`**: bounded workspace regex search (ripgrep; without it `grep -E`, skipping `tools.find_ignore` dirs; a literal substring walk as the last resort).
 - **`find_files`**: list workspace files in sorted order (reporting how many were cut), filtered by a glob (`*.rs`, `src/**/mod.rs`; `*` stays in one directory, `**` crosses them) or a plain substring, skipping `tools.find_ignore` (default `.git`, `target`, `node_modules`).
 - **`lsp_query`**: `diagnostics`, `definition`, `references`, `hover`, `symbols` through the IDE's LSP.
 - **`git_status`** / **`git_diff`**: compact, bounded git views.

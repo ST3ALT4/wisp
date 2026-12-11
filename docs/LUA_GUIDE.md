@@ -2,7 +2,7 @@
 
 `wisp` uses a sandboxed out-of-process **LuaJIT** worker (`wisp-lua`) for configuration, custom workload profiles, lifecycle hooks, custom tools, and custom agent harnesses.
 
-> **Sandbox:** config, hooks, tools and harnesses run without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile` or `os.execute` (`os.time`, `os.clock`, `os.date`, `os.difftime` and `os.getenv` remain). `require` still loads your `lua/*.lua` modules. Reach files, shells and models through the capability-gated `wisp.*` SDK instead. `print` goes to stderr.
+> **Sandbox:** config, hooks, tools and harnesses run without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile` or `os.execute` (`os.time`, `os.clock`, `os.date`, `os.difftime` and `os.getenv` remain). `require` still loads your `lua/*.lua` modules. Reach files, shells and models through the capability-gated `wisp.*` SDK instead. `print` goes to stderr. The network is reachable only through `wisp.http.get`, and only when `sandbox.capabilities` lists `"net"` (it is not granted by default). Workspace `.wisp/` scripts run from the exact bytes that passed the `wisp trust` check; a `.lua` file added there later is never loaded.
 
 ---
 
@@ -83,10 +83,10 @@ Both `wisp.register_mode(name, spec)` and `wisp.setup({ modes = { [name] = spec 
 
 ## Hooks, Custom Tools & Harnesses
 
-- `wisp.on(event_name, fn)` — Register lifecycle hooks (`on_session_start`, `on_session_end`, `pre_prompt`, `on_context_pack`, `on_route`, `on_child_start`, `on_child_done`, `pre_tool_call`, `post_edit`, `on_verify`, `on_verify_fail`, `on_approval` (reserved: declared but not fired yet), `on_compact`, `on_assistant`, `on_response`). Payloads and return values are documented in `lua/wisp_meta.lua`. `on_assistant` (older name `on_advice`) receives `{ works_as, trigger, model, question, advice }`; return `{ advice = "..." }` to replace the advice before the main model sees it.
+- `wisp.on(event_name, fn)` — Register lifecycle hooks (`on_session_start`, `on_session_end`, `pre_prompt`, `on_context_pack`, `on_route`, `on_child_start`, `on_child_done`, `pre_tool_call`, `post_edit`, `on_verify`, `on_verify_fail`, `on_approval`, `on_compact`, `on_assistant`, `on_response`). Payloads and return values are documented in `lua/wisp_meta.lua`. `on_approval` runs before an edit or command would be put to you (IDE or terminal) and receives `{ kind = "edit"|"shell", summary, detail }` (`detail` is the diff or the command); return `"allow"` to skip the prompt, `"deny"` or `{ action = "deny", reason = "..." }` to refuse, or `nil` to ask as usual. It is not consulted inside custom harnesses, and `wisp.*` SDK calls are unavailable in it. `on_assistant` (older name `on_advice`) receives `{ works_as, trigger, model, question, advice }`; return `{ advice = "..." }` to replace the advice before the main model sees it.
 - `wisp.register_role(name, spec)` — Register a custom role (`model` = a `models` key on any backend; `main` and `assistant` are reserved).
 - `wisp.register_tool(spec)` — Register custom sandboxed Lua tools.
-- `wisp.register_harness(name, { run = fn })` — Replace the whole agent loop. Harnesses use the Host SDK: `wisp.infer`, `wisp.tool(name, args)` (built-in tools, with the same workspace confinement, terminal approvals and `wisp undo` journal as the built-in loop), `wisp.child.*`, `wisp.models.*`, `wisp.verify.run`, `wisp.config.get`, `wisp.context.*`, `wisp.sys.*`, `wisp.ide.*`, `wisp.notify`. Prefer a hook when you only need to change one step: a harness also replaces verify, compaction, routing and the assistant.
+- `wisp.register_harness(name, { run = fn })` — Replace the whole agent loop. Harnesses use the Host SDK: `wisp.infer`, `wisp.tool(name, args)` (built-in tools, with the same workspace confinement, terminal approvals and `wisp undo` journal as the built-in loop), `wisp.child.*`, `wisp.models.*`, `wisp.verify.run`, `wisp.http.get` (needs the `net` capability), `wisp.config.get`, `wisp.context.*`, `wisp.sys.*`, `wisp.ide.*`, `wisp.notify`. Prefer a hook when you only need to change one step: a harness also replaces verify, compaction, routing and the assistant.
 
 ---
 
