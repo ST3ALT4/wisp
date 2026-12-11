@@ -180,6 +180,11 @@ where
         nice_level,
     )
     .with_approver(approver)
+    .with_approval_hook(
+        lua_worker
+            .filter(|w| w.has_hook(HookEvent::OnApproval))
+            .map(|w| crate::tools::approval::ApprovalHook(Arc::clone(w))),
+    )
     .with_journal(edit_journal)
     .with_read_only(req.read_only);
 

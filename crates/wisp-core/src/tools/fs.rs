@@ -99,6 +99,41 @@ impl ToolExecutor {
         })
     }
 
+    /// Run `rg` or `grep -E` for `pattern` under `target`; `None` when the tool is missing,
+    /// times out or rejects the pattern (exit 2 without output), so the caller can fall back.
+    async fn run_search(&self, tool: &str, pattern: &str, target: &Path) -> Option<String> {
+        let mut cmd = build_pinned_command_with_nice(
+            std::ffi::OsStr::new(tool),
+            &self.harness_cpus,
+            self.nice_level,
+        );
+        if tool == "rg" {
+            cmd.args(["--line-number", "--no-heading", "--max-count", "5"]);
+        } else {
+            // grep does not read .gitignore, so skip the usual heavy directories and binaries.
+            cmd.args(["-rnEI", "-m", "5"]);
+            for dir in &self.find_ignore {
+                cmd.arg(format!("--exclude-dir={dir}"));
+            }
+        }
+        // `-e` + `--` so patterns or paths starting with `-` are never read as flags.
+        cmd.arg("-e")
+            .arg(pattern)
+            .arg("--")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut async_cmd = tokio::process::Command::from(cmd);
+        async_cmd.kill_on_drop(true);
+        match timeout(Duration::from_secs(10), async_cmd.output()).await {
+            Ok(Ok(out)) if !(out.status.code() == Some(2) && out.stdout.is_empty()) => {
+                Some(String::from_utf8_lossy(&out.stdout).into_owned())
+            }
+            _ => None,
+        }
+    }
+
     pub(super) async fn exec_grep(
         &self,
         args_json: &str,
@@ -115,31 +150,14 @@ impl ToolExecutor {
             .unwrap_or(DEFAULT_MAX_GREP_MATCHES)
             .clamp(1, 100);
 
-        let mut cmd = build_pinned_command_with_nice(
-            std::ffi::OsStr::new("rg"),
-            &self.harness_cpus,
-            self.nice_level,
-        );
-        cmd.arg("--line-number")
-            .arg("--no-heading")
-            .arg("--max-count")
-            .arg("5")
-            // `-e` + `--` so patterns or paths starting with `-` are never read as flags.
-            .arg("-e")
-            .arg(&args.pattern)
-            .arg("--")
-            .arg(&target)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut async_cmd = tokio::process::Command::from(cmd);
-        let output = match timeout(Duration::from_secs(10), async_cmd.output()).await {
-            // Exit 2 with no output means rg itself failed (e.g. invalid regex): fall back to
-            // a literal substring search rather than reporting "no matches".
-            Ok(Ok(out)) if !(out.status.code() == Some(2) && out.stdout.is_empty()) => {
-                String::from_utf8_lossy(&out.stdout).into_owned()
-            }
-            _ => simple_walk_grep(&target, &args.pattern, max_matches)?,
+        let output = match self.run_search("rg", &args.pattern, &target).await {
+            Some(out) => out,
+            // No ripgrep (or it rejected the pattern): POSIX extended regex via grep, and only
+            // then a literal substring walk.
+            None => match self.run_search("grep", &args.pattern, &target).await {
+                Some(out) => out,
+                None => simple_walk_grep(&target, &args.pattern, max_matches)?,
+            },
         };
 
         let mut lines: Vec<&str> = output.lines().take(max_matches).collect();
@@ -220,6 +238,41 @@ impl ToolExecutor {
                 summary: format!("plan mode: {tool_name} {display_path} refused"),
                 edit_info: Some((display_path.to_string(), hunk_count, false)),
             });
+        }
+        if !self.auto_approve && self.approval_hook.is_some() {
+            let preview = super::approval::render_diff_preview(display_path, hunks);
+            let summary = format!("{tool_name} {display_path} ({hunk_count} hunks)");
+            match self
+                .hook_decision(super::approval::APPROVAL_KIND_EDIT, &summary, &preview)
+                .await
+            {
+                Some(super::approval::HookDecision::Deny(why)) => {
+                    return Ok(ToolExecutionOutcome {
+                        output: format!("{display_path} is unchanged: {why}"),
+                        truncated: false,
+                        summary: format!("denied by policy: {display_path}"),
+                        edit_info: Some((display_path.to_string(), hunk_count, false)),
+                    });
+                }
+                Some(super::approval::HookDecision::Allow) => {
+                    let before = write_file_atomic(abs_path, updated)?;
+                    self.journal_write(
+                        abs_path,
+                        display_path,
+                        before.as_deref(),
+                        updated.as_bytes(),
+                    );
+                    return Ok(ToolExecutionOutcome {
+                        output: format!("wrote {hunk_count} hunk(s) to {display_path}"),
+                        truncated: false,
+                        summary: format!(
+                            "updated {display_path} ({hunk_count} hunks, allowed by policy)"
+                        ),
+                        edit_info: Some((display_path.to_string(), hunk_count, true)),
+                    });
+                }
+                None => {}
+            }
         }
         if let Some(bridge) = ide {
             let abs_str = abs_path.display().to_string();
@@ -550,5 +603,39 @@ mod glob_tests {
             "plain text stays a substring"
         );
         assert!(!path_matches("**/*.md", "src/lib.rs"));
+    }
+}
+
+#[cfg(test)]
+mod grep_tests {
+    use super::*;
+    use wisp_proto::ConcurrencyGate;
+
+    #[tokio::test]
+    async fn grep_fallback_uses_regex_and_skips_ignored_dirs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        fs::write(dir.path().join("a.rs"), "fn fooobar() {}\nfn other() {}\n")?;
+        fs::create_dir_all(dir.path().join("target"))?;
+        fs::write(
+            dir.path().join("target").join("gen.rs"),
+            "fn fooobar() {}\n",
+        )?;
+        let exec = ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            ConcurrencyGate::MutualExclusion,
+            false,
+        );
+        let Some(out) = exec.run_search("grep", "fo+bar", dir.path()).await else {
+            return Ok(()); // no grep on this machine
+        };
+        assert!(out.contains("a.rs:1:"), "{out}");
+        assert!(!out.contains("target"), "ignored dir searched: {out}");
+        assert!(!out.contains("other"));
+        // An invalid regex is reported as "fall back", not as zero matches.
+        assert!(exec.run_search("grep", "(", dir.path()).await.is_none());
+        Ok(())
     }
 }

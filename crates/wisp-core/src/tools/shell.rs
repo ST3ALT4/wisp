@@ -114,7 +114,21 @@ impl ToolExecutor {
                     .to_string(),
             ));
         }
-        if !self.auto_approve && !allow_listed {
+        let policy = if !self.auto_approve && !allow_listed {
+            self.hook_decision(
+                super::approval::APPROVAL_KIND_SHELL,
+                &args.command,
+                &args.command,
+            )
+            .await
+        } else {
+            None
+        };
+        if let Some(super::approval::HookDecision::Deny(why)) = policy {
+            return Ok(refuse(format!("{why}. Do not retry it.")));
+        }
+        let policy_allowed = policy == Some(super::approval::HookDecision::Allow);
+        if !self.auto_approve && !allow_listed && !policy_allowed {
             let approved = if self.interactive_approval
                 && let Some(bridge) = ide
                 && bridge.capabilities().approval_prompt

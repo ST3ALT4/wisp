@@ -1225,6 +1225,80 @@ end)
     }
 
     #[tokio::test]
+    async fn lua_on_approval_allows_and_denies_before_any_prompt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if !lua_on_path() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.on("on_approval", function(ev)
+  if ev.kind == "edit" then return "allow" end
+  if ev.summary:match("^rm ") then return { action = "deny", reason = "no deleting" } end
+end)
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        assert!(worker.has_hook(wisp_lua::HookEvent::OnApproval));
+        let exec = crate::tools::ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            wisp_proto::ConcurrencyGate::MutualExclusion,
+            false,
+        )
+        .with_approval_hook(Some(crate::tools::approval::ApprovalHook(worker)));
+        let call = |name: &str, args: serde_json::Value| ToolCall {
+            id: "c".to_string(),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        };
+
+        // No approver and no IDE: only the policy's "allow" lets this write happen.
+        let out = exec
+            .execute(
+                &call(
+                    "write_file",
+                    serde_json::json!({"path": "a.txt", "content": "hi\n"}),
+                ),
+                None,
+            )
+            .await;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt"))?,
+            "hi\n",
+            "{}",
+            out.output
+        );
+
+        let out = exec
+            .execute(
+                &call(
+                    "run_command",
+                    serde_json::json!({"command": "rm -rf a.txt"}),
+                ),
+                None,
+            )
+            .await;
+        assert!(out.output.contains("no deleting"), "{}", out.output);
+        assert!(dir.path().join("a.txt").exists());
+
+        // Undecided: falls through to the usual rule (no approver -> not run).
+        let out = exec
+            .execute(
+                &call("run_command", serde_json::json!({"command": "echo hi"})),
+                None,
+            )
+            .await;
+        assert!(!out.output.starts_with("exit=0"), "{}", out.output);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn lua_on_compact_summary_replaces_the_deterministic_digest()
     -> Result<(), Box<dyn std::error::Error>> {
         if !lua_on_path() {

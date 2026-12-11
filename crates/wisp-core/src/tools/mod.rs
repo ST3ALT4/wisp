@@ -135,6 +135,7 @@ pub struct ToolExecutor {
     deny_commands: Vec<String>,
     read_only: bool,
     approver: Option<approval::SharedApprover>,
+    approval_hook: Option<approval::ApprovalHook>,
     journal: Option<crate::store::journal::EditJournal>,
 }
 
@@ -168,6 +169,26 @@ impl ToolExecutor {
     pub fn with_approver(mut self, approver: Option<approval::SharedApprover>) -> Self {
         self.approver = approver;
         self
+    }
+
+    /// Consult the Lua `on_approval` hook before prompting for edits and commands.
+    #[must_use]
+    pub fn with_approval_hook(mut self, hook: Option<approval::ApprovalHook>) -> Self {
+        self.approval_hook = hook;
+        self
+    }
+
+    /// The Lua policy's verdict, if a hook is set and it decided.
+    async fn hook_decision(
+        &self,
+        kind: &str,
+        summary: &str,
+        detail: &str,
+    ) -> Option<approval::HookDecision> {
+        match &self.approval_hook {
+            Some(h) => h.decide(kind, summary, detail).await,
+            None => None,
+        }
     }
 
     /// Construct a new tool executor scoped to `cwd`.
@@ -240,6 +261,7 @@ impl ToolExecutor {
             deny_commands: policy.deny_commands,
             read_only: false,
             approver: None,
+            approval_hook: None,
             journal: None,
         }
     }

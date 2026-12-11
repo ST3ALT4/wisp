@@ -8,6 +8,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde_json::Value;
+use wisp_lua::HookEvent;
+use wisp_lua::runtime::{LuaWorker, NoopSdkHandler};
 use wisp_proto::DiffHunk;
 
 /// Kind label for file edits (`edit_file`, `write_file`).
@@ -73,9 +76,99 @@ pub fn render_diff_preview(display_path: &str, hunks: &[DiffHunk]) -> String {
     out
 }
 
+/// What a Lua `on_approval` handler decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookDecision {
+    /// Run the action without asking.
+    Allow,
+    /// Refuse the action; the string tells the model why.
+    Deny(String),
+}
+
+/// Lua `on_approval` policy, consulted before any IDE or terminal prompt.
+///
+/// The handler gets `{ kind, summary, detail }` and may return `"allow"`, `"deny"`, a boolean,
+/// or `{ action = "allow"|"deny", reason = "..." }`; anything else falls through to the prompt.
+#[derive(Clone)]
+pub struct ApprovalHook(pub Arc<LuaWorker>);
+
+impl fmt::Debug for ApprovalHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApprovalHook")
+    }
+}
+
+impl ApprovalHook {
+    /// Ask the Lua policy; `None` means "no opinion, ask the user as usual".
+    pub async fn decide(&self, kind: &str, summary: &str, detail: &str) -> Option<HookDecision> {
+        let payload = serde_json::json!({ "kind": kind, "summary": summary, "detail": detail });
+        // `try_call_hook`: if a Lua tool or harness is mid-call the worker is busy, and waiting
+        // for it would deadlock, so the ordinary prompt decides instead.
+        match self
+            .0
+            .try_call_hook(HookEvent::OnApproval, payload, &NoopSdkHandler)
+            .await
+        {
+            Ok(Some(v)) => parse_hook_decision(&v),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "on_approval hook failed; asking the user instead");
+                None
+            }
+        }
+    }
+}
+
+/// Interpret an `on_approval` return value.
+#[must_use]
+pub fn parse_hook_decision(v: &Value) -> Option<HookDecision> {
+    let deny = |reason: Option<&str>| {
+        HookDecision::Deny(
+            reason
+                .unwrap_or("denied by the Lua on_approval policy")
+                .to_string(),
+        )
+    };
+    match v {
+        Value::Bool(true) => Some(HookDecision::Allow),
+        Value::Bool(false) => Some(deny(None)),
+        Value::String(s) => match s.as_str() {
+            "allow" | "approve" => Some(HookDecision::Allow),
+            "deny" | "reject" => Some(deny(None)),
+            _ => None,
+        },
+        Value::Object(map) => match map.get("action").and_then(Value::as_str) {
+            Some("allow" | "approve") => Some(HookDecision::Allow),
+            Some("deny" | "reject") => Some(deny(map.get("reason").and_then(Value::as_str))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_decisions_parse() {
+        use serde_json::json;
+        assert_eq!(
+            parse_hook_decision(&json!("allow")),
+            Some(HookDecision::Allow)
+        );
+        assert_eq!(parse_hook_decision(&json!(true)), Some(HookDecision::Allow));
+        assert!(matches!(
+            parse_hook_decision(&json!(false)),
+            Some(HookDecision::Deny(_))
+        ));
+        assert_eq!(
+            parse_hook_decision(&json!({"action": "deny", "reason": "nope"})),
+            Some(HookDecision::Deny("nope".to_string()))
+        );
+        assert_eq!(parse_hook_decision(&json!("ask")), None);
+        assert_eq!(parse_hook_decision(&json!(null)), None);
+    }
 
     #[test]
     fn diff_preview_is_unified_style_and_capped() {
