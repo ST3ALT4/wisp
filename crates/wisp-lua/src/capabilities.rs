@@ -36,6 +36,9 @@ pub enum HookEvent {
     OnCompact,
     /// Runs after the advisor answers; may replace `advice`.
     OnAdvice,
+    /// Runs after each model turn of the built-in loop, before its tool calls run; may return
+    /// `{ tool_calls = {...}, text = "..." }` (e.g. parse tool calls written as plain text).
+    OnResponse,
 }
 
 impl HookEvent {
@@ -57,6 +60,7 @@ impl HookEvent {
             Self::OnApproval => "on_approval",
             Self::OnCompact => "on_compact",
             Self::OnAdvice => "on_advice",
+            Self::OnResponse => "on_response",
         }
     }
 
@@ -77,7 +81,9 @@ impl HookEvent {
             "on_verify_fail" => Some(Self::OnVerifyFail),
             "on_approval" => Some(Self::OnApproval),
             "on_compact" => Some(Self::OnCompact),
-            "on_advice" => Some(Self::OnAdvice),
+            // `on_assistant` is the current name; `on_advice` the older one.
+            "on_assistant" | "on_advice" => Some(Self::OnAdvice),
+            "on_response" => Some(Self::OnResponse),
             _ => None,
         }
     }
@@ -100,6 +106,7 @@ impl HookEvent {
             Self::OnApproval => 1 << 11,
             Self::OnCompact => 1 << 12,
             Self::OnAdvice => 1 << 15,
+            Self::OnResponse => 1 << 16,
         }
     }
 }

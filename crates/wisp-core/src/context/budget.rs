@@ -210,9 +210,18 @@ fn message_char_len(m: &ChatMessage) -> usize {
     m.content.len() + m.reasoning_content.as_deref().map_or(0, str::len) + tc_chars
 }
 
+/// Header of the carried-forward task section inside a compacted summary message.
+const TASK_HEADER: &str = "[Current Task]\n";
+/// Header prefix of the summary section inside a compacted summary message.
+const HISTORY_HEADER: &str = "[Compacted Earlier History";
+/// Upper bound on the task text carried verbatim through compaction.
+const MAX_CARRIED_TASK_BYTES: usize = 6 * 1024;
+
 /// Partition messages into `(pinned_system, compactable_middle, preserved_tail)` slices.
 ///
 /// Always keeps `messages[0]` intact and keeps at least `keep_recent` trailing messages raw.
+/// The cut moves earlier past any leading `tool` results, so a tool result is never separated
+/// from the assistant `tool_calls` it answers (strict chat templates reject orphans).
 #[must_use]
 pub fn split_for_compaction(
     messages: &[ChatMessage],
@@ -221,7 +230,10 @@ pub fn split_for_compaction(
     if messages.len() <= keep_recent.saturating_add(2) {
         return None;
     }
-    let split_idx = messages.len().saturating_sub(keep_recent);
+    let mut split_idx = messages.len().saturating_sub(keep_recent);
+    while split_idx > 1 && messages[split_idx].role == "tool" {
+        split_idx -= 1;
+    }
     if split_idx <= 1 {
         return None;
     }
@@ -232,7 +244,36 @@ pub fn split_for_compaction(
     ))
 }
 
+/// Find the task the agent is working on inside the compactable range: the latest plain user
+/// prompt, or the task carried by an earlier compaction summary.
+fn carried_task(middle: &[ChatMessage]) -> Option<&str> {
+    middle.iter().rev().find_map(|m| {
+        if m.role != "user" {
+            return None;
+        }
+        if let Some(rest) = m.content.strip_prefix(TASK_HEADER) {
+            return Some(
+                rest.split("\n\n[Compacted Earlier History")
+                    .next()
+                    .unwrap_or(rest),
+            );
+        }
+        is_plain_prompt(m).then_some(m.content.as_str())
+    })
+}
+
+/// A user-written prompt, as opposed to an injected advisor note or a compaction summary.
+fn is_plain_prompt(m: &ChatMessage) -> bool {
+    m.role == "user"
+        && !m.content.starts_with(HISTORY_HEADER)
+        && !m.content.starts_with(TASK_HEADER)
+        && !m.content.starts_with("[assistant]")
+}
+
 /// Apply a produced compaction summary back onto `messages`, returning count of dropped messages.
+///
+/// The original task prompt is carried forward verbatim (capped) so the model never loses
+/// sight of what it was asked to do.
 pub fn apply_compaction(
     messages: &mut Vec<ChatMessage>,
     summary_text: &str,
@@ -242,10 +283,24 @@ pub fn apply_compaction(
         return 0;
     };
     let dropped = middle.len();
+    // Only carry the task when the kept tail no longer contains the user's prompt.
+    let task_in_tail = tail.iter().any(is_plain_prompt);
+    let task_section = (!task_in_tail)
+        .then(|| carried_task(middle))
+        .flatten()
+        .map(|task| {
+            let task = task.trim();
+            let mut end = task.len().min(MAX_CARRIED_TASK_BYTES);
+            while !task.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{TASK_HEADER}{}\n\n", &task[..end])
+        })
+        .unwrap_or_default();
     let mut compacted = Vec::with_capacity(2 + tail.len());
     compacted.push(system_msg.clone());
     compacted.push(ChatMessage::user(format!(
-        "[Compacted Earlier History ({dropped} messages)]\n{}",
+        "{task_section}{HISTORY_HEADER} ({dropped} messages)]\n{}",
         summary_text.trim()
     )));
     compacted.extend_from_slice(tail);
@@ -258,6 +313,13 @@ pub fn apply_compaction(
 pub fn deterministic_digest(middle: &[ChatMessage]) -> String {
     let mut lines = Vec::new();
     for msg in middle {
+        // A previous compaction summary: keep its digest lines instead of only its header.
+        if msg.role == "user"
+            && let Some(pos) = msg.content.find(HISTORY_HEADER)
+        {
+            lines.extend(msg.content[pos..].lines().skip(1).map(str::to_owned));
+            continue;
+        }
         let snippet: String = msg
             .content
             .lines()
@@ -314,5 +376,59 @@ mod tests {
         assert_eq!(msgs[0].content, "IMMUTABLE_PREFIX");
         assert!(msgs[1].content.contains("[Compacted Earlier History"));
         assert_eq!(msgs.last().map(|m| m.content.as_str()), Some("ans 3"));
+    }
+
+    fn call(id: &str) -> crate::inference::ToolCall {
+        crate::inference::ToolCall {
+            id: id.to_string(),
+            name: "read_file".to_string(),
+            arguments: "{}".to_string(),
+        }
+    }
+
+    #[test]
+    fn compaction_never_orphans_tool_results_and_keeps_task() -> Result<(), String> {
+        let task = "fix the parser bug in src/lib.rs\nsecond line of detail";
+        let mut msgs = vec![
+            ChatMessage::system("SYS"),
+            ChatMessage::user(task),
+            ChatMessage::assistant("", None, vec![call("a")]),
+            ChatMessage::tool("a", "out a"),
+            ChatMessage::assistant("", None, vec![call("b"), call("c")]),
+            ChatMessage::tool("b", "out b"),
+            ChatMessage::tool("c", "out c"),
+            ChatMessage::assistant("", None, vec![call("d")]),
+            ChatMessage::tool("d", "out d"),
+        ];
+        // keep_recent = 3 would naively cut between tool "b" and tool "c".
+        let dropped = apply_compaction(&mut msgs, "- digest", 3);
+        assert!(dropped > 0);
+        assert_ne!(
+            msgs[2].role, "tool",
+            "tail must not start with a tool result"
+        );
+        for (i, m) in msgs.iter().enumerate() {
+            if let Some(id) = &m.tool_call_id {
+                assert!(
+                    msgs[..i]
+                        .iter()
+                        .any(|p| p.tool_calls.iter().any(|c| &c.id == id)),
+                    "orphaned tool result {id}"
+                );
+            }
+        }
+        assert!(msgs[1].content.starts_with(TASK_HEADER));
+        assert!(msgs[1].content.contains("second line of detail"));
+
+        // A second compaction keeps carrying the task and the earlier digest lines.
+        msgs.push(ChatMessage::assistant("", None, vec![call("e")]));
+        msgs.push(ChatMessage::tool("e", "out e"));
+        msgs.push(ChatMessage::assistant("", None, vec![call("f")]));
+        msgs.push(ChatMessage::tool("f", "out f"));
+        let (_, middle, _) = split_for_compaction(&msgs, 2).ok_or("expected a split")?;
+        assert!(deterministic_digest(middle).contains("- digest"));
+        apply_compaction(&mut msgs, "- digest 2", 2);
+        assert!(msgs[1].content.contains("second line of detail"));
+        Ok(())
     }
 }

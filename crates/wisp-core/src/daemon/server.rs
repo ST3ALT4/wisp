@@ -1,6 +1,7 @@
 //! Unix domain socket listener loop, memory/swap watchdog, and in-process stream serving.
 
 use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +35,19 @@ pub async fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, CoreEr
     }
 
     let listener = UnixListener::bind(socket_path)?;
+    // Owner-only: anyone who can connect can run commands and edit files as this user.
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+/// Only the user who owns the daemon (the socket file's owner) may talk to it.
+fn peer_allowed(stream: &UnixStream, owner_uid: Option<u32>) -> bool {
+    match (owner_uid, stream.peer_cred()) {
+        (Some(owner), Ok(cred)) => cred.uid() == owner,
+        // Without an owner to compare against, the 0600 socket mode is the guard.
+        (None, _) => true,
+        (Some(_), Err(_)) => false,
+    }
 }
 
 /// Serve UDS RPC connections until `shutdown_rx` signals `true`, then remove the socket file.
@@ -75,6 +88,7 @@ pub async fn serve_until_shutdown(
     }
 
     spawn_memory_watchdog(Arc::clone(&runtime), shutdown_rx.clone());
+    let owner_uid = fs::metadata(&runtime.socket_path).map(|m| m.uid()).ok();
 
     loop {
         tokio::select! {
@@ -89,6 +103,10 @@ pub async fn serve_until_shutdown(
             }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                if !peer_allowed(&stream, owner_uid) {
+                    tracing::warn!("rejected a connection from another user");
+                    continue;
+                }
                 let rt = Arc::clone(&runtime);
                 let Ok(permit) = Arc::clone(&rt.conn_semaphore).try_acquire_owned() else {
                     tracing::warn!("connection limit reached; rejecting client");
@@ -162,4 +180,26 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn socket_is_owner_only_and_same_user_is_allowed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let path = dir.path().join("wisp.sock");
+        let listener = bind_unix_socket(&path).await?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+
+        let owner = Some(fs::metadata(&path)?.uid());
+        let _client = UnixStream::connect(&path).await?;
+        let (server_side, _) = listener.accept().await?;
+        assert!(peer_allowed(&server_side, owner));
+        let other_user = owner.map(|u| u.wrapping_add(1));
+        assert!(!peer_allowed(&server_side, other_user));
+        Ok(())
+    }
 }

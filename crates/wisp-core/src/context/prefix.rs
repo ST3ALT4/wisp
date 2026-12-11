@@ -8,11 +8,11 @@ use crate::inference::{ChatMessage, ToolCall, pre_serialize_tools};
 
 /// Compact, static system instructions pinned at `messages[0]` for Slot 0 KV cache reuse.
 pub const DEFAULT_AGENT_SYSTEM_PROMPT: &str = "\
-You are wisp, a CPU-first coding agent integrated with Neovim and LSP.\n\
+You are wisp, a CPU-first coding agent working in the user's workspace.\n\
 Rules:\n\
 1. Be direct and concise. Never output filler prose before tool calls.\n\
 2. Prefer targeted `edit_file` SEARCH/REPLACE blocks with 2-4 unique anchor lines instead of rewriting whole files.\n\
-3. Rely on LSP diagnostics and workspace context appended to user/tool messages before spawning extra discovery calls.\n\
+3. Use the workspace context and any LSP diagnostics appended to user/tool messages before spawning extra discovery calls.\n\
 4. When a task is complete, summarize changes briefly with file paths and verified diagnostics.";
 
 /// Dynamic workspace/editor context injected strictly as a suffix on the latest user or tool turn.
@@ -158,6 +158,14 @@ impl PrefixManager {
             None => tool_output,
         };
         messages.push(ChatMessage::tool(tool_call_id, final_content));
+    }
+
+    /// Append `suffix` to the newest message (the last tool result of a turn), keeping
+    /// earlier messages byte-identical for KV prefix reuse.
+    pub fn append_suffix_to_last(messages: &mut [ChatMessage], suffix: &DynamicSuffixContext) {
+        if let Some(last) = messages.last_mut() {
+            last.content = append_suffix(&last.content, suffix);
+        }
     }
 }
 

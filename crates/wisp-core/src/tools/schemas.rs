@@ -81,7 +81,7 @@ pub fn tool_schemas_filtered(
                     "required": ["command"],
                     "properties": {
                         "command": { "type": "string" },
-                        "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 }
+                        "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 300 }
                     }
                 }
             }
@@ -95,7 +95,7 @@ pub fn tool_schemas_filtered(
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
-                        "pattern": { "type": "string", "description": "Optional case-insensitive substring filter." },
+                        "pattern": { "type": "string", "description": "Optional case-insensitive filter: a glob (`*.rs`, `src/**/mod.rs`) or a plain substring." },
                         "max_results": { "type": "integer", "minimum": 1, "maximum": 200 }
                     }
                 }
@@ -168,6 +168,69 @@ pub fn tool_schemas_filtered(
         let not_denied = !disabled.iter().any(|item| item == name);
         allowed && not_denied
     });
-    all.truncate(max_tools.max(1));
+    // Rank by usefulness so the cap drops optional tools first, and never cap below the
+    // core set: a model that cannot create files (write_file) cannot finish most tasks.
+    all.sort_by_key(|schema| exposure_rank(schema["function"]["name"].as_str().unwrap_or("")));
+    all.truncate(max_tools.max(CORE_TOOLS.len()));
     all
+}
+
+/// Tools every agent model is offered regardless of `max_tools_exposed`.
+pub const CORE_TOOLS: [&str; 5] = [
+    "read_file",
+    "edit_file",
+    "write_file",
+    "grep_search",
+    "run_command",
+];
+
+/// Exposure priority: core tools first, then optional tools in rough order of value.
+fn exposure_rank(name: &str) -> usize {
+    const OPTIONAL: [&str; 4] = ["find_files", "lsp_query", "git_diff", "git_status"];
+    CORE_TOOLS
+        .iter()
+        .chain(OPTIONAL.iter())
+        .position(|t| *t == name)
+        .unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(schemas: &[serde_json::Value]) -> Vec<String> {
+        schemas
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn small_caps_still_expose_core_tools() {
+        for cap in [1, 4, 5] {
+            let got = names(&tool_schemas(cap));
+            for core in CORE_TOOLS {
+                assert!(
+                    got.iter().any(|n| n == core),
+                    "cap {cap} missing {core}: {got:?}"
+                );
+            }
+            assert_eq!(got.len(), CORE_TOOLS.len());
+        }
+    }
+
+    #[test]
+    fn medium_cap_drops_optional_tools_last_first() {
+        let got = names(&tool_schemas(8));
+        assert_eq!(got.len(), 8);
+        assert!(got.iter().any(|n| n == "write_file"));
+        assert!(got.iter().any(|n| n == "find_files"));
+        assert!(!got.iter().any(|n| n == "git_status"));
+    }
+
+    #[test]
+    fn denylist_can_still_remove_core_tools() {
+        let got = names(&tool_schemas_filtered(4, None, &["write_file".to_owned()]));
+        assert!(!got.iter().any(|n| n == "write_file"));
+    }
 }

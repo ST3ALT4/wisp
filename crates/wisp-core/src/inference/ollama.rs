@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use tokio::sync::mpsc;
-use wisp_proto::{BackendKind, InferenceStats, ModelClass, ModelProfile};
+use wisp_proto::{BackendKind, InferenceStats, ModelClass, ModelProfile, ReasoningEffort};
 
 use super::local_http::LocalHttpClient;
 use super::{
-    ChatRequest, InferenceProvider, MAX_STREAM_LINE_BYTES, StreamEvent, estimate_params_billions,
-    for_each_complete_line, parse_param_billions,
+    ChatMessage, ChatRequest, InferenceProvider, MAX_STREAM_LINE_BYTES, StreamEvent, ToolCall,
+    estimate_params_billions, for_each_complete_line, parse_param_billions,
 };
 use crate::error::CoreError;
 
@@ -117,18 +118,18 @@ impl InferenceProvider for OllamaProvider {
         req: ChatRequest,
     ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError> {
         let body = {
+            let send_tools = self.opts.supports_tools_override != Some(false);
             let payload = OllamaChatRequest {
                 model: &req.model,
-                messages: req
-                    .messages
-                    .iter()
-                    .map(|m| OllamaChatMessage {
-                        role: &m.role,
-                        content: &m.content,
-                    })
-                    .collect(),
+                messages: ollama_messages(&req.messages, req.preserve_thinking),
                 stream: true,
                 keep_alive: req.keep_alive.as_deref(),
+                tools: if send_tools {
+                    req.tools_raw_json.as_deref()
+                } else {
+                    None
+                },
+                think: req.reasoning_effort.map(|e| e != ReasoningEffort::Off),
                 options: OllamaChatOptions {
                     num_ctx: req.num_ctx,
                     num_thread: req.num_thread,
@@ -150,6 +151,7 @@ impl InferenceProvider for OllamaProvider {
             let started = Instant::now();
             let mut ttft_ms: Option<u64> = None;
             let mut buf = Vec::with_capacity(4096);
+            let mut calls: Vec<ToolCall> = Vec::new();
 
             while let Some(chunk_res) = stream.recv().await {
                 let bytes = match chunk_res {
@@ -166,7 +168,13 @@ impl InferenceProvider for OllamaProvider {
                     if line.trim().is_empty() {
                         return Ok(());
                     }
-                    let events = parse_ollama_chat_line(line, &model_name, started, &mut ttft_ms)?;
+                    let events = parse_ollama_chat_line(
+                        line,
+                        &model_name,
+                        started,
+                        &mut ttft_ms,
+                        &mut calls,
+                    )?;
                     pending.extend(events);
                     Ok(())
                 });
@@ -185,8 +193,13 @@ impl InferenceProvider for OllamaProvider {
             if !buf.is_empty()
                 && let Ok(tail) = std::str::from_utf8(&buf)
                 && !tail.trim().is_empty()
-                && let Ok(events) =
-                    parse_ollama_chat_line(tail.trim(), &model_name, started, &mut ttft_ms)
+                && let Ok(events) = parse_ollama_chat_line(
+                    tail.trim(),
+                    &model_name,
+                    started,
+                    &mut ttft_ms,
+                    &mut calls,
+                )
             {
                 for ev in events {
                     let _ = tx.send(Ok(ev)).await;
@@ -250,6 +263,10 @@ struct OllamaChatRequest<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     keep_alive: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    think: Option<bool>,
     options: OllamaChatOptions,
 }
 
@@ -257,6 +274,66 @@ struct OllamaChatRequest<'a> {
 struct OllamaChatMessage<'a> {
     role: &'a str,
     content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<OllamaToolCall>,
+    /// Ollama links tool results by function name rather than by call id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_name: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct OllamaToolCall {
+    function: OllamaToolFunction,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct OllamaToolFunction {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+/// Map wisp chat history onto Ollama's `/api/chat` shape: tool calls carry JSON objects and
+/// tool results carry the called function's `tool_name`.
+fn ollama_messages(
+    messages: &[ChatMessage],
+    preserve_thinking: bool,
+) -> Vec<OllamaChatMessage<'_>> {
+    messages
+        .iter()
+        .map(|m| {
+            let tool_name = m.tool_call_id.as_deref().and_then(|id| {
+                messages
+                    .iter()
+                    .flat_map(|prev| prev.tool_calls.iter())
+                    .find(|tc| tc.id == id)
+                    .map(|tc| tc.name.as_str())
+            });
+            OllamaChatMessage {
+                role: &m.role,
+                content: &m.content,
+                thinking: if preserve_thinking {
+                    m.reasoning_content.as_deref()
+                } else {
+                    None
+                },
+                tool_calls: m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| OllamaToolCall {
+                        function: OllamaToolFunction {
+                            name: tc.name.clone(),
+                            arguments: serde_json::from_str(&tc.arguments)
+                                .unwrap_or_else(|_| serde_json::json!({})),
+                        },
+                    })
+                    .collect(),
+                tool_name,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -290,6 +367,10 @@ struct OllamaChatStreamChunk {
 struct OllamaChunkMessage {
     #[serde(default)]
     content: String,
+    #[serde(default)]
+    thinking: String,
+    #[serde(default)]
+    tool_calls: Vec<OllamaToolCall>,
 }
 
 fn build_model_profile(entry: &OllamaTagEntry, show: Option<&OllamaShowResponse>) -> ModelProfile {
@@ -333,6 +414,7 @@ fn parse_ollama_chat_line(
     model_name: &str,
     started: Instant,
     ttft_ms: &mut Option<u64>,
+    calls: &mut Vec<ToolCall>,
 ) -> Result<Vec<StreamEvent>, CoreError> {
     let chunk: OllamaChatStreamChunk = serde_json::from_str(line)?;
     if let Some(err) = chunk.error {
@@ -340,16 +422,36 @@ fn parse_ollama_chat_line(
     }
 
     let mut events = Vec::new();
-    if let Some(msg) = chunk.message
-        && !msg.content.is_empty()
-    {
-        if ttft_ms.is_none() {
+    if let Some(msg) = chunk.message {
+        if ttft_ms.is_none() && !(msg.content.is_empty() && msg.thinking.is_empty()) {
             *ttft_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         }
-        events.push(StreamEvent::Delta(msg.content));
+        if !msg.thinking.is_empty() {
+            events.push(StreamEvent::ReasoningDelta(msg.thinking));
+        }
+        if !msg.content.is_empty() {
+            events.push(StreamEvent::Delta(msg.content));
+        }
+        for tc in msg.tool_calls {
+            let arguments = match tc.function.arguments {
+                serde_json::Value::String(s) => s,
+                serde_json::Value::Null => "{}".to_string(),
+                other => other.to_string(),
+            };
+            calls.push(ToolCall {
+                id: format!("call_{}", calls.len()),
+                name: tc.function.name,
+                arguments,
+            });
+        }
     }
 
     if chunk.done {
+        // Ollama sends whole tool calls (not deltas); emit them once, just before `Done`,
+        // because the collector replaces its call list on every `ToolCallsReady`.
+        if !calls.is_empty() {
+            events.push(StreamEvent::ToolCallsReady(std::mem::take(calls)));
+        }
         let stats = InferenceStats {
             model: model_name.to_string(),
             backend: BackendKind::Ollama,
@@ -404,12 +506,13 @@ mod tests {
         let mut ttft = None;
 
         let line1 = r#"{"model":"qwen2.5:1.5b","message":{"role":"assistant","content":"Hello"},"done":false}"#;
-        let ev1 = parse_ollama_chat_line(line1, "qwen2.5:1.5b", started, &mut ttft)?;
+        let mut calls = Vec::new();
+        let ev1 = parse_ollama_chat_line(line1, "qwen2.5:1.5b", started, &mut ttft, &mut calls)?;
         assert_eq!(ev1, vec![StreamEvent::Delta("Hello".to_string())]);
         assert!(ttft.is_some());
 
         let line2 = r#"{"model":"qwen2.5:1.5b","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":120,"prompt_eval_duration":250000000,"eval_count":40,"eval_duration":1000000000}"#;
-        let ev2 = parse_ollama_chat_line(line2, "qwen2.5:1.5b", started, &mut ttft)?;
+        let ev2 = parse_ollama_chat_line(line2, "qwen2.5:1.5b", started, &mut ttft, &mut calls)?;
         assert_eq!(ev2.len(), 1);
         match &ev2[0] {
             StreamEvent::Done(stats) => {
@@ -420,6 +523,61 @@ mod tests {
             }
             other => return Err(format!("expected Done event, got {other:?}").into()),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_ollama_tool_calls_and_thinking() -> Result<(), Box<dyn std::error::Error>> {
+        let started = Instant::now();
+        let mut ttft = None;
+        let mut calls = Vec::new();
+        let l1 =
+            r#"{"message":{"role":"assistant","content":"","thinking":"need file"},"done":false}"#;
+        let l2 = r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"read_file","arguments":{"path":"a.rs"}}}]},"done":false}"#;
+        let l3 = r#"{"message":{"role":"assistant","content":""},"done":true,"eval_count":3}"#;
+        let ev1 = parse_ollama_chat_line(l1, "m", started, &mut ttft, &mut calls)?;
+        assert_eq!(
+            ev1,
+            vec![StreamEvent::ReasoningDelta("need file".to_string())]
+        );
+        assert!(parse_ollama_chat_line(l2, "m", started, &mut ttft, &mut calls)?.is_empty());
+        let ev3 = parse_ollama_chat_line(l3, "m", started, &mut ttft, &mut calls)?;
+        match &ev3[0] {
+            StreamEvent::ToolCallsReady(c) => {
+                assert_eq!(c.len(), 1);
+                assert_eq!(c[0].name, "read_file");
+                let args: serde_json::Value = serde_json::from_str(&c[0].arguments)?;
+                assert_eq!(args["path"], "a.rs");
+            }
+            other => return Err(format!("expected ToolCallsReady, got {other:?}").into()),
+        }
+        assert!(matches!(ev3[1], StreamEvent::Done(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn serializes_tool_history_for_ollama() -> Result<(), Box<dyn std::error::Error>> {
+        let history = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant(
+                "",
+                Some("plan".to_string()),
+                vec![ToolCall {
+                    id: "call_0".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: r#"{"path":"a.rs"}"#.to_string(),
+                }],
+            ),
+            ChatMessage::tool("call_0", "fn main() {}"),
+        ];
+        let json = serde_json::to_value(ollama_messages(&history, true))?;
+        assert_eq!(
+            json[1]["tool_calls"][0]["function"]["arguments"]["path"],
+            "a.rs"
+        );
+        assert_eq!(json[1]["thinking"], "plan");
+        assert_eq!(json[2]["tool_name"], "read_file");
+        assert!(json[0].get("tool_calls").is_none());
         Ok(())
     }
 }

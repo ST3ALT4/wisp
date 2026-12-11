@@ -60,7 +60,7 @@ impl ToolExecutor {
         args_json: &str,
     ) -> Result<ToolExecutionOutcome, CoreError> {
         let args: ReadFileArgs = serde_json::from_str(args_json)?;
-        let path = self.resolve_workspace_path(&args.path);
+        let path = self.resolve_workspace_path(&args.path)?;
         let raw = fs::read_to_string(&path)?;
         let lines: Vec<&str> = raw.lines().collect();
         let start = args.start_line.unwrap_or(1).max(1);
@@ -83,6 +83,14 @@ impl ToolExecutor {
         for idx in start..=end {
             out.push_str(&format!("{idx:>4} | {}\n", lines[idx - 1]));
         }
+        if end < lines.len() {
+            // Tell the model the file goes on, and where to continue.
+            out.push_str(&format!(
+                "[showing lines {start}-{end} of {}; read again with start_line={}]\n",
+                lines.len(),
+                end + 1
+            ));
+        }
         Ok(ToolExecutionOutcome {
             output: out,
             truncated: end < lines.len(),
@@ -100,6 +108,7 @@ impl ToolExecutor {
             .path
             .as_deref()
             .map(|p| self.resolve_workspace_path(p))
+            .transpose()?
             .unwrap_or_else(|| self.cwd.clone());
         let max_matches = args
             .max_matches
@@ -115,14 +124,21 @@ impl ToolExecutor {
             .arg("--no-heading")
             .arg("--max-count")
             .arg("5")
+            // `-e` + `--` so patterns or paths starting with `-` are never read as flags.
+            .arg("-e")
             .arg(&args.pattern)
+            .arg("--")
             .arg(&target)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut async_cmd = tokio::process::Command::from(cmd);
         let output = match timeout(Duration::from_secs(10), async_cmd.output()).await {
-            Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
+            // Exit 2 with no output means rg itself failed (e.g. invalid regex): fall back to
+            // a literal substring search rather than reporting "no matches".
+            Ok(Ok(out)) if !(out.status.code() == Some(2) && out.stdout.is_empty()) => {
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            }
             _ => simple_walk_grep(&target, &args.pattern, max_matches)?,
         };
 
@@ -145,7 +161,7 @@ impl ToolExecutor {
         ide: Option<&mut (dyn IdeBridge + 'static)>,
     ) -> Result<ToolExecutionOutcome, CoreError> {
         let args: EditFileArgs = serde_json::from_str(args_json)?;
-        let path = self.resolve_workspace_path(&args.path);
+        let path = self.resolve_workspace_path(&args.path)?;
         let original = fs::read_to_string(&path)?;
         let (updated, hunks): (String, Vec<DiffHunk>) =
             apply_search_replace_text(&original, &args.blocks, &args.path)?;
@@ -159,7 +175,7 @@ impl ToolExecutor {
         ide: Option<&mut (dyn IdeBridge + 'static)>,
     ) -> Result<ToolExecutionOutcome, CoreError> {
         let args: WriteFileArgs = serde_json::from_str(args_json)?;
-        let path = self.resolve_workspace_path(&args.path);
+        let path = self.resolve_workspace_path(&args.path)?;
         let old_lines = if path.is_file() {
             fs::read_to_string(&path)
                 .map(|s| s.lines().map(ToString::to_string).collect())
@@ -195,14 +211,28 @@ impl ToolExecutor {
         ide: Option<&mut (dyn IdeBridge + 'static)>,
     ) -> Result<ToolExecutionOutcome, CoreError> {
         let hunk_count = hunks.len();
+        if self.read_only {
+            return Ok(ToolExecutionOutcome {
+                output: format!(
+                    "plan mode is read-only: {display_path} was not changed. Describe the edit instead."
+                ),
+                truncated: false,
+                summary: format!("plan mode: {tool_name} {display_path} refused"),
+                edit_info: Some((display_path.to_string(), hunk_count, false)),
+            });
+        }
         if let Some(bridge) = ide {
             let abs_str = abs_path.display().to_string();
             let ide_label = bridge.ide_name().to_string();
+            // The editor writes the file itself; snapshot it first so undo can restore it.
+            let before_ide = fs::read(abs_path).ok();
             match bridge
                 .propose_diff(&abs_str, hunks, self.auto_approve)
                 .await
             {
                 Ok(d) if d.applied => {
+                    let after = fs::read(abs_path).unwrap_or_default();
+                    self.journal_write(abs_path, display_path, before_ide.as_deref(), &after);
                     let output = if d.edited {
                         format!(
                             "applied in {ide_label} with the user's own changes: {display_path}. Re-read the file before editing it again."
@@ -243,6 +273,40 @@ impl ToolExecutor {
             }
         }
 
+        if !self.auto_approve
+            && let Some(approver) = &self.approver
+        {
+            let preview = super::approval::render_diff_preview(display_path, hunks);
+            let summary = format!("{tool_name} {display_path} ({hunk_count} hunks)");
+            if !approver
+                .0
+                .approve(super::approval::APPROVAL_KIND_EDIT, &summary, &preview)
+                .await
+            {
+                return Ok(ToolExecutionOutcome {
+                    output: format!(
+                        "the user rejected this change; {display_path} is unchanged. Ask or try a different approach."
+                    ),
+                    truncated: false,
+                    summary: format!("rejected {display_path} ({hunk_count} hunks)"),
+                    edit_info: Some((display_path.to_string(), hunk_count, false)),
+                });
+            }
+            let before = write_file_atomic(abs_path, updated)?;
+            self.journal_write(
+                abs_path,
+                display_path,
+                before.as_deref(),
+                updated.as_bytes(),
+            );
+            return Ok(ToolExecutionOutcome {
+                output: format!("wrote {hunk_count} hunk(s) to {display_path} (approved)"),
+                truncated: false,
+                summary: format!("updated {display_path} ({hunk_count} hunks)"),
+                edit_info: Some((display_path.to_string(), hunk_count, true)),
+            });
+        }
+
         if !self.auto_approve {
             return Ok(ToolExecutionOutcome {
                 output: format!(
@@ -254,7 +318,13 @@ impl ToolExecutor {
             });
         }
 
-        let _ = write_file_atomic(abs_path, updated)?;
+        let before = write_file_atomic(abs_path, updated)?;
+        self.journal_write(
+            abs_path,
+            display_path,
+            before.as_deref(),
+            updated.as_bytes(),
+        );
         Ok(ToolExecutionOutcome {
             output: format!("wrote {hunk_count} hunk(s) to {display_path}"),
             truncated: false,
@@ -280,6 +350,7 @@ impl ToolExecutor {
             .path
             .as_deref()
             .map(|p| self.resolve_workspace_path(p))
+            .transpose()?
             .unwrap_or_else(|| self.cwd.clone());
         let max_results = args.max_results.unwrap_or(60).clamp(1, 200);
         let needle = args
@@ -289,10 +360,13 @@ impl ToolExecutor {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
+        // Collect every match (bounded scan), then sort and cut, so results are the
+        // first N in path order rather than whatever the directory walk hit first.
+        const MAX_SCANNED_MATCHES: usize = 20_000;
         let mut files = Vec::new();
         let mut stack = vec![target];
         while let Some(dir) = stack.pop() {
-            if files.len() >= max_results {
+            if files.len() >= MAX_SCANNED_MATCHES {
                 break;
             }
             let Ok(entries) = fs::read_dir(&dir) else {
@@ -313,27 +387,31 @@ impl ToolExecutor {
                         .map(|r| r.display().to_string())
                         .unwrap_or_else(|_| p.display().to_string());
                     if let Some(ref pat) = needle
-                        && !rel.to_ascii_lowercase().contains(pat)
+                        && !path_matches(pat, &rel.to_ascii_lowercase())
                     {
                         continue;
                     }
                     files.push(rel);
-                    if files.len() >= max_results {
-                        break;
-                    }
                 }
             }
         }
         files.sort();
+        let total = files.len();
+        files.truncate(max_results);
         let count = files.len();
         let output = if files.is_empty() {
             "[no files]".to_string()
+        } else if count < total {
+            format!(
+                "{}\n[showing {count} of {total} files; narrow with path or pattern]",
+                files.join("\n")
+            )
         } else {
             files.join("\n")
         };
         Ok(ToolExecutionOutcome {
             output,
-            truncated: false,
+            truncated: count < total,
             summary: format!("find_files ({count} files)"),
             edit_info: None,
         })
@@ -374,4 +452,103 @@ fn simple_walk_grep(root: &Path, pattern: &str, max_matches: usize) -> Result<St
         }
     }
     Ok(hits.join("\n"))
+}
+
+/// Match a lowercased relative path against a `find_files` pattern.
+///
+/// Patterns with `*`, `?` are globs: `*` stays within one path segment, `**` crosses
+/// directories, `?` is one character. A glob without `/` matches the file name at any depth
+/// (`*.rs`); with `/` it matches the whole relative path (`src/**/mod.rs`). Anything else is a
+/// plain substring filter, as before.
+fn path_matches(pattern: &str, rel: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return rel.contains(pattern);
+    }
+    let rel = rel.replace('\\', "/");
+    if pattern.contains('/') {
+        glob_match(pattern.as_bytes(), rel.as_bytes())
+    } else {
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        glob_match(pattern.as_bytes(), name.as_bytes())
+    }
+}
+
+/// Iterative glob matcher with backtracking for `*` and `**` (no recursion, no allocation).
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    // Resume point for the last `*` (single segment) and `**` (any depth).
+    let mut star: Option<(usize, usize)> = None;
+    let mut dstar: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pat.len() && pat[p] == b'*' {
+            if pat.get(p + 1) == Some(&b'*') {
+                // `**/` may also match zero directories.
+                let mut np = p + 2;
+                if pat.get(np) == Some(&b'/') {
+                    np += 1;
+                }
+                dstar = Some((np, t));
+                star = None;
+                p = np;
+            } else {
+                star = Some((p + 1, t));
+                p += 1;
+            }
+            continue;
+        }
+        if p < pat.len() && (pat[p] == text[t] || (pat[p] == b'?' && text[t] != b'/')) {
+            p += 1;
+            t += 1;
+            continue;
+        }
+        if let Some((sp, st)) = star
+            && text[st] != b'/'
+        {
+            star = Some((sp, st + 1));
+            p = sp;
+            t = st + 1;
+            continue;
+        }
+        if let Some((dp, dt)) = dstar {
+            dstar = Some((dp, dt + 1));
+            star = None;
+            p = dp;
+            t = dt + 1;
+            continue;
+        }
+        return false;
+    }
+    while p < pat.len() && pat[p] == b'*' {
+        p += 1;
+    }
+    p == pat.len()
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::path_matches;
+
+    #[test]
+    fn globs_and_substrings() {
+        assert!(path_matches("*.rs", "src/tools/fs.rs"));
+        assert!(!path_matches("*.rs", "src/tools/fs.rsx"));
+        assert!(path_matches("src/*.rs", "src/lib.rs"));
+        assert!(
+            !path_matches("src/*.rs", "src/tools/fs.rs"),
+            "* must not cross /"
+        );
+        assert!(path_matches("src/**/*.rs", "src/tools/fs.rs"));
+        assert!(
+            path_matches("src/**/*.rs", "src/lib.rs"),
+            "** matches zero dirs"
+        );
+        assert!(path_matches("**/mod.rs", "a/b/c/mod.rs"));
+        assert!(path_matches("fs.r?", "src/fs.rs"));
+        assert!(path_matches("*test*", "tests/agent_test.rs"));
+        assert!(
+            path_matches("tools", "src/tools/fs.rs"),
+            "plain text stays a substring"
+        );
+        assert!(!path_matches("**/*.md", "src/lib.rs"));
+    }
 }

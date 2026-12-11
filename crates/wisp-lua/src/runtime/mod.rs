@@ -540,6 +540,70 @@ wisp.register_harness("mini_custom", {
     }
 
     #[tokio::test]
+    async fn user_scripts_cannot_reach_os_io_or_debug() -> Result<(), Box<dyn std::error::Error>> {
+        if find_lua_binary().is_none() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+local function escaped(fn)
+  local ok, v = pcall(fn)
+  return ok and v ~= nil
+end
+wisp.register_tool({
+  name = "probe",
+  description = "reports which escape routes are reachable",
+  execute = function()
+    local found = {}
+    local checks = {
+      io = function() return io end,
+      debug = function() return debug end,
+      os_execute = function() return os.execute end,
+      dofile = function() return dofile end,
+      loadfile = function() return loadfile end,
+      getfenv = function() return getfenv end,
+      package = function() return package end,
+      ffi = function() return require("ffi") end,
+      loadstring_io = function() return loadstring("return io")() end,
+      load_io = function() return load("return io")() end,
+      bytecode = function() return loadstring(string.dump(function() return 1 end)) end,
+    }
+    for name, fn in pairs(checks) do
+      if escaped(fn) then found[#found + 1] = name end
+    end
+    table.sort(found)
+    return { output = table.concat(found, ","), time_ok = type(os.time()) == "number" }
+  end,
+})
+"#,
+        )?;
+        let worker = LuaWorker::new(LuaRuntimeConfig {
+            user_init_path: Some(init_lua),
+            capabilities: default_worker_capabilities(),
+            ..LuaRuntimeConfig::default()
+        });
+        worker.load_configured_scripts().await?;
+        let out = worker
+            .call_tool(
+                "probe",
+                serde_json::json!({}),
+                serde_json::json!({}),
+                &MockSdk,
+            )
+            .await?;
+        assert_eq!(
+            out["output"], "",
+            "sandbox escapes reachable: {}",
+            out["output"]
+        );
+        assert_eq!(out["time_ok"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn modular_lua_require_deep_merge_and_reload() -> Result<(), Box<dyn std::error::Error>> {
         if find_lua_binary().is_none() {
             return Ok(());

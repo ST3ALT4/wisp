@@ -8,7 +8,9 @@ use tokio::sync::{Mutex, mpsc};
 use wisp_ide::DynIdeBridge;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::{HostSdkHandler, LuaWorker};
-use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorSnapshot};
+use wisp_proto::{
+    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorDiagnosticSeverity, EditorSnapshot,
+};
 
 use crate::config::WispConfig;
 use crate::config::parsers::{parse_child_lifeline, parse_reasoning_effort};
@@ -244,33 +246,44 @@ where
                 && caps.diagnostics
                 && let Ok(snap) = bridge.fetch_snapshot().await
             {
-                has_lsp_diagnostics = !snap.diagnostics.is_empty();
+                // Only errors fail verification: warnings and hints are advisory and would
+                // otherwise drive needless repair loops and effort escalation.
+                has_lsp_diagnostics = snap
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == EditorDiagnosticSeverity::Error);
                 verify_snap = Some(snap);
             }
         }
     }
 
-    if let Some(verify_cmd) = ctx.config.verify.command.as_deref()
-        && let Ok((code, out)) = run_bounded_shell(
+    if let Some(verify_cmd) = ctx.config.verify.command.as_deref() {
+        // A verify command that times out or cannot start is a failure, never a silent pass.
+        match run_bounded_shell(
             Path::new(ctx.cwd),
             verify_cmd,
             ctx.harness_cpus,
             ctx.nice_level,
             ctx.profile.max_build_jobs,
             ctx.config.verify.timeout_secs,
+            &ctx.config.tools.keep_env,
         )
         .await
-        && code != 0
-    {
-        let (bounded_out, _) = truncate_tool_output(
-            &out,
-            DEFAULT_HEAD_LINES,
-            DEFAULT_TAIL_LINES,
-            DEFAULT_MAX_TOOL_BYTES,
-        );
-        verify_failures.push(format!(
-            "verify `{verify_cmd}` failed (exit {code}):\n{bounded_out}"
-        ));
+        {
+            Ok((0, _)) => {}
+            Ok((code, out)) => {
+                let (bounded_out, _) = truncate_tool_output(
+                    &out,
+                    DEFAULT_HEAD_LINES,
+                    DEFAULT_TAIL_LINES,
+                    DEFAULT_MAX_TOOL_BYTES,
+                );
+                verify_failures.push(format!(
+                    "verify `{verify_cmd}` failed (exit {code}):\n{bounded_out}"
+                ));
+            }
+            Err(e) => verify_failures.push(format!("verify `{verify_cmd}` did not complete: {e}")),
+        }
     }
 
     if let Some(worker) = ctx.lua_worker

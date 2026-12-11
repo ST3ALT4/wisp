@@ -13,6 +13,73 @@ use super::{ToolExecutionOutcome, ToolExecutor};
 use crate::error::CoreError;
 use crate::sysprobe::build_pinned_command_with_nice;
 
+/// Remove every secret-looking variable in `names` from `cmd`, except those in `keep`.
+fn scrub_secret_env(
+    cmd: &mut std::process::Command,
+    names: impl Iterator<Item = String>,
+    keep: &[String],
+) {
+    for name in names {
+        if looks_secret(&name) && !keep.contains(&name) {
+            cmd.env_remove(name);
+        }
+    }
+}
+
+/// A single plain command: no chaining, pipes, substitution or redirection, so an allow
+/// pattern like `cargo test*` can't be stretched into `cargo test; rm -rf ~`.
+fn is_simple_command(command: &str) -> bool {
+    !command.contains([';', '&', '|', '`', '>', '<', '\n', '\r']) && !command.contains("$(")
+}
+
+/// Match a command against a pattern where `*` matches any run of characters.
+fn command_glob(pattern: &str, command: &str) -> bool {
+    let (p, t) = (pattern.trim().as_bytes(), command.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi + 1, ti));
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some((sp, st)) = star {
+            star = Some((sp, st + 1));
+            pi = sp;
+            ti = st + 1;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
+}
+
+/// Whether an environment variable name looks like it holds a credential.
+#[must_use]
+pub fn looks_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    const SUFFIXES: [&str; 9] = [
+        "_KEY",
+        "_APIKEY",
+        "_TOKEN",
+        "_SECRET",
+        "_PASSWORD",
+        "_PASSWD",
+        "_PASS",
+        "_CREDENTIALS",
+        "_AUTH",
+    ];
+    SUFFIXES.iter().any(|s| upper.ends_with(s))
+        || upper.contains("SECRET")
+        || upper.contains("API_KEY")
+        || upper.contains("ACCESS_KEY")
+        || upper.starts_with("AWS_SESSION")
+}
+
+/// Upper bound for any shell command timeout (tool calls and `verify.command`).
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 300;
+
 #[derive(Debug, Deserialize)]
 struct RunCommandArgs {
     command: String,
@@ -26,7 +93,28 @@ impl ToolExecutor {
         ide: Option<&mut (dyn IdeBridge + 'static)>,
     ) -> Result<ToolExecutionOutcome, CoreError> {
         let args: RunCommandArgs = serde_json::from_str(args_json)?;
-        if !self.auto_approve {
+        let command = args.command.trim();
+        let refuse = |why: String| ToolExecutionOutcome {
+            output: format!("`{command}` was not run: {why}"),
+            truncated: false,
+            summary: format!("refused: sh '{command}'"),
+            edit_info: None,
+        };
+        if let Some(rule) = self.deny_commands.iter().find(|p| command_glob(p, command)) {
+            return Ok(refuse(format!(
+                "it matches the denied pattern `{rule}`. Do not retry it."
+            )));
+        }
+        let allow_listed = is_simple_command(command)
+            && self.allow_commands.iter().any(|p| command_glob(p, command));
+        if self.read_only && !allow_listed {
+            return Ok(refuse(
+                "plan mode is read-only; only commands in tools.allow_commands may run. \
+                 Describe the change instead."
+                    .to_string(),
+            ));
+        }
+        if !self.auto_approve && !allow_listed {
             let approved = if self.interactive_approval
                 && let Some(bridge) = ide
                 && bridge.capabilities().approval_prompt
@@ -39,13 +127,30 @@ impl ToolExecutor {
                     )
                     .await
                     .unwrap_or(false)
+            } else if let Some(approver) = &self.approver {
+                approver
+                    .0
+                    .approve(
+                        super::approval::APPROVAL_KIND_SHELL,
+                        &args.command,
+                        &args.command,
+                    )
+                    .await
             } else {
-                false
-            };
-            if !approved {
                 return Err(CoreError::Config(
                     "run_command requires auto_approve=true or IDE approval".to_string(),
                 ));
+            };
+            if !approved {
+                return Ok(ToolExecutionOutcome {
+                    output: format!(
+                        "the user declined to run `{}`. Do not retry it; ask or take another approach.",
+                        args.command
+                    ),
+                    truncated: false,
+                    summary: format!("declined: sh '{}'", args.command),
+                    edit_info: None,
+                });
             }
         }
 
@@ -58,7 +163,7 @@ impl ToolExecutor {
         let secs = args
             .timeout_secs
             .unwrap_or(self.command_timeout_secs)
-            .clamp(1, 300);
+            .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
         let (code, combined) = run_bounded_shell(
             &self.cwd,
             &args.command,
@@ -66,6 +171,7 @@ impl ToolExecutor {
             self.nice_level,
             jobs,
             secs,
+            &self.keep_env,
         )
         .await?;
 
@@ -86,24 +192,55 @@ pub async fn run_bounded_shell(
     nice_level: Option<i8>,
     build_jobs: usize,
     timeout_secs: u64,
+    keep_env: &[String],
 ) -> Result<(i32, String), CoreError> {
     let jobs = build_jobs.max(1);
     let mut std_cmd =
         build_pinned_command_with_nice(std::ffi::OsStr::new("sh"), harness_cpus, nice_level);
+    // The model chooses these commands, so never hand it the daemon's API keys and tokens.
+    scrub_secret_env(
+        &mut std_cmd,
+        std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
+        keep_env,
+    );
     std_cmd
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
         .env("CARGO_BUILD_JOBS", jobs.to_string())
         .env("MAKEFLAGS", format!("-j{jobs}"))
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Own process group, so a timeout can kill `sh` together with everything it spawned.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
 
     let mut cmd = tokio::process::Command::from(std_cmd);
-    let secs = timeout_secs.clamp(1, 300);
-    let out = timeout(Duration::from_secs(secs), cmd.output())
-        .await
-        .map_err(|_| CoreError::Inference(format!("command timed out after {secs}s")))??;
+    cmd.kill_on_drop(true);
+    let child = cmd.spawn()?;
+    let pid = child.id();
+    let secs = timeout_secs.clamp(1, MAX_COMMAND_TIMEOUT_SECS);
+    let out = match timeout(Duration::from_secs(secs), child.wait_with_output()).await {
+        Ok(res) => res?,
+        Err(_) => {
+            // The dropped future already killed the direct child (`kill_on_drop`); also
+            // kill the group so background grandchildren don't outlive the timeout.
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                let _ = std::process::Command::new("kill")
+                    .arg("-KILL")
+                    .arg("--")
+                    .arg(format!("-{pid}"))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            return Err(CoreError::Inference(format!(
+                "command timed out after {secs}s and was killed"
+            )));
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -114,4 +251,84 @@ pub async fn run_bounded_shell(
         format!("exit={code}\n{stdout}\n--- stderr ---\n{stderr}")
     };
     Ok((code, combined))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timeout_kills_the_whole_process_group() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let marker = dir.path().join("survived");
+        // A background grandchild that would write the marker after the timeout fires.
+        let cmd = format!("(sleep 2 && touch {}) & sleep 30", marker.display());
+        let res = run_bounded_shell(dir.path(), &cmd, &[], None, 1, 1, &[]).await;
+        assert!(res.is_err(), "expected a timeout error");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "grandchild outlived the timeout");
+        Ok(())
+    }
+
+    #[test]
+    fn secret_env_is_removed_unless_kept() {
+        for name in [
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "DB_PASSWORD",
+            "my_secret",
+        ] {
+            assert!(looks_secret(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "CARGO_TARGET_DIR",
+            "MAKEFLAGS",
+            "SSH_AUTH_SOCK",
+            "TERM",
+        ] {
+            assert!(!looks_secret(name), "{name}");
+        }
+        let mut cmd = std::process::Command::new("sh");
+        let names = ["OPENAI_API_KEY", "GITHUB_TOKEN", "PATH"].map(String::from);
+        scrub_secret_env(&mut cmd, names.into_iter(), &["GITHUB_TOKEN".to_string()]);
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .filter_map(|(k, _)| k.to_str().map(str::to_owned))
+            .collect();
+        assert_eq!(removed, vec!["OPENAI_API_KEY"]);
+    }
+
+    #[tokio::test]
+    async fn real_commands_see_no_secret_env() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let (_, out) = run_bounded_shell(dir.path(), "env", &[], None, 1, 5, &[]).await?;
+        let leaked: Vec<&str> = out
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+            .filter(|k| looks_secret(k))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "secret-looking variables reached the command: {leaked:?}"
+        );
+        assert!(
+            out.contains("PATH="),
+            "ordinary variables must still be there"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reports_exit_code_and_output() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let (code, out) =
+            run_bounded_shell(dir.path(), "echo hi; exit 3", &[], None, 1, 5, &[]).await?;
+        assert_eq!(code, 3);
+        assert!(out.contains("hi"));
+        Ok(())
+    }
 }

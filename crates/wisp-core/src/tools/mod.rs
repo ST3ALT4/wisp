@@ -1,5 +1,6 @@
 //! Compact, diff-first tool registry and CPU-isolated tool execution.
 
+pub mod approval;
 pub mod edit;
 mod fs;
 mod git;
@@ -50,6 +51,14 @@ pub struct ToolPolicy {
     pub find_ignore: Vec<String>,
     /// Unified context lines returned by `git_diff`.
     pub git_diff_context: u32,
+    /// Let file tools reach paths outside the workspace.
+    pub allow_outside_workspace: bool,
+    /// Secret-looking environment variables still passed to shell commands.
+    pub keep_env: Vec<String>,
+    /// Command globs that run without asking.
+    pub allow_commands: Vec<String>,
+    /// Command globs that are always refused.
+    pub deny_commands: Vec<String>,
 }
 
 impl Default for ToolPolicy {
@@ -65,6 +74,10 @@ impl Default for ToolPolicy {
                 "node_modules".to_string(),
             ],
             git_diff_context: 3,
+            allow_outside_workspace: false,
+            keep_env: Vec::new(),
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
         }
     }
 }
@@ -93,6 +106,10 @@ pub fn build_tool_executor(
             interactive_approval: config.ide.interactive_approval,
             find_ignore: config.tools.find_ignore.clone(),
             git_diff_context: config.tools.git_diff_context,
+            allow_outside_workspace: config.tools.allow_outside_workspace,
+            keep_env: config.tools.keep_env.clone(),
+            allow_commands: config.tools.allow_commands.clone(),
+            deny_commands: config.tools.deny_commands.clone(),
         },
     )
 }
@@ -112,9 +129,47 @@ pub struct ToolExecutor {
     interactive_approval: bool,
     find_ignore: Vec<String>,
     git_diff_context: u32,
+    allow_outside_workspace: bool,
+    keep_env: Vec<String>,
+    allow_commands: Vec<String>,
+    deny_commands: Vec<String>,
+    read_only: bool,
+    approver: Option<approval::SharedApprover>,
+    journal: Option<crate::store::journal::EditJournal>,
 }
 
 impl ToolExecutor {
+    /// Plan mode: refuse edits and every command that is not in `tools.allow_commands`.
+    #[must_use]
+    pub const fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Record every file write in `journal` so `wisp undo` can revert the session.
+    #[must_use]
+    pub fn with_journal(mut self, journal: Option<crate::store::journal::EditJournal>) -> Self {
+        self.journal = journal;
+        self
+    }
+
+    /// Journal a write; a journal failure is logged, never fails the edit itself.
+    fn journal_write(&self, abs_path: &Path, shown: &str, before: Option<&[u8]>, after: &[u8]) {
+        if let Some(j) = &self.journal
+            && let Err(e) = j.record(abs_path, shown, before, after)
+        {
+            tracing::warn!(error = %e, file = %shown, "could not journal edit for undo");
+        }
+    }
+
+    /// Ask `approver` (e.g. the terminal via the RPC client) before edits and commands when
+    /// `auto_approve` is off and no IDE reviewed them.
+    #[must_use]
+    pub fn with_approver(mut self, approver: Option<approval::SharedApprover>) -> Self {
+        self.approver = approver;
+        self
+    }
+
     /// Construct a new tool executor scoped to `cwd`.
     #[must_use]
     pub fn new(
@@ -179,6 +234,13 @@ impl ToolExecutor {
             interactive_approval: policy.interactive_approval,
             find_ignore: policy.find_ignore,
             git_diff_context: policy.git_diff_context.min(20),
+            allow_outside_workspace: policy.allow_outside_workspace,
+            keep_env: policy.keep_env,
+            allow_commands: policy.allow_commands,
+            deny_commands: policy.deny_commands,
+            read_only: false,
+            approver: None,
+            journal: None,
         }
     }
 
@@ -190,12 +252,28 @@ impl ToolExecutor {
         allowed && !self.disabled_tools.iter().any(|item| item == name)
     }
 
-    pub(super) fn resolve_workspace_path(&self, raw: &str) -> PathBuf {
+    /// Resolve a model-supplied path against the workspace, refusing anything that escapes it
+    /// (absolute paths elsewhere, `..`, or symlinks pointing out) unless
+    /// `tools.allow_outside_workspace` is set.
+    pub(super) fn resolve_workspace_path(&self, raw: &str) -> Result<PathBuf, CoreError> {
         let p = Path::new(raw);
-        if p.is_absolute() {
+        let joined = if p.is_absolute() {
             p.to_path_buf()
         } else {
             self.cwd.join(p)
+        };
+        if self.allow_outside_workspace {
+            return Ok(joined);
+        }
+        let root = self.cwd.canonicalize()?;
+        let resolved = resolve_through_existing(&normalize_lexically(&joined))?;
+        if resolved.starts_with(&root) {
+            Ok(resolved)
+        } else {
+            Err(CoreError::Config(format!(
+                "path `{raw}` is outside the workspace {} (set tools.allow_outside_workspace = true to permit)",
+                root.display()
+            )))
         }
     }
 
@@ -236,7 +314,8 @@ impl ToolExecutor {
                     DEFAULT_MAX_TOOL_BYTES,
                 );
                 outcome.output = sliced;
-                outcome.truncated = truncated;
+                // Keep a tool's own truncation flag (e.g. read_file stopping early).
+                outcome.truncated = outcome.truncated || truncated;
                 outcome
             }
             Err(err) => ToolExecutionOutcome {
@@ -249,6 +328,46 @@ impl ToolExecutor {
     }
 }
 
+/// Remove `.` and fold `..` components without touching the filesystem.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Canonicalize the deepest existing ancestor of `path` (following symlinks) and re-append
+/// the not-yet-existing remainder, so new files can be checked before they are created.
+fn resolve_through_existing(path: &Path) -> Result<PathBuf, CoreError> {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut base) => {
+                for part in rest.iter().rev() {
+                    base.push(part);
+                }
+                return Ok(base);
+            }
+            Err(_) => {
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Ok(path.to_path_buf());
+                };
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -256,6 +375,151 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    fn call(name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: "t".to_string(),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_dash_patterns_and_sorted_find_files() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("flags.txt"), "use --verbose here\n")?;
+        for name in ["c.rs", "a.rs", "b.rs"] {
+            fs::write(dir.path().join(name), "x\n")?;
+        }
+        let exec = ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            ConcurrencyGate::MutualExclusion,
+            true,
+        );
+
+        let grep = exec
+            .execute(&call("grep_search", r#"{"pattern":"--verbose"}"#), None)
+            .await;
+        assert!(grep.output.contains("flags.txt"), "{}", grep.output);
+
+        let found = exec
+            .execute(
+                &call("find_files", r#"{"pattern":".rs","max_results":2}"#),
+                None,
+            )
+            .await;
+        assert!(found.output.starts_with("a.rs\nb.rs\n"), "{}", found.output);
+        assert!(found.output.contains("showing 2 of 3"));
+        assert!(found.truncated);
+        Ok(())
+    }
+
+    fn ruled_executor(dir: &Path, auto_approve: bool, read_only: bool) -> ToolExecutor {
+        ToolExecutor::with_policy(
+            dir,
+            Vec::new(),
+            1,
+            ConcurrencyGate::MutualExclusion,
+            auto_approve,
+            None,
+            ToolPolicy {
+                allow_commands: vec!["echo ok*".to_string()],
+                deny_commands: vec!["rm *".to_string(), "*git push*".to_string()],
+                ..ToolPolicy::default()
+            },
+        )
+        .with_read_only(read_only)
+    }
+
+    fn cmd(command: &str) -> ToolCall {
+        call(
+            "run_command",
+            &serde_json::json!({ "command": command }).to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn command_rules_and_plan_mode() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+
+        // Deny wins even with auto-approve.
+        let auto = ruled_executor(dir.path(), true, false);
+        let out = auto.execute(&cmd("rm -rf build"), None).await;
+        assert!(
+            out.output.contains("denied pattern `rm *`"),
+            "{}",
+            out.output
+        );
+        let out = auto.execute(&cmd("cd x && git push origin"), None).await;
+        assert!(out.output.contains("denied pattern"), "{}", out.output);
+
+        // Allow-listed commands run without any approver or IDE.
+        let asking = ruled_executor(dir.path(), false, false);
+        let out = asking.execute(&cmd("echo ok-there"), None).await;
+        assert!(out.output.contains("ok-there"), "{}", out.output);
+        // Chaining never counts as allow-listed: with nobody to ask, it is refused.
+        let out = asking.execute(&cmd("echo ok; touch pwned"), None).await;
+        assert!(out.output.contains("tool_error"), "{}", out.output);
+        assert!(!dir.path().join("pwned").exists());
+
+        // Plan mode: no edits, no other commands, allow-listed ones still run.
+        let plan = ruled_executor(dir.path(), true, true);
+        let out = plan
+            .execute(
+                &call("write_file", r#"{"path":"a.txt","content":"x"}"#),
+                None,
+            )
+            .await;
+        assert!(out.output.contains("plan mode"), "{}", out.output);
+        assert!(!dir.path().join("a.txt").exists());
+        let out = plan.execute(&cmd("touch b.txt"), None).await;
+        assert!(out.output.contains("plan mode"), "{}", out.output);
+        assert!(!dir.path().join("b.txt").exists());
+        let out = plan.execute(&cmd("echo ok-plan"), None).await;
+        assert!(out.output.contains("ok-plan"), "{}", out.output);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_paths_are_contained() -> Result<(), Box<dyn std::error::Error>> {
+        let outer = TempDir::new()?;
+        let ws = outer.path().join("ws");
+        fs::create_dir_all(ws.join("src"))?;
+        fs::write(outer.path().join("secret.txt"), "s")?;
+        let exec = ToolExecutor::new(&ws, Vec::new(), 1, ConcurrencyGate::MutualExclusion, true);
+
+        assert!(exec.resolve_workspace_path("src/lib.rs").is_ok());
+        assert!(exec.resolve_workspace_path("new/dir/file.rs").is_ok());
+        assert!(exec.resolve_workspace_path("src/../src/x.rs").is_ok());
+        assert!(exec.resolve_workspace_path("../secret.txt").is_err());
+        assert!(exec.resolve_workspace_path("src/../../secret.txt").is_err());
+        assert!(exec.resolve_workspace_path("/etc/passwd").is_err());
+        let inside_abs = ws.join("src").display().to_string();
+        assert!(exec.resolve_workspace_path(&inside_abs).is_ok());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outer.path(), ws.join("escape"))?;
+            assert!(exec.resolve_workspace_path("escape/secret.txt").is_err());
+        }
+
+        let open = ToolExecutor::with_policy(
+            &ws,
+            Vec::new(),
+            1,
+            ConcurrencyGate::MutualExclusion,
+            true,
+            None,
+            ToolPolicy {
+                allow_outside_workspace: true,
+                ..ToolPolicy::default()
+            },
+        );
+        assert!(open.resolve_workspace_path("../secret.txt").is_ok());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn tool_executor_reads_greps_and_edits_via_search_replace()

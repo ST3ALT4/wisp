@@ -423,8 +423,118 @@ wisp = {
   end,
 }
 
+-- Sandbox for user scripts: config, hooks, tools and harnesses run in this environment, not
+-- in the runtime's globals. There is no `io`, `debug`, `package`, `ffi`, `dofile`,
+-- `loadfile`, `getfenv`/`setfenv`, and only a harmless subset of `os`. File, shell and
+-- network access go through the capability-gated Host SDK (`wisp.*`) instead.
+local real_io, real_setfenv, real_loadstring, real_load = io, setfenv, loadstring, load
+
+local function copy_table(t)
+  local out = {}
+  for k, v in pairs(t) do out[k] = v end
+  return out
+end
+
+local sandbox_loaded = {}
+local sandbox = {}
+
+-- Compile `src` into a function whose globals are the sandbox; refuses precompiled bytecode,
+-- which can bypass the Lua verifier.
+local function compile_sandboxed(src, chunkname)
+  if type(src) ~= "string" then
+    error("expected Lua source text")
+  end
+  if src:byte(1) == 27 then
+    error("precompiled Lua bytecode is not allowed: " .. tostring(chunkname))
+  end
+  local fn, err
+  if real_setfenv then
+    fn, err = real_loadstring(src, chunkname)
+    if fn then real_setfenv(fn, sandbox) end
+  else
+    fn, err = real_load(src, chunkname, "t", sandbox)
+  end
+  return fn, err
+end
+
+local function load_file_sandboxed(path)
+  local f, open_err = real_io.open(path, "rb")
+  if not f then error(open_err) end
+  local src = f:read("*a")
+  f:close()
+  local fn, err = compile_sandboxed(src, "@" .. path)
+  if not fn then error(err) end
+  return fn
+end
+
+local function sandbox_require(name)
+  if type(name) ~= "string" then error("require expects a module name") end
+  local cached = sandbox_loaded[name]
+  if cached ~= nil then return cached end
+  local rel = name:gsub("%.", "/")
+  for template in package.path:gmatch("[^;]+") do
+    local candidate = template:gsub("%?", rel)
+    local f = real_io.open(candidate, "rb")
+    if f then
+      f:close()
+      local ret = load_file_sandboxed(candidate)(name)
+      if ret == nil then ret = true end
+      sandbox_loaded[name] = ret
+      return ret
+    end
+  end
+  error("module '" .. name .. "' not found in wisp Lua paths")
+end
+
+local function sandbox_load(chunk, chunkname)
+  if type(chunk) == "function" then
+    local parts = {}
+    while true do
+      local piece = chunk()
+      if piece == nil or piece == "" then break end
+      parts[#parts + 1] = piece
+    end
+    chunk = table.concat(parts)
+  end
+  return compile_sandboxed(chunk, chunkname or "=(load)")
+end
+
+for _, name in ipairs({
+  "assert", "error", "ipairs", "next", "pairs", "pcall", "xpcall", "select", "tonumber",
+  "tostring", "type", "unpack", "rawequal", "rawget", "rawset", "rawlen", "setmetatable",
+  "getmetatable",
+}) do
+  sandbox[name] = _G[name]
+end
+sandbox.string = copy_table(string)
+sandbox.table = copy_table(table)
+sandbox.math = copy_table(math)
+sandbox.coroutine = copy_table(coroutine)
+if bit then sandbox.bit = copy_table(bit) end
+if utf8 then sandbox.utf8 = copy_table(utf8) end
+sandbox.os = {
+  time = os.time, clock = os.clock, date = os.date, difftime = os.difftime, getenv = os.getenv,
+}
+sandbox.require = sandbox_require
+sandbox.load = sandbox_load
+sandbox.loadstring = sandbox_load
+sandbox.collectgarbage = function(opt)
+  -- Only queries: stopping or tuning the GC would defeat the memory quota.
+  if opt == "count" then return collectgarbage("count") end
+  return 0
+end
+sandbox.print = function(...)
+  -- stdout carries the NDJSON protocol; route prints to stderr.
+  local parts = {}
+  for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+  real_io.stderr:write(table.concat(parts, "\t") .. "\n")
+end
+sandbox.wisp = wisp
+sandbox._G = sandbox
+sandbox._VERSION = _VERSION
+
 local function load_script_file(path)
-  local ok, err = pcall(dofile, path)
+  local ok, err = pcall(function() return load_file_sandboxed(path)() end)
   if not ok then
     error("failed loading Lua script '" .. path .. "': " .. tostring(err))
   end
@@ -484,6 +594,9 @@ local function handle_request(req)
         package.loaded[k] = nil
       end
     end
+    for k, _ in pairs(sandbox_loaded) do
+      sandbox_loaded[k] = nil
+    end
     if type(req.package_paths) == "table" and #req.package_paths > 0 then
       package.path = table.concat(req.package_paths, ";") .. ";" .. base_package_path
     else
@@ -522,7 +635,7 @@ local function handle_request(req)
     local harness = state.harnesses[target]
     if not harness and req.script_path then
       -- Standalone script file returning { run = fn } or registering itself
-      local ret = dofile(req.script_path)
+      local ret = load_file_sandboxed(req.script_path)()
       if type(ret) == "table" and type(ret.run) == "function" then
         harness = ret
       elseif state.harnesses[target] then

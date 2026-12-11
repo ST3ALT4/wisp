@@ -58,6 +58,22 @@ pub(super) fn resolve_script_paths(
             registry.verify_trusted(Path::new(m))?;
             watched_paths.push(m.clone());
         }
+        // `.wisp/?.lua` is on the require path too, so modules next to init.lua must be
+        // trusted as well, or an untrusted `.wisp/foo.lua` could be pulled in by `require`.
+        let mut siblings: Vec<PathBuf> = fs::read_dir(ws_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "lua"))
+                    .filter(|p| p != ws_path)
+                    .collect()
+            })
+            .unwrap_or_default();
+        siblings.sort();
+        for m in &siblings {
+            registry.verify_trusted(m)?;
+            watched_paths.push(m.display().to_string());
+        }
         package_paths.push(format!("{}/?.lua", ws_dir.display()));
         package_paths.push(format!("{}/?.lua", ws_lua_dir.display()));
         package_paths.push(format!("{}/?/init.lua", ws_lua_dir.display()));
@@ -94,4 +110,38 @@ pub(super) fn collect_script_mtimes(scripts: &[String]) -> Vec<(PathBuf, Option<
             (path, mtime)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_sibling_module_blocks_workspace_config() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::TempDir::new()?;
+        let ws = dir.path().join(".wisp");
+        fs::create_dir_all(&ws)?;
+        let init = ws.join("init.lua");
+        fs::write(&init, "require('helper')")?;
+        let helper = ws.join("helper.lua");
+        fs::write(&helper, "return {}")?;
+        let trust = dir.path().join("trust.tsv");
+        let registry = TrustRegistry::new(&trust);
+        registry.trust_file(&init)?;
+
+        let cfg = LuaRuntimeConfig {
+            workspace_init_path: Some(init.clone()),
+            trust_path: Some(trust.clone()),
+            ..LuaRuntimeConfig::default()
+        };
+        assert!(
+            resolve_script_paths(&cfg).is_err(),
+            "untrusted helper.lua must block"
+        );
+
+        registry.trust_file(&helper)?;
+        assert!(resolve_script_paths(&cfg).is_ok());
+        Ok(())
+    }
 }
