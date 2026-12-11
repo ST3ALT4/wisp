@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::PROTOCOL_VERSION;
 use crate::hardware::{AdaptiveProfile, HostCapabilities, InferenceStats, ModelProfile};
-use crate::policy::{BackendKind, ChildLifelinePolicy, ReasoningEffort};
+use crate::policy::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WorksAs};
 
 /// Live status of a role's managed model server inside `wispd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +66,26 @@ pub struct RunRequest {
     pub auto_approve: bool,
     /// Maximum agent tool-loop steps before terminating.
     pub max_steps: u32,
+    /// Continue the chat of this earlier session: its turns come before `prompt`.
+    #[serde(default)]
+    pub continue_session: Option<String>,
+    /// Fold the continued chat into one summary before the first step (e.g. after a model switch).
+    #[serde(default)]
+    pub compact: bool,
+    /// Override `roles.assistant.works_as` for this run.
+    #[serde(default)]
+    pub assistant_works_as: Option<WorksAs>,
+    /// Models for `main` / `assistant` this run (`models` keys or a unique part of one). The
+    /// daemon unloads a role's previous model and loads the new one when they differ.
+    #[serde(default)]
+    pub roles: std::collections::BTreeMap<String, String>,
+    /// The client will answer [`AgentEvent::ApprovalRequested`] with [`RpcMethod::ApprovalReply`]
+    /// on this connection, so edits and commands can be approved without an IDE.
+    #[serde(default)]
+    pub interactive_approval: bool,
+    /// Plan mode: no edits, and only `tools.allow_commands` may run.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Summary metadata for a stored session.
@@ -257,6 +277,18 @@ pub enum AgentEvent {
         /// Active lifeline policy retaining the child.
         lifeline: ChildLifelinePolicy,
     },
+    /// A client asked for another model in `main` or `assistant`: the previous one was unloaded
+    /// (unless another role still uses it) and the new one loaded before this run.
+    ModelSwitched {
+        /// Session correlation ID.
+        session_id: String,
+        /// `main` or `assistant`.
+        role: String,
+        /// `models` key the role ran before (empty when none).
+        from: String,
+        /// `models` key it runs now.
+        to: String,
+    },
     /// Emitted when child model/server resources are released back to the OS.
     ChildReleased {
         /// Unique session ID.
@@ -275,28 +307,38 @@ pub enum AgentEvent {
         /// Token and timing statistics.
         stats: InferenceStats,
     },
-    /// The main model is consulting the advisor (`trigger`: `"ask"` or `"stuck"`).
-    AdvisorStarted {
+    /// The assistant started: main asked a thinker for advice, or handed a worker a task.
+    #[serde(alias = "advisor_started")]
+    AssistantStarted {
         /// Unique session ID.
         session_id: String,
-        /// What triggered the consultation (`"ask"` or `"stuck"`).
+        /// `thinker` or `worker`.
+        #[serde(default)]
+        works_as: WorksAs,
+        /// What triggered it: `"ask"` (main asked), `"stuck"` (repeated failed fixes), or
+        /// `"delegate"` (main handed a worker a task).
         trigger: String,
-        /// Advisor model identifier.
+        /// Assistant model identifier.
         model: String,
     },
-    /// The advisor answered.
-    AdvisorConsulted {
+    /// The assistant finished: a thinker's advice or a worker's report.
+    #[serde(alias = "advisor_consulted")]
+    AssistantDone {
         /// Unique session ID.
         session_id: String,
-        /// What triggered the consultation (`"ask"` or `"stuck"`).
+        /// `thinker` or `worker`.
+        #[serde(default)]
+        works_as: WorksAs,
+        /// What triggered it (see [`AgentEvent::AssistantStarted`]).
         trigger: String,
-        /// Advisor model identifier.
+        /// Assistant model identifier.
         model: String,
-        /// Question passed to the advisor.
+        /// The question (thinker) or task (worker) from main.
         question: String,
-        /// Advice returned to the main model.
-        advice: String,
-        /// Advisor inference statistics, if reported.
+        /// The advice or report main gets back.
+        #[serde(alias = "advice")]
+        answer: String,
+        /// Assistant inference statistics, if reported.
         stats: Option<InferenceStats>,
     },
     /// User-facing notice text emitted by Lua (`wisp.notify`), rendered on stderr by the CLI.
@@ -305,6 +347,31 @@ pub enum AgentEvent {
         session_id: String,
         /// Notice text (printed verbatim).
         text: String,
+    },
+    /// The agent wants to edit a file or run a command and waits for the client to answer
+    /// with [`RpcMethod::ApprovalReply`] (only sent when `RunRequest.interactive_approval`).
+    ApprovalRequested {
+        /// Unique session ID.
+        session_id: String,
+        /// Correlation ID to echo back in the reply.
+        approval_id: String,
+        /// `edit` or `shell`.
+        kind: String,
+        /// One-line description (file path or command).
+        summary: String,
+        /// Preview: a unified-style diff for edits, the full command for shell.
+        detail: String,
+    },
+    /// Project instruction files (`AGENTS.md`, `CLAUDE.md`, ...) folded into the system prompt.
+    InstructionsLoaded {
+        /// Unique session ID.
+        session_id: String,
+        /// Display paths in prompt order (general to specific).
+        files: Vec<String>,
+        /// Instruction bytes included in the system prompt.
+        bytes: usize,
+        /// Whether any file was cut to fit the context budget.
+        truncated: bool,
     },
     /// Emitted cleanly at session completion.
     SessionFinished {
@@ -350,6 +417,25 @@ pub enum RpcMethod {
     },
     /// Gracefully stop the daemon after replying.
     Shutdown,
+    /// Answer an [`AgentEvent::ApprovalRequested`] on the connection running the session.
+    ApprovalReply {
+        /// The `approval_id` being answered.
+        approval_id: String,
+        /// The user's decision.
+        decision: ApprovalDecision,
+    },
+}
+
+/// A user's answer to an approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    /// Allow this one action.
+    Allow,
+    /// Allow this action and every later one of the same kind in this session.
+    AllowAlways,
+    /// Refuse this action.
+    Deny,
 }
 
 /// Client-to-daemon NDJSON request envelope.
@@ -458,6 +544,31 @@ mod tests {
         assert_eq!(ModelClass::from_params_billions(4.0), ModelClass::Small);
         assert_eq!(ModelClass::from_params_billions(8.0), ModelClass::Medium);
         assert_eq!(ModelClass::from_params_billions(32.0), ModelClass::Large);
+    }
+
+    #[test]
+    fn approval_reply_wire_format_is_stable() -> Result<(), serde_json::Error> {
+        // Documented in docs/CLI_REFERENCE.md for third-party clients.
+        let line = r#"{"id":"r","version":1,"method":"approval_reply","params":{"approval_id":"a1","decision":"allow_always"}}"#;
+        let req: RpcRequest = serde_json::from_str(line)?;
+        assert_eq!(
+            req.call,
+            RpcMethod::ApprovalReply {
+                approval_id: "a1".to_string(),
+                decision: ApprovalDecision::AllowAlways,
+            }
+        );
+        let ev = AgentEvent::ApprovalRequested {
+            session_id: "s".to_string(),
+            approval_id: "a1".to_string(),
+            kind: "shell".to_string(),
+            summary: "ls".to_string(),
+            detail: "ls".to_string(),
+        };
+        let json = serde_json::to_value(&ev)?;
+        assert_eq!(json["type"], "approval_requested");
+        assert_eq!(json["approval_id"], "a1");
+        Ok(())
     }
 
     #[test]

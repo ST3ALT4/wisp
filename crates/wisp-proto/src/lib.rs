@@ -22,9 +22,9 @@ pub use ide::{
 };
 pub use policy::{
     BackendKind, ChildLifelinePolicy, ConcurrencyGate, MachineProfile, ModelClass, ReasoningEffort,
-    SamplingParams, WarmupMode,
+    SamplingParams, WarmupMode, WorksAs,
 };
 pub use rpc::{
-    AgentEvent, AskRequest, ChildStatus, DaemonStatus, DoctorReport, RpcMethod, RpcPayload,
-    RpcRequest, RpcResponse, RunRequest, SessionSummary,
+    AgentEvent, ApprovalDecision, AskRequest, ChildStatus, DaemonStatus, DoctorReport, RpcMethod,
+    RpcPayload, RpcRequest, RpcResponse, RunRequest, SessionSummary,
 };

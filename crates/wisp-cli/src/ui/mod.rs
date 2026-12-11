@@ -1,7 +1,9 @@
 //! Responsive, terminal-width-aware CLI formatting helpers for `wisp`.
 
+mod approval;
 mod bootstrap;
 mod layout;
+pub use approval::parse_approval_answer;
 mod stream;
 mod views;
 

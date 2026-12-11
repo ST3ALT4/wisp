@@ -1,11 +1,15 @@
 //! Unix Domain Socket NDJSON-RPC daemon server, cached discovery/Lua workers, watchdog, and sync/async clients.
 
+pub mod approval;
 mod handlers;
 mod ipc;
 mod runtime;
 mod server;
 
-pub use ipc::{call_unix_stream, call_unix_stream_sync};
+pub use ipc::{
+    call_unix_stream, call_unix_stream_replying, call_unix_stream_sync,
+    call_unix_stream_sync_replying,
+};
 pub use runtime::{DaemonRuntime, current_process_rss_mib};
 pub use server::{bind_unix_socket, serve_single_stream, serve_until_shutdown};
 
@@ -136,6 +140,141 @@ mod tests {
         server_task.await??;
         assert!(!sock_path.exists());
         drop(shutdown_tx);
+        Ok(())
+    }
+
+    /// Full round trip: the agent asks over the RPC connection, the client answers, and only
+    /// an allowed edit reaches the disk. `AllowAlways` skips later prompts of the same kind.
+    #[tokio::test]
+    async fn terminal_approval_round_trip_over_rpc() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::inference::{MockTurn, ToolCall};
+        use wisp_proto::{ApprovalDecision, ModelClass, ModelProfile, RunRequest};
+
+        let dir = TempDir::new()?;
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws)?;
+        let mut cfg = WispConfig {
+            socket_path: dir.path().join("wisp.sock"),
+            db_path: dir.path().join("sessions"),
+            ..Default::default()
+        };
+        cfg.models.warmup = WarmupMode::Off;
+        cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
+        cfg.verify.auto_verify = false;
+
+        let write = |file: &str| MockTurn {
+            tool_calls: vec![ToolCall {
+                id: format!("w-{file}"),
+                name: "write_file".to_string(),
+                arguments: format!(r#"{{"path":"{file}","content":"hello\n"}}"#),
+            }],
+            ..MockTurn::default()
+        };
+        let done = || MockTurn {
+            chunks: vec!["done".to_string()],
+            ..MockTurn::default()
+        };
+        let model = ModelProfile {
+            name: "coder".to_string(),
+            backend: BackendKind::Mock,
+            param_billions: 4.0,
+            quantization: None,
+            size_mib: 3200,
+            max_ctx_trained: Some(32768),
+            class: ModelClass::Small,
+            supports_tools: true,
+        };
+        let provider = Arc::new(MockProvider::scripted(
+            vec![model],
+            vec![
+                write("denied.txt"),
+                done(),
+                write("allowed.txt"),
+                write("also.txt"),
+                done(),
+            ],
+        ));
+        let store = EventStore::open(&cfg.db_path)?;
+        let sock = cfg.socket_path.clone();
+        let runtime = Arc::new(DaemonRuntime::new(cfg, provider, store, sock));
+
+        let run = |answer: ApprovalDecision| {
+            let runtime = Arc::clone(&runtime);
+            let cwd = ws.display().to_string();
+            async move {
+                let (client, server) = UnixStream::pair()?;
+                tokio::spawn(serve_single_stream(server, runtime));
+                let req = RpcRequest::new(
+                    "r",
+                    RpcMethod::Run(RunRequest {
+                        prompt: "write a file".to_string(),
+                        cwd,
+                        max_steps: 4,
+                        interactive_approval: true,
+                        ..RunRequest::default()
+                    }),
+                );
+                let mut asked = Vec::new();
+                let payload = call_unix_stream_replying(client, &req, |ev| {
+                    Ok(match ev {
+                        AgentEvent::ApprovalRequested {
+                            approval_id,
+                            kind,
+                            detail,
+                            ..
+                        } => {
+                            asked.push((kind, detail));
+                            Some(RpcMethod::ApprovalReply {
+                                approval_id,
+                                decision: answer,
+                            })
+                        }
+                        _ => None,
+                    })
+                })
+                .await?;
+                let RpcPayload::RunDone { session_id, .. } = payload else {
+                    return Err(format!("unexpected payload: {payload:?}").into());
+                };
+                Ok::<_, Box<dyn std::error::Error>>((asked, session_id))
+            }
+        };
+
+        let (asked, denied_session) = run(ApprovalDecision::Deny).await?;
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, "edit");
+        assert!(
+            asked[0].1.contains("+hello"),
+            "diff preview: {}",
+            asked[0].1
+        );
+        assert!(
+            !ws.join("denied.txt").exists(),
+            "denied edit must not be written"
+        );
+
+        let (asked, session) = run(ApprovalDecision::AllowAlways).await?;
+        assert_eq!(
+            asked.len(),
+            1,
+            "always-allow must not ask again for the second edit"
+        );
+        assert!(ws.join("allowed.txt").exists());
+        assert!(ws.join("also.txt").exists());
+
+        // Every approved write was journaled; undo removes both created files, and a run
+        // whose only edit was denied has nothing to undo.
+        let store = EventStore::open(&dir.path().join("sessions"))?;
+        assert!(!store.edit_journal(&denied_session).path().exists());
+        let entries = crate::store::journal::read_journal(store.edit_journal(&session).path())?;
+        assert_eq!(entries.len(), 2);
+        let report = crate::store::journal::undo_entries(&entries, false, false)?;
+        assert_eq!(report.removed.len(), 2);
+        assert!(!ws.join("allowed.txt").exists() && !ws.join("also.txt").exists());
+        let latest = store.latest_undoable_session(Some(&ws.display().to_string()))?;
+        assert_eq!(latest.map(|s| s.id), Some(session.clone()));
+        store.mark_undone(&session)?;
+        assert!(store.latest_undoable_session(None)?.is_none());
         Ok(())
     }
 

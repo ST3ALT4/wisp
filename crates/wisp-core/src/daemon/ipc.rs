@@ -6,28 +6,36 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
-use wisp_proto::{AgentEvent, MAX_RPC_LINE_BYTES, RpcPayload, RpcRequest, RpcResponse};
+use wisp_proto::{AgentEvent, MAX_RPC_LINE_BYTES, RpcMethod, RpcPayload, RpcRequest, RpcResponse};
 
 use crate::error::CoreError;
 
 /// Send one RPC request over a synchronous `std::os::unix::net::UnixStream` (zero Tokio threads).
 pub fn call_unix_stream_sync<F>(
-    mut stream: StdUnixStream,
+    stream: StdUnixStream,
     request: &RpcRequest,
     mut on_event: F,
 ) -> Result<RpcPayload, CoreError>
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
+    call_unix_stream_sync_replying(stream, request, |ev| on_event(ev).map(|()| None))
+}
+
+/// Like [`call_unix_stream_sync`], but `on_event` may return a reply (such as
+/// [`RpcMethod::ApprovalReply`]) that is written back on the same connection.
+pub fn call_unix_stream_sync_replying<F>(
+    mut stream: StdUnixStream,
+    request: &RpcRequest,
+    mut on_event: F,
+) -> Result<RpcPayload, CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<Option<RpcMethod>, CoreError>,
+{
     let raw = serde_json::to_string(request)?;
-    stream
-        .write_all(raw.as_bytes())
-        .map_err(|e| CoreError::DaemonUnavailable(e.to_string()))?;
-    stream
-        .write_all(b"\n")
-        .map_err(|e| CoreError::DaemonUnavailable(e.to_string()))?;
-    stream
-        .flush()
+    write_line_sync(&mut stream, &raw)?;
+    let mut writer = stream
+        .try_clone()
         .map_err(|e| CoreError::DaemonUnavailable(e.to_string()))?;
 
     let mut reader = BufReader::new(stream);
@@ -50,7 +58,12 @@ where
         }
         let resp: RpcResponse = serde_json::from_str(&line)?;
         match resp {
-            RpcResponse::Event { event, .. } => on_event(event)?,
+            RpcResponse::Event { event, .. } => {
+                if let Some(reply) = on_event(event)? {
+                    let raw = serde_json::to_string(&RpcRequest::new(request.id.clone(), reply))?;
+                    write_line_sync(&mut writer, &raw)?;
+                }
+            }
             RpcResponse::Result { payload, .. } => return Ok(payload),
             RpcResponse::Error { code, message, .. } => {
                 return Err(CoreError::Inference(format!("{code}: {message}")));
@@ -63,6 +76,13 @@ where
     ))
 }
 
+fn write_line_sync(stream: &mut StdUnixStream, line: &str) -> Result<(), CoreError> {
+    let io = |e: std::io::Error| CoreError::DaemonUnavailable(e.to_string());
+    stream.write_all(line.as_bytes()).map_err(io)?;
+    stream.write_all(b"\n").map_err(io)?;
+    stream.flush().map_err(io)
+}
+
 /// Send one RPC request over an existing async `UnixStream`, forwarding streaming events to `on_event`.
 pub async fn call_unix_stream<F>(
     stream: UnixStream,
@@ -71,6 +91,19 @@ pub async fn call_unix_stream<F>(
 ) -> Result<RpcPayload, CoreError>
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    call_unix_stream_replying(stream, request, |ev| on_event(ev).map(|()| None)).await
+}
+
+/// Like [`call_unix_stream`], but `on_event` may return a reply that is written back on the
+/// same connection (used for [`RpcMethod::ApprovalReply`]).
+pub async fn call_unix_stream_replying<F>(
+    stream: UnixStream,
+    request: &RpcRequest,
+    mut on_event: F,
+) -> Result<RpcPayload, CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<Option<RpcMethod>, CoreError>,
 {
     let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES));
     let raw = serde_json::to_string(request)?;
@@ -83,7 +116,15 @@ where
         let line = line_res.map_err(|e| CoreError::DaemonUnavailable(e.to_string()))?;
         let resp: RpcResponse = serde_json::from_str(&line)?;
         match resp {
-            RpcResponse::Event { event, .. } => on_event(event)?,
+            RpcResponse::Event { event, .. } => {
+                if let Some(reply) = on_event(event)? {
+                    let raw = serde_json::to_string(&RpcRequest::new(request.id.clone(), reply))?;
+                    framed
+                        .send(raw)
+                        .await
+                        .map_err(|e| CoreError::DaemonUnavailable(e.to_string()))?;
+                }
+            }
             RpcResponse::Result { payload, .. } => return Ok(payload),
             RpcResponse::Error { code, message, .. } => {
                 return Err(CoreError::Inference(format!("{code}: {message}")));

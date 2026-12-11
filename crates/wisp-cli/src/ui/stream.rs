@@ -6,7 +6,7 @@
 use wisp_proto::AgentEvent;
 
 use super::layout::truncate_display;
-use super::{UiContext, style_ok, style_title, style_warn};
+use super::{UiContext, style_muted, style_ok, style_title, style_warn};
 
 impl UiContext {
     /// Format a non-token streamed event for stderr, or `None` if it is not shown by default.
@@ -15,12 +15,28 @@ impl UiContext {
         let g = self.glyphs();
         let max_w = self.layout_width();
         match ev {
-            // The advisor gets its own line (below); a consult can take a while.
-            AgentEvent::ToolCallObserved { name, .. } if name == "ask_advisor" => None,
-            AgentEvent::AdvisorStarted { trigger, model, .. } => {
-                let why = if trigger == "stuck" { "stuck" } else { "asked" };
+            // The assistant gets its own line (below); a consult or a task can take a while.
+            AgentEvent::ToolCallObserved { name, .. }
+                if matches!(name.as_str(), "ask_advisor" | "ask_assistant" | "delegate") =>
+            {
+                None
+            }
+            AgentEvent::AssistantStarted {
+                works_as,
+                trigger,
+                model,
+                ..
+            } => {
+                let why = match trigger.as_str() {
+                    "stuck" => "stuck",
+                    "delegate" => "task",
+                    _ => "asked",
+                };
                 let line = truncate_display(
-                    &format!("{} advisor ({why}) {} {model}", g.arrow, g.bullet),
+                    &format!(
+                        "{} assistant ({works_as}, {why}) {} {model}",
+                        g.arrow, g.bullet
+                    ),
                     max_w,
                     g.ellipsis,
                 );
@@ -38,6 +54,18 @@ impl UiContext {
                 };
                 let line = truncate_display(&format!("  {state} {file}"), max_w, g.ellipsis);
                 Some(self.style(true, st, &line))
+            }
+            // One muted line so it is clear which project rules the model was given.
+            AgentEvent::InstructionsLoaded {
+                files, truncated, ..
+            } => {
+                let cut = if *truncated { " (truncated)" } else { "" };
+                let line = truncate_display(
+                    &format!("  instructions {}{cut}", files.join(", ")),
+                    max_w,
+                    g.ellipsis,
+                );
+                Some(self.style(true, style_muted(), &line))
             }
             AgentEvent::Notice { text, .. } => Some(text.clone()),
             _ => None,

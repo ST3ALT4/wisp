@@ -266,9 +266,41 @@ pub(crate) struct ConfigRoleView {
 #[derive(Debug, Serialize)]
 pub(crate) struct ConfigRolesView {
     pub(crate) main: ConfigRoleView,
+    /// `roles.assistant` (older name `advisor`).
+    #[serde(rename = "assistant")]
     pub(crate) advisor: Option<ConfigRoleView>,
     /// Lua-defined roles (`roles.<name>`), by name.
     pub(crate) custom: std::collections::BTreeMap<String, ConfigRoleView>,
+}
+
+/// Detected hardware next to the budget wisp will use, for `wisp config show`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigMachineView {
+    /// Physical cores detected.
+    pub(crate) physical_cores: usize,
+    /// Cores wisp prefers for inference (e.g. performance cores).
+    pub(crate) preferred_cores: usize,
+    /// Total RAM detected (MiB).
+    pub(crate) total_ram_mib: u64,
+    /// RAM available right now (MiB).
+    pub(crate) available_ram_mib: u64,
+}
+
+/// One model in `wisp config show`: where it comes from, how it runs, and who uses it.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigModelView {
+    /// `models` key (also how roles and `--model` refer to it).
+    pub(crate) key: String,
+    /// GGUF path for models wisp runs, otherwise `<url> <served name>`.
+    pub(crate) source: String,
+    /// Context window, when set.
+    pub(crate) ctx: Option<u32>,
+    /// Decode threads, when set.
+    pub(crate) threads: Option<usize>,
+    /// Roles that use this model.
+    pub(crate) roles: Vec<String>,
+    /// Whether wisp starts it with the daemon (`None` for models a server already runs).
+    pub(crate) preload: Option<bool>,
 }
 
 /// Full resolved configuration emitted by `wisp config show` (`--json` prints every field).
@@ -277,8 +309,10 @@ pub(crate) struct ConfigShowReport {
     pub(crate) profile: String,
     pub(crate) profile_description: String,
     pub(crate) active_mode: ConfigModeView,
+    pub(crate) machine: ConfigMachineView,
     pub(crate) roles: ConfigRolesView,
     pub(crate) models: Vec<String>,
+    pub(crate) model_details: Vec<ConfigModelView>,
     pub(crate) threads: Option<usize>,
     pub(crate) num_ctx: Option<u32>,
     pub(crate) warmup: String,
@@ -403,6 +437,45 @@ impl Renderable for TrustReport {
                 ("SHA-256", self.sha256.clone()),
             ],
         )
+    }
+}
+
+/// Report emitted by `wisp undo`.
+#[derive(Debug, Serialize)]
+pub(crate) struct UndoView {
+    pub(crate) session_id: String,
+    pub(crate) dry_run: bool,
+    #[serde(flatten)]
+    pub(crate) report: wisp_core::store::journal::UndoReport,
+}
+
+impl Renderable for UndoView {
+    fn render_human(&self, ui: &UiContext) -> String {
+        let r = &self.report;
+        let blocked = !r.conflicts.is_empty() || !r.unrecoverable.is_empty();
+        let (tone, headline) = match (self.dry_run, blocked) {
+            (true, _) => (StatusTone::Muted, "would undo (dry run)"),
+            (false, false) => (StatusTone::Ok, "undone"),
+            (false, true) => (StatusTone::Warn, "partly undone"),
+        };
+        let mut rows = vec![("Session", self.session_id.clone())];
+        let list = |v: &[String]| v.join(", ");
+        if !r.restored.is_empty() {
+            rows.push(("Restored", list(&r.restored)));
+        }
+        if !r.removed.is_empty() {
+            rows.push(("Removed", list(&r.removed)));
+        }
+        if !r.conflicts.is_empty() {
+            rows.push((
+                "Changed since",
+                format!("{} (kept; --force reverts anyway)", list(&r.conflicts)),
+            ));
+        }
+        if !r.unrecoverable.is_empty() {
+            rows.push(("Not kept", list(&r.unrecoverable)));
+        }
+        ui.render_action_block(tone, headline, &rows)
     }
 }
 

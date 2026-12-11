@@ -1,5 +1,6 @@
 //! Daemon RPC dispatch and streaming `ask` / `run` session handlers.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,19 +9,36 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 use uuid::Uuid;
 use wisp_proto::{
-    AgentEvent, AskRequest, MAX_RPC_LINE_BYTES, PROTOCOL_VERSION, RpcMethod, RpcPayload,
-    RpcRequest, RpcResponse, RunRequest, SessionSummary,
+    AgentEvent, AskRequest, MAX_RPC_LINE_BYTES, ModelProfile, PROTOCOL_VERSION, RpcMethod,
+    RpcPayload, RpcRequest, RpcResponse, RunRequest, SessionSummary,
 };
 
+use super::approval::{PendingApprovals, RpcApprover};
 use super::ipc::{send_error, send_event, send_frame};
-use super::runtime::DaemonRuntime;
+use crate::tools::approval::SharedApprover;
+
+/// Capacity of the per-request event channel between a running session and its socket.
+///
+/// [`stream_rpc_events`] drains this channel before polling the session again, so the queue
+/// only has to absorb what one poll of the session emits. That burst is bounded by the
+/// provider's 64-item stream channel, but a single SSE chunk can expand into several deltas,
+/// so 64 slots could overflow (aborting `run`, or dropping tokens in `ask`). 1024 keeps it
+/// bounded with ample headroom.
+const RPC_EVENT_CAPACITY: usize = 1024;
+use super::runtime::{DaemonRuntime, RoleSwitch};
 use crate::agent::{AgentLoopContext, run_agent_loop};
+use crate::config::WispConfig;
+use crate::context::instructions::{
+    append_to_system_prompt, instructions_event, load_session_instructions,
+};
 use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
 use crate::inference::sampling::sampling_for_effort;
-use crate::inference::{ChatMessage, ChatRequest, CollectedDelta, collect_stream_events};
+use crate::inference::{
+    ChatMessage, ChatRequest, CollectedDelta, InferenceProvider, collect_stream_events,
+};
 use crate::routing::{MAIN_ROLE, default_effort};
-use crate::store::unix_epoch_secs;
+use crate::store::{ChatTurn, unix_epoch_secs};
 use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config, resolve_harness_cpus};
 
 pub(super) async fn handle_connection(
@@ -133,6 +151,12 @@ pub(super) async fn handle_connection(
                 rt.shutdown_signal.notify_one();
                 break;
             }
+            // Replies are consumed by the running session's stream loop; one arriving here
+            // has nothing waiting for it.
+            RpcMethod::ApprovalReply { .. } => {
+                let err = CoreError::Config("no run is waiting for this approval".to_string());
+                send_error(&mut framed, &req_id, &err).await?;
+            }
         }
     }
 
@@ -153,6 +177,10 @@ async fn handle_ask(
     mut ask: AskRequest,
     framed: &mut Framed<UnixStream, LinesCodec>,
 ) -> Result<(), CoreError> {
+    let mut cfg = rt.config.read().await.clone();
+    // Settle roles before taking the inference permit: a swap waits for running sessions,
+    // and those may be waiting for this permit.
+    let roles = setup_roles(rt, &mut cfg, &BTreeMap::new(), &mut ask.model_override).await?;
     let _infer_permit = rt
         .gates
         .main
@@ -160,12 +188,8 @@ async fn handle_ask(
         .await
         .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?;
 
-    let cfg = rt.config.read().await.clone();
-    if let Some(raw) = ask.model_override.take() {
-        ask.model_override = cfg.resolve_model_arg(&raw)?;
-    }
     let host = probe_host_for_config(&cfg);
-    let models = rt.discover_models_cached(false).await?;
+    let models = roles.models.clone();
     if models.is_empty() && ask.model_override.is_none() {
         return Err(CoreError::NoModelsAvailable);
     }
@@ -177,7 +201,7 @@ async fn handle_ask(
         .or_else(|| profile.selected_model.clone())
         .ok_or(CoreError::NoModelsAvailable)?;
 
-    let primary_provider = rt.primary_provider().await;
+    let primary_provider = Arc::clone(&roles.main_provider);
     {
         let mut active = rt.active_model.lock().await;
         if let Some(prev) = active.as_deref()
@@ -200,13 +224,29 @@ async fn handle_ask(
     };
     let mut log_events =
         begin_rpc_session(rt, framed, req_id, &summary, &full_prompt, &profile).await?;
+    emit_switches(
+        framed,
+        req_id,
+        &session_id,
+        &roles.switches,
+        &mut log_events,
+    )
+    .await?;
 
     let effort = default_effort(None, None, 0);
 
-    let sys_prompt = cfg.prompt.system.clone().unwrap_or_else(|| {
+    let mut sys_prompt = cfg.prompt.system.clone().unwrap_or_else(|| {
         "You are wisp, a concise, accurate coding assistant. Answer directly without fluff."
             .to_string()
     });
+    // Answers should respect the project's conventions too (AGENTS.md / CLAUDE.md).
+    let instructions = load_session_instructions(&cfg, &ask.cwd, profile.max_num_ctx);
+    append_to_system_prompt(&mut sys_prompt, &instructions);
+    if !instructions.sources.is_empty() {
+        let ev = instructions_event(&session_id, &instructions);
+        send_event(framed, req_id, &ev).await?;
+        log_events.push(ev);
+    }
     let formatted_user = cfg.prompt.format_user_prompt(&full_prompt);
     let chat_req = ChatRequest {
         model,
@@ -232,7 +272,7 @@ async fn handle_ask(
     };
 
     let rx = primary_provider.stream_chat(chat_req).await?;
-    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<AgentEvent>(RPC_EVENT_CAPACITY);
     let sid = session_id.clone();
     let collect_fut = collect_stream_events(rx, move |delta| {
         let ev = match delta {
@@ -249,7 +289,15 @@ async fn handle_ask(
         Ok(())
     });
 
-    let collected = stream_rpc_events(collect_fut, ev_rx, framed, req_id).await?;
+    let collected = stream_rpc_events(
+        collect_fut,
+        ev_rx,
+        framed,
+        req_id,
+        &mut Forwarded::default(),
+        None,
+    )
+    .await?;
 
     if !collected.text.is_empty() {
         log_events.push(AgentEvent::TokenDelta {
@@ -292,11 +340,21 @@ async fn handle_run(
     let lua_worker = rt
         .resolve_lua_worker_for_cwd(Path::new(&run_req.cwd), &mut cfg, &harness_cpus)
         .await?;
-    if let Some(raw) = run_req.model_override.take() {
-        run_req.model_override = cfg.resolve_model_arg(&raw)?;
+    let role_overrides = std::mem::take(&mut run_req.roles);
+    let roles = setup_roles(rt, &mut cfg, &role_overrides, &mut run_req.model_override).await?;
+    if let Some(works_as) = run_req.assistant_works_as {
+        let assistant = cfg.advisor.as_mut().ok_or_else(|| {
+            CoreError::Config(
+                "--assistant: no assistant; set roles.assistant in init.lua or pick one with --role assistant=<model>"
+                    .to_string(),
+            )
+        })?;
+        assistant.works_as = works_as;
+        // A worker is called when main delegates; only a thinker is called when main is stuck.
+        assistant.on_ask = true;
+        assistant.on_stuck &= works_as == wisp_proto::WorksAs::Thinker;
     }
-
-    let models = rt.discover_models_cached(false).await?;
+    let models = roles.models.clone();
     if models.is_empty() && run_req.model_override.is_none() {
         return Err(CoreError::NoModelsAvailable);
     }
@@ -307,6 +365,12 @@ async fn handle_run(
         .clone()
         .or_else(|| profile.selected_model.clone())
         .ok_or(CoreError::NoModelsAvailable)?;
+
+    let prior_chat = match run_req.continue_session.as_deref() {
+        Some(id) if !id.trim().is_empty() => rt.store.load_chat(id.trim())?,
+        _ => Vec::new(),
+    };
+    let prior_chat_copy = prior_chat.clone();
 
     let session_id = Uuid::new_v4().to_string();
     let summary = SessionSummary {
@@ -319,9 +383,28 @@ async fn handle_run(
     };
     let mut log_events =
         begin_rpc_session(rt, framed, req_id, &summary, &run_req.prompt, &profile).await?;
+    emit_switches(
+        framed,
+        req_id,
+        &session_id,
+        &roles.switches,
+        &mut log_events,
+    )
+    .await?;
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
-    let primary_provider = rt.primary_provider().await;
+    let (tx, rx) = tokio::sync::mpsc::channel::<AgentEvent>(RPC_EVENT_CAPACITY);
+    let primary_provider = Arc::clone(&roles.main_provider);
+    // Terminal approvals: only when the client said it will answer and nothing auto-approves.
+    let interactive =
+        run_req.interactive_approval && !run_req.auto_approve && !cfg.agent.auto_approve;
+    let approvals = PendingApprovals::default();
+    let approver = interactive.then(|| {
+        SharedApprover(Arc::new(RpcApprover::new(
+            session_id.clone(),
+            tx.clone(),
+            approvals.clone(),
+        )))
+    });
     let advisor_provider = match cfg.advisor.as_ref() {
         Some(a) if cfg.role_keys.main.as_deref() == Some(a.model_key.as_str()) => {
             Some(Arc::clone(&primary_provider))
@@ -343,6 +426,9 @@ async fn handle_run(
             gates: rt.gates.clone(),
             lua_worker: Some(lua_worker),
             child_manager: Some(Arc::clone(&rt.child_manager)),
+            prior_chat,
+            approver,
+            edit_journal: Some(rt.store.edit_journal(&session_id)),
         },
         move |ev| {
             tx.try_send(ev)
@@ -350,8 +436,37 @@ async fn handle_run(
         },
     );
 
-    let run_res = stream_rpc_events(run_future, rx, framed, req_id).await?;
+    let mut seen = Forwarded::default();
+    let run_res = match stream_rpc_events(
+        run_future,
+        rx,
+        framed,
+        req_id,
+        &mut seen,
+        interactive.then_some(&approvals),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            // Client went away (Ctrl-C) or the run failed: keep what happened so far.
+            persist_interrupted_run(
+                rt,
+                &session_id,
+                log_events,
+                seen,
+                prior_chat_copy,
+                &run_req.prompt,
+                &e,
+            );
+            return Err(e);
+        }
+    };
     log_events.extend(run_res.log_events);
+    // Every run saves its chat, so any session can be continued with `--continue <id>`.
+    if let Err(e) = rt.store.save_chat(&session_id, &run_res.chat) {
+        tracing::warn!(error = %e, session = %session_id, "could not save chat");
+    }
 
     finish_rpc_session(
         rt,
@@ -394,11 +509,37 @@ async fn begin_rpc_session(
     Ok(vec![ev_started, ev_profile])
 }
 
+/// What [`stream_rpc_events`] forwarded so far, kept so an interrupted run can still be saved.
+#[derive(Default)]
+struct Forwarded {
+    /// Every forwarded event except per-token deltas.
+    events: Vec<AgentEvent>,
+    /// Answer text streamed since the last tool call (the partial final answer).
+    partial_answer: String,
+}
+
+impl Forwarded {
+    fn record(&mut self, ev: &AgentEvent) {
+        match ev {
+            AgentEvent::TokenDelta { text, .. } => self.partial_answer.push_str(text),
+            AgentEvent::ReasoningDelta { .. } => {}
+            other => {
+                if matches!(other, AgentEvent::ToolCallObserved { .. }) {
+                    self.partial_answer.clear();
+                }
+                self.events.push(other.clone());
+            }
+        }
+    }
+}
+
 async fn stream_rpc_events<Fut, T>(
     fut: Fut,
     mut rx: tokio::sync::mpsc::Receiver<AgentEvent>,
     framed: &mut Framed<UnixStream, LinesCodec>,
     req_id: &str,
+    seen: &mut Forwarded,
+    approvals: Option<&PendingApprovals>,
 ) -> Result<T, CoreError>
 where
     Fut: std::future::Future<Output = Result<T, CoreError>>,
@@ -412,17 +553,73 @@ where
             biased;
             maybe_ev = rx.recv(), if rx_open => {
                 match maybe_ev {
-                    Some(ev) => send_event(framed, req_id, &ev).await?,
+                    Some(ev) => {
+                        seen.record(&ev);
+                        send_event(framed, req_id, &ev).await?;
+                    }
                     None => rx_open = false,
+                }
+            }
+            // An interactive client answers approvals on this connection. Its EOF means the
+            // user quit (Ctrl-C): stop the run instead of waiting on an answer forever.
+            incoming = framed.next(), if approvals.is_some() => {
+                let Some(Ok(line)) = incoming else {
+                    return Err(CoreError::DaemonUnavailable(
+                        "client disconnected during the run".to_string(),
+                    ));
+                };
+                if let Ok(RpcRequest {
+                    call: RpcMethod::ApprovalReply { approval_id, decision },
+                    ..
+                }) = serde_json::from_str::<RpcRequest>(&line)
+                    && let Some(pending) = approvals
+                {
+                    pending.resolve(&approval_id, decision);
                 }
             }
             res = &mut fut => {
                 while let Ok(ev) = rx.try_recv() {
+                    seen.record(&ev);
                     send_event(framed, req_id, &ev).await?;
                 }
                 return res;
             }
         }
+    }
+}
+
+/// Save what an interrupted or failed run produced, so it shows up in `wisp sessions` with
+/// its events and can be resumed with `--continue <id>`.
+fn persist_interrupted_run(
+    rt: &DaemonRuntime,
+    session_id: &str,
+    mut log_events: Vec<AgentEvent>,
+    seen: Forwarded,
+    mut chat: Vec<ChatTurn>,
+    prompt: &str,
+    err: &CoreError,
+) {
+    log_events.extend(seen.events);
+    log_events.push(AgentEvent::Notice {
+        session_id: session_id.to_string(),
+        text: format!("run interrupted: {err}"),
+    });
+    if let Err(e) = rt.store.append_events(session_id, &log_events) {
+        tracing::warn!(error = %e, session = %session_id, "could not save interrupted events");
+    }
+    chat.push(ChatTurn {
+        role: "user".to_string(),
+        content: prompt.to_string(),
+    });
+    let partial = seen.partial_answer.trim();
+    if !partial.is_empty() {
+        chat.push(ChatTurn {
+            role: "assistant".to_string(),
+            content: format!("{partial}\n[interrupted]"),
+        });
+    }
+    if let Err(e) = rt.store.save_chat(session_id, &chat) {
+        tracing::warn!(error = %e, session = %session_id, "could not save interrupted chat");
     }
 }
 
@@ -473,6 +670,116 @@ fn derive_title(prompt: &str) -> String {
     }
 }
 
+/// What a run needs after its roles are settled.
+struct RoleSetup<'a> {
+    /// Held for the whole run, so no other client swaps a server out from under it.
+    _swap: tokio::sync::RwLockReadGuard<'a, ()>,
+    /// Roles whose model was swapped for this run.
+    switches: Vec<RoleSwitch>,
+    /// Provider for `main` (the daemon's own, or one for the switched-in model).
+    main_provider: Arc<dyn InferenceProvider>,
+    /// Models `main`'s server reports.
+    models: Vec<ModelProfile>,
+}
+
+/// Settle which model fills `main` and `assistant` for this run and bind `cfg` to them.
+///
+/// `roles` (and a `--model` that names a `models` key) pick the models; a role not named runs
+/// on the config's choice. When that differs from what is loaded, the daemon swaps servers.
+async fn setup_roles<'a>(
+    rt: &'a DaemonRuntime,
+    cfg: &mut WispConfig,
+    roles: &BTreeMap<String, String>,
+    model_override: &mut Option<String>,
+) -> Result<RoleSetup<'a>, CoreError> {
+    let mut want: Vec<(&'static str, String)> = Vec::new();
+    if cfg.model_endpoints.is_empty() {
+        if !roles.is_empty() {
+            return Err(CoreError::Config(
+                "switching models needs `models` (or `dirs`) in init.lua".to_string(),
+            ));
+        }
+    } else {
+        if let Some(other) = roles
+            .keys()
+            .find(|r| !matches!(r.as_str(), "main" | "assistant" | "advisor"))
+        {
+            return Err(CoreError::Config(format!(
+                "role `{other}` cannot be switched per run (use main or assistant; other roles switch from on_route)"
+            )));
+        }
+        let main = match roles.get("main") {
+            Some(r) => Some(cfg.find_model_key(r)?),
+            // `--model <key>` is `--role main=<key>`; anything else is a served model name.
+            None => match model_override.as_deref().map(|raw| cfg.find_model_key(raw)) {
+                Some(Ok(key)) => {
+                    *model_override = None;
+                    Some(key)
+                }
+                _ => cfg.role_keys.main.clone(),
+            },
+        };
+        if let Some(key) = main {
+            want.push(("main", key));
+        }
+        let assistant = match roles.get("assistant").or_else(|| roles.get("advisor")) {
+            Some(r) => Some(cfg.find_model_key(r)?),
+            None => cfg.role_model_key("assistant").map(str::to_string),
+        };
+        if let Some(key) = assistant {
+            want.push(("assistant", key));
+        }
+    }
+
+    let (swap, switches) = rt.ensure_role_models(cfg, &want).await?;
+    let config_main = cfg.role_keys.main.clone();
+    for (role, key) in &want {
+        if cfg.role_model_key(role) != Some(key.as_str()) {
+            cfg.bind_role_model(role, key)?;
+        }
+    }
+    if let Some(raw) = model_override.take() {
+        *model_override = cfg.resolve_model_arg(&raw)?;
+    }
+    let (main_provider, models) = if cfg.role_keys.main == config_main {
+        (
+            rt.primary_provider().await,
+            rt.discover_models_cached(false).await?,
+        )
+    } else {
+        let provider = crate::build_provider_for_backend(&cfg.backend)?;
+        let models = provider.discover_models().await?;
+        (provider, models)
+    };
+    Ok(RoleSetup {
+        _swap: swap,
+        switches,
+        main_provider,
+        models,
+    })
+}
+
+/// Tell the client (and the session log) which roles changed model.
+async fn emit_switches(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    req_id: &str,
+    session_id: &str,
+    switches: &[RoleSwitch],
+    log_events: &mut Vec<AgentEvent>,
+) -> Result<(), CoreError> {
+    for s in switches {
+        let ev = AgentEvent::ModelSwitched {
+            session_id: session_id.to_string(),
+            role: s.role.clone(),
+            from: s.from.clone(),
+            to: s.to.clone(),
+        };
+        send_event(framed, req_id, &ev).await?;
+        log_events.push(ev);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,7 +798,7 @@ mod tests {
         };
         let out = tokio::time::timeout(
             Duration::from_secs(2),
-            stream_rpc_events(fut, rx, &mut framed, "r"),
+            stream_rpc_events(fut, rx, &mut framed, "r", &mut Forwarded::default(), None),
         )
         .await??;
         assert_eq!(out, 7);

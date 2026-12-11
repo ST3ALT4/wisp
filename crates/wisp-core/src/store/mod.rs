@@ -10,6 +10,8 @@ use wisp_proto::{AgentEvent, SessionSummary};
 
 use crate::error::CoreError;
 
+pub mod journal;
+
 /// Maximum characters stored in the single-line plain-text prompt preview for search.
 const MAX_PROMPT_PREVIEW_CHARS: usize = 256;
 
@@ -59,6 +61,36 @@ impl EventStore {
             })
             .collect();
         self.root_dir.join(format!("{safe_id}.log"))
+    }
+
+    /// Edit journal recording this session's file writes, for `wisp undo`.
+    #[must_use]
+    pub fn edit_journal(&self, session_id: &str) -> journal::EditJournal {
+        journal::EditJournal::new(
+            self.session_log_path(session_id)
+                .with_extension("undo.jsonl"),
+        )
+    }
+
+    /// Newest session (optionally only those run in `cwd`) that still has edits to undo.
+    pub fn latest_undoable_session(
+        &self,
+        cwd: Option<&str>,
+    ) -> Result<Option<SessionSummary>, CoreError> {
+        Ok(self
+            .list_sessions(None, 200)?
+            .into_iter()
+            .find(|s| cwd.is_none_or(|c| s.cwd == c) && self.edit_journal(&s.id).path().exists()))
+    }
+
+    /// Retire a session's journal after undoing it, so the same undo cannot run twice.
+    pub fn mark_undone(&self, session_id: &str) -> Result<(), CoreError> {
+        let journal = self.edit_journal(session_id);
+        let done = self
+            .session_log_path(session_id)
+            .with_extension("undone.jsonl");
+        fs::rename(journal.path(), done)?;
+        Ok(())
     }
 
     /// Create a new session transcript and append its metadata row to `index.tsv`.
@@ -200,6 +232,66 @@ impl EventStore {
         matched.truncate(clamped_limit);
         Ok(matched)
     }
+
+    /// Path to a session's saved chat turns (`<session_id>.chat.jsonl`).
+    #[must_use]
+    pub fn chat_path(&self, session_id: &str) -> PathBuf {
+        self.session_log_path(session_id)
+            .with_extension("chat.jsonl")
+    }
+
+    /// Save the whole chat as it stands after this session (earlier turns included).
+    pub fn save_chat(&self, session_id: &str, turns: &[ChatTurn]) -> Result<(), CoreError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| CoreError::Internal("store mutex poisoned".to_string()))?;
+        let mut writer = BufWriter::new(fs::File::create(self.chat_path(session_id))?);
+        for turn in turns {
+            let line = serde_json::to_string(turn)
+                .map_err(|e| CoreError::Internal(format!("encode chat turn: {e}")))?;
+            writeln!(writer, "{line}")?;
+        }
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Load the chat a session ended with, to continue it.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Config`] when the session has no saved chat.
+    pub fn load_chat(&self, session_id: &str) -> Result<Vec<ChatTurn>, CoreError> {
+        let path = self.chat_path(session_id);
+        if !path.exists() {
+            return Err(CoreError::Config(format!(
+                "--continue {session_id}: no saved chat for that session"
+            )));
+        }
+        let mut turns = Vec::new();
+        for line in BufReader::new(fs::File::open(path)?).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            turns.push(
+                serde_json::from_str(&line)
+                    .map_err(|e| CoreError::Internal(format!("decode chat turn: {e}")))?,
+            );
+        }
+        Ok(turns)
+    }
+}
+
+/// One turn of a continuing chat: what the user asked or what the model answered.
+///
+/// Tool calls are not kept turn by turn; the answer carries a one-line activity note instead,
+/// so a chat can move to another model (other chat template, other tool-call format) cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatTurn {
+    /// `user` or `assistant` (a compaction summary is a `user` turn).
+    pub role: String,
+    /// Turn text.
+    pub content: String,
 }
 
 /// Return current Unix epoch seconds.
@@ -288,11 +380,14 @@ const fn event_kind(ev: &AgentEvent) -> &'static str {
         AgentEvent::MemoryPressure { .. } => "memory_pressure",
         AgentEvent::ChildSpawned { .. } => "child_spawned",
         AgentEvent::ChildWaiting { .. } => "child_waiting",
+        AgentEvent::ModelSwitched { .. } => "model_switched",
         AgentEvent::ChildReleased { .. } => "child_released",
         AgentEvent::InferenceCompleted { .. } => "inference_completed",
-        AgentEvent::AdvisorStarted { .. } => "advisor_started",
-        AgentEvent::AdvisorConsulted { .. } => "advisor_consulted",
+        AgentEvent::AssistantStarted { .. } => "assistant_started",
+        AgentEvent::AssistantDone { .. } => "assistant_done",
         AgentEvent::Notice { .. } => "notice",
+        AgentEvent::InstructionsLoaded { .. } => "instructions_loaded",
+        AgentEvent::ApprovalRequested { .. } => "approval_requested",
         AgentEvent::SessionFinished { .. } => "session_finished",
         AgentEvent::Error { .. } => "error",
     }
@@ -320,19 +415,35 @@ fn format_event_plain(ev: &AgentEvent) -> String {
         AgentEvent::ReasoningDelta { text, .. }
         | AgentEvent::TokenDelta { text, .. }
         | AgentEvent::Notice { text, .. } => escape_tsv(text),
-        AgentEvent::AdvisorStarted { trigger, model, .. } => {
-            format!("trigger={trigger} model={model}")
+        AgentEvent::ApprovalRequested { kind, summary, .. } => {
+            format!("kind={kind} summary={}", escape_tsv(summary))
         }
-        AgentEvent::AdvisorConsulted {
+        AgentEvent::InstructionsLoaded {
+            files,
+            bytes,
+            truncated,
+            ..
+        } => format!(
+            "files={} bytes={bytes} truncated={truncated}",
+            escape_tsv(&files.join(","))
+        ),
+        AgentEvent::AssistantStarted {
+            works_as,
+            trigger,
+            model,
+            ..
+        } => format!("works_as={works_as} trigger={trigger} model={model}"),
+        AgentEvent::AssistantDone {
+            works_as,
             trigger,
             model,
             question,
-            advice,
+            answer,
             ..
         } => format!(
-            "trigger={trigger} model={model} question={} advice={}",
+            "works_as={works_as} trigger={trigger} model={model} question={} answer={}",
             escape_tsv(question),
-            escape_tsv(advice)
+            escape_tsv(answer)
         ),
         AgentEvent::ToolCallObserved {
             call_id,
@@ -396,6 +507,9 @@ fn format_event_plain(ev: &AgentEvent) -> String {
             lifeline,
             ..
         } => format!("child={child_id} model={model} lifeline={lifeline}"),
+        AgentEvent::ModelSwitched { role, from, to, .. } => {
+            format!("role={role} from={from} to={to}")
+        }
         AgentEvent::ChildReleased {
             child_id,
             model,
@@ -467,6 +581,27 @@ mod tests {
 
         let misses = store.list_sessions(Some("nonexistent_token"), 10)?;
         assert!(misses.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn chat_round_trips_and_missing_chat_is_a_config_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let store = EventStore::open(dir.path())?;
+        let turns = vec![
+            ChatTurn {
+                role: "user".to_string(),
+                content: "why does parse()\nfail?".to_string(),
+            },
+            ChatTurn {
+                role: "assistant".to_string(),
+                content: "off-by-one".to_string(),
+            },
+        ];
+        store.save_chat("s1", &turns)?;
+        assert_eq!(store.load_chat("s1")?, turns);
+        assert!(matches!(store.load_chat("nope"), Err(CoreError::Config(_))));
         Ok(())
     }
 }
