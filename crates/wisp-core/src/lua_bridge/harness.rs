@@ -55,6 +55,10 @@ pub struct CustomHarnessRequest<'a> {
     pub child_manager: Arc<ChildLifecycleManager>,
     /// Initial editor snapshot captured at session start, if any.
     pub initial_snap: Option<&'a EditorSnapshot>,
+    /// Terminal approver for edits and commands, same as the built-in loop.
+    pub approver: Option<crate::tools::approval::SharedApprover>,
+    /// Journal of file writes for `wisp undo`, same as the built-in loop.
+    pub edit_journal: Option<crate::store::journal::EditJournal>,
 }
 
 /// Drive a future to completion while forwarding buffered SDK events to `emit` and `log_events`.
@@ -111,6 +115,8 @@ where
         ide,
         child_manager,
         initial_snap,
+        approver,
+        edit_journal,
     } = req;
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
@@ -122,7 +128,11 @@ where
         harness_cpus,
         run_req.auto_approve || config.agent.auto_approve,
         nice_level,
-    );
+    )
+    // `wisp.tool` gets the same approvals and undo journal as the built-in loop.
+    .with_approver(approver)
+    .with_journal(edit_journal)
+    .with_read_only(run_req.read_only);
     let bridge = CoreSdkBridge {
         session_id: session_id.to_string(),
         cwd: run_req.cwd.clone(),

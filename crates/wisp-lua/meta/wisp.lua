@@ -14,10 +14,26 @@
 ---| "openai" # Any OpenAI-compatible HTTP/HTTPS/UDS server (vLLM, LM Studio, llamafile, SGLang, OpenRouter, LiteLLM, OpenAI, Gemini OpenAI endpoint).
 ---| "mock" # Deterministic offline in-memory mock backend for tests and dry-runs.
 
+---@alias WispAfter
+---| "unload" # Stop the model's server as soon as the role finishes, freeing its RAM (default).
+---| "keep_warm" # Keep it loaded for `keep_warm_secs` (default 30) so a quick follow-up is instant, then unload.
+---| "keep" # Keep it loaded until `wisp status --release role:<name>` or RAM pressure.
+
+---@alias WispAdvisorWhen
+---| "ask" # Main gets a tool and decides itself when to use it: `ask_assistant` (thinker) or `delegate` (worker).
+---| "stuck" # Thinker only: called automatically after repeated failed fixes (verification keeps failing).
+
+---@alias WispWorksAs
+---| "thinker" # Main asks it for advice; it answers in text and never edits. Use a bigger model than main.
+---| "worker" # Main hands it tasks (`delegate`); it does them with the same tools and approvals and reports back. Use a smaller, faster model.
+
 ---@alias WispChildLifeline
----| "free_immediately" # Stop the role's on-demand server right after its turn (default).
----| "idle_ttl" # Keep it warm for `idle_ttl_secs` before reaping.
----| "wait_for_user" # Keep it warm until `wisp status --release role:<name>` or RAM pressure.
+---| WispAfter
+---| "free_immediately" # Older name for "unload".
+---| "idle_ttl" # Older name for "keep_warm".
+---| "wait_for_user" # Older name for "keep".
+
+---@alias WispModelRef string A `models` key, a GGUF file name from `dirs` (or a unique part of it, e.g. `"coder-3b"`), or `"<backend>/<model>"` (e.g. `"ollama/qwen2.5-coder:7b"`).
 
 ---@alias WispReasoningEffort
 ---| "off" # Disable chain-of-thought reasoning tokens.
@@ -54,9 +70,11 @@
 ---| "post_edit"
 ---| "on_verify"
 ---| "on_verify_fail"
----| "on_approval"
+---| "on_approval" # Reserved: declared but not fired yet.
 ---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary = "..." }` to replace the deterministic digest.
----| "on_advice" # After the advisor answers: `{ trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.
+---| "on_assistant" # After a thinker assistant answers: `{ works_as, trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.
+---| "on_advice" # Older name for "on_assistant".
+---| "on_response" # After each model turn, before its tools run: `{ text, tool_calls, native_tool_calls, role, step }`; return `{ tool_calls?, text?, text_mode?, result_template? }` (see docs/examples/text_tools.lua).
 
 ---@class WispBackendPaths
 ---@field chat? string Chat completion path override (default `"/v1/chat/completions"` or `"/chat/completions"` when base URL has a path; `"/api/chat"` for Ollama).
@@ -101,6 +119,7 @@
 ---@field paths? WispBackendPaths Endpoint path overrides.
 ---@field capabilities? WispBackendCapabilities Protocol capability overrides.
 ---@field exec? WispBackendExecConfig Generic local process launcher.
+---@field dirs? string[] Folders scanned for `*.gguf` (plus one level of subfolders). Each file becomes a model named after its lowercased file name; wisp runs it. Only for backends wisp runs itself (no `url`).
 
 ---@class WispSpeculative
 ---@field type? string `--spec-type`: `"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"` (no extra RAM) or `"draft-simple"`.
@@ -118,33 +137,52 @@
 ---@field threads? integer Decode threads `-t` (`nil` = from profile and sysprobe).
 ---@field threads_batch? integer Prompt-processing threads `-tb` (`nil` = from topology).
 ---@field speculative? WispSpeculative Speculative decoding (managed models only; measure with `wisp server bench`).
----@field preload? boolean Start this model's managed server when `wispd` starts (default `true`).
+---@field preload? boolean Start this model's managed server when `wispd` starts. Default: `true` for declared models and for found models used by `main`/`assistant`; found models used by nothing else start on demand.
 ---@field supports_tools? boolean Model handles OpenAI tool calls (default `true`).
 ---@field llama? WispLlamaConfig Advanced `llama-server` flags.
 ---@field placement? "main"|"side" CPU cores for a managed model: `"main"` (default) shares the inference cores; `"side"` gets a reserved core so it can run next to main.
 
+---A second model next to main: a thinker main asks, or a worker main hands tasks to.
 ---@class WispAdvisorRole
----@field model string Key of a `models` entry (usually a bigger model, local or remote).
----@field on? ("ask"|"stuck")[] Triggers: `"ask"` exposes an `ask_advisor` tool, `"stuck"` consults after repeated verify failures (default both).
----@field max_calls? integer Consultations per run (default `3`).
+---@field model WispModelRef The assistant's model (bigger for a thinker, smaller and faster for a worker).
+---@field works_as? WispWorksAs `"thinker"` (default) or `"worker"`.
+---@field when? WispAdvisorWhen[] When it is called (thinker default: `"ask"` and `"stuck"`; worker: `"ask"`). Older name: `on`.
+---@field max_steps? integer Worker only: step cap for one delegated task (default `8`).
+---@field after? WispAfter What happens to its server after each consultation. Unset: loaded when the daemon starts and kept loaded.
+---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`).
+---@field max_calls? integer Calls (advice or tasks) per run (default `3`).
 ---@field max_tokens? integer Advice length cap (default `512`).
 ---@field reasoning? WispReasoningEffort Advisor reasoning effort (default `"high"`).
 ---@field context_tokens? integer Transcript budget sent per consultation (default `4096`).
 
 ---@class WispRoleSpec
----@field model? string Key of a `models` entry (default: `roles.main`). Runs on that model's own backend; a managed model that is not preloaded is started on demand.
----@field lifeline? WispChildLifeline What happens to an on-demand server after the role's turn (default `"free_immediately"`).
----@field idle_ttl_secs? integer Idle TTL seconds when `lifeline == "idle_ttl"`.
+---@field model? WispModelRef The model this role uses (default: `roles.main`'s). Runs on that model's own backend; a wisp-run model that is not preloaded starts on demand.
+---@field after? WispAfter What happens to its server after the role's turn (default `"unload"`). Older name: `lifeline`.
+---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`; setting it alone implies `"keep_warm"`). Older name: `idle_ttl_secs`.
 ---@field system_prompt? string Optional role-specific system prompt.
 ---@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
 ---@field max_tokens? integer Maximum generated tokens.
 ---@field temperature? number Sampling temperature.
 
+---Who does what by default. One model may fill several roles. To change who does what per
+---task or stage, return `{ role = "<name>" }` from `wisp.on("on_route", fn)`.
 ---@class WispRoles
----@field main string|{model: string} Required: the model that runs every agent step.
----@field advisor? string|WispAdvisorRole Optional bigger model the main model consults.
----@field [string] string|WispRoleSpec Custom roles (e.g. `fast`, `reviewer`); pick them with `on_route` or `wisp.infer{ role = ... }`.
+---@field main? WispModelRef|{model: WispModelRef} The model that runs every agent step (optional when exactly one model exists).
+---@field assistant? WispModelRef|WispAdvisorRole Optional second model: a thinker main asks, or a worker main delegates to. Switch it per run with `wisp run --role assistant=<model>` (or `:Wisp model assistant` in Neovim).
+---@field advisor? WispModelRef|WispAdvisorRole Older name for `assistant` (a thinker).
+---@field [string] WispModelRef|WispRoleSpec Custom roles (e.g. `fast`, `reviewer`); pick them with `on_route` or `wisp.infer{ role = ... }`.
 
+---What this machine is and how much of it wisp may use. Every field overrides the preset.
+---@class WispMachineSpec
+---@field preset? WispProfileName Preset to start from (default `"daily_driver"`).
+---@field reserve_cores? integer Physical cores kept free for the OS, editor and LSP.
+---@field keep_free_ram_mib? integer RAM (MiB) always left free for the OS and page cache.
+---@field max_ram_pct? integer Largest share (`10..=95` %) of available RAM that models may use.
+---@field max_swap_used_mib? integer Swap use (MiB) above which wisp stops loading more models (default `512`).
+---@field max_threads? integer Upper bound on inference threads.
+---@field max_ctx? integer Upper bound on any model's context window.
+
+---Older name for the limits in `machine = { ... }`.
 ---@class WispResourcesConfig
 ---@field os_reserved_cores? integer Override physical cores reserved for OS/editor/LSP (`nil` = from active `profile`).
 ---@field min_avail_ram_mib? integer Override minimum available RAM reserve in MiB (`nil` = from active `profile`).
@@ -164,6 +202,10 @@
 ---@field disabled? string[] Built-in tool names excluded from schemas and execution (default `{}`).
 ---@field command_timeout_secs? integer Default timeout in seconds for `run_command` (default `30`).
 ---@field find_ignore? string[] Directory/file names skipped by `find_files` (default `{ ".git", "target", "node_modules" }`).
+---@field allow_outside_workspace? boolean Let file tools read/write outside the workspace via absolute paths, `..` or symlinks (default false).
+---@field keep_env? string[] Secret-looking environment variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, ...) that shell commands may still see; all others are removed (default `{}`).
+---@field allow_commands? string[] Command globs that run without asking, e.g. `{ "cargo test*", "git status" }`. Only simple commands match: anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks.
+---@field deny_commands? string[] Command globs that are always refused, even with `--auto-approve`, e.g. `{ "git push*", "rm -rf *" }`. Best effort: a determined command can be rephrased, so pair it with approvals.
 ---@field git_diff_context? integer Unified diff context lines returned by `git_diff` (default `3`, max `20`).
 
 ---@class WispVerifyConfig
@@ -185,6 +227,8 @@
 ---@field user_suffix? string Optional suffix appended to each user prompt turn.
 ---@field chat_template_kwargs? table<string, any> Extra `chat_template_kwargs` forwarded when supported.
 ---@field stop? string[] Default stop sequences passed to inference backends.
+---@field instruction_files? string[] Project instruction files tried in each directory from the git root down to cwd, first match wins (default `{ "AGENTS.md", "CLAUDE.md" }`; `{}` disables). `~/.config/wisp/AGENTS.md` is always read first.
+---@field instructions_max_bytes? integer Byte cap for project instructions in the system prompt (default 32768, and never more than a quarter of the context window).
 
 ---@class WispSamplingOverride
 ---@field temperature? number Sampling temperature.
@@ -219,11 +263,12 @@
 ---@alias WispModeFactory fun(sys: WispSysInfo): WispModeSpec
 
 ---@class WispSetupConfig
----@field profile? WispProfileName Active hardware/OS profile preset or custom mode name (default `"daily_driver"`, defined explicitly in `lua/profiles.lua`).
----@field backends? table<string, WispBackendSpec> 1. Where models run, by name (`local` is a Lua keyword; use e.g. `laptop`).
----@field models? table<string, WispModelSpec> 2. What to load, by key.
----@field roles? WispRoles 3. Who does what: `main`, optional `advisor`, and custom roles.
----@field resources? WispResourcesConfig Hardware and OS resource guardrails overriding the active `profile`.
+---@field machine? WispProfileName|WispMachineSpec What this machine is and how much of it wisp may use: a preset name, or `{ preset = ..., reserve_cores = ..., max_ram_pct = ... }`.
+---@field backends? table<string, WispBackendSpec> 1. Where models live, by name: `dirs` of GGUFs wisp runs, or a server (`kind` + `url`). (`local` is a Lua keyword; use e.g. `laptop`.)
+---@field models? table<WispModelRef, WispModelSpec> 2. How each model runs (ctx, threads, llama flags). Optional; list only the ones you tune.
+---@field roles? WispRoles 3. Who does what by default: `main`, optional `assistant`, and custom roles.
+---@field profile? WispProfileName Older name for `machine = "<preset>"`.
+---@field resources? WispResourcesConfig Older name for the limits in `machine = { ... }`.
 ---@field agent? WispAgentConfig Multi-turn agent loop defaults (`max_steps`, `auto_approve`, compaction, default harness).
 ---@field tools? WispToolsConfig Built-in tool exposure and timeout policy.
 ---@field verify? WispVerifyConfig Post-edit verification pipeline settings.
@@ -363,7 +408,7 @@
 ---@field on fun(event: WispHookEvent, fn: fun(payload: table): table?) Register a lifecycle hook callback.
 ---@field register_tool fun(spec: WispToolSpec) Register a custom Lua tool exposed to the agent.
 ---@field register_harness fun(name: string, spec: WispHarnessSpec) Register a custom execution harness (`wisp run --harness`).
----@field register_role fun(name: string, spec: WispRoleSpec) Register a custom role (same as `roles.<name>` in `wisp.setup`; `main`/`advisor` are reserved).
+---@field register_role fun(name: string, spec: WispRoleSpec) Register a custom role (same as `roles.<name>` in `wisp.setup`; `main`/`assistant`/`advisor` are reserved).
 ---@field register_mode fun(name: string, spec_or_fn: WispModeSpec|WispModeFactory) Register or override a machine profile/mode.
 ---@field infer fun(opts: WispInferOpts): WispInferResult Execute a streaming inference turn via the Host SDK.
 ---@field tool fun(name: string, args?: table): { output: string, truncated: boolean, summary: string } Invoke a built-in Rust tool.

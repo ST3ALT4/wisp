@@ -15,7 +15,10 @@ use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{AdaptiveProfile, AgentEvent, InferenceStats, RunRequest};
 
 use self::setup::{PrepareSessionParams, prepare_agent_session};
-use self::step::{TurnExecutionInput, execute_routed_turn, mitigate_memory_and_compact};
+use self::step::{
+    TurnExecutionInput, apply_response_hook, compact_history, execute_routed_turn,
+    mitigate_memory_and_compact,
+};
 use self::tools_dispatch::{ToolDispatchInput, dispatch_tool_calls};
 use self::verify::{SdkDrain, call_hook_draining};
 use crate::child_manager::ChildLifecycleManager;
@@ -23,10 +26,11 @@ use crate::config::WispConfig;
 use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
 use crate::ide_adapters::connect_ide_bridge;
-use crate::inference::InferenceProvider;
 use crate::inference::sampling::strip_reasoning_from_history;
+use crate::inference::{ChatMessage, InferenceProvider};
 use crate::lua_bridge::{CustomHarnessRequest, run_custom_lua_harness};
 use crate::routing::{InferenceGates, RoleRegistry};
+use crate::store::ChatTurn;
 use crate::sysprobe::probe_host_for_config;
 
 /// Dependencies and runtime configuration passed to [`run_agent_loop`].
@@ -53,6 +57,12 @@ pub struct AgentLoopContext<'a> {
     pub lua_worker: Option<Arc<LuaWorker>>,
     /// On-demand role servers shared across runs (the daemon passes its own).
     pub child_manager: Option<Arc<ChildLifecycleManager>>,
+    /// Earlier turns of the chat this run continues (`RunRequest.continue_session`).
+    pub prior_chat: Vec<ChatTurn>,
+    /// Asks the user before edits and commands when no IDE reviews them (terminal approvals).
+    pub approver: Option<crate::tools::approval::SharedApprover>,
+    /// Journal of this session's file writes, for `wisp undo` (`None` = not recorded).
+    pub edit_journal: Option<crate::store::journal::EditJournal>,
 }
 
 /// Execution result returned once an agent run finishes.
@@ -64,6 +74,8 @@ pub struct AgentRunResult {
     pub final_stats: Option<InferenceStats>,
     /// Recorded events emitted during the run.
     pub log_events: Vec<AgentEvent>,
+    /// The chat after this run (earlier turns, this prompt, and the answer), to save and continue.
+    pub chat: Vec<ChatTurn>,
 }
 
 /// Execute either a custom Lua harness (`--harness`) or the built-in CPU-first Rust agent loop.
@@ -138,6 +150,9 @@ where
         gates,
         lua_worker,
         child_manager,
+        prior_chat,
+        approver,
+        edit_journal,
     } = ctx;
     let inference_semaphore = Arc::clone(&gates.main);
 
@@ -183,6 +198,8 @@ where
                 ide,
                 child_manager: child_mgr,
                 initial_snap: initial_snap.as_ref(),
+                approver: approver.clone(),
+                edit_journal: edit_journal.clone(),
             },
             emit,
         )
@@ -191,6 +208,7 @@ where
             steps: out.steps,
             final_stats: out.final_stats,
             log_events: out.log_events,
+            chat: chat_after(prior_chat, &req.prompt, None),
         });
     }
 
@@ -208,15 +226,39 @@ where
             ide: Arc::clone(&ide),
             child_manager: Arc::clone(&child_mgr),
             initial_snap: initial_snap.as_ref(),
+            prior_chat: &prior_chat,
+            approver,
+            edit_journal,
         },
         &mut emit,
     )
     .await?;
 
+    // After a model switch the whole earlier chat becomes one summary (only this prompt is kept).
+    if req.compact && !prior_chat.is_empty() {
+        compact_history(
+            session_id,
+            lua_worker.as_ref(),
+            &mut sess,
+            1,
+            true,
+            &mut emit,
+        )
+        .await?;
+    }
+    // The chat as it stands before this prompt (compacted or not).
+    let chat_before = chat_turns(
+        sess.messages
+            .get(1..sess.messages.len().saturating_sub(1))
+            .unwrap_or_default(),
+    );
+    let first_new = sess.messages.len().saturating_sub(1);
+
     let mut final_stats: Option<InferenceStats> = None;
     let mut repair_attempt = 0u32;
     let mut last_role: Option<String> = None;
     let mut steps_taken = 0u32;
+    let mut finished = false;
 
     for step in 1..=sess.max_steps {
         steps_taken = step;
@@ -231,7 +273,7 @@ where
         )
         .await?;
 
-        let (role, collected) = execute_routed_turn(
+        let (role, mut collected) = execute_routed_turn(
             TurnExecutionInput {
                 session_id,
                 step,
@@ -252,6 +294,16 @@ where
                 .record_backend_usage(st.prompt_tokens, &sess.messages);
             final_stats = Some(st.clone());
         }
+        // Lua may rewrite the reply, e.g. turn tool calls written as plain text into real ones.
+        let text_mode = apply_response_hook(
+            lua_worker.as_ref(),
+            &role,
+            step,
+            &mut collected,
+            &mut sess,
+            &mut emit,
+        )
+        .await;
         if !collected.reasoning.is_empty() {
             sess.log_events.push(AgentEvent::ReasoningDelta {
                 session_id: session_id.to_string(),
@@ -274,14 +326,21 @@ where
                 Vec::new(),
             );
             let _ = strip_reasoning_from_history(&mut sess.messages);
+            finished = true;
             break;
         }
 
+        // In text mode the model never saw native tool calls, so its turn stays plain text.
+        let history_calls = if text_mode.is_some() {
+            Vec::new()
+        } else {
+            collected.tool_calls.clone()
+        };
         PrefixManager::push_assistant_turn(
             &mut sess.messages,
             collected.text,
             reasoning_opt,
-            collected.tool_calls.clone(),
+            history_calls,
         );
 
         dispatch_tool_calls(
@@ -296,12 +355,27 @@ where
                 role: &role,
                 tool_calls: &collected.tool_calls,
                 inference_semaphore: &inference_semaphore,
+                child_mgr: &child_mgr,
+                text_results: text_mode.as_deref(),
             },
             &mut sess,
             &mut repair_attempt,
             &mut emit,
         )
         .await?;
+    }
+
+    if !finished {
+        // The model still wanted to call tools: say so instead of ending silently.
+        let ev = AgentEvent::Notice {
+            session_id: session_id.to_string(),
+            text: format!(
+                "stopped after {steps_taken} steps (max_steps) before the model finished; \
+                 continue with `wisp run --continue {session_id}` or raise --max-steps"
+            ),
+        };
+        emit(ev.clone())?;
+        sess.log_events.push(ev);
     }
 
     if let Some(ref stats) = final_stats {
@@ -347,11 +421,76 @@ where
         .await;
     }
 
+    // A compaction during the run can shift indices; then look at the whole history.
+    let run_part = sess
+        .messages
+        .get(first_new..)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(&sess.messages);
+    let chat = chat_after(chat_before, &req.prompt, Some(final_answer(run_part)));
+
     Ok(AgentRunResult {
         steps: steps_taken,
         final_stats,
         log_events: sess.log_events,
+        chat,
     })
+}
+
+/// Turn model messages back into plain chat turns (tool traffic is dropped).
+fn chat_turns(messages: &[ChatMessage]) -> Vec<ChatTurn> {
+    messages
+        .iter()
+        .filter(|m| (m.role == "user" || m.role == "assistant") && m.tool_calls.is_empty())
+        .filter(|m| !m.content.trim().is_empty())
+        .map(|m| ChatTurn {
+            role: m.role.clone(),
+            content: m.content.clone(),
+        })
+        .collect()
+}
+
+/// The final answer of a run, plus a one-line note of the tools it used.
+fn final_answer(run_messages: &[ChatMessage]) -> String {
+    let text = run_messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant" && m.tool_calls.is_empty() && !m.content.trim().is_empty())
+        .map(|m| m.content.trim().to_string())
+        .unwrap_or_default();
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for call in run_messages.iter().flat_map(|m| m.tool_calls.iter()) {
+        *counts.entry(call.name.as_str()).or_default() += 1;
+    }
+    if counts.is_empty() {
+        return text;
+    }
+    let used: Vec<String> = counts
+        .iter()
+        .map(|(name, n)| {
+            if *n == 1 {
+                (*name).to_string()
+            } else {
+                format!("{name} x{n}")
+            }
+        })
+        .collect();
+    format!("{text}\n\n[tools used: {}]", used.join(", "))
+}
+
+/// `before` + this prompt + (when the run produced one) its answer.
+fn chat_after(mut before: Vec<ChatTurn>, prompt: &str, answer: Option<String>) -> Vec<ChatTurn> {
+    before.push(ChatTurn {
+        role: "user".to_string(),
+        content: prompt.trim().to_string(),
+    });
+    if let Some(text) = answer.filter(|t| !t.trim().is_empty()) {
+        before.push(ChatTurn {
+            role: "assistant".to_string(),
+            content: text,
+        });
+    }
+    before
 }
 
 #[cfg(test)]
@@ -376,6 +515,9 @@ mod tests {
             max_tokens: 256,
             reasoning: wisp_proto::ReasoningEffort::High,
             context_tokens: 4096,
+            after: None,
+            works_as: wisp_proto::WorksAs::Thinker,
+            max_steps: 8,
         }
     }
 
@@ -449,6 +591,9 @@ mod tests {
                 advisor_provider: Some(advisor.clone()),
                 lua_worker: None,
                 child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
             },
             |ev| {
                 events.push(ev);
@@ -460,12 +605,12 @@ mod tests {
         assert_eq!(res.steps, 2);
         assert!(events.iter().any(|e| matches!(
             e,
-            AgentEvent::AdvisorStarted { trigger, .. } if trigger == "ask"
+            AgentEvent::AssistantStarted { trigger, .. } if trigger == "ask"
         )));
         assert!(res.log_events.iter().any(|e| matches!(
             e,
-            AgentEvent::AdvisorConsulted { advice, question, .. }
-                if advice.contains("src/parse.rs") && question.contains("parser")
+            AgentEvent::AssistantDone { answer, question, .. }
+                if answer.contains("src/parse.rs") && question.contains("parser")
         )));
 
         // The main model saw the tool schema and then the advice as the tool result.
@@ -474,7 +619,7 @@ mod tests {
             main_reqs[0]
                 .tools
                 .iter()
-                .any(|t| t["function"]["name"] == "ask_advisor")
+                .any(|t| t["function"]["name"] == "ask_assistant")
         );
         let last = main_reqs.last().ok_or("no requests")?;
         assert!(
@@ -549,6 +694,9 @@ mod tests {
                 advisor_provider: Some(advisor.clone()),
                 lua_worker: None,
                 child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
             },
             |_| Ok(()),
         )
@@ -556,7 +704,7 @@ mod tests {
 
         assert!(res.log_events.iter().any(|e| matches!(
             e,
-            AgentEvent::AdvisorConsulted { trigger, .. } if trigger == "stuck"
+            AgentEvent::AssistantDone { trigger, .. } if trigger == "stuck"
         )));
         assert_eq!(advisor.recorded_requests()?.len(), 1);
         let main_reqs = main.recorded_requests()?;
@@ -564,15 +712,12 @@ mod tests {
             !main_reqs[0]
                 .tools
                 .iter()
-                .any(|t| t["function"]["name"] == "ask_advisor")
+                .any(|t| t["function"]["name"] == "ask_assistant")
         );
         let last = main_reqs.last().ok_or("no requests")?;
-        assert!(
-            last.messages
-                .iter()
-                .any(|m| m.role == "user"
-                    && m.content.starts_with("[advisor] revert and check b.txt"))
-        );
+        assert!(last.messages.iter().any(
+            |m| m.role == "user" && m.content.starts_with("[assistant] revert and check b.txt")
+        ));
         Ok(())
     }
 
@@ -635,6 +780,9 @@ mod tests {
                 advisor_provider: None,
                 lua_worker: None,
                 child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
             },
             |ev| {
                 events.push(ev);
@@ -735,6 +883,9 @@ wisp.register_harness("lua_editor", {
                 advisor_provider: None,
                 lua_worker: Some(worker),
                 child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
             },
             |ev| {
                 events.push(ev);
@@ -749,6 +900,208 @@ wisp.register_harness("lua_editor", {
                 .iter()
                 .any(|e| matches!(e, AgentEvent::EditProposed { applied: true, .. }))
         );
+        Ok(())
+    }
+
+    /// The shipped `docs/examples/text_tools.lua` turns `<tool_call>` text into real calls via
+    /// `on_response`, and history stays plain text (no `tool` roles, no structured calls).
+    #[tokio::test]
+    async fn text_tool_calls_via_on_response_example() -> Result<(), Box<dyn std::error::Error>> {
+        let has_lua = std::env::var_os("PATH")
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
+            })
+            .unwrap_or(false);
+        if !has_lua {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/examples/text_tools.lua");
+        fs::copy(&example, &init_lua)?;
+
+        let mut cfg = WispConfig::default();
+        cfg.sandbox.init_path = Some(init_lua);
+        cfg.verify.auto_verify = false;
+        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+        let worker = Arc::new(LuaWorker::new(lua_cfg));
+        let state = worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
+        crate::lua_bridge::apply_lua_state(&mut cfg, &state)?;
+
+        let model = ModelProfile {
+            name: "plain".to_string(),
+            backend: BackendKind::Mock,
+            param_billions: 1.5,
+            quantization: None,
+            size_mib: 1200,
+            max_ctx_trained: Some(32768),
+            class: ModelClass::Small,
+            supports_tools: false,
+        };
+        let say = |text: &str| MockTurn {
+            chunks: vec![text.to_string()],
+            ..MockTurn::default()
+        };
+        let provider = Arc::new(MockProvider::scripted(
+            vec![model],
+            vec![
+                say(
+                    "Creating it.\n<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.txt\", \"content\": \"hi\\n\"}}</tool_call>",
+                ),
+                say("done"),
+            ],
+        ));
+        let req = RunRequest {
+            prompt: "create a.txt".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 3,
+            ..RunRequest::default()
+        };
+        run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-text-tools",
+                req: &req,
+                config: &cfg,
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: provider.clone(),
+                main_model: "plain".to_string(),
+                gates: InferenceGates::default(),
+                advisor_provider: None,
+                lua_worker: Some(worker),
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |_| Ok(()),
+        )
+        .await?;
+
+        assert_eq!(fs::read_to_string(dir.path().join("a.txt"))?, "hi\n");
+        let reqs = provider.recorded_requests()?;
+        assert!(
+            reqs[0].messages[0].content.contains("<tool_call>"),
+            "instructions appended"
+        );
+        let second = &reqs.get(1).ok_or("no second turn")?.messages;
+        assert!(
+            second.iter().all(|m| m.role != "tool"),
+            "no tool roles in text mode"
+        );
+        let asst = second
+            .iter()
+            .rposition(|m| m.role == "assistant")
+            .ok_or("no assistant turn")?;
+        assert!(second[asst].tool_calls.is_empty());
+        assert!(second[asst].content.contains("<tool_call>"));
+        let reply = second.get(asst + 1).ok_or("no tool response")?;
+        assert_eq!(reply.role, "user");
+        assert!(
+            reply
+                .content
+                .contains("<tool_response name=\"write_file\">")
+        );
+        Ok(())
+    }
+
+    /// Approver that answers every request the same way and counts the requests.
+    struct FixedApprover {
+        allow: bool,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tools::approval::Approver for FixedApprover {
+        async fn approve(&self, _kind: &str, _summary: &str, _detail: &str) -> bool {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.allow
+        }
+    }
+
+    /// `wisp.tool` inside a Lua harness is held to the same approvals and undo journal as the
+    /// built-in loop (it used to bypass both).
+    #[tokio::test]
+    async fn lua_harness_tools_use_approver_and_undo_journal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let has_lua = std::env::var_os("PATH")
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
+            })
+            .unwrap_or(false);
+        if !has_lua {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.register_harness("writer", {
+  run = function(ctx)
+    local res = wisp.tool("write_file", { path = "out.txt", content = "made by lua\n" })
+    return { text = res.summary }
+  end
+})
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        cfg.sandbox.init_path = Some(init_lua);
+
+        for allow in [false, true] {
+            let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+            let worker = Arc::new(LuaWorker::new(lua_cfg));
+            let _ = worker
+                .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+                .await?;
+            let approver = Arc::new(FixedApprover {
+                allow,
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let journal = crate::store::journal::EditJournal::new(dir.path().join("j.undo.jsonl"));
+            let req = RunRequest {
+                prompt: "write it".to_string(),
+                cwd: dir.path().display().to_string(),
+                harness: Some("writer".to_string()),
+                max_steps: 1,
+                ..RunRequest::default()
+            };
+            run_agent_loop(
+                AgentLoopContext {
+                    session_id: "sess-lua-approve",
+                    req: &req,
+                    config: &cfg,
+                    profile: &sample_profile(),
+                    harness_cpus: &[],
+                    main_provider: Arc::new(MockProvider::sample(vec!["x".to_string()])),
+                    main_model: "mock".to_string(),
+                    gates: InferenceGates::default(),
+                    advisor_provider: None,
+                    lua_worker: Some(worker),
+                    child_manager: None,
+                    prior_chat: Vec::new(),
+                    approver: Some(crate::tools::approval::SharedApprover(approver.clone())),
+                    edit_journal: Some(journal.clone()),
+                },
+                |_| Ok(()),
+            )
+            .await?;
+            assert_eq!(
+                approver.asked.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the harness write must be put to the approver"
+            );
+            assert_eq!(dir.path().join("out.txt").exists(), allow);
+        }
+        let entries = crate::store::journal::read_journal(&dir.path().join("j.undo.jsonl"))?;
+        assert_eq!(entries.len(), 1, "only the approved write is journaled");
+        assert!(!entries[0].existed);
         Ok(())
     }
 
@@ -824,6 +1177,9 @@ end)
                 advisor_provider: None,
                 lua_worker: Some(worker),
                 child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
             },
             |ev| {
                 events.push(ev);
@@ -948,6 +1304,9 @@ end)
                 advisor_provider: None,
                 lua_worker: Some(worker),
                 child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
             },
             |ev| {
                 events.push(ev);
@@ -1054,6 +1413,9 @@ end)
                 advisor_provider: None,
                 lua_worker: Some(worker),
                 child_manager: Some(Arc::clone(&child_mgr)),
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
             },
             |ev| {
                 events.push(ev);
@@ -1133,6 +1495,9 @@ end)
                 advisor_provider: None,
                 lua_worker: Some(worker),
                 child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
             },
             |ev| {
                 events.push(ev);
@@ -1212,6 +1577,9 @@ end)
                 advisor_provider: None,
                 lua_worker: None,
                 child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
             },
             |_| Ok(()),
         )
@@ -1227,6 +1595,370 @@ end)
             .ok_or("missing tool message with verify suffix")?;
         assert!(tool_msg.content.contains("omitted") || tool_msg.content.contains("truncated"));
         assert!(tool_msg.content.len() <= crate::context::budget::DEFAULT_MAX_TOOL_BYTES + 1024);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_mode_hides_write_tools() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let provider = Arc::new(MockProvider::sample(vec!["plan".to_string()]));
+        let req = RunRequest {
+            prompt: "how would you fix it?".to_string(),
+            cwd: dir.path().display().to_string(),
+            read_only: true,
+            max_steps: 1,
+            ..RunRequest::default()
+        };
+        run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-plan",
+                req: &req,
+                config: &WispConfig::default(),
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: provider.clone(),
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                advisor_provider: None,
+                lua_worker: None,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |_| Ok(()),
+        )
+        .await?;
+        let reqs = provider.recorded_requests()?;
+        let names: Vec<String> = reqs
+            .first()
+            .ok_or("no request")?
+            .tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(names.iter().any(|n| n == "read_file"));
+        for hidden in ["edit_file", "write_file", "run_command"] {
+            assert!(
+                !names.iter().any(|n| n == hidden),
+                "{hidden} offered in plan mode"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_agents_md_reaches_the_system_prompt() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        std::fs::create_dir_all(dir.path().join(".git"))?;
+        std::fs::write(
+            dir.path().join("AGENTS.md"),
+            "# Rules\nALWAYS-RUN-CARGO-FMT before finishing.\n",
+        )?;
+        let cfg = WispConfig::default();
+        let model = ModelProfile {
+            name: "coder".to_string(),
+            backend: BackendKind::Mock,
+            param_billions: 4.0,
+            quantization: None,
+            size_mib: 3200,
+            max_ctx_trained: Some(32768),
+            class: ModelClass::Small,
+            supports_tools: true,
+        };
+        let provider = Arc::new(MockProvider::scripted(
+            vec![model],
+            vec![MockTurn {
+                chunks: vec!["ok".to_string()],
+                ..MockTurn::default()
+            }],
+        ));
+        let req = RunRequest {
+            prompt: "tidy up".to_string(),
+            cwd: dir.path().display().to_string(),
+            max_steps: 1,
+            ..RunRequest::default()
+        };
+        let mut events = Vec::new();
+        run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-agents",
+                req: &req,
+                config: &cfg,
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: provider.clone(),
+                main_model: "coder".to_string(),
+                gates: InferenceGates::default(),
+                advisor_provider: None,
+                lua_worker: None,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |ev| {
+                events.push(ev);
+                Ok(())
+            },
+        )
+        .await?;
+
+        let reqs = provider.recorded_requests()?;
+        let system = &reqs.first().ok_or("no request")?.messages[0];
+        assert_eq!(system.role, "system");
+        assert!(system.content.contains("# Project instructions"));
+        assert!(system.content.contains("ALWAYS-RUN-CARGO-FMT"));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::InstructionsLoaded { files, .. } if files.iter().any(|f| f == "AGENTS.md")
+        )));
+
+        // `instruction_files = {}` turns it off.
+        let mut off = WispConfig::default();
+        off.prompt.instruction_files = Some(Vec::new());
+        let instructions =
+            crate::context::instructions::load_session_instructions(&off, &req.cwd, 8192);
+        assert!(instructions.text.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn continued_chat_reaches_the_model_and_compact_folds_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let cfg = WispConfig::default();
+        let model = ModelProfile {
+            name: "coder".to_string(),
+            backend: BackendKind::Mock,
+            param_billions: 4.0,
+            quantization: None,
+            size_mib: 3200,
+            max_ctx_trained: Some(32768),
+            class: ModelClass::Small,
+            supports_tools: true,
+        };
+        let answer = |text: &str| MockTurn {
+            chunks: vec![text.to_string()],
+            ..MockTurn::default()
+        };
+        let provider = Arc::new(MockProvider::scripted(
+            vec![model],
+            vec![answer("the bug is in parse()"), answer("fixed it")],
+        ));
+        let prior = vec![
+            ChatTurn {
+                role: "user".to_string(),
+                content: "where is the bug?".to_string(),
+            },
+            ChatTurn {
+                role: "assistant".to_string(),
+                content: "probably the lexer".to_string(),
+            },
+        ];
+        let run = |compact: bool, prior: Vec<ChatTurn>| {
+            let req = RunRequest {
+                prompt: "look again".to_string(),
+                cwd: dir.path().display().to_string(),
+                max_steps: 2,
+                compact,
+                ..RunRequest::default()
+            };
+            let provider = provider.clone();
+            let cfg = &cfg;
+            async move {
+                let mut events = Vec::new();
+                let res = run_agent_loop(
+                    AgentLoopContext {
+                        session_id: "sess-chat",
+                        req: &req,
+                        config: cfg,
+                        profile: &sample_profile(),
+                        harness_cpus: &[],
+                        main_provider: provider,
+                        main_model: "coder".to_string(),
+                        gates: InferenceGates::default(),
+                        advisor_provider: None,
+                        lua_worker: None,
+                        child_manager: None,
+                        prior_chat: prior,
+                        approver: None,
+                        edit_journal: None,
+                    },
+                    |ev| {
+                        events.push(ev);
+                        Ok(())
+                    },
+                )
+                .await?;
+                Ok::<_, Box<dyn std::error::Error>>((res, events))
+            }
+        };
+
+        // Plain continuation: the earlier turns sit between the system prompt and the new prompt.
+        let (res, _) = run(false, prior.clone()).await?;
+        let reqs = provider.recorded_requests()?;
+        let first = reqs.first().ok_or("no request")?;
+        assert_eq!(first.messages[1].content, "where is the bug?");
+        assert_eq!(first.messages[2].role, "assistant");
+        assert!(first.messages[3].content.contains("look again"));
+        let roles: Vec<&str> = res.chat.iter().map(|t| t.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+        assert_eq!(res.chat[2].content, "look again");
+        assert_eq!(res.chat[3].content, "the bug is in parse()");
+
+        // compact = true: the earlier chat becomes one summary turn.
+        let (res, events) = run(true, prior).await?;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ContextCompacted { .. }))
+        );
+        let reqs = provider.recorded_requests()?;
+        let last = reqs.last().ok_or("no request")?;
+        assert_eq!(last.messages.len(), 3, "system + summary + prompt");
+        assert!(
+            last.messages[1]
+                .content
+                .starts_with("[Compacted Earlier History")
+        );
+        assert!(
+            res.chat[0]
+                .content
+                .starts_with("[Compacted Earlier History")
+        );
+        assert_eq!(res.chat.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_assistant_does_a_delegated_task_with_tools_and_reports_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("notes.txt"), "the answer is 42\n")?;
+        let main = Arc::new(MockProvider::scripted(
+            Vec::new(),
+            vec![
+                MockTurn {
+                    tool_calls: vec![ToolCall {
+                        id: "call_d".to_string(),
+                        name: "delegate".to_string(),
+                        arguments: r#"{"task":"read notes.txt and tell me the answer","files":["notes.txt"]}"#
+                            .to_string(),
+                    }],
+                    ..MockTurn::default()
+                },
+                MockTurn {
+                    chunks: vec!["it is 42".to_string()],
+                    ..MockTurn::default()
+                },
+            ],
+        ));
+        let worker = Arc::new(MockProvider::scripted(
+            Vec::new(),
+            vec![
+                MockTurn {
+                    tool_calls: vec![ToolCall {
+                        id: "w1".to_string(),
+                        name: "read_file".to_string(),
+                        arguments: r#"{"path":"notes.txt"}"#.to_string(),
+                    }],
+                    ..MockTurn::default()
+                },
+                MockTurn {
+                    chunks: vec!["read notes.txt: the answer is 42".to_string()],
+                    ..MockTurn::default()
+                },
+            ],
+        ));
+        let mut assistant = test_advisor_cfg(true);
+        assistant.works_as = wisp_proto::WorksAs::Worker;
+        assistant.on_stuck = false;
+        let cfg = WispConfig {
+            advisor: Some(assistant),
+            ..WispConfig::default()
+        };
+        let req = RunRequest {
+            prompt: "what is the answer in notes.txt?".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 4,
+            ..RunRequest::default()
+        };
+
+        let mut events = Vec::new();
+        let res = run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-worker",
+                req: &req,
+                config: &cfg,
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: main.clone(),
+                main_model: "small".to_string(),
+                gates: InferenceGates::default(),
+                advisor_provider: Some(worker.clone()),
+                lua_worker: None,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |ev| {
+                events.push(ev);
+                Ok(())
+            },
+        )
+        .await?;
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantStarted { works_as: wisp_proto::WorksAs::Worker, trigger, .. }
+                if trigger == "delegate"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolResult { name, .. } if name == "read_file"
+        )));
+        assert!(res.log_events.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantDone { answer, .. } if answer.contains("42")
+        )));
+
+        // Main got `delegate` (not `ask_assistant`) and the worker's report as the tool result.
+        let main_reqs = main.recorded_requests()?;
+        let names = |r: &crate::inference::ChatRequest| -> Vec<String> {
+            r.tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert!(names(&main_reqs[0]).contains(&"delegate".to_string()));
+        assert!(!names(&main_reqs[0]).contains(&"ask_assistant".to_string()));
+        let last = main_reqs.last().ok_or("no requests")?;
+        assert!(
+            last.messages
+                .iter()
+                .any(|m| m.role == "tool" && m.content.contains("the answer is 42"))
+        );
+
+        // The worker had the tools minus the assistant ones, and saw the file content.
+        let worker_reqs = worker.recorded_requests()?;
+        assert_eq!(worker_reqs.len(), 2);
+        assert!(names(&worker_reqs[0]).contains(&"read_file".to_string()));
+        assert!(!names(&worker_reqs[0]).contains(&"delegate".to_string()));
+        assert!(
+            worker_reqs[0].messages[1]
+                .content
+                .contains("Files: notes.txt")
+        );
+        assert!(
+            worker_reqs[1]
+                .messages
+                .iter()
+                .any(|m| m.role == "tool" && m.content.contains("42"))
+        );
         Ok(())
     }
 }

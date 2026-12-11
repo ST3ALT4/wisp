@@ -81,7 +81,7 @@ where
 ///
 /// The summary is a deterministic digest unless a Lua `on_compact` hook returns
 /// `{ summary = "..." }` (for example from `wisp.infer{ role = "fast", ... }`).
-async fn compact_history<F>(
+pub(super) async fn compact_history<F>(
     session_id: &str,
     lua_worker: Option<&Arc<LuaWorker>>,
     sess: &mut PreparedSession,
@@ -250,20 +250,35 @@ where
         ),
         None => None,
     };
-    let rx = assignment.provider.stream_chat(chat_req).await?;
     let sid = input.session_id;
-    let collected = collect_stream_events(rx, |delta| match delta {
-        CollectedDelta::Reasoning(r) => emit(AgentEvent::ReasoningDelta {
-            session_id: sid.to_string(),
-            text: r,
-        }),
-        CollectedDelta::Token(t) => emit(AgentEvent::TokenDelta {
-            session_id: sid.to_string(),
-            text: t,
-        }),
-    })
-    .await?;
+    let streamed = match assignment.provider.stream_chat(chat_req).await {
+        Ok(rx) => {
+            collect_stream_events(rx, |delta| match delta {
+                CollectedDelta::Reasoning(r) => emit(AgentEvent::ReasoningDelta {
+                    session_id: sid.to_string(),
+                    text: r,
+                }),
+                CollectedDelta::Token(t) => emit(AgentEvent::TokenDelta {
+                    session_id: sid.to_string(),
+                    text: t,
+                }),
+            })
+            .await
+        }
+        Err(e) => Err(e),
+    };
     drop(permit);
+    let collected = match streamed {
+        Ok(c) => c,
+        Err(e) => {
+            // Still hand the leased role server back so its lifeline applies; a failed
+            // stream must not leave it running forever.
+            if let Some(lease) = lease {
+                let _ = finish_role_server(&input, lease, &assignment.model, "", sess, emit).await;
+            }
+            return Err(e);
+        }
+    };
 
     if let Some(lease) = lease {
         finish_role_server(
@@ -443,4 +458,126 @@ where
 /// Whether `role` is the main role.
 pub(super) fn is_main(role: &str) -> bool {
     role == MAIN_ROLE
+}
+
+/// Default wrapper for tool results fed back to a model in text mode.
+pub(super) const DEFAULT_TEXT_RESULT_TEMPLATE: &str =
+    "<tool_response name=\"{name}\">\n{output}\n</tool_response>";
+
+/// Run the Lua `on_response` hook on a finished model turn.
+///
+/// The hook sees `{ text, tool_calls, role, step, native_tool_calls }` and may return
+/// `{ text = "...", tool_calls = { { name, arguments, id? }, ... }, text_mode?, result_template? }`.
+/// Returns the result template when the turn is in *text mode*: the hook supplied tool calls
+/// the model wrote as plain text (no native calls), so history must stay plain text too.
+pub(super) async fn apply_response_hook<F>(
+    lua_worker: Option<&Arc<LuaWorker>>,
+    role: &str,
+    step: u32,
+    collected: &mut CollectedTurn,
+    sess: &mut PreparedSession,
+    emit: &mut F,
+) -> Option<String>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    let worker = lua_worker.filter(|w| w.has_hook(HookEvent::OnResponse))?;
+    let native = !collected.tool_calls.is_empty();
+    let payload = serde_json::json!({
+        "text": collected.text,
+        "role": role,
+        "step": step,
+        "native_tool_calls": native,
+        "tool_calls": collected
+            .tool_calls
+            .iter()
+            .map(|tc| serde_json::json!({
+                "id": tc.id,
+                "name": tc.name,
+                "arguments": serde_json::from_str::<Value>(&tc.arguments)
+                    .unwrap_or_else(|_| Value::String(tc.arguments.clone())),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let patch = call_hook_draining(
+        worker,
+        HookEvent::OnResponse,
+        payload,
+        sess.sdk_bridge.as_ref(),
+        &mut SdkDrain {
+            rx: &mut sess.sdk_rx,
+            emit,
+            log_events: &mut sess.log_events,
+        },
+    )
+    .await
+    .ok()
+    .flatten()?;
+
+    if let Some(text) = patch.get("text").and_then(Value::as_str) {
+        collected.text = text.to_string();
+    }
+    let replaced = parse_hook_tool_calls(patch.get("tool_calls"), step);
+    let supplied = replaced.is_some();
+    if let Some(calls) = replaced {
+        collected.tool_calls = calls;
+    }
+    let text_mode = patch
+        .get("text_mode")
+        .and_then(Value::as_bool)
+        .unwrap_or(supplied && !native);
+    (text_mode && !collected.tool_calls.is_empty()).then(|| {
+        patch
+            .get("result_template")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_TEXT_RESULT_TEMPLATE)
+            .to_string()
+    })
+}
+
+/// Parse `tool_calls` returned by `on_response` (`None` = not returned, keep the model's).
+/// An empty Lua table arrives as `{}` and means "no tool calls".
+fn parse_hook_tool_calls(
+    val: Option<&Value>,
+    step: u32,
+) -> Option<Vec<crate::inference::ToolCall>> {
+    let val = val?;
+    if val.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Some(Vec::new());
+    }
+    let calls = val
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let name = c.get("name").and_then(Value::as_str)?.to_string();
+            let arguments = match c.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) if !v.is_null() => {
+                    // An empty Lua table encodes as `{}` or `[]`; both mean "no arguments".
+                    if v.as_array().is_some_and(Vec::is_empty) {
+                        "{}".to_string()
+                    } else {
+                        v.to_string()
+                    }
+                }
+                _ => "{}".to_string(),
+            };
+            let id = c
+                .get("id")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("text_{step}_{i}"), str::to_string);
+            Some(crate::inference::ToolCall {
+                id,
+                name,
+                arguments,
+            })
+        })
+        .collect();
+    Some(calls)
+}
+
+/// Fill a text-mode result template (`{name}`, `{output}`).
+pub(super) fn render_text_result(template: &str, name: &str, output: &str) -> String {
+    template.replace("{name}", name).replace("{output}", output)
 }

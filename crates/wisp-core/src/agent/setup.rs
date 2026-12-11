@@ -16,16 +16,20 @@ use wisp_proto::{
     AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorSnapshot, HostCapabilities, RunRequest,
 };
 
-use super::advisor::{Advisor, ask_advisor_schema};
+use super::advisor::{Advisor, assistant_tool_schema};
 use super::verify::{SdkDrain, build_suffix, call_hook_draining};
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
 use crate::context::budget::ContextBudgeter;
+use crate::context::instructions::{
+    append_to_system_prompt, instructions_event, load_session_instructions,
+};
 use crate::context::prefix::{DEFAULT_AGENT_SYSTEM_PROMPT, PrefixManager};
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, InferenceProvider};
 use crate::lua_bridge::CoreSdkBridge;
 use crate::routing::RoleRegistry;
+use crate::store::ChatTurn;
 use crate::sysprobe::build_pinned_command_with_nice;
 use crate::tools::{ToolExecutor, build_tool_executor, tool_schemas_filtered};
 
@@ -62,6 +66,12 @@ pub(super) struct PrepareSessionParams<'a> {
     pub(super) ide: Arc<Mutex<Option<DynIdeBridge>>>,
     pub(super) child_manager: Arc<ChildLifecycleManager>,
     pub(super) initial_snap: Option<&'a EditorSnapshot>,
+    /// Earlier chat turns to put before this run's prompt.
+    pub(super) prior_chat: &'a [ChatTurn],
+    /// Terminal approver for edits and commands (`None` = IDE or auto-approve only).
+    pub(super) approver: Option<crate::tools::approval::SharedApprover>,
+    /// Journal of file writes for `wisp undo`.
+    pub(super) edit_journal: Option<crate::store::journal::EditJournal>,
 }
 
 pub(super) async fn prepare_agent_session<F>(
@@ -84,6 +94,9 @@ where
         ide,
         child_manager,
         initial_snap,
+        prior_chat,
+        approver,
+        edit_journal,
     } = params;
 
     let advisor = match (config.advisor.as_ref(), advisor_provider) {
@@ -115,13 +128,36 @@ where
         config.tools.enabled.as_deref(),
         &config.tools.disabled,
     );
+    if req.read_only {
+        // Plan mode: don't offer tools that would only be refused.
+        let keep_shell = !config.tools.allow_commands.is_empty();
+        tools.retain(|t| match t["function"]["name"].as_str() {
+            Some("edit_file" | "write_file") => false,
+            Some("run_command") => keep_shell,
+            _ => true,
+        });
+    }
     if advisor.as_ref().is_some_and(Advisor::on_ask) {
-        tools.push(ask_advisor_schema());
+        tools.push(assistant_tool_schema(
+            advisor
+                .as_ref()
+                .map_or(wisp_proto::WorksAs::Thinker, Advisor::works_as),
+        ));
     }
     let mut lua_tool_names = BTreeSet::new();
     if let Some(worker) = lua_worker {
         let state = worker.loaded_state().await;
         for lt in state.tools {
+            // Lua tools obey the same `tools.enabled` / `tools.disabled` lists as built-ins.
+            let allowed = config
+                .tools
+                .enabled
+                .as_ref()
+                .is_none_or(|list| list.contains(&lt.name))
+                && !config.tools.disabled.contains(&lt.name);
+            if !allowed {
+                continue;
+            }
             lua_tool_names.insert(lt.name.clone());
             tools.push(serde_json::json!({
                 "type": "function",
@@ -142,7 +178,10 @@ where
         harness_cpus,
         auto_approve,
         nice_level,
-    );
+    )
+    .with_approver(approver)
+    .with_journal(edit_journal)
+    .with_read_only(req.read_only);
 
     let (sdk_tx, mut sdk_rx) = mpsc::channel::<AgentEvent>(64);
     let sdk_bridge = Arc::new(CoreSdkBridge {
@@ -219,6 +258,15 @@ where
         system_prompt.push('\n');
         system_prompt.push_str(append.trim());
     }
+    // Project instructions live in the static system prompt, so they stay in the KV prefix
+    // for the whole session instead of being re-sent with every turn.
+    let instructions = load_session_instructions(config, &req.cwd, profile.max_num_ctx);
+    append_to_system_prompt(&mut system_prompt, &instructions);
+    if !instructions.sources.is_empty() {
+        let ev = instructions_event(session_id, &instructions);
+        emit(ev.clone())?;
+        log_events.push(ev);
+    }
 
     let prefix = PrefixManager::new(system_prompt, tools, config.models.primary_slot);
     let budgeter =
@@ -232,6 +280,12 @@ where
     };
     let full_prompt = config.prompt.format_user_prompt(&raw_prompt);
     let mut messages = prefix.build_initial_messages(&full_prompt, &suffix);
+    // Earlier turns of a continued chat go between the system prompt and this prompt.
+    let prior = prior_chat.iter().map(|t| match t.role.as_str() {
+        "assistant" => ChatMessage::assistant(t.content.clone(), None, Vec::new()),
+        _ => ChatMessage::user(t.content.clone()),
+    });
+    messages.splice(1..1, prior);
 
     if let Some(worker) = lua_worker
         && worker.has_hook(HookEvent::PrePrompt)

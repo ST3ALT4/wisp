@@ -7,18 +7,25 @@ use tokio::sync::{Mutex, Semaphore};
 use wisp_ide::DynIdeBridge;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
-use wisp_proto::{AdaptiveProfile, AgentEvent};
+use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, InferenceStats, WorksAs};
 
-use super::advisor::{ASK_ADVISOR_TOOL, AdviceTrigger, STUCK_AFTER_FAILURES};
+use super::advisor::{
+    ASK_ADVISOR_TOOL, ASK_ASSISTANT_TOOL, AdviceTrigger, Advisor, DELEGATE_TOOL,
+    STUCK_AFTER_FAILURES,
+};
 use super::setup::PreparedSession;
-use super::step::is_main;
+use super::step::{is_main, render_text_result};
 use super::verify::{
     SdkDrain, VerifyContext, apply_pre_tool_hook, call_hook_draining, verify_after_edits,
 };
+use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
+use crate::context::budget::{
+    DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, truncate_tool_output,
+};
 use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
-use crate::inference::{ChatMessage, ToolCall};
+use crate::inference::{ChatMessage, ToolCall, collect_stream_events};
 use crate::lua_bridge::drain_sdk_events;
 
 pub(super) struct ToolDispatchInput<'a> {
@@ -32,6 +39,9 @@ pub(super) struct ToolDispatchInput<'a> {
     pub(super) role: &'a str,
     pub(super) tool_calls: &'a [ToolCall],
     pub(super) inference_semaphore: &'a Semaphore,
+    pub(super) child_mgr: &'a ChildLifecycleManager,
+    /// Text mode: wrap all results in this template and send them as one user message.
+    pub(super) text_results: Option<&'a str>,
 }
 
 pub(super) async fn dispatch_tool_calls<F>(
@@ -45,6 +55,7 @@ where
 {
     let mut edited_files = Vec::new();
     let mut last_failure: Option<String> = None;
+    let mut text_batch: Vec<String> = Vec::new();
     for tc in input.tool_calls {
         let mut active_call = tc.clone();
         let ev_tc = AgentEvent::ToolCallObserved {
@@ -77,7 +88,14 @@ where
         let (output_text, truncated, summary) = if let Some(reason) = denied_reason {
             let msg = format!("tool_denied: {reason}");
             (msg.clone(), false, msg)
-        } else if active_call.name == ASK_ADVISOR_TOOL && sess.advisor.is_some() {
+        } else if matches!(
+            active_call.name.as_str(),
+            ASK_ADVISOR_TOOL | ASK_ASSISTANT_TOOL
+        ) && sess
+            .advisor
+            .as_ref()
+            .is_some_and(|a| a.works_as() == WorksAs::Thinker)
+        {
             let question = serde_json::from_str::<Value>(&active_call.arguments)
                 .ok()
                 .and_then(|v| {
@@ -87,7 +105,35 @@ where
                 })
                 .unwrap_or_else(|| active_call.arguments.clone());
             let advice = consult_advisor(&input, AdviceTrigger::Ask, &question, sess, emit).await?;
-            (advice, false, "advisor answered".to_string())
+            (advice, false, "assistant answered".to_string())
+        } else if active_call.name == DELEGATE_TOOL
+            && sess
+                .advisor
+                .as_ref()
+                .is_some_and(|a| a.works_as() == WorksAs::Worker)
+        {
+            let args: Value = serde_json::from_str(&active_call.arguments).unwrap_or_default();
+            let task = args
+                .get("task")
+                .and_then(Value::as_str)
+                .map_or_else(|| active_call.arguments.clone(), str::to_string);
+            let files: Vec<String> = args
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let report = delegate_to_worker(&input, &task, &files, sess, emit).await?;
+            for f in report.edited_files {
+                if !edited_files.contains(&f) {
+                    edited_files.push(f);
+                }
+            }
+            (report.text, false, "worker finished".to_string())
         } else if sess.lua_tool_names.contains(&active_call.name)
             && let Some(worker) = input.lua_worker
         {
@@ -106,7 +152,15 @@ where
                         .and_then(Value::as_str)
                         .map(ToString::to_string)
                         .unwrap_or_else(|| res.to_string());
-                    (out, false, format!("lua tool {} ok", active_call.name))
+                    // Same head+tail bound as built-in tools, so a chatty Lua tool can't
+                    // flood the context window.
+                    let (out, truncated) = truncate_tool_output(
+                        &out,
+                        DEFAULT_HEAD_LINES,
+                        DEFAULT_TAIL_LINES,
+                        DEFAULT_MAX_TOOL_BYTES,
+                    );
+                    (out, truncated, format!("lua tool {} ok", active_call.name))
                 }
                 Err(err) => (
                     format!("tool_error: {err}"),
@@ -166,51 +220,67 @@ where
         emit(ev_res.clone())?;
         sess.log_events.push(ev_res);
 
-        let tool_suffix = if !edited_files.is_empty() && input.config.verify.auto_verify {
-            let verify_out = verify_after_edits(
-                VerifyContext {
-                    cwd: input.cwd,
-                    config: input.config,
-                    profile: input.profile,
-                    harness_cpus: input.harness_cpus,
-                    nice_level: sess.nice_level,
-                    edited_files: &edited_files,
-                    prior_has_lsp_diagnostics: sess.has_lsp_diagnostics,
-                    ide: input.ide,
-                    lua_worker: input.lua_worker,
-                    sdk: sess.sdk_bridge.as_ref(),
-                },
-                &mut SdkDrain {
-                    rx: &mut sess.sdk_rx,
-                    emit,
-                    log_events: &mut sess.log_events,
-                },
-            )
-            .await;
-            sess.has_lsp_diagnostics = verify_out.has_lsp_diagnostics;
-            if verify_out.failed {
-                *repair_attempt += 1;
-                if is_main(input.role) {
-                    sess.verify_fail_streak += 1;
-                }
-                last_failure = verify_out
-                    .suffix
-                    .as_ref()
-                    .and_then(|sfx| sfx.diagnostics.clone());
-            } else {
-                sess.verify_fail_streak = 0;
+        match input.text_results {
+            Some(template) => text_batch.push(render_text_result(
+                template,
+                &active_call.name,
+                &output_text,
+            )),
+            None => {
+                PrefixManager::push_tool_result(
+                    &mut sess.messages,
+                    active_call.id,
+                    output_text,
+                    None,
+                );
             }
-            verify_out.suffix
-        } else {
-            None
-        };
+        }
+    }
+    if !text_batch.is_empty() {
+        // One user message for the whole turn keeps strict user/assistant alternation.
+        sess.messages.push(ChatMessage::user(text_batch.join("\n")));
+    }
 
-        PrefixManager::push_tool_result(
-            &mut sess.messages,
-            active_call.id,
-            output_text,
-            tool_suffix.as_ref(),
-        );
+    // Verify once per turn, after every call has run, and report on the newest tool result.
+    if !edited_files.is_empty() && input.config.verify.auto_verify {
+        let verify_out = verify_after_edits(
+            VerifyContext {
+                cwd: input.cwd,
+                config: input.config,
+                profile: input.profile,
+                harness_cpus: input.harness_cpus,
+                nice_level: sess.nice_level,
+                edited_files: &edited_files,
+                prior_has_lsp_diagnostics: sess.has_lsp_diagnostics,
+                ide: input.ide,
+                lua_worker: input.lua_worker,
+                sdk: sess.sdk_bridge.as_ref(),
+            },
+            &mut SdkDrain {
+                rx: &mut sess.sdk_rx,
+                emit,
+                log_events: &mut sess.log_events,
+            },
+        )
+        .await;
+        sess.has_lsp_diagnostics = verify_out.has_lsp_diagnostics;
+        if verify_out.failed {
+            *repair_attempt += 1;
+            if is_main(input.role) {
+                sess.verify_fail_streak += 1;
+            }
+            last_failure = verify_out
+                .suffix
+                .as_ref()
+                .and_then(|sfx| sfx.diagnostics.clone());
+        } else {
+            // A clean verify ends the repair cycle, so effort escalation stops too.
+            *repair_attempt = 0;
+            sess.verify_fail_streak = 0;
+        }
+        if let Some(sfx) = verify_out.suffix.as_ref() {
+            PrefixManager::append_suffix_to_last(&mut sess.messages, sfx);
+        }
     }
 
     if sess.verify_fail_streak >= STUCK_AFTER_FAILURES
@@ -226,12 +296,92 @@ where
         };
         let advice = consult_advisor(&input, AdviceTrigger::Stuck, &question, sess, emit).await?;
         sess.messages
-            .push(ChatMessage::user(format!("[advisor] {advice}")));
+            .push(ChatMessage::user(format!("[assistant] {advice}")));
     }
     Ok(())
 }
 
-/// Consult the advisor, emit start/finish events, and let `on_advice` replace the advice.
+/// Child id of an assistant server started per call (`roles.assistant.after`).
+const ASSISTANT_CHILD_ID: &str = "role:assistant";
+
+/// Start the assistant's own server for this call when `after` asks for on-demand loading.
+/// Returns the lifeline to apply afterwards (`None` = it stays loaded as usual).
+async fn lease_assistant_server<F>(
+    input: &ToolDispatchInput<'_>,
+    assistant: &mut Advisor,
+    sess: &mut PreparedSession,
+    emit: &mut F,
+) -> Result<Option<ChildLifelinePolicy>, CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    let Some((policy, backend)) = assistant.on_demand() else {
+        return Ok(None);
+    };
+    let model = assistant.model().to_string();
+    let acq = input
+        .child_mgr
+        .acquire_child(ChildAcquireRequest {
+            child_id: ASSISTANT_CHILD_ID,
+            role: "assistant",
+            model: &model,
+            slot_id: 0,
+            lifeline: policy,
+            config: input.config,
+            backend: Some(backend),
+            provider: assistant.provider(),
+        })
+        .await?;
+    assistant.set_provider(acq.provider);
+    if acq.newly_spawned {
+        let ev = AgentEvent::ChildSpawned {
+            session_id: input.session_id.to_string(),
+            child_id: acq.child_id,
+            role: acq.role,
+            model: acq.model,
+            managed_pid: acq.managed_pid,
+        };
+        emit(ev.clone())?;
+        sess.log_events.push(ev);
+    }
+    Ok(Some(policy))
+}
+
+/// Apply `after` once the call is done (unload, keep warm, or keep).
+async fn release_assistant_server<F>(
+    input: &ToolDispatchInput<'_>,
+    policy: ChildLifelinePolicy,
+    sess: &mut PreparedSession,
+    emit: &mut F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    let ev = match input
+        .child_mgr
+        .finish_child(ASSISTANT_CHILD_ID, policy)
+        .await
+    {
+        Some(ChildFinishOutcome::Waiting { model, lifeline }) => AgentEvent::ChildWaiting {
+            session_id: input.session_id.to_string(),
+            child_id: ASSISTANT_CHILD_ID.to_string(),
+            model,
+            lifeline,
+        },
+        Some(ChildFinishOutcome::Released { model, reason }) => AgentEvent::ChildReleased {
+            session_id: input.session_id.to_string(),
+            child_id: ASSISTANT_CHILD_ID.to_string(),
+            model,
+            reason,
+        },
+        Some(ChildFinishOutcome::StillInUse) | None => return Ok(()),
+    };
+    emit(ev.clone())?;
+    sess.log_events.push(ev);
+    Ok(())
+}
+
+/// Ask a thinker assistant, emit start/finish events, and let `on_advice` replace the advice.
 async fn consult_advisor<F>(
     input: &ToolDispatchInput<'_>,
     trigger: AdviceTrigger,
@@ -243,18 +393,30 @@ where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
     let Some(mut advisor) = sess.advisor.take() else {
-        return Ok("no advisor configured".to_string());
+        return Ok("no assistant configured".to_string());
     };
     let model = advisor.model().to_string();
-    emit(AgentEvent::AdvisorStarted {
+    emit(AgentEvent::AssistantStarted {
         session_id: input.session_id.to_string(),
+        works_as: WorksAs::Thinker,
         trigger: trigger.as_str().to_string(),
         model: model.clone(),
     })?;
+
+    let lease = match lease_assistant_server(input, &mut advisor, sess, emit).await {
+        Ok(lease) => lease,
+        Err(e) => {
+            sess.advisor = Some(advisor);
+            return Err(e);
+        }
+    };
     let result = advisor
         .consult(question, &sess.messages, input.inference_semaphore)
         .await;
     sess.advisor = Some(advisor);
+    if let Some(policy) = lease {
+        release_assistant_server(input, policy, sess, emit).await?;
+    }
     let outcome = result?;
     let mut advice = outcome.text;
 
@@ -265,6 +427,7 @@ where
             worker,
             HookEvent::OnAdvice,
             serde_json::json!({
+                "works_as": "thinker",
                 "trigger": trigger.as_str(),
                 "model": model,
                 "question": question,
@@ -283,15 +446,253 @@ where
         advice = replaced.to_string();
     }
 
-    let ev = AgentEvent::AdvisorConsulted {
+    let ev = AgentEvent::AssistantDone {
         session_id: input.session_id.to_string(),
+        works_as: WorksAs::Thinker,
         trigger: trigger.as_str().to_string(),
         model,
         question: question.to_string(),
-        advice: advice.clone(),
+        answer: advice.clone(),
         stats: outcome.stats,
     };
     emit(ev.clone())?;
     sess.log_events.push(ev);
     Ok(advice)
+}
+
+/// What a worker did with a delegated task.
+struct WorkerReport {
+    /// Text main gets back as the tool result.
+    text: String,
+    /// Files the worker edited (main verifies them as if it had edited them).
+    edited_files: Vec<String>,
+}
+
+/// Hand a task to a worker assistant: it runs up to `max_steps` turns on its own model with
+/// main's tools (not the assistant tools), then reports back.
+async fn delegate_to_worker<F>(
+    input: &ToolDispatchInput<'_>,
+    task: &str,
+    files: &[String],
+    sess: &mut PreparedSession,
+    emit: &mut F,
+) -> Result<WorkerReport, CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    let Some(mut worker) = sess.advisor.take() else {
+        return Ok(WorkerReport {
+            text: "no assistant configured".to_string(),
+            edited_files: Vec::new(),
+        });
+    };
+    if !worker.take_task() {
+        sess.advisor = Some(worker);
+        return Ok(WorkerReport {
+            text: "assistant budget used for this run; do the task yourself.".to_string(),
+            edited_files: Vec::new(),
+        });
+    }
+    let model = worker.model().to_string();
+    emit(AgentEvent::AssistantStarted {
+        session_id: input.session_id.to_string(),
+        works_as: WorksAs::Worker,
+        trigger: "delegate".to_string(),
+        model: model.clone(),
+    })?;
+
+    let lease = match lease_assistant_server(input, &mut worker, sess, emit).await {
+        Ok(lease) => lease,
+        Err(e) => {
+            sess.advisor = Some(worker);
+            return Err(e);
+        }
+    };
+    let result = run_worker_turns(input, &worker, task, files, sess, emit).await;
+    sess.advisor = Some(worker);
+    if let Some(policy) = lease {
+        release_assistant_server(input, policy, sess, emit).await?;
+    }
+    let (report, stats) = result?;
+
+    let ev = AgentEvent::AssistantDone {
+        session_id: input.session_id.to_string(),
+        works_as: WorksAs::Worker,
+        trigger: "delegate".to_string(),
+        model,
+        question: task.to_string(),
+        answer: report.text.clone(),
+        stats,
+    };
+    emit(ev.clone())?;
+    sess.log_events.push(ev);
+    Ok(report)
+}
+
+/// The worker's own tool loop. Its tool calls and edits show up as normal events (and go
+/// through the same approvals); its text is not streamed as main's answer.
+async fn run_worker_turns<F>(
+    input: &ToolDispatchInput<'_>,
+    worker: &Advisor,
+    task: &str,
+    files: &[String],
+    sess: &mut PreparedSession,
+    emit: &mut F,
+) -> Result<(WorkerReport, Option<InferenceStats>), CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    let tools: Arc<Vec<Value>> = Arc::new(
+        sess.prefix
+            .tools()
+            .iter()
+            .filter(|t| {
+                !matches!(
+                    t["function"]["name"].as_str(),
+                    Some(ASK_ADVISOR_TOOL | ASK_ASSISTANT_TOOL | DELEGATE_TOOL)
+                )
+            })
+            // Lua tools run in main's hook context; the worker sticks to the built-in ones.
+            .filter(|t| {
+                t["function"]["name"]
+                    .as_str()
+                    .is_none_or(|n| !sess.lua_tool_names.contains(n))
+            })
+            .cloned()
+            .collect(),
+    );
+    let mut brief = task.trim().to_string();
+    if !files.is_empty() {
+        brief.push_str("\n\nFiles: ");
+        brief.push_str(&files.join(", "));
+    }
+    let mut messages = vec![
+        ChatMessage::system(Advisor::worker_system_prompt(sess.prefix.system_prompt())),
+        ChatMessage::user(brief),
+    ];
+    let mut edited_files: Vec<String> = Vec::new();
+    let mut stats = None;
+    let mut final_text = None;
+
+    for _ in 0..worker.max_steps() {
+        let req = worker.worker_request(&messages, Arc::clone(&tools), sess.budgeter.max_num_ctx());
+        let permit = input
+            .inference_semaphore
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?;
+        let rx = worker.provider().stream_chat(req).await?;
+        let collected = collect_stream_events(rx, |_| Ok(())).await?;
+        drop(permit);
+        stats = collected.stats.or(stats);
+
+        if collected.tool_calls.is_empty() {
+            final_text = Some(collected.text.trim().to_string());
+            break;
+        }
+        PrefixManager::push_assistant_turn(
+            &mut messages,
+            collected.text,
+            None,
+            collected.tool_calls.clone(),
+        );
+        for call in &collected.tool_calls {
+            let ev = AgentEvent::ToolCallObserved {
+                session_id: input.session_id.to_string(),
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments_json: call.arguments.clone(),
+            };
+            emit(ev.clone())?;
+            sess.log_events.push(ev);
+
+            // The worker is held to the same Lua policy as main: `pre_tool_call` may deny or
+            // rewrite the call, and `post_edit` sees every applied edit.
+            let mut call = call.clone();
+            let denied = if let Some(worker) = input.lua_worker
+                && worker.has_hook(HookEvent::PreToolCall)
+            {
+                apply_pre_tool_hook(
+                    worker,
+                    &mut call,
+                    sess.sdk_bridge.as_ref(),
+                    &mut SdkDrain {
+                        rx: &mut sess.sdk_rx,
+                        emit,
+                        log_events: &mut sess.log_events,
+                    },
+                )
+                .await
+            } else {
+                None
+            };
+            let outcome = if let Some(reason) = denied {
+                let msg = format!("tool_denied: {reason}");
+                crate::tools::ToolExecutionOutcome {
+                    output: msg.clone(),
+                    truncated: false,
+                    summary: msg,
+                    edit_info: None,
+                }
+            } else {
+                let mut ide_guard = input.ide.lock().await;
+                sess.executor.execute(&call, ide_guard.as_deref_mut()).await
+            };
+            if let Some((file, hunks, applied)) = outcome.edit_info {
+                if applied && !edited_files.contains(&file) {
+                    edited_files.push(file.clone());
+                }
+                if applied
+                    && let Some(worker) = input.lua_worker
+                    && worker.has_hook(HookEvent::PostEdit)
+                {
+                    let _ = call_hook_draining(
+                        worker,
+                        HookEvent::PostEdit,
+                        serde_json::json!({ "file": file, "hunks": hunks }),
+                        sess.sdk_bridge.as_ref(),
+                        &mut SdkDrain {
+                            rx: &mut sess.sdk_rx,
+                            emit,
+                            log_events: &mut sess.log_events,
+                        },
+                    )
+                    .await;
+                }
+                let ev = AgentEvent::EditProposed {
+                    session_id: input.session_id.to_string(),
+                    file,
+                    hunks,
+                    applied,
+                    summary: outcome.summary.clone(),
+                };
+                emit(ev.clone())?;
+                sess.log_events.push(ev);
+            }
+            let ev = AgentEvent::ToolResult {
+                session_id: input.session_id.to_string(),
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                truncated: outcome.truncated,
+                summary: outcome.summary,
+            };
+            emit(ev.clone())?;
+            sess.log_events.push(ev);
+            PrefixManager::push_tool_result(&mut messages, call.id.clone(), outcome.output, None);
+        }
+    }
+
+    let mut text = match final_text {
+        Some(t) if !t.is_empty() => t,
+        Some(_) => "(the worker finished without a report)".to_string(),
+        None => format!(
+            "(the worker stopped after {} steps without finishing)",
+            worker.max_steps()
+        ),
+    };
+    if !edited_files.is_empty() {
+        text.push_str("\n\nFiles changed: ");
+        text.push_str(&edited_files.join(", "));
+    }
+    Ok((WorkerReport { text, edited_files }, stats))
 }
