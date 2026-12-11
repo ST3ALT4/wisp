@@ -1,0 +1,410 @@
+//! `wisp chat`: a continuous terminal conversation with the agent.
+//!
+//! Every message is an ordinary `run` that continues the previous session, so approvals,
+//! `wisp undo`, project instructions and the session log all work as in `wisp run`.
+//! `/commands` mirror wisp.nvim's prompt commands. Ctrl-C stops the current reply (the partial
+//! run is saved and the chat continues from it); at an empty prompt it exits.
+
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, bail};
+use uuid::Uuid;
+use wisp_core::config::WispConfig;
+use wisp_core::daemon::call_unix_stream_sync_replying;
+use wisp_proto::{AgentEvent, RpcMethod, RpcPayload, RpcRequest, RunRequest, WorksAs};
+
+use super::exec::{ask_on_tty, can_prompt, render_rpc_event};
+use crate::client::{connect_or_spawn_sync, current_cwd_string, execute_streaming_rpc};
+use crate::output::CliOutput;
+
+/// Options for `wisp chat`.
+pub(crate) struct ChatArgs {
+    pub(crate) auto_approve: bool,
+    pub(crate) max_steps: Option<u32>,
+    pub(crate) no_daemon: bool,
+    pub(crate) continue_session: Option<String>,
+    pub(crate) plan: bool,
+}
+
+/// What carries over from one message to the next.
+#[derive(Debug, Default, PartialEq)]
+struct ChatState {
+    /// Session the next message continues (`None` = a fresh chat).
+    session: Option<String>,
+    /// Role → model overrides chosen with `/model`.
+    roles: BTreeMap<String, String>,
+    /// Fold the chat into a summary on the next message (after a model switch).
+    compact_next: bool,
+    /// Assistant mode chosen with `/assistant`.
+    assistant: Option<WorksAs>,
+    /// Plan mode: no edits, only `tools.allow_commands` run.
+    read_only: bool,
+}
+
+/// Result of a `/command`.
+#[derive(Debug, PartialEq)]
+enum CommandOutcome {
+    Exit,
+    Undo,
+    Message(String),
+}
+
+const HELP: &str = "\
+/model <model>          switch main's model (or /model assistant=<model>); compacts the chat
+/assistant thinker|worker  how the assistant helps main
+/plan                   toggle plan mode: read and explain only, no edits
+/undo                   revert the files the last reply changed
+/new                    start a fresh chat
+/session                show the current session id
+/exit                   quit (also Ctrl-D, or Ctrl-C at an empty prompt)
+End a line with \\ to continue the message on the next line. @path attaches a file.";
+
+/// Apply a `/command` to the chat state.
+fn handle_command(line: &str, state: &mut ChatState) -> CommandOutcome {
+    let mut parts = line.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or_default();
+    let arg = parts.next().unwrap_or_default().trim();
+    match cmd {
+        "/exit" | "/quit" | "/q" => CommandOutcome::Exit,
+        "/help" | "/?" => CommandOutcome::Message(HELP.to_string()),
+        "/new" | "/clear" => {
+            state.session = None;
+            state.compact_next = false;
+            CommandOutcome::Message("started a fresh chat".to_string())
+        }
+        "/session" => CommandOutcome::Message(
+            state
+                .session
+                .clone()
+                .unwrap_or_else(|| "no session yet".to_string()),
+        ),
+        "/undo" => CommandOutcome::Undo,
+        "/plan" => {
+            state.read_only = match arg {
+                "on" => true,
+                "off" => false,
+                _ => !state.read_only,
+            };
+            CommandOutcome::Message(if state.read_only {
+                "plan mode on: no edits, only allow-listed commands".to_string()
+            } else {
+                "plan mode off".to_string()
+            })
+        }
+        "/model" => {
+            if arg.is_empty() {
+                return CommandOutcome::Message(
+                    "usage: /model <model> or /model <role>=<model>".to_string(),
+                );
+            }
+            let (role, model) = arg
+                .split_once('=')
+                .map_or(("main", arg), |(r, m)| (r.trim(), m.trim()));
+            if role.is_empty() || model.is_empty() {
+                return CommandOutcome::Message("usage: /model <role>=<model>".to_string());
+            }
+            state.roles.insert(role.to_string(), model.to_string());
+            // A different model can't reuse the old KV cache or may not share its chat
+            // template, so the chat so far is folded into a summary first.
+            state.compact_next = state.session.is_some();
+            CommandOutcome::Message(format!("{role} → {model} (from the next message)"))
+        }
+        "/assistant" => match arg {
+            "thinker" => {
+                state.assistant = Some(WorksAs::Thinker);
+                CommandOutcome::Message("assistant works as thinker".to_string())
+            }
+            "worker" => {
+                state.assistant = Some(WorksAs::Worker);
+                CommandOutcome::Message("assistant works as worker".to_string())
+            }
+            _ => CommandOutcome::Message("usage: /assistant thinker|worker".to_string()),
+        },
+        _ => CommandOutcome::Message(format!("unknown command {cmd}; /help lists them")),
+    }
+}
+
+/// Socket of the reply in flight, so Ctrl-C can stop just that reply.
+#[derive(Clone, Default)]
+struct Interrupt {
+    active: Arc<Mutex<Option<StdUnixStream>>>,
+    fired: Arc<AtomicBool>,
+}
+
+impl Interrupt {
+    /// Listen for Ctrl-C on a background thread: stop the active reply, or exit when idle.
+    fn install() -> Self {
+        let this = Self::default();
+        let handle = this.clone();
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                while tokio::signal::ctrl_c().await.is_ok() {
+                    let active = handle.active.lock().ok().and_then(|mut a| a.take());
+                    match active {
+                        Some(stream) => {
+                            handle.fired.store(true, Ordering::SeqCst);
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        None => {
+                            eprintln!();
+                            std::process::exit(130);
+                        }
+                    }
+                }
+            });
+        });
+        this
+    }
+
+    fn arm(&self, stream: StdUnixStream) {
+        self.fired.store(false, Ordering::SeqCst);
+        if let Ok(mut a) = self.active.lock() {
+            *a = Some(stream);
+        }
+    }
+
+    fn disarm(&self) -> bool {
+        if let Ok(mut a) = self.active.lock() {
+            *a = None;
+        }
+        self.fired.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) fn cmd_chat(config: &WispConfig, args: ChatArgs, out: &CliOutput) -> Result<()> {
+    if out.as_json {
+        bail!("wisp chat is interactive; use `wisp --json run` for machine output");
+    }
+    if !io::stdin().is_terminal() {
+        bail!("wisp chat needs a terminal; use `wisp run` for scripts and pipes");
+    }
+    let interrupt = Interrupt::install();
+    let mut state = ChatState {
+        session: args.continue_session.clone(),
+        read_only: args.plan,
+        ..ChatState::default()
+    };
+    eprintln!("wisp chat · /help for commands · Ctrl-D to quit");
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        let label = if state.read_only { "plan" } else { "wisp" };
+        let Some(message) = read_message(&mut lines, label)? else {
+            eprintln!();
+            return Ok(());
+        };
+        let message = message.trim();
+        if message.is_empty() {
+            continue;
+        }
+        if message.starts_with('/') {
+            match handle_command(message, &mut state) {
+                CommandOutcome::Exit => return Ok(()),
+                CommandOutcome::Message(text) => eprintln!("{text}"),
+                CommandOutcome::Undo => {
+                    if let Err(e) =
+                        super::undo::cmd_undo(config, state.session.clone(), false, false, out)
+                    {
+                        eprintln!("{e}");
+                    }
+                }
+            }
+            continue;
+        }
+        run_turn(config, &args, &mut state, message, &interrupt, out);
+    }
+}
+
+/// Read one message: a line, joined with the next while it ends in `\`. `None` at EOF.
+fn read_message(
+    lines: &mut impl Iterator<Item = io::Result<String>>,
+    label: &str,
+) -> Result<Option<String>> {
+    let mut message = String::new();
+    loop {
+        if message.is_empty() {
+            eprint!("{label}> ");
+        } else {
+            eprint!("...> ");
+        }
+        io::stderr().flush()?;
+        let Some(line) = lines.next() else {
+            return Ok((!message.is_empty()).then_some(message));
+        };
+        let line = line?;
+        match line.strip_suffix('\\') {
+            Some(head) => {
+                message.push_str(head);
+                message.push('\n');
+            }
+            None => {
+                message.push_str(&line);
+                return Ok(Some(message));
+            }
+        }
+    }
+}
+
+/// Send one message as a `run` continuing the chat, streaming the reply.
+fn run_turn(
+    config: &WispConfig,
+    args: &ChatArgs,
+    state: &mut ChatState,
+    message: &str,
+    interrupt: &Interrupt,
+    out: &CliOutput,
+) {
+    let cwd = current_cwd_string();
+    let prompt = wisp_core::context::mentions::expand_mentions(message, std::path::Path::new(&cwd));
+    let req = RpcRequest::new(
+        Uuid::new_v4().to_string(),
+        RpcMethod::Run(RunRequest {
+            prompt,
+            cwd,
+            ide_socket: config.ide.socket.clone(),
+            auto_approve: args.auto_approve,
+            max_steps: args.max_steps.map_or(0, |v| v.clamp(1, 24)),
+            continue_session: state.session.clone(),
+            compact: state.compact_next && state.session.is_some(),
+            roles: state.roles.clone(),
+            assistant_works_as: state.assistant,
+            read_only: state.read_only,
+            interactive_approval: !args.auto_approve && can_prompt(),
+            ..RunRequest::default()
+        }),
+    );
+
+    let mut stdout = io::stdout();
+    let mut mid_line = false;
+    let mut started: Option<String> = None;
+    let mut on_event = |ev: AgentEvent| -> Result<Option<RpcMethod>> {
+        if let AgentEvent::SessionStarted { session_id, .. } = &ev {
+            started = Some(session_id.clone());
+        }
+        if let AgentEvent::ApprovalRequested {
+            approval_id,
+            kind,
+            summary,
+            detail,
+            ..
+        } = &ev
+        {
+            if mid_line {
+                writeln!(stdout)?;
+                mid_line = false;
+            }
+            let decision = ask_on_tty(out, kind, summary, detail);
+            return Ok(Some(RpcMethod::ApprovalReply {
+                approval_id: approval_id.clone(),
+                decision,
+            }));
+        }
+        render_rpc_event(&ev, out, &mut stdout, &mut mid_line).map(|()| None)
+    };
+
+    let result = if args.no_daemon {
+        // In-process runs can't be interrupted separately: Ctrl-C quits the chat.
+        execute_streaming_rpc(config, &req, true, &mut on_event)
+    } else {
+        stream_interruptibly(config, &req, interrupt, &mut on_event)
+    };
+    let interrupted = interrupt.disarm();
+    if mid_line {
+        let _ = writeln!(stdout);
+    }
+    // The run (even an interrupted or failed one) saved its chat under the started id.
+    if started.is_some() {
+        state.session = started;
+        state.compact_next = false;
+    }
+    match result {
+        Ok(RpcPayload::RunDone { session_id, .. }) => state.session = Some(session_id),
+        Ok(_) => {}
+        Err(_) if interrupted => eprintln!("interrupted; the chat continues from what was said"),
+        Err(e) => eprintln!("error: {e}"),
+    }
+}
+
+fn stream_interruptibly(
+    config: &WispConfig,
+    req: &RpcRequest,
+    interrupt: &Interrupt,
+    on_event: &mut impl FnMut(AgentEvent) -> Result<Option<RpcMethod>>,
+) -> Result<RpcPayload> {
+    let stream = connect_or_spawn_sync(config)?;
+    interrupt.arm(stream.try_clone()?);
+    call_unix_stream_sync_replying(stream, req, |ev| {
+        on_event(ev).map_err(|e| wisp_core::error::CoreError::Inference(e.to_string()))
+    })
+    .map_err(anyhow::Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_switch_compacts_only_an_existing_chat() {
+        let mut state = ChatState::default();
+        handle_command("/model qwen-7b", &mut state);
+        assert_eq!(state.roles.get("main").map(String::as_str), Some("qwen-7b"));
+        assert!(!state.compact_next, "nothing to compact yet");
+
+        state.session = Some("s1".to_string());
+        handle_command("/model assistant = big", &mut state);
+        assert_eq!(
+            state.roles.get("assistant").map(String::as_str),
+            Some("big")
+        );
+        assert!(state.compact_next);
+    }
+
+    #[test]
+    fn commands_update_state() {
+        let mut state = ChatState {
+            session: Some("s1".to_string()),
+            compact_next: true,
+            ..ChatState::default()
+        };
+        assert_eq!(
+            handle_command("/new", &mut state),
+            CommandOutcome::Message("started a fresh chat".to_string())
+        );
+        assert_eq!(state.session, None);
+        assert!(!state.compact_next);
+        handle_command("/assistant worker", &mut state);
+        assert_eq!(state.assistant, Some(WorksAs::Worker));
+        assert_eq!(handle_command("/exit", &mut state), CommandOutcome::Exit);
+        assert_eq!(handle_command("/undo", &mut state), CommandOutcome::Undo);
+        assert!(
+            matches!(handle_command("/nope", &mut state), CommandOutcome::Message(m) if m.contains("unknown"))
+        );
+    }
+
+    #[test]
+    fn backslash_continues_a_message() -> Result<()> {
+        let mut input = vec![
+            Ok("fix the bug \\".to_string()),
+            Ok("in parse()".to_string()),
+        ]
+        .into_iter();
+        assert_eq!(
+            read_message(&mut input, "wisp")?,
+            Some("fix the bug \nin parse()".to_string())
+        );
+        assert_eq!(read_message(&mut input, "wisp")?, None);
+        Ok(())
+    }
+}

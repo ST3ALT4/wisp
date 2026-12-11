@@ -44,12 +44,46 @@ pub(crate) enum Commands {
         /// Connect to an editor over this Unix socket.
         #[arg(long)]
         ide_socket: Option<String>,
-        /// Apply edits and safe commands without asking.
+        /// Apply every edit and run every shell command without asking (no command filtering).
         #[arg(long)]
         auto_approve: bool,
         /// Stop after this many agent steps (1-24).
         #[arg(long)]
         max_steps: Option<u32>,
+        /// Continue the chat of this session (its id is in `session_started` / `wisp sessions`).
+        #[arg(long = "continue", value_name = "SESSION_ID")]
+        continue_session: Option<String>,
+        /// Fold the continued chat into one summary first (e.g. after switching models).
+        #[arg(long, requires = "continue_session")]
+        compact: bool,
+        /// Run a role on another model: `main=<model>` or `assistant=<model>` (repeatable).
+        /// The role's previous model is unloaded and the new one loaded.
+        #[arg(long = "role", value_name = "ROLE=MODEL", value_parser = parse_role_model)]
+        roles: Vec<(String, String)>,
+        /// Run the assistant as `thinker` (main asks it) or `worker` (main hands it tasks).
+        #[arg(long = "assistant", value_name = "thinker|worker", value_parser = parse_works_as)]
+        assistant: Option<wisp_proto::WorksAs>,
+        /// Plan mode: read and explain only. No edits; only `tools.allow_commands` may run.
+        #[arg(long, conflicts_with = "auto_approve")]
+        plan: bool,
+    },
+    /// Chat with the agent in the terminal; each message continues the conversation.
+    Chat {
+        /// Apply every edit and run every shell command without asking.
+        #[arg(long)]
+        auto_approve: bool,
+        /// Stop each reply after this many agent steps (1-24).
+        #[arg(long)]
+        max_steps: Option<u32>,
+        /// Run in-process without the daemon (Ctrl-C then quits instead of stopping a reply).
+        #[arg(long)]
+        no_daemon: bool,
+        /// Pick up the chat of this session.
+        #[arg(long = "continue", value_name = "SESSION_ID")]
+        continue_session: Option<String>,
+        /// Start in plan mode (toggle with /plan).
+        #[arg(long, conflicts_with = "auto_approve")]
+        plan: bool,
     },
     /// Show whether the daemon is up and which child models are loaded.
     Status {
@@ -85,6 +119,17 @@ pub(crate) enum Commands {
     Trust {
         /// Path to the `.lua` file.
         path: PathBuf,
+    },
+    /// Revert the files the last `wisp run` here changed (or a given session's).
+    Undo {
+        /// Session to undo (default: the newest run in this directory with edits left).
+        session_id: Option<String>,
+        /// Revert files even if they changed after wisp wrote them.
+        #[arg(long)]
+        force: bool,
+        /// Show what would be reverted without touching any file.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Start, stop, or reload the background daemon.
     Daemon {
@@ -195,6 +240,30 @@ pub(crate) enum SessionsAction {
         /// Session ID (a unique prefix is enough).
         session_id: String,
     },
+}
+
+/// Parse `--assistant thinker|worker`.
+fn parse_works_as(raw: &str) -> Result<wisp_proto::WorksAs, String> {
+    wisp_proto::WorksAs::parse(raw)
+        .ok_or_else(|| format!("expected thinker or worker, got `{raw}`"))
+}
+
+/// Parse `--role main=<model>` / `--role assistant=<model>`.
+fn parse_role_model(raw: &str) -> Result<(String, String), String> {
+    let (role, model) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("expected ROLE=MODEL (e.g. main=27b), got `{raw}`"))?;
+    let role = role.trim().to_ascii_lowercase();
+    if !matches!(role.as_str(), "main" | "assistant" | "advisor") {
+        return Err(format!(
+            "role `{role}` cannot be switched (use main or assistant)"
+        ));
+    }
+    let model = model.trim();
+    if model.is_empty() {
+        return Err(format!("no model given for `{role}`"));
+    }
+    Ok((role, model.to_string()))
 }
 
 #[cfg(test)]

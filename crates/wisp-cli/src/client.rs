@@ -12,13 +12,13 @@ use tokio::net::UnixStream as AsyncUnixStream;
 use wisp_core::build_provider;
 use wisp_core::config::{MAX_STDIN_CONTEXT_BYTES, WispConfig};
 use wisp_core::daemon::{
-    DaemonRuntime, call_unix_stream, call_unix_stream_sync, serve_single_stream,
+    DaemonRuntime, call_unix_stream_replying, call_unix_stream_sync_replying, serve_single_stream,
 };
 use wisp_core::lua_bridge::{apply_lua_state, build_lua_runtime_config};
 use wisp_core::store::EventStore;
 use wisp_core::sysprobe::{probe_host_for_config, resolve_harness_cpus};
 use wisp_lua::runtime::LuaWorker;
-use wisp_proto::{AgentEvent, RpcPayload, RpcRequest};
+use wisp_proto::{AgentEvent, RpcMethod, RpcPayload, RpcRequest};
 
 /// Build a single- or multi-threaded Tokio runtime matching `worker_threads`.
 pub(crate) fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime> {
@@ -113,6 +113,9 @@ pub(crate) fn spawn_detached_daemon(config: &WispConfig) -> Result<()> {
     let exe = std::env::current_exe().context("cannot locate current wisp executable")?;
     let mut cmd: Command =
         wisp_core::sysprobe::build_pinned_command(exe.as_os_str(), &harness_cpus);
+    // Own process group: Ctrl-C in the terminal goes to the foreground group, and must stop
+    // only the CLI, never the shared background daemon (and its loaded models).
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     cmd.args(["daemon", "start"])
         .env("WISP_PINNED", "1")
         .stdin(Stdio::null())
@@ -151,6 +154,8 @@ pub(crate) async fn build_inprocess_runtime(
 }
 
 /// Execute an RPC request against `wispd` or an in-process `--no-daemon` stream.
+///
+/// `on_event` may return a reply (an approval answer) to send back on the connection.
 pub(crate) fn execute_streaming_rpc<F>(
     config: &WispConfig,
     req: &RpcRequest,
@@ -158,7 +163,7 @@ pub(crate) fn execute_streaming_rpc<F>(
     mut on_event: F,
 ) -> Result<RpcPayload>
 where
-    F: FnMut(AgentEvent) -> Result<()>,
+    F: FnMut(AgentEvent) -> Result<Option<RpcMethod>>,
 {
     if no_daemon {
         let rt = build_tokio_runtime(1)?;
@@ -170,7 +175,7 @@ where
             tokio::spawn(async move {
                 let _ = serve_single_stream(server_stream, runtime).await;
             });
-            call_unix_stream(client_stream, req, |ev| {
+            call_unix_stream_replying(client_stream, req, |ev| {
                 on_event(ev).map_err(|e| wisp_core::error::CoreError::Inference(e.to_string()))
             })
             .await
@@ -178,7 +183,7 @@ where
         })
     } else {
         let stream = connect_or_spawn_sync(config)?;
-        call_unix_stream_sync(stream, req, |ev| {
+        call_unix_stream_sync_replying(stream, req, |ev| {
             on_event(ev).map_err(|e| wisp_core::error::CoreError::Inference(e.to_string()))
         })
         .map_err(anyhow::Error::from)

@@ -1,5 +1,6 @@
 //! Top-level CLI command dispatcher.
 
+pub(crate) mod chat;
 pub(crate) mod config;
 pub(crate) mod daemon;
 pub(crate) mod doctor;
@@ -8,6 +9,7 @@ pub(crate) mod server;
 pub(crate) mod sessions;
 pub(crate) mod status;
 pub(crate) mod trust;
+pub(crate) mod undo;
 
 use std::io::{self, IsTerminal};
 
@@ -61,6 +63,11 @@ pub(crate) fn dispatch(cli: Cli, mut config: WispConfig, out: &CliOutput) -> Res
             ide_socket,
             auto_approve,
             max_steps,
+            continue_session,
+            compact,
+            roles,
+            assistant,
+            plan,
         } => exec::cmd_run(
             &config,
             exec::RunArgs {
@@ -69,6 +76,11 @@ pub(crate) fn dispatch(cli: Cli, mut config: WispConfig, out: &CliOutput) -> Res
                 ide_socket,
                 auto_approve,
                 max_steps,
+                continue_session,
+                compact,
+                roles,
+                assistant,
+                plan,
             },
             out,
         ),
@@ -81,6 +93,28 @@ pub(crate) fn dispatch(cli: Cli, mut config: WispConfig, out: &CliOutput) -> Res
             server::cmd_server(&config, action, out)
         }
         Commands::Trust { path } => trust::cmd_trust(&path, out),
+        Commands::Chat {
+            auto_approve,
+            max_steps,
+            no_daemon,
+            continue_session,
+            plan,
+        } => chat::cmd_chat(
+            &config,
+            chat::ChatArgs {
+                auto_approve,
+                max_steps,
+                no_daemon,
+                continue_session,
+                plan,
+            },
+            out,
+        ),
+        Commands::Undo {
+            session_id,
+            force,
+            dry_run,
+        } => undo::cmd_undo(&config, session_id, force, dry_run, out),
         Commands::Daemon { action } => match action {
             DaemonAction::Start { detach } => daemon::cmd_daemon_start(config, detach, out),
             DaemonAction::Stop => daemon::cmd_daemon_stop(&config, out),
