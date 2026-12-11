@@ -9,13 +9,14 @@ use wisp_core::config::{
     ensure_support_files_for_init, support_paths_for_init,
 };
 use wisp_core::sysprobe::{probe_host_for_config, probe_memory_snapshot};
-use wisp_proto::MachineProfile;
+use wisp_proto::{ChildLifelinePolicy, MachineProfile};
 
 use crate::cli::ConfigAction;
 use crate::client::apply_user_lua_setup_for_cli;
 use crate::output::{
-    CliOutput, ConfigBackendView, ConfigFileInitStatus, ConfigInitReport, ConfigModeView,
-    ConfigPathsReport, ConfigRoleView, ConfigRolesView, ConfigShowReport,
+    CliOutput, ConfigBackendView, ConfigFileInitStatus, ConfigInitReport, ConfigMachineView,
+    ConfigModeView, ConfigModelView, ConfigPathsReport, ConfigRoleView, ConfigRolesView,
+    ConfigShowReport,
 };
 use crate::ui::run_interactive_bootstrap;
 
@@ -139,16 +140,69 @@ pub(crate) fn build_config_show_report(
         endpoint: ConfigBackendView::from_config(&a.backend),
     });
 
+    let mut users: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    if let Some(ref k) = cfg.role_keys.main {
+        users
+            .entry(k.as_str())
+            .or_default()
+            .push("main".to_string());
+    }
+    if let Some(ref a) = cfg.advisor {
+        users
+            .entry(a.model_key.as_str())
+            .or_default()
+            .push(role_with_after(
+                &format!("assistant:{}", a.works_as),
+                a.after,
+            ));
+    }
+    for (name, r) in &cfg.roles.custom {
+        if let Some(ref k) = r.model_key {
+            users
+                .entry(k.as_str())
+                .or_default()
+                .push(role_with_after(name, r.lifeline));
+        }
+    }
+    let model_details = cfg
+        .model_endpoints
+        .iter()
+        .map(|(key, ep)| {
+            let source = ep.llama.model.clone().unwrap_or_else(|| {
+                format!(
+                    "{} {}",
+                    ep.effective_url(),
+                    ep.model.as_deref().unwrap_or("-")
+                )
+            });
+            ConfigModelView {
+                key: key.clone(),
+                source,
+                ctx: ep.llama.ctx_size,
+                threads: ep.llama.threads,
+                roles: users.get(key.as_str()).cloned().unwrap_or_default(),
+                preload: ep.llama.model.is_some().then_some(ep.llama.auto_start),
+            }
+        })
+        .collect();
+
     ConfigShowReport {
         profile: cfg.active_mode_name(),
         profile_description: cfg.active_profile_description(),
         active_mode: mode_view_from_spec(&active_spec),
+        machine: ConfigMachineView {
+            physical_cores: host.physical_cores,
+            preferred_cores: host.preferred_inference_cores,
+            total_ram_mib: host.total_ram_mib,
+            available_ram_mib: mem.available_mib,
+        },
         roles: ConfigRolesView {
             main,
             advisor,
             custom,
         },
         models: cfg.model_endpoints.keys().cloned().collect(),
+        model_details,
         threads: cfg.models.threads,
         num_ctx: cfg.models.num_ctx,
         warmup: cfg.models.warmup.to_string(),
@@ -208,5 +262,15 @@ fn mode_view_from_spec(spec: &ModeSpec) -> ConfigModeView {
         nice_level: spec.nice_level,
         daemon_worker_threads: spec.daemon_worker_threads,
         concurrency_gate: spec.concurrency_gate.map(|g| g.to_string()),
+    }
+}
+
+/// `name (after …)` in the words `roles.<name>.after` uses.
+fn role_with_after(name: &str, after: Option<ChildLifelinePolicy>) -> String {
+    match after {
+        None => name.to_string(),
+        Some(ChildLifelinePolicy::FreeImmediately) => format!("{name} (unload)"),
+        Some(ChildLifelinePolicy::IdleTtl { secs }) => format!("{name} (keep_warm {secs}s)"),
+        Some(ChildLifelinePolicy::WaitForUser) => format!("{name} (keep)"),
     }
 }

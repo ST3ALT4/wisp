@@ -9,6 +9,7 @@ use wisp_proto::{BackendKind, MachineProfile};
 
 use super::paths::support_paths_for_init;
 use crate::error::CoreError;
+use crate::lua_bridge::model_stem;
 
 /// Canonical minimal starter Lua configuration embedded from `docs/init.lua.example`.
 const DEFAULT_INIT_LUA_TEMPLATE: &str = include_str!("../../../../docs/init.lua.example");
@@ -100,14 +101,18 @@ pub fn render_luarc_json() -> String {
 pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
     let mut out = String::from(
         "-- ~/.config/wisp/init.lua — Wisp configuration entrypoint\n\
-         -- LuaLS type-checking and hover docs: `.luarc.json` + `lua/wisp_meta.lua`\n\
-         -- `wisp config show` prints the essentials.\n\n\
+         -- Hover any field for docs (LuaLS: `.luarc.json` + `lua/wisp_meta.lua`).\n\
+         -- `wisp config show` prints what wisp resolved: machine budget, models, roles.\n\n\
          require(\"profiles\")\n\
          require(\"ui\") -- extra run output (footer); delete for silent runs\n\n\
          wisp.setup({\n",
     );
-    let _ = writeln!(out, "  -- {}", spec.profile.description());
-    let _ = writeln!(out, "  profile = \"{}\",\n", spec.profile);
+    let _ = writeln!(
+        out,
+        "  -- What this machine is: {}",
+        spec.profile.description()
+    );
+    let _ = writeln!(out, "  machine = \"{}\",\n", spec.profile);
 
     let managed = spec.backend == BackendKind::LlamaCpp && spec.backend_url.is_none();
     let name = match spec.backend {
@@ -118,50 +123,111 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
         BackendKind::Mock => "mock",
     };
 
-    out.push_str("  -- 1. Where models run\n  backends = {\n");
-    let _ = write!(out, "    {name} = {{ kind = \"{}\"", spec.backend);
-    if let Some(ref url) = spec.backend_url {
-        let _ = write!(out, ", url = \"{}\"", escape_lua_string(url));
-    }
-    if let Some(ref env_var) = spec.api_key_env {
-        let _ = write!(out, ", api_key_env = \"{}\"", escape_lua_string(env_var));
-    }
-    out.push_str(" },\n  },\n\n");
+    // A managed GGUF whose folder we can name: point `dirs` at the folder.
+    let folder_and_stem = spec
+        .llama_model
+        .as_deref()
+        .filter(|_| managed)
+        .and_then(|file| {
+            let p = Path::new(file);
+            let dir = p.parent().filter(|d| !d.as_os_str().is_empty())?;
+            Some((dir.display().to_string(), model_stem(p)?))
+        });
 
-    let model_line = if managed {
-        spec.llama_model.as_ref().map(|file| {
-            let preload = if spec.preload {
-                ""
-            } else {
-                ", preload = false"
-            };
-            format!(
-                "main = {{ backend = \"{name}\", file = \"{}\"{preload} }}",
-                escape_lua_string(file)
-            )
-        })
+    out.push_str("  -- Where models live\n  backends = {\n");
+    if let Some((ref dir, _)) = folder_and_stem {
+        let _ = writeln!(
+            out,
+            "    {name} = {{ dirs = {{ \"{}\" }} }}, -- every *.gguf here is a model, named after its file",
+            escape_lua_string(dir)
+        );
     } else {
-        Some(match spec.model {
-            Some(ref m) => format!(
-                "main = {{ backend = \"{name}\", name = \"{}\" }}",
-                escape_lua_string(m)
-            ),
-            None => format!("main = {{ backend = \"{name}\" }} -- served model auto-detected"),
-        })
-    };
-    out.push_str("  -- 2. What to load\n");
-    match model_line {
-        Some(line) => {
-            let _ = writeln!(out, "  models = {{\n    {line},\n  }},\n");
-            out.push_str("  -- 3. Who does what\n  roles = { main = \"main\" },\n");
+        let _ = write!(out, "    {name} = {{ kind = \"{}\"", spec.backend);
+        if let Some(ref url) = spec.backend_url {
+            let _ = write!(out, ", url = \"{}\"", escape_lua_string(url));
         }
-        None => {
+        if let Some(ref env_var) = spec.api_key_env {
+            let _ = write!(out, ", api_key_env = \"{}\"", escape_lua_string(env_var));
+        }
+        out.push_str(" },\n");
+    }
+    out.push_str("  },\n\n");
+
+    out.push_str(
+        "  -- How each model runs (ctx, threads, llama.cpp flags…); only the ones you tune\n",
+    );
+    let main_ref = match (&folder_and_stem, managed) {
+        (Some((_, stem)), _) => {
+            let esc = escape_lua_string(stem);
+            if spec.preload {
+                let _ = writeln!(
+                    out,
+                    "  -- models = {{\n  --   [\"{esc}\"] = {{ ctx = 16384 }},\n  -- }},\n"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  models = {{\n    [\"{esc}\"] = {{ preload = false }},\n  }},\n"
+                );
+            }
+            Some(stem.clone())
+        }
+        (None, true) => match spec.llama_model {
+            Some(ref file) => {
+                let preload = if spec.preload {
+                    ""
+                } else {
+                    ", preload = false"
+                };
+                let _ = writeln!(
+                    out,
+                    "  models = {{\n    main = {{ backend = \"{name}\", file = \"{}\"{preload} }},\n  }},\n",
+                    escape_lua_string(file)
+                );
+                Some("main".to_string())
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  -- models = {{\n  --   main = {{ backend = \"{name}\", file = \"~/models/model.gguf\" }},\n  -- }},\n"
+                );
+                None
+            }
+        },
+        (None, false) => match spec.model {
+            Some(ref m) => {
+                let _ = writeln!(
+                    out,
+                    "  -- models = {{\n  --   [\"{name}/{}\"] = {{ ctx = 16384 }},\n  -- }},\n",
+                    escape_lua_string(m)
+                );
+                Some(format!("{name}/{m}"))
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  models = {{\n    main = {{ backend = \"{name}\" }}, -- the model the server serves is detected\n  }},\n"
+                );
+                Some("main".to_string())
+            }
+        },
+    };
+
+    out.push_str(
+        "  -- Who does what. Switch per task from Lua with `on_route` (docs/examples/router.lua).\n",
+    );
+    match main_ref {
+        Some(r) => {
             let _ = writeln!(
                 out,
-                "  -- models = {{\n  --   main = {{ backend = \"{name}\", file = \"~/models/model.gguf\" }},\n  -- }},\n"
+                "  roles = {{\n    main = \"{}\",",
+                escape_lua_string(&r)
             );
-            out.push_str("  -- 3. Who does what\n  -- roles = { main = \"main\" },\n");
+            out.push_str(
+                "    -- assistant = { model = \"<another model>\", works_as = \"thinker\", after = \"unload\" },  -- or \"worker\"\n  },\n",
+            );
         }
+        None => out.push_str("  -- roles = { main = \"main\" },\n"),
     }
     out.push_str("})\n");
     out
@@ -291,9 +357,10 @@ mod tests {
 
         let content = fs::read_to_string(&lua_path)?;
         assert!(content.contains("require(\"profiles\")"));
-        assert!(content.contains("profile = \"daily_driver\""));
+        assert!(content.contains("machine = \"daily_driver\""));
         assert!(content.contains("backends = {"));
         assert!(content.contains("-- roles = {"));
+        assert!(content.contains("-- laptop = { dirs = {"));
 
         let support = support_paths_for_init(&lua_path);
         assert!(support.profiles_lua.is_file());
@@ -314,11 +381,23 @@ mod tests {
             model: None,
             api_key_env: None,
         });
-        assert!(local.contains("laptop = { kind = \"llama_cpp\" }"));
-        assert!(local.contains("profile = \"pure_ai\""));
-        assert!(local.contains(r#"file = "C:\\models\\qwen-\"4b\".gguf""#));
+        // No folder we can name on this OS: falls back to an explicit `file`.
+        assert!(local.contains("machine = \"pure_ai\""));
+        if !cfg!(windows) {
+            assert!(local.contains("laptop = { kind = \"llama_cpp\" }"));
+            assert!(local.contains(r#"file = "C:\\models\\qwen-\"4b\".gguf""#));
+            assert!(local.contains("main = \"main\","));
+        }
         assert!(local.contains("preload = false"));
-        assert!(local.contains("roles = { main = \"main\" }"));
+
+        let folder = render_minimal_init_lua(&InitLuaBootstrapSpec {
+            llama_model: Some("/home/me/models/Qwen2.5-Coder-3B-Q4_K_M.gguf".to_string()),
+            ..Default::default()
+        });
+        assert!(folder.contains("laptop = { dirs = { \"/home/me/models\" } }"));
+        assert!(folder.contains("main = \"qwen2.5-coder-3b-q4_k_m\","));
+        assert!(folder.contains("-- assistant = { model ="));
+        assert!(!folder.contains("file ="));
 
         let openai = render_minimal_init_lua(&InitLuaBootstrapSpec {
             backend: BackendKind::OpenAi,
@@ -331,7 +410,7 @@ mod tests {
         assert!(openai.contains(
             "api = { kind = \"openai\", url = \"https://api.openai.com/v1\", api_key_env = \"OPENAI_API_KEY\" }"
         ));
-        assert!(openai.contains("main = { backend = \"api\", name = \"gpt-4o-mini\" }"));
+        assert!(openai.contains("main = \"api/gpt-4o-mini\","));
         Ok(())
     }
 }

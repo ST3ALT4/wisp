@@ -21,99 +21,197 @@ wisp config show --json
 wisp config path
 ```
 
----
-
-## Workload Profiles (`profile` & `lua/profiles.lua`)
-
-`wisp` ships with three explicit workload profiles defined in `lua/profiles.lua` using `wisp.register_mode(...)`:
-
-| Profile | Description | RAM Ceiling | Concurrency Gate | CPU Policy |
-| :--- | :--- | :--- | :--- | :--- |
-| `daily_driver` *(default)* | Balanced workstation profile: reserves 25% of physical cores (min 1) for desktop/IDE responsiveness, caps RAM at 65%, and keeps `conservative` concurrency. | `65%` | `conservative` | Reserves desktop cores |
-| `pure_ai` | Dedicated AI workstation profile: opens all physical cores, allows up to 85% RAM, and enables `allow` concurrency for parallel builds and inference. | `85%` | `allow` | All physical cores |
-| `eco` | Battery/laptop saver profile: caps threads at 50% of physical cores, limits RAM to 50%, and forces `forbid` concurrency (single-model). | `50%` | `forbid` | 50% physical cores |
-
-You can inspect or customize any profile directly in `~/.config/wisp/lua/profiles.lua`, or override individual fields in `init.lua` via `modes = { daily_driver = { max_ram_pct = 70 } }`.
+`wisp config show` prints your machine (cores, RAM), the budget wisp will use, every model with the roles using it and whether it loads at start, and what each role runs on.
 
 ---
 
-## Models: `backends` → `models` → `roles`
+## The shape of `wisp.setup`
 
-Model configuration has three layers. Each answers one question:
+Four sections, one job each:
 
-1. **`backends`**: *where* models run (protocol, URL, auth).
-2. **`models`**: *what* to load (a GGUF wisp starts, or a model a server already serves), plus per-model server flags.
-3. **`roles`**: *who does what*. `main` runs every agent step. The optional `advisor` is a bigger model that `main` consults. Any other key (`fast`, `reviewer`, …) is a custom role that Lua picks per turn with `on_route` or calls with `wisp.infer{ role = ... }`.
+| Section | Question it answers |
+| :--- | :--- |
+| `machine` | What is this machine, and how much of it may wisp use? |
+| `backends` | Where do models live? Folders of GGUFs wisp runs, or servers that already run. |
+| `models` | How does each model run? ctx, threads, llama.cpp flags. Optional. |
+| `roles` | Who does what by default? `main`, an optional `assistant`, any custom roles. |
+
+The smallest useful config, one GGUF in a folder:
 
 ```lua
 wisp.setup({
+  backends = { laptop = { dirs = { "~/models" } } },
+})
+```
+
+That model becomes `main`. A fuller one:
+
+```lua
+wisp.setup({
+  machine = { preset = "daily_driver", reserve_cores = 1, max_ram_pct = 65 },
+
   backends = {
-    laptop = { kind = "llama_cpp" },                                   -- managed: wisp starts llama-server
-    tower  = { kind = "llama_cpp", url = "http://100.64.0.12:8080" },  -- another machine (Tailscale)
-    openai = { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY" },
+    laptop = { dirs = { "~/models", "/mnt/ssd/gguf" } },             -- wisp runs these
+    ollama = { kind = "ollama", url = "http://127.0.0.1:11434" },
+    tower  = { kind = "llama_cpp", url = "http://100.64.0.12:8080" }, -- another machine
   },
+
   models = {
-    small = {
-      backend = "laptop",
-      file = "~/models/qwen2.5-coder-3b-instruct-q4_k_m.gguf",
-      ctx = 16384,                              -- default: from profile and RAM
-      threads = 6, threads_batch = 14,          -- default: from CPU topology (see `wisp server bench`)
-      speculative = { type = "ngram-mod" },     -- or { draft = "~/models/0.5b.gguf", max = 8 }
-      preload = true,                           -- start with wispd (default true)
-      llama = { cache_type_k = "q8_0", cache_reuse = 256, load_mode = "mlock" },
-    },
-    big = { backend = "tower", name = "qwen2.5-coder-14b" },
+    ["coder-3b"] = { ctx = 16384, threads = 6, llama = { cache_type_k = "q8_0" } },
+    ["tower/qwen2.5-coder-14b"] = { ctx = 32768 },
   },
+
   roles = {
-    main = "small",
-    advisor = { model = "big", on = { "ask", "stuck" }, max_calls = 3 },
-    -- fast = { model = "tiny", reasoning_effort = "off", lifeline = "idle_ttl", idle_ttl_secs = 60 },
-    -- reviewer = { model = "small", system_prompt = "Review the diff." },
+    main    = "coder-3b",
+    assistant = { model = "tower/qwen2.5-coder-14b", when = { "ask", "stuck" }, after = "keep" },
+    fast    = { model = "ollama/qwen2.5-coder:0.5b", after = "keep_warm", keep_warm_secs = 120 },
+    review  = "coder-3b",  -- one model can fill several roles
   },
 })
 ```
 
-Rules:
-- A role is either a `models` key (`main = "small"`) or a table with `model`.
-- `roles.main` is required once `models` or `roles` is set. With neither, wisp uses a default `llama_cpp` endpoint on `unix://$XDG_RUNTIME_DIR/wisp-llama.sock`.
-- `file` needs a `llama_cpp` backend *without* `url`. wisp runs one `llama-server` per model on `unix://$XDG_RUNTIME_DIR/wisp-<key>.sock`, pinned to the right cores. `name` is for models a server already serves (remote llama-server, Ollama, OpenAI-compatible).
-- If two roles name the same model, they share one server.
-- Custom roles run on their own model's backend: the same server as main, another machine, or an API. A wisp-managed model with `preload = false` is started the first time a turn is routed to its role, and its `lifeline` decides when it stops.
-- Which role handles a turn is Lua policy, not config: see `on_route` in the [Lua guide](LUA_GUIDE.md#routing-and-compaction-are-lua) and [`examples/router.lua`](examples/router.lua).
-- Typos fail loudly and name the bad reference, e.g. `roles.main = "smal": no models.smal (have: big, small)`. Old keys (`backend`, `fast_backend`, `orchestrator`, `models.think`, …) are rejected.
+---
 
-### `backends.<name>`
+## `machine`
+
+Either a preset name or a table that starts from a preset and overrides parts of it.
+
+| Preset | For |
+| :--- | :--- |
+| `daily_driver` *(default)* | Desktop or laptop you also work on: keeps a core and some RAM free, models use up to 65% of RAM, tools run at lower priority. |
+| `pure_ai` | Dedicated inference box: every core, up to 80% of RAM. |
+| `eco` | Battery and quiet: keeps up to 2 cores free, 55% of RAM, context capped at 4096. |
 
 | Field | Meaning |
 | :--- | :--- |
+| `preset` | Preset to start from (or a name registered with `wisp.register_mode`) |
+| `reserve_cores` | Physical cores kept free for the OS, editor and LSP |
+| `keep_free_ram_mib` | RAM always left free |
+| `max_ram_pct` | Largest share (10–95 %) of available RAM models may use |
+| `max_swap_used_mib` | Swap use above which wisp stops loading more models (default 512) |
+| `max_threads`, `max_ctx` | Upper bounds on inference threads and context |
+
+The presets are written out in `~/.config/wisp/lua/profiles.lua` so you can read and change them.
+
+---
+
+## `backends.<name>`: where models live
+
+| Field | Meaning |
+| :--- | :--- |
+| `dirs` | Folders scanned for `*.gguf` (plus one level of subfolders). wisp runs these models itself. |
 | `kind` | `"llama_cpp"` (default), `"ollama"`, `"openai"`, `"mock"` (aliases: `vllm`, `lmstudio`, `openrouter`, …) |
-| `url` | `unix://`, `http://`, `https://`. Omit for wisp-managed `llama_cpp`. |
+| `url` | `unix://`, `http://`, `https://` of a server that already runs. Omit when wisp runs the models. |
 | `api_key_env` / `api_key` | Bearer token (prefer the env var) |
 | `headers`, `paths`, `capabilities` | Extra headers; endpoint path overrides; `supports_tools`, `send_llama_fields`, `send_reasoning_effort` |
 | `exec` | Generic launcher `{ cmd, args, env, cwd, ready_timeout_secs, auto_start }` for non-llama servers |
 
-### `models.<key>`
+### Referring to a model
+
+Anywhere a model is named (in `roles`, as a `models` key, or from Lua):
+
+- **A file from `dirs`** by its lowercased file name without `.gguf`: `"qwen2.5-coder-3b-instruct-q4_k_m"`.
+- **A unique part of that name**: `"coder-3b"`. If it matches several files, the error lists them.
+- **`"<backend>/<model>"`**: always works. For a server this is the model it serves (`"ollama/qwen2.5-coder:7b"`) and needs no `models` entry.
+- **Any key you declared** under `models` with `file` or `name`.
+
+Folder scanning skips vision projectors (`mmproj*`) and keeps only the first part of split GGUFs (`name-00001-of-00003` becomes `name`). Two files with the same name in different folders are an error.
+
+---
+
+## `models.<ref>`: how each model runs
+
+Optional. An entry with only tuning fields (no `file`, `name` or `backend`) tunes the model it refers to. An entry with `file` or `name` declares a model under that key.
 
 | Field | Meaning |
 | :--- | :--- |
-| `backend` | `backends` name (optional if there is only one) |
-| `file` / `name` | GGUF wisp loads, or the served model name |
-| `ctx`, `threads`, `threads_batch` | `-c`, `-t` (decode), `-tb` (prefill). Defaults come from the profile and topology. |
+| `ctx`, `threads`, `threads_batch` | `-c`, `-t` (decode), `-tb` (prefill). Defaults come from the machine and CPU topology. |
 | `speculative` | `{ type, draft, max, min, p_min, threads }`. `type`: `ngram-mod`, `ngram-simple`, `ngram-cache` (no extra RAM) or `draft-simple` (needs `draft`). |
-| `preload` | Start the managed server with `wispd` (default `true`). With `false`, a custom role using it starts it on demand. |
-| `placement` | `"main"` (default) or `"side"`: a side model gets a reserved core so it can run next to main (managed models only) |
+| `preload` | Start with the daemon. Default: yes for models used by `main` (and an `assistant` without `after`), and for models declared with `file`; other found models start on demand. |
+| `placement` | `"main"` (default) or `"side"`: a side model gets a reserved core so it can run next to main |
 | `supports_tools` | Model handles tool calls (default `true`) |
 | `llama` | `bin`, `host`, `port`, `parallel`, `flash_attn`, `cache_type_k/v`, `batch_size`, `ubatch_size`, `cache_reuse` (default 256), `load_mode`, `poll`, `lazy_mode`, `extra_args` |
+| `backend`, `file`, `name` | Declare a model explicitly (a GGUF outside `dirs`, or a served model under a short key) |
 
-### `roles`
+---
+
+## `roles`: who does what
 
 | Role | Fields |
 | :--- | :--- |
-| `main` | `"key"` or `{ model }`. Runs every step with all compute threads and KV slot 0. |
-| `advisor` | `model`, `on` (`"ask"`: an `ask_advisor` tool; `"stuck"`: after 2 failed verifications in a row; default both), `max_calls` (3), `max_tokens` (512), `reasoning` (`"high"`), `context_tokens` (4096) |
-| any other | `model`, `system_prompt`, `reasoning_effort`, `max_tokens`, `temperature`, `lifeline` (`free_immediately` / `idle_ttl` / `wait_for_user`), `idle_ttl_secs` (same as `wisp.register_role`) |
+| `main` | A model reference, or `{ model }`. Runs every step with all compute threads and KV slot 0. Optional when exactly one model exists. |
+| `assistant` | `model`, `works_as` (`"thinker"`), `when`, `after`, `keep_warm_secs`, `max_calls` (3), `max_steps` (8, worker), `max_tokens` (512), `reasoning` (`"high"`), `context_tokens` (4096) |
+| any other | `model`, `after`, `keep_warm_secs`, `system_prompt`, `reasoning_effort`, `max_tokens`, `temperature` (same as `wisp.register_role`) |
 
-**How the advisor works:** the small `main` model runs the whole tool loop at full speed. When it calls `ask_advisor`, or verification fails twice in a row, wisp sends the big model a digest of the transcript since its last consultation, plus the question. The advisor's conversation is append-only and cached (`cache_prompt`), so each consultation only prefills what is new. The advice comes back as the tool result, or as an `[advisor]` message. The CLI prints `▸ advisor (asked|stuck)` while it waits, and Lua can observe or rewrite advice with `wisp.on("on_advice", ...)`.
+**`after`**: what happens to the role's model when it finishes:
+
+| Value | Meaning |
+| :--- | :--- |
+| `"unload"` | Stop its server and free the RAM (default for custom roles) |
+| `"keep_warm"` | Stay loaded for `keep_warm_secs` (default 30), then unload |
+| `"keep"` | Stay loaded until `wisp status --release role:<name>` or RAM pressure |
+
+An `assistant` without `after` is loaded when the daemon starts and stays loaded. With `after`, it starts at its first call and follows `after`.
+
+**`works_as`**: where the assistant sits next to `main`:
+
+| Value | Meaning |
+| :--- | :--- |
+| `"thinker"` | Main asks it for advice (`ask_assistant` tool, and after repeated failed fixes). It answers in text and never edits. Use a bigger model than main. (default) |
+| `"worker"` | Main hands it tasks with a `delegate` tool (`{ task, files }`). It does them with the same tools and approvals, up to `max_steps` steps, and reports back; main then verifies the files it changed. Use a smaller, faster model than main. |
+
+```lua
+roles = {
+  main      = "35b-a3b",                                    -- plans and checks
+  assistant = { model = "9b", works_as = "worker" },        -- does the legwork
+}
+```
+
+**`when`**: `"ask"` gives `main` the tool; `"stuck"` (thinker only) calls it after 2 failed verifications in a row. Default: both for a thinker, `"ask"` for a worker.
+
+**Switching per task or stage** is Lua, not config: return `{ role = "review" }` from `wisp.on("on_route", fn)` to run a turn on another role's model. See the [Lua guide](LUA_GUIDE.md#routing-and-compaction-are-lua) and [`examples/router.lua`](examples/router.lua).
+
+**How a thinker works:** the small `main` model runs the whole tool loop at full speed. When it calls `ask_assistant`, or verification fails twice in a row, wisp sends the big model a digest of the transcript since its last call, plus the question. The thinker's conversation is append-only and cached (`cache_prompt`), so each call only prefills what is new. The advice comes back as the tool result, or as an `[assistant]` message. Lua can observe or rewrite advice with `wisp.on("on_assistant", ...)`.
+
+### Switching models per run
+
+`main` and `assistant` can run on another model for one run, without editing `init.lua`:
+
+```sh
+wisp run --role main=27b --role assistant=9b --assistant worker "..."
+```
+
+(`:Wisp model main 27b` in Neovim does the same for its chat.) The model is a `models` key or a unique part of one; `--model <key>` is the same as `--role main=<key>`.
+
+**One model per role is loaded.** When a run asks for another model, the daemon unloads that role's previous model (unless another role still uses it, e.g. a `fast` role with `after = "keep"`) and loads the new one. A swap waits for runs already in progress. A run that names no model uses `init.lua`'s choice, so the next CLI run swaps back.
+
+Programs that talk to a model's server directly (not through wisp, e.g. another machine pointed at `http://nuc:8080`) lose it while it is swapped out.
+
+### Continuing a chat
+
+Every run saves its chat. `wisp run --continue <session_id> "..."` puts the earlier turns before the new prompt; `--compact` first folds them into one summary (your `on_compact` hook writes it if you have one). Neovim does this for you, and compacts after a model switch.
+
+### Rules
+- With no `models` and no `roles`, wisp uses a default `llama_cpp` endpoint on `unix://$XDG_RUNTIME_DIR/wisp-llama.sock`.
+- wisp runs one `llama-server` per model it manages, on `unix://$XDG_RUNTIME_DIR/wisp-<model>.sock`, pinned to the right cores. Roles that name the same model share it.
+- Typos fail loudly and say what exists, e.g. `roles.main = "smal": no models.smal (have: big, small)` or ``roles.x.after: unknown `sleep` (use "unload" …)``.
+
+### Older names
+
+These still work, so existing configs keep running:
+
+| Older | Now |
+| :--- | :--- |
+| `profile = "eco"` | `machine = "eco"` |
+| `resources = { os_reserved_cores, min_avail_ram_mib, max_ram_pct, … }` | `machine = { reserve_cores, keep_free_ram_mib, max_ram_pct, … }` |
+| `modes = { eco = { max_ctx_cap = … } }` | `machine = { preset = "eco", max_ctx = … }` |
+| `lifeline = "free_immediately" / "idle_ttl" / "wait_for_user"` | `after = "unload" / "keep_warm" / "keep"` |
+| `idle_ttl_secs` | `keep_warm_secs` |
+| `roles.advisor = { … }` | `roles.assistant = { … }` (a thinker) |
+| advisor `on = { … }` | `when = { … }` |
+| `wisp.on("on_advice", …)` | `wisp.on("on_assistant", …)` |
+
+`machine` cannot be combined with `profile` or `resources`.
 
 ### Supported Backends & Transports
 - **`llama_cpp`**: Local or remote `llama-server`. Without `url`, wisp manages one hardware-pinned `llama-server` per model (`wisp server cmd|start|stop|bench [MODEL]`).

@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use wisp_lua::runtime::{LoadedLuaState, default_worker_capabilities};
 
 use wisp_lua::{
-    Capability, CapabilitySet, LuaAgentOverrides, LuaConfigOverrides, LuaResourcesOverrides,
-    LuaRoleSpec, LuaRuntimeConfig,
+    Capability, CapabilitySet, LuaAgentOverrides, LuaConfigOverrides, LuaMachine,
+    LuaResourcesOverrides, LuaRoleSpec, LuaRuntimeConfig,
 };
 
 use crate::config::parsers::{apply_profile_or_mode, parse_concurrency_gate_strict};
@@ -16,6 +16,7 @@ use crate::config::{
 };
 use crate::error::CoreError;
 use crate::lua_bridge::roles::resolve_roles;
+use crate::lua_bridge::simple::desugar;
 
 /// Build a [`LuaRuntimeConfig`] from [`WispConfig`], optional `cwd`, and pinned harness CPUs.
 #[must_use]
@@ -120,10 +121,15 @@ fn apply_overrides(
     over: &LuaConfigOverrides,
     registered_roles: &BTreeMap<String, LuaRoleSpec>,
 ) -> Result<(), CoreError> {
+    let (desugared, registered) = desugar(over, registered_roles)?;
+    let over = &desugared;
     if let Some(ref prof) = over.profile {
         apply_profile_or_mode(cfg, prof);
     }
-    resolve_roles(cfg, over, registered_roles)?;
+    if let Some(ref machine) = over.machine {
+        apply_machine(cfg, machine);
+    }
+    resolve_roles(cfg, over, &registered)?;
     if let Some(ref r) = over.resources {
         apply_resources_overrides(cfg, r);
     }
@@ -157,6 +163,36 @@ fn apply_overrides(
         apply_sandbox_overrides(cfg, sb);
     }
     Ok(())
+}
+
+/// Lower `machine` onto the preset (`profile`), `resources`, and the active mode's caps.
+fn apply_machine(cfg: &mut WispConfig, machine: &LuaMachine) {
+    if let Some(preset) = machine.preset() {
+        apply_profile_or_mode(cfg, preset);
+    }
+    let LuaMachine::Table(m) = machine else {
+        return;
+    };
+    apply_resources_overrides(
+        cfg,
+        &LuaResourcesOverrides {
+            os_reserved_cores: m.reserve_cores,
+            min_avail_ram_mib: m.keep_free_ram_mib,
+            max_ram_pct: m.max_ram_pct,
+            max_swap_used_mib: m.max_swap_used_mib,
+            harness_cpus: None,
+        },
+    );
+    if m.max_threads.is_some() || m.max_ctx.is_some() {
+        let key = cfg.active_mode_name().to_ascii_lowercase();
+        let mode = cfg.modes.entry(key).or_default();
+        if m.max_threads.is_some() {
+            mode.max_threads = m.max_threads;
+        }
+        if m.max_ctx.is_some() {
+            mode.max_ctx_cap = m.max_ctx;
+        }
+    }
 }
 
 fn apply_resources_overrides(cfg: &mut WispConfig, r: &LuaResourcesOverrides) {
@@ -218,6 +254,18 @@ fn apply_tools_overrides(cfg: &mut WispConfig, tools: &wisp_lua::LuaToolsOverrid
     }
     if let Some(ctx) = tools.git_diff_context {
         cfg.tools.git_diff_context = ctx.min(20);
+    }
+    if let Some(allow) = tools.allow_outside_workspace {
+        cfg.tools.allow_outside_workspace = allow;
+    }
+    if let Some(ref keep) = tools.keep_env {
+        cfg.tools.keep_env = keep.clone();
+    }
+    if let Some(ref allow) = tools.allow_commands {
+        cfg.tools.allow_commands = allow.clone();
+    }
+    if let Some(ref deny) = tools.deny_commands {
+        cfg.tools.deny_commands = deny.clone();
     }
 }
 
@@ -284,6 +332,12 @@ fn apply_prompt_overrides(cfg: &mut WispConfig, pr: &wisp_lua::LuaPromptOverride
     if let Some(ref suf) = pr.user_suffix {
         cfg.prompt.user_suffix = Some(suf.clone());
     }
+    if let Some(ref files) = pr.instruction_files {
+        cfg.prompt.instruction_files = Some(files.clone());
+    }
+    if let Some(max) = pr.instructions_max_bytes {
+        cfg.prompt.instructions_max_bytes = Some(max);
+    }
     for (k, v) in &pr.chat_template_kwargs {
         cfg.prompt.chat_template_kwargs.insert(k.clone(), v.clone());
     }
@@ -340,10 +394,15 @@ mod tests {
             compaction_trigger_tokens: Some(4096),
             default_harness: Some("custom".to_string()),
         });
-        config.prompt = Some(LuaPromptOverrides {
-            system: Some("Be concise.".to_string()),
-            ..Default::default()
-        });
+        // Decoded the way Lua sends it: an empty Lua table arrives as `{}` and disables
+        // project instructions.
+        config.prompt = Some(serde_json::from_value::<LuaPromptOverrides>(
+            serde_json::json!({
+                "system": "Be concise.",
+                "instruction_files": {},
+                "instructions_max_bytes": 4096
+            }),
+        )?);
         let state = LoadedLuaState {
             config,
             modes: BTreeMap::from([(
@@ -367,6 +426,8 @@ mod tests {
         assert_eq!(cfg.resources.max_ram_pct, Some(85));
         assert_eq!(cfg.agent.max_steps, 24);
         assert_eq!(cfg.prompt.system.as_deref(), Some("Be concise."));
+        assert!(cfg.prompt.instruction_file_names().is_empty());
+        assert_eq!(cfg.prompt.instructions_byte_cap(), 4096);
         let mode = cfg.resolved_active_mode_spec(8, 8, 32768, 16384);
         assert_eq!(mode.description.as_deref(), Some("Dedicated workstation"));
         assert_eq!(mode.max_ram_pct, Some(85));
@@ -388,6 +449,55 @@ mod tests {
         assert!(apply_lua_state(&mut cfg, &state).is_err());
         assert_eq!(cfg.backend, before);
         assert_eq!(cfg.profile, MachineProfile::DailyDriver);
+        Ok(())
+    }
+
+    #[test]
+    fn short_form_matches_the_explicit_form() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let gguf = dir.path().join("Coder-3B.gguf");
+        std::fs::write(&gguf, b"")?;
+
+        let mut short = WispConfig::baseline();
+        let state = LoadedLuaState {
+            config: serde_json::from_value(serde_json::json!({
+                "machine": { "preset": "eco", "reserve_cores": 2, "max_ram_pct": 50, "max_ctx": 8192 },
+                "backends": { "laptop": { "dirs": [dir.path().display().to_string()] } },
+                "models": { "3b": { "ctx": 4096 } }
+            }))?,
+            ..Default::default()
+        };
+        apply_lua_state(&mut short, &state)?;
+
+        let mut explicit = WispConfig::baseline();
+        let state = LoadedLuaState {
+            config: serde_json::from_value(serde_json::json!({
+                "profile": "eco",
+                "resources": { "os_reserved_cores": 2, "max_ram_pct": 50 },
+                "backends": { "laptop": { "kind": "llama_cpp" } },
+                "models": { "coder-3b": { "file": gguf.display().to_string(), "ctx": 4096 } },
+                "roles": { "main": "coder-3b" }
+            }))?,
+            modes: BTreeMap::from([(
+                "eco".to_string(),
+                LuaModeSpec {
+                    max_ctx_cap: Some(8192),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        apply_lua_state(&mut explicit, &state)?;
+
+        assert_eq!(short.backend, explicit.backend);
+        assert_eq!(short.role_keys.main, explicit.role_keys.main);
+        assert_eq!(short.profile, MachineProfile::Eco);
+        assert_eq!(short.resources.os_reserved_cores, Some(2));
+        assert_eq!(short.resources.max_ram_pct, Some(50));
+        assert_eq!(
+            short.modes.get("eco").and_then(|m| m.max_ctx_cap),
+            Some(8192)
+        );
         Ok(())
     }
 }

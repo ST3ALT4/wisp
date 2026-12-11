@@ -10,10 +10,10 @@ pub use capabilities::{Capability, CapabilitySet, HookEvent};
 pub use config_types::{
     HarnessDescriptor, LlamaOverrides, LuaAdvisorRole, LuaAgentOverrides,
     LuaBackendCapabilitiesOverrides, LuaBackendExecOverrides, LuaBackendPathsOverrides,
-    LuaBackendSpec, LuaConfigOverrides, LuaIdeOverrides, LuaModeSpec, LuaModelSpec,
-    LuaPromptOverrides, LuaResourcesOverrides, LuaRoleSpec, LuaRuntimeConfig, LuaSamplingOverrides,
-    LuaSamplingProfiles, LuaSandboxOverrides, LuaSpeculativeSpec, LuaSysInfo, LuaToolDescriptor,
-    LuaToolsOverrides, LuaVerifyOverrides,
+    LuaBackendSpec, LuaConfigOverrides, LuaIdeOverrides, LuaMachine, LuaMachineSpec, LuaModeSpec,
+    LuaModelSpec, LuaPromptOverrides, LuaResourcesOverrides, LuaRoleSpec, LuaRuntimeConfig,
+    LuaSamplingOverrides, LuaSamplingProfiles, LuaSandboxOverrides, LuaSpeculativeSpec, LuaSysInfo,
+    LuaToolDescriptor, LuaToolsOverrides, LuaVerifyOverrides,
 };
 pub use error::LuaRuntimeError;
 pub use trust::TrustRegistry;

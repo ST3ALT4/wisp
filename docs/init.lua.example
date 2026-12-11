@@ -1,54 +1,50 @@
 -- ~/.config/wisp/init.lua — Wisp configuration entrypoint
--- LuaLS type-checking and hover documentation are configured via `.luarc.json` + `lua/wisp_meta.lua`.
--- `wisp config show` prints the essentials; `wisp --json config show` prints every resolved setting.
+-- Hover any field for docs (LuaLS: `.luarc.json` + `lua/wisp_meta.lua`).
+-- `wisp config show` prints what wisp resolved: machine budget, models, roles.
 
--- Register explicit built-in presets ("daily_driver", "pure_ai", "eco") with descriptions.
+-- Machine presets ("daily_driver", "pure_ai", "eco"), written out so you can read and edit them.
 require("profiles")
 
 -- Extra `wisp run` output (stats footer etc.) lives in `lua/ui.lua`; delete this line for silent runs.
 require("ui")
 
 wisp.setup({
-  -- Active hardware/OS profile (defined explicitly in `lua/profiles.lua`):
-  --   "daily_driver": Desktop/laptop default — reserves 1 OS core on >=6-core hosts,
-  --                   keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, tools at nice 10.
-  --   "pure_ai":      Dedicated inference node — 0 OS cores reserved, 80% RAM cap, nice 0.
-  --   "eco":          Battery & quiet — reserves up to 2 OS cores, 55% RAM cap, <=4096 ctx.
-  profile = "daily_driver",
+  -- What this machine is, and how much of it wisp may use.
+  --   "daily_driver": desktop/laptop default — keeps a core and some RAM free, models use <= 65% RAM.
+  --   "pure_ai":      dedicated inference box — uses every core, models use <= 80% RAM.
+  --   "eco":          battery & quiet — keeps up to 2 cores free, <= 55% RAM, ctx <= 4096.
+  machine = "daily_driver",
+  -- machine = { preset = "daily_driver", reserve_cores = 1, keep_free_ram_mib = 4096, max_ram_pct = 60 },
 
-  -- 1. Where models run. kind: "llama_cpp" | "ollama" | "openai" | "mock".
-  --    A llama_cpp backend without `url` is managed: wisp starts one llama-server per model
-  --    on unix://$XDG_RUNTIME_DIR/wisp-<model>.sock. (`local` is a Lua keyword, hence `laptop`.)
+  -- 1. Where models live.
+  --    `dirs`: every *.gguf in these folders becomes a model named after its file; wisp runs it.
+  --    Servers that already run (Ollama, another machine, an API) get a `kind` and `url`;
+  --    refer to their models as "<backend>/<model>", e.g. "ollama/qwen2.5-coder:7b".
   backends = {
-    laptop = { kind = "llama_cpp" },
-    -- tower  = { kind = "llama_cpp", url = "http://100.64.0.12:8080" },  -- another machine, e.g. over Tailscale
+    -- laptop = { dirs = { "~/models" } },
     -- ollama = { kind = "ollama", url = "http://127.0.0.1:11434" },
+    -- tower  = { kind = "llama_cpp", url = "http://100.64.0.12:8080" },  -- e.g. over Tailscale
     -- openai = { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY" },
   },
 
-  -- 2. What to load. `file` = GGUF wisp loads (managed llama_cpp); `name` = model the backend serves.
-  --    threads / threads_batch / ctx default to values computed from your CPU, RAM and profile.
+  -- 2. How each model runs. Optional: only list the ones you want to tune.
+  --    Keys are a file name, a unique part of one ("coder-3b"), or "<backend>/<model>".
+  --    threads / threads_batch / ctx default to values computed from your CPU, RAM and machine.
   -- models = {
-  --   small = {
-  --     backend = "laptop",
-  --     file = "~/models/qwen2.5-coder-3b-instruct-q4_k_m.gguf",
-  --     -- ctx = 16384,
-  --     -- speculative = { type = "ngram-mod" },   -- measure first: `wisp server bench`
-  --     -- llama = { cache_type_k = "q8_0", load_mode = "mlock" },
-  --   },
-  --   big = { backend = "tower", name = "qwen2.5-coder-14b" },
+  --   ["coder-3b"] = { ctx = 16384, llama = { cache_type_k = "q8_0" } },
+  --   ["tower/qwen2.5-coder-14b"] = { ctx = 32768 },
   -- },
 
-  -- 3. Who does what. `main` runs every agent step; the others are optional.
+  -- 3. Who does what. With a single model it is `main` automatically.
+  --    One model can fill several roles. Switch roles per task from Lua (`on_route`, see
+  --    docs/examples/router.lua).
   -- roles = {
-  --   main = "small",
-  --   advisor = { model = "big", on = { "ask", "stuck" }, max_calls = 3 },  -- small model asks the big one
-  --   -- fast = { model = "tiny", lifeline = "idle_ttl" },                  -- custom role; route to it from Lua (docs/examples/router.lua)
-  --   -- reviewer = { model = "big", system_prompt = "Review the diff." },  -- custom role
+  --   main    = "coder-3b",
+  --   assistant = { model = "coder-14b", works_as = "thinker", after = "unload" },  -- or a small model as "worker"
+  --   fast    = { model = "0.5b", after = "keep_warm", keep_warm_secs = 120 },
   -- },
 
   -- Other defaults (hover any field in your editor or run `wisp config show`):
-  -- resources = { max_swap_used_mib = 512 },
   -- agent = { max_steps = 8, auto_approve = false },
   -- verify = { auto_verify = true, lsp_diagnostics = true },
   -- ide = { adapter = "auto", max_diagnostics = 15, interactive_approval = true },

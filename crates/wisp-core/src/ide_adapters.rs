@@ -132,12 +132,22 @@ pub fn ide_event_summary(ev: &AgentEvent) -> Option<Value> {
         AgentEvent::EditProposed { file, applied, .. } => {
             Some(json!({ "type": "edit", "file": file, "applied": applied }))
         }
-        AgentEvent::AdvisorStarted { trigger, model, .. } => {
-            Some(json!({ "type": "advisor", "trigger": trigger, "model": model, "done": false }))
-        }
-        AgentEvent::AdvisorConsulted { trigger, model, .. } => {
-            Some(json!({ "type": "advisor", "trigger": trigger, "model": model, "done": true }))
-        }
+        AgentEvent::AssistantStarted {
+            works_as,
+            trigger,
+            model,
+            ..
+        } => Some(json!({
+            "type": "assistant", "works_as": works_as, "trigger": trigger, "model": model, "done": false
+        })),
+        AgentEvent::AssistantDone {
+            works_as,
+            trigger,
+            model,
+            ..
+        } => Some(json!({
+            "type": "assistant", "works_as": works_as, "trigger": trigger, "model": model, "done": true
+        })),
         AgentEvent::InferenceCompleted { stats, .. } => {
             let tok_s = if stats.decode_ms > 0 {
                 f64::from(stats.decode_tokens) * 1000.0 / stats.decode_ms as f64

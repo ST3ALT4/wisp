@@ -57,6 +57,13 @@ pub struct DaemonRuntime {
     pub(super) active_model: Mutex<Option<String>>,
     managed_primary: Mutex<Option<ManagedServer>>,
     managed_advisor: Mutex<Option<ManagedServer>>,
+    /// Preloaded servers of models used by custom roles, by `models` key.
+    managed_roles: Mutex<HashMap<String, Mutex<Option<ManagedServer>>>>,
+    /// `models` key loaded for `main` / `assistant` when a client switched it (absent = config).
+    role_models: Mutex<HashMap<String, String>>,
+    /// Runs hold it shared; swapping a role's server takes it exclusively, so a swap waits for
+    /// in-flight runs instead of stopping a server under them.
+    swap_lock: RwLock<()>,
     /// Signalled by the `Shutdown` RPC to stop `serve_until_shutdown`.
     pub(super) shutdown_signal: tokio::sync::Notify,
 }
@@ -89,6 +96,9 @@ impl DaemonRuntime {
             active_model: Mutex::new(None),
             managed_primary: Mutex::new(None),
             managed_advisor: Mutex::new(None),
+            managed_roles: Mutex::new(HashMap::new()),
+            role_models: Mutex::new(HashMap::new()),
+            swap_lock: RwLock::new(()),
             shutdown_signal: tokio::sync::Notify::new(),
         }
     }
@@ -154,7 +164,8 @@ impl DaemonRuntime {
                 != next
                     .advisor
                     .as_ref()
-                    .map(|a| (&a.backend.llama, &a.backend.exec));
+                    .map(|a| (&a.backend.llama, &a.backend.exec))
+            || prev.model_endpoints != next.model_endpoints;
         let roles_changed = prev.roles != next.roles;
         *self.config.write().await = next;
         if roles_changed {
@@ -170,8 +181,112 @@ impl DaemonRuntime {
         Ok((hooks, tools, harnesses))
     }
 
+    /// Make sure each switchable role (`main`, `assistant`) runs on the wanted `models` key.
+    ///
+    /// When a role's model differs, its previous server is stopped first (unless another role
+    /// still uses that model) and the new one started, so one model per role is loaded. The
+    /// returned guard is held for the whole run: a later swap waits until the run finishes.
+    ///
+    /// # Errors
+    /// Returns an error when the new model is unknown or its server cannot start.
+    pub(super) async fn ensure_role_models(
+        &self,
+        cfg: &WispConfig,
+        want: &[(&str, String)],
+    ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, Vec<RoleSwitch>), CoreError> {
+        if self.pending_switches(cfg, want).await.is_empty() {
+            return Ok((self.swap_lock.read().await, Vec::new()));
+        }
+        let write = self.swap_lock.write().await;
+        // Recheck: another client may have swapped while this one waited.
+        let mut done = Vec::new();
+        for switch in self.pending_switches(cfg, want).await {
+            self.swap_role_server(cfg, want, &switch).await?;
+            let mut current = self.role_models.lock().await;
+            if cfg.role_model_key(&switch.role) == Some(switch.to.as_str()) {
+                current.remove(&switch.role);
+            } else {
+                current.insert(switch.role.clone(), switch.to.clone());
+            }
+            done.push(switch);
+        }
+        Ok((write.downgrade(), done))
+    }
+
+    async fn pending_switches(&self, cfg: &WispConfig, want: &[(&str, String)]) -> Vec<RoleSwitch> {
+        let current = self.role_models.lock().await;
+        want.iter()
+            .filter_map(|(role, key)| {
+                let now = current
+                    .get(*role)
+                    .map(String::as_str)
+                    .or_else(|| cfg.role_model_key(role))
+                    .unwrap_or_default();
+                (now != key).then(|| RoleSwitch {
+                    role: (*role).to_string(),
+                    from: now.to_string(),
+                    to: key.clone(),
+                })
+            })
+            .collect()
+    }
+
+    async fn swap_role_server(
+        &self,
+        cfg: &WispConfig,
+        want: &[(&str, String)],
+        switch: &RoleSwitch,
+    ) -> Result<(), CoreError> {
+        let slot = if switch.role == "main" {
+            &self.managed_primary
+        } else {
+            &self.managed_advisor
+        };
+        let from = switch.from.as_str();
+        let still_used = cfg
+            .roles
+            .custom
+            .values()
+            .any(|r| r.model_key.as_deref() == Some(from))
+            || want.iter().any(|(r, k)| *r != switch.role && k == from);
+        let previous = slot.lock().await.take();
+        if let Some(server) = previous {
+            if still_used {
+                // Keep it running for the other role; it just leaves this role's slot.
+                self.managed_roles
+                    .lock()
+                    .await
+                    .insert(from.to_string(), Mutex::new(Some(server)));
+            } else {
+                tracing::info!(role = %switch.role, model = %from, "unloading previous model");
+                let _ = tokio::time::timeout(Duration::from_secs(5), server.stop()).await;
+            }
+        }
+        let ep = cfg
+            .model_endpoints
+            .get(&switch.to)
+            .ok_or_else(|| CoreError::Config(format!("unknown model `{}`", switch.to)))?;
+        if ep.is_wisp_managed() && !backend_healthy(ep).await {
+            tracing::info!(role = %switch.role, model = %switch.to, "loading model");
+            let server = start_managed_server(cfg, ep).await?;
+            *slot.lock().await = Some(server);
+        }
+        Ok(())
+    }
+
     async fn stop_managed_primary(&self) {
-        for slot in [&self.managed_primary, &self.managed_advisor] {
+        self.role_models.lock().await.clear();
+        let roles: Vec<Mutex<Option<ManagedServer>>> = self
+            .managed_roles
+            .lock()
+            .await
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for slot in roles
+            .iter()
+            .chain([&self.managed_primary, &self.managed_advisor])
+        {
             let mut guard = slot.lock().await;
             if let Some(existing) = guard.take() {
                 let _ = tokio::time::timeout(Duration::from_secs(3), existing.stop()).await;
@@ -342,15 +457,33 @@ impl DaemonRuntime {
         }
     }
 
-    /// Spawn managed model servers (`roles.main`, and a local `roles.advisor`) whose
-    /// `preload` / `exec.auto_start` is set and that are not already reachable.
+    /// Spawn managed model servers whose `preload` / `exec.auto_start` is set and that are not
+    /// already reachable: `roles.main`, a local `roles.advisor` without `after`, and the models
+    /// of custom roles (e.g. a side model another machine uses). Models no role uses never start.
     pub async fn ensure_primary_backend_started(&self) {
         let cfg = self.config.read().await.clone();
         Self::ensure_server_started(&cfg, &cfg.backend, &self.managed_primary).await;
+        let advisor_key = cfg.advisor.as_ref().map(|a| a.model_key.as_str());
         if let Some(adv) = cfg.advisor.as_ref()
-            && cfg.role_keys.main.as_deref() != Some(adv.model_key.as_str())
+            && cfg.role_keys.main.as_deref() != advisor_key
+            // With `after` set, the advisor's server starts per consultation instead.
+            && adv.after.is_none()
         {
             Self::ensure_server_started(&cfg, &adv.backend, &self.managed_advisor).await;
+        }
+
+        let mut started = std::collections::BTreeSet::new();
+        let mut slots = self.managed_roles.lock().await;
+        for role in cfg.roles.custom.values() {
+            let (Some(key), Some(backend)) = (role.model_key.as_deref(), role.backend.as_ref())
+            else {
+                continue; // shares main's server
+            };
+            if Some(key) == advisor_key || !started.insert(key.to_string()) {
+                continue;
+            }
+            let slot = slots.entry(key.to_string()).or_default();
+            Self::ensure_server_started(&cfg, backend, slot).await;
         }
     }
 
@@ -403,4 +536,118 @@ pub fn current_process_rss_mib() -> f64 {
     );
     sys.process(pid)
         .map_or(0.0, |p| p.memory() as f64 / (1024.0 * 1024.0))
+}
+
+/// A switchable role whose model changed for a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RoleSwitch {
+    /// `main` or `assistant`.
+    pub(super) role: String,
+    /// `models` key it ran before (empty when none).
+    pub(super) from: String,
+    /// `models` key it runs now.
+    pub(super) to: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use wisp_proto::BackendKind;
+
+    use super::*;
+    use crate::config::BackendConfig;
+    use crate::inference::MockProvider;
+
+    fn endpoint(port: u16, name: &str) -> BackendConfig {
+        let mut ep = BackendConfig::primary_default();
+        ep.kind = BackendKind::Mock;
+        ep.url = Some(format!("http://127.0.0.1:{port}"));
+        ep.model = Some(name.to_string());
+        ep
+    }
+
+    fn runtime(dir: &TempDir) -> Result<(DaemonRuntime, WispConfig), CoreError> {
+        let mut cfg = WispConfig::default();
+        for (port, key) in [(1, "coder-3b"), (2, "coder-14b"), (3, "tiny")] {
+            cfg.model_endpoints
+                .insert(key.to_string(), endpoint(port, key));
+        }
+        cfg.role_keys.main = Some("coder-3b".to_string());
+        cfg.backend = endpoint(1, "coder-3b");
+        let rt = DaemonRuntime::new(
+            cfg.clone(),
+            Arc::new(MockProvider::new(Vec::new(), Vec::new())),
+            EventStore::open(&dir.path().join("sessions"))?,
+            dir.path().join("wisp.sock"),
+        );
+        Ok((rt, cfg))
+    }
+
+    #[tokio::test]
+    async fn switching_a_role_is_remembered_and_switching_back_clears_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (rt, cfg) = runtime(&dir)?;
+
+        let (guard, switches) = rt
+            .ensure_role_models(&cfg, &[("main", "coder-14b".to_string())])
+            .await?;
+        drop(guard);
+        assert_eq!(
+            switches,
+            [RoleSwitch {
+                role: "main".to_string(),
+                from: "coder-3b".to_string(),
+                to: "coder-14b".to_string(),
+            }]
+        );
+
+        // Same choice again: nothing to do.
+        let (guard, switches) = rt
+            .ensure_role_models(&cfg, &[("main", "coder-14b".to_string())])
+            .await?;
+        drop(guard);
+        assert!(switches.is_empty());
+
+        // A client on the config default swaps back, and the override is forgotten.
+        let (guard, switches) = rt
+            .ensure_role_models(&cfg, &[("main", "coder-3b".to_string())])
+            .await?;
+        drop(guard);
+        assert_eq!(switches.len(), 1);
+        assert!(rt.role_models.lock().await.is_empty());
+
+        // An assistant that init.lua does not define can still be loaded.
+        let (guard, switches) = rt
+            .ensure_role_models(&cfg, &[("assistant", "tiny".to_string())])
+            .await?;
+        drop(guard);
+        assert_eq!(switches[0].from, "");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_swap_waits_for_running_sessions() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (rt, cfg) = runtime(&dir)?;
+        let rt = Arc::new(rt);
+        let (running, _) = rt
+            .ensure_role_models(&cfg, &[("main", "coder-3b".to_string())])
+            .await?;
+        let rt2 = Arc::clone(&rt);
+        let cfg2 = cfg.clone();
+        let swap = tokio::spawn(async move {
+            rt2.ensure_role_models(&cfg2, &[("main", "tiny".to_string())])
+                .await
+                .map(|(_, s)| s.len())
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !swap.is_finished(),
+            "swap must wait for the running session"
+        );
+        drop(running);
+        assert_eq!(swap.await??, 1);
+        Ok(())
+    }
 }

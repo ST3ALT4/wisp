@@ -8,15 +8,27 @@
 use std::sync::Arc;
 
 use tokio::sync::Semaphore;
-use wisp_proto::{InferenceStats, SamplingParams};
+use wisp_proto::{ChildLifelinePolicy, InferenceStats, SamplingParams, WorksAs};
 
-use crate::config::AdvisorConfig;
+use crate::config::{AdvisorConfig, BackendConfig};
 use crate::context::budget::truncate_tool_output;
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
 
 /// Name of the tool exposed to the main model when `roles.advisor.on` includes `"ask"`.
+/// Older name of [`ASK_ASSISTANT_TOOL`], still accepted from models.
 pub(super) const ASK_ADVISOR_TOOL: &str = "ask_advisor";
+
+/// Tool a thinker assistant gives main: ask for advice.
+pub(super) const ASK_ASSISTANT_TOOL: &str = "ask_assistant";
+
+/// Tool a worker assistant gives main: hand it a task.
+pub(super) const DELEGATE_TOOL: &str = "delegate";
+
+const WORKER_SYSTEM_PROMPT: &str = "\
+You are a worker model. The main model handed you one task. Do exactly that task with the tools, \
+then stop calling tools and reply with a short report: what you changed (files), what you checked, \
+and anything left undone. Do not ask questions back.";
 
 /// Consecutive failed verifications on the main model that count as "stuck".
 pub(super) const STUCK_AFTER_FAILURES: u32 = 2;
@@ -100,14 +112,94 @@ impl Advisor {
         &self.model
     }
 
+    /// The `after` policy and endpoint when wisp starts this advisor's server per
+    /// consultation (a wisp-managed model on its own server with `after` set).
+    pub(super) fn on_demand(&self) -> Option<(ChildLifelinePolicy, &BackendConfig)> {
+        let b = &self.cfg.backend;
+        let managed = b.llama.model.is_some() && b.url.is_none();
+        let own_server = self.id_slot.is_some();
+        self.cfg
+            .after
+            .filter(|_| managed && own_server)
+            .map(|policy| (policy, b))
+    }
+
+    /// Current provider (shared handle).
+    pub(super) fn provider(&self) -> Arc<dyn InferenceProvider> {
+        Arc::clone(&self.provider)
+    }
+
+    /// Use `provider` for the next consultations (e.g. one bound to a just-started server).
+    pub(super) fn set_provider(&mut self, provider: Arc<dyn InferenceProvider>) {
+        self.provider = provider;
+    }
+
     /// Whether the `ask_advisor` tool is exposed.
     pub(super) const fn on_ask(&self) -> bool {
         self.cfg.on_ask
     }
 
-    /// Whether repeated verification failures trigger a consultation.
+    /// Whether repeated verification failures trigger a consultation (thinkers only).
     pub(super) fn wants_stuck_consult(&self) -> bool {
-        self.cfg.on_stuck && self.calls < self.cfg.max_calls
+        self.cfg.works_as == WorksAs::Thinker
+            && self.cfg.on_stuck
+            && self.calls < self.cfg.max_calls
+    }
+
+    /// `thinker` or `worker`.
+    pub(super) const fn works_as(&self) -> WorksAs {
+        self.cfg.works_as
+    }
+
+    /// Step cap for one delegated task.
+    pub(super) const fn max_steps(&self) -> u32 {
+        self.cfg.max_steps
+    }
+
+    /// Count one delegated task; `false` once the per-run budget (`max_calls`) is used.
+    pub(super) fn take_task(&mut self) -> bool {
+        if self.calls >= self.cfg.max_calls {
+            return false;
+        }
+        self.calls += 1;
+        true
+    }
+
+    /// One worker turn on the assistant's model with main's tools (minus the assistant tools).
+    pub(super) fn worker_request(
+        &self,
+        messages: &[ChatMessage],
+        tools: Arc<Vec<serde_json::Value>>,
+        num_ctx: u32,
+    ) -> ChatRequest {
+        ChatRequest {
+            model: self.model.clone(),
+            messages: Arc::from(messages),
+            num_ctx,
+            num_thread: self.num_thread,
+            keep_alive: None,
+            id_slot: self.id_slot,
+            cache_prompt: true,
+            reasoning_effort: Some(self.cfg.reasoning),
+            preserve_thinking: true,
+            sampling: SamplingParams {
+                temperature: 0.2,
+                top_p: 0.9,
+                ..SamplingParams::default()
+            },
+            tools,
+            tools_raw_json: None,
+            tool_choice: None,
+            response_format: None,
+            grammar: None,
+            stop: Vec::new(),
+            chat_template_kwargs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// System prompt for a worker: main's (tool rules, project) plus the worker brief.
+    pub(super) fn worker_system_prompt(main_system: &str) -> String {
+        format!("{main_system}\n\n{WORKER_SYSTEM_PROMPT}")
     }
 
     /// Append the next consultation turn (append-only so the advisor KV prefix stays valid).
@@ -147,7 +239,7 @@ impl Advisor {
         if self.calls >= self.cfg.max_calls {
             return Ok(AdviceOutcome {
                 text: format!(
-                    "advisor budget used ({0}/{0} calls); continue on your own.",
+                    "assistant budget used ({0}/{0} calls); continue on your own.",
                     self.cfg.max_calls
                 ),
                 stats: None,
@@ -195,7 +287,7 @@ impl Advisor {
             .push(ChatMessage::assistant(text.clone(), None, Vec::new()));
         Ok(AdviceOutcome {
             text: if text.is_empty() {
-                "(the advisor returned no advice)".to_string()
+                "(the assistant returned no advice)".to_string()
             } else {
                 text
             },
@@ -264,12 +356,42 @@ fn render_transcript(msgs: &[ChatMessage], budget_chars: usize) -> String {
     out
 }
 
-/// JSON schema for the `ask_advisor` tool.
-pub(super) fn ask_advisor_schema() -> serde_json::Value {
+/// JSON schema of the tool main gets for its assistant: `ask_assistant` (thinker) or
+/// `delegate` (worker).
+pub(super) fn assistant_tool_schema(works_as: WorksAs) -> serde_json::Value {
+    match works_as {
+        WorksAs::Thinker => ask_assistant_schema(),
+        WorksAs::Worker => delegate_schema(),
+    }
+}
+
+fn delegate_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "function",
         "function": {
-            "name": ASK_ADVISOR_TOOL,
+            "name": DELEGATE_TOOL,
+            "description": "Hand a well-defined sub-task to a faster worker model. It uses the same tools (read, edit, run) and replies with a short report. Give it everything it needs: the goal, the files, and how to check the result.",
+            "parameters": {
+                "type": "object",
+                "required": ["task"],
+                "properties": {
+                    "task": { "type": "string", "description": "What to do, precisely." },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Files the task is about (optional)."
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn ask_assistant_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": ASK_ASSISTANT_TOOL,
             "description": "Ask a bigger, slower model for advice when unsure how to proceed or after repeated failures. It sees your transcript. Use sparingly.",
             "parameters": {
                 "type": "object",
@@ -287,7 +409,7 @@ mod tests {
     use super::*;
     use crate::config::BackendConfig;
     use crate::inference::MockProvider;
-    use wisp_proto::ReasoningEffort;
+    use wisp_proto::{ReasoningEffort, WorksAs};
 
     fn cfg(max_calls: u32) -> AdvisorConfig {
         AdvisorConfig {
@@ -299,6 +421,9 @@ mod tests {
             max_tokens: 256,
             reasoning: ReasoningEffort::High,
             context_tokens: 4096,
+            after: None,
+            works_as: WorksAs::Thinker,
+            max_steps: 8,
         }
     }
 

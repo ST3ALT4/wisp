@@ -709,6 +709,7 @@ impl CoreSdkBridge {
             self.nice_level,
             self.profile.max_build_jobs,
             timeout_secs,
+            &self.config.tools.keep_env,
         )
         .await
         .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;

@@ -11,15 +11,15 @@ use serde_json::Value;
 use wisp_lua::{
     LlamaOverrides, LuaAdvisorRole, LuaBackendSpec, LuaConfigOverrides, LuaModelSpec, LuaRoleSpec,
 };
-use wisp_proto::{BackendKind, ReasoningEffort, WarmupMode};
+use wisp_proto::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WarmupMode, WorksAs};
 
 use crate::config::parsers::{
     normalize_http_url, parse_backend_kind, parse_child_lifeline, parse_reasoning_effort,
 };
 use crate::config::paths::default_llama_unix_socket;
 use crate::config::{
-    AdvisorConfig, BackendConfig, BackendExecConfig, LlamaServerConfig, RoleConfig, RoleKeys,
-    SpeculativeConfig, WispConfig,
+    AdvisorConfig, BackendConfig, BackendExecConfig, DEFAULT_WORKER_STEPS, LlamaServerConfig,
+    RoleConfig, RoleKeys, SpeculativeConfig, WispConfig,
 };
 use crate::error::CoreError;
 
@@ -35,7 +35,7 @@ const OLD_MODELS_KEYS: &[&str] = &[
 ];
 
 /// Built-in role names that `wisp.register_role` cannot redefine.
-const RESERVED_ROLES: &[&str] = &["main", "advisor"];
+const RESERVED_ROLES: &[&str] = &["main", "assistant", "advisor"];
 
 /// Resolved model plus the bits of its spec that roles need.
 struct ResolvedModel {
@@ -65,7 +65,7 @@ pub fn resolve_roles(
             }
             cfg.roles
                 .custom
-                .insert(name.clone(), custom_role(spec, None, None));
+                .insert(name.clone(), custom_role(name, spec, None, None)?);
         }
         return Ok(());
     }
@@ -104,11 +104,21 @@ pub fn resolve_roles(
 
     cfg.advisor = None;
     let mut advisor_key = None;
-    if let Some(raw) = over.roles.get("advisor") {
+    // `desugar` has already renamed the older `roles.advisor` to `roles.assistant`.
+    if let Some(raw) = over
+        .roles
+        .get("assistant")
+        .or_else(|| over.roles.get("advisor"))
+    {
         let key = role_model_key(
-            "advisor",
+            "assistant",
             raw,
             &[
+                "works_as",
+                "max_steps",
+                "when",
+                "after",
+                "keep_warm_secs",
                 "on",
                 "max_calls",
                 "max_tokens",
@@ -116,8 +126,8 @@ pub fn resolve_roles(
                 "context_tokens",
             ],
         )?;
-        let spec: LuaAdvisorRole = role_table("advisor", raw)?;
-        let adv = lookup(&models, "advisor", &key, &have_models)?;
+        let spec: LuaAdvisorRole = role_table("assistant", raw)?;
+        let adv = lookup(&models, "assistant", &key, &have_models)?;
         cfg.advisor = Some(advisor_from_spec(&key, adv, &spec)?);
         advisor_key = Some(key);
     }
@@ -157,7 +167,7 @@ pub fn resolve_roles(
         let own = (key != main_key).then_some(model);
         cfg.roles
             .custom
-            .insert(name.clone(), custom_role(spec, Some(&key), own));
+            .insert(name.clone(), custom_role(name, spec, Some(&key), own)?);
     }
     Ok(())
 }
@@ -328,7 +338,18 @@ fn resolve_model(
 
     let managed = endpoint.kind == BackendKind::LlamaCpp && endpoint.url.is_none();
     if cfg!(target_os = "linux") {
-        endpoint.llama.host = default_llama_unix_socket(&format!("wisp-{key}.sock"))
+        // Keys may be `backend/name` or contain `:`; keep the socket file name plain.
+        let file_key: String = key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        endpoint.llama.host = default_llama_unix_socket(&format!("wisp-{file_key}.sock"))
             .display()
             .to_string();
     }
@@ -470,17 +491,31 @@ fn advisor_from_spec(
     model: &ResolvedModel,
     spec: &LuaAdvisorRole,
 ) -> Result<AdvisorConfig, CoreError> {
-    let (mut on_ask, mut on_stuck) = (true, true);
-    if let Some(ref list) = spec.on {
+    let works_as = match spec.works_as.as_deref() {
+        None => WorksAs::Thinker,
+        Some(raw) => WorksAs::parse(raw).ok_or_else(|| {
+            cfg_err(format!(
+                "roles.assistant.works_as: unknown `{raw}` (use \"thinker\" = main asks it for advice, \"worker\" = main hands it tasks)"
+            ))
+        })?,
+    };
+    // A worker is only called when main delegates; a thinker also when main is stuck.
+    let (mut on_ask, mut on_stuck) = (true, works_as == WorksAs::Thinker);
+    if let Some(ref list) = spec.when {
         on_ask = false;
         on_stuck = false;
         for t in list {
             match t.trim().to_ascii_lowercase().as_str() {
                 "ask" => on_ask = true,
+                "stuck" if works_as == WorksAs::Worker => {
+                    return Err(cfg_err(
+                        "roles.assistant.when: \"stuck\" is for a thinker; a worker only runs when main delegates (when = { \"ask\" })".to_string(),
+                    ));
+                }
                 "stuck" => on_stuck = true,
                 other => {
                     return Err(cfg_err(format!(
-                        "roles.advisor.on: unknown trigger `{other}` (use \"ask\", \"stuck\")"
+                        "roles.assistant.when: unknown `{other}` (use \"ask\" = main can ask it, \"stuck\" = called after repeated failed fixes)"
                     )));
                 }
             }
@@ -498,24 +533,61 @@ fn advisor_from_spec(
             .as_deref()
             .map_or(ReasoningEffort::High, parse_reasoning_effort),
         context_tokens: spec.context_tokens.unwrap_or(4096).max(512),
+        after: parse_after("assistant", spec.after.as_deref(), spec.keep_warm_secs)?,
+        works_as,
+        max_steps: spec.max_steps.unwrap_or(DEFAULT_WORKER_STEPS).clamp(1, 24),
     })
 }
 
 /// Lower a custom role; `own` is its model when that differs from main's.
-fn custom_role(spec: &LuaRoleSpec, key: Option<&str>, own: Option<&ResolvedModel>) -> RoleConfig {
-    RoleConfig {
+fn custom_role(
+    name: &str,
+    spec: &LuaRoleSpec,
+    key: Option<&str>,
+    own: Option<&ResolvedModel>,
+) -> Result<RoleConfig, CoreError> {
+    Ok(RoleConfig {
         model_key: key.map(ToString::to_string),
         backend: own.map(|m| m.endpoint.clone()),
         model: own.and_then(|m| m.endpoint.model.clone()),
-        lifeline: spec
-            .lifeline
-            .as_deref()
-            .map(|raw| parse_child_lifeline(raw, spec.idle_ttl_secs)),
+        lifeline: parse_after(name, spec.after.as_deref(), spec.keep_warm_secs)?,
         system_prompt: spec.system_prompt.clone(),
         reasoning_effort: spec.reasoning_effort.as_deref().map(parse_reasoning_effort),
         max_tokens: spec.max_tokens,
         temperature: spec.temperature,
+    })
+}
+
+/// Values accepted for `roles.<name>.after` (first three are the documented ones).
+const AFTER_VALUES: &[&str] = &[
+    "unload",
+    "keep_warm",
+    "keep",
+    "free",
+    "free_immediately",
+    "idle_ttl",
+    "wait_for_user",
+];
+
+/// Parse `after` strictly; `keep_warm_secs` alone means `keep_warm`.
+fn parse_after(
+    role: &str,
+    after: Option<&str>,
+    keep_warm_secs: Option<u64>,
+) -> Result<Option<ChildLifelinePolicy>, CoreError> {
+    let raw = match (after, keep_warm_secs) {
+        (Some(a), _) => a.trim().to_ascii_lowercase(),
+        (None, Some(_)) => "keep_warm".to_string(),
+        (None, None) => return Ok(None),
+    };
+    let known = AFTER_VALUES.contains(&raw.as_str()) || raw.starts_with("idle_ttl:");
+    if !known {
+        return Err(cfg_err(format!(
+            "roles.{role}.after: unknown `{raw}` (use \"unload\" = free its RAM when done, \
+             \"keep_warm\" = stay loaded keep_warm_secs, \"keep\" = stay loaded until released)"
+        )));
     }
+    Ok(Some(parse_child_lifeline(&raw, keep_warm_secs)))
 }
 
 #[cfg(test)]
@@ -582,11 +654,12 @@ mod tests {
                 .and_then(|s| s.kind.as_deref()),
             Some("ngram-mod")
         );
-        assert!(cfg.backend.llama.host.ends_with("wisp-small.sock") || !cfg!(target_os = "linux"));
+        let sock = |f: &str| default_llama_unix_socket(f).display().to_string();
+        assert!(cfg.backend.llama.host == sock("wisp-small.sock") || !cfg!(target_os = "linux"));
         let fast = cfg.roles.custom.get("fast").ok_or("fast missing")?;
         let fast_ep = fast.backend.as_ref().ok_or("fast endpoint missing")?;
         assert_eq!(fast_ep.llama.model.as_deref(), Some("/m/0.5b.gguf"));
-        assert!(fast_ep.llama.host.ends_with("wisp-tiny.sock") || !cfg!(target_os = "linux"));
+        assert!(fast_ep.llama.host == sock("wisp-tiny.sock") || !cfg!(target_os = "linux"));
         assert_eq!(
             fast.lifeline,
             Some(wisp_proto::ChildLifelinePolicy::IdleTtl { secs: 30 })
@@ -708,6 +781,68 @@ mod tests {
             .err()
             .ok_or("expected error")?;
         assert!(err.to_string().contains("built-in role"));
+        Ok(())
+    }
+
+    #[test]
+    fn after_and_when_are_documented_enums() -> Result<(), Box<dyn std::error::Error>> {
+        let base = json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "small": { "file": "/m/3b.gguf" }, "big": { "file": "/m/14b.gguf" } }
+        });
+        let mut v = base.clone();
+        v["roles"] = json!({
+            "main": "small",
+            "warm": { "model": "big", "after": "keep_warm", "keep_warm_secs": 120 },
+            "gone": { "model": "big", "after": "unload" },
+            "stay": { "model": "big", "after": "keep" },
+            "implied": { "model": "big", "keep_warm_secs": 45 },
+            "advisor": { "model": "big", "when": ["ask"] }
+        });
+        let cfg = resolve(v)?;
+        let life = |n: &str| cfg.roles.custom.get(n).and_then(|r| r.lifeline);
+        assert_eq!(
+            life("warm"),
+            Some(ChildLifelinePolicy::IdleTtl { secs: 120 })
+        );
+        assert_eq!(life("gone"), Some(ChildLifelinePolicy::FreeImmediately));
+        assert_eq!(life("stay"), Some(ChildLifelinePolicy::WaitForUser));
+        assert_eq!(
+            life("implied"),
+            Some(ChildLifelinePolicy::IdleTtl { secs: 45 })
+        );
+        let adv = cfg.advisor.as_ref().ok_or("advisor missing")?;
+        assert!(adv.on_ask && !adv.on_stuck);
+
+        let mut v = base.clone();
+        v["roles"] = json!({ "main": "small", "x": { "model": "big", "after": "sleep" } });
+        let e = resolve_err(v)?;
+        assert!(e.contains("roles.x.after: unknown `sleep`"), "{e}");
+
+        let mut v = base.clone();
+        v["roles"] = json!({ "main": "small", "advisor": { "model": "big", "when": ["always"] } });
+        let e = resolve_err(v)?;
+        assert!(e.contains("roles.assistant.when: unknown `always`"), "{e}");
+
+        // works_as: worker defaults to when = { "ask" }; "stuck" is for thinkers only.
+        let mut v = base.clone();
+        v["roles"] = json!({ "main": "small", "assistant": { "model": "big", "works_as": "worker", "max_steps": 5 } });
+        let cfg = resolve(v)?;
+        let a = cfg.advisor.ok_or("assistant missing")?;
+        assert_eq!(a.works_as, wisp_proto::WorksAs::Worker);
+        assert!(a.on_ask && !a.on_stuck);
+        assert_eq!(a.max_steps, 5);
+
+        let mut v = base.clone();
+        v["roles"] = json!({ "main": "small", "assistant": { "model": "big", "works_as": "worker", "when": ["stuck"] } });
+        let e = resolve_err(v)?;
+        assert!(e.contains("\"stuck\" is for a thinker"), "{e}");
+
+        let mut v = base;
+        v["roles"] =
+            json!({ "main": "small", "assistant": { "model": "big", "works_as": "boss" } });
+        let e = resolve_err(v)?;
+        assert!(e.contains("works_as: unknown `boss`"), "{e}");
         Ok(())
     }
 }

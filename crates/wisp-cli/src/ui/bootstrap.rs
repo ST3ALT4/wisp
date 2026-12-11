@@ -433,7 +433,7 @@ mod tests {
         assert!(res.is_some());
         let written = fs::read_to_string(&init_path)?;
         assert!(written.contains("require(\"profiles\")"));
-        assert!(written.contains("profile = \"daily_driver\""));
+        assert!(written.contains("machine = \"daily_driver\""));
         assert!(written.contains("kind = \"llama_cpp\""));
         Ok(())
     }

@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort, WarmupMode};
+use wisp_proto::{
+    BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort, WarmupMode, WorksAs,
+};
 
 use super::paths::default_llama_unix_socket;
 use super::{DEFAULT_MAX_SWAP_USED_MIB, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL};
@@ -563,7 +565,11 @@ pub struct RoleConfig {
     pub temperature: Option<f32>,
 }
 
-/// Advisor role (`roles.advisor`): a bigger model the main model consults.
+/// Default step cap for a delegated task.
+pub const DEFAULT_WORKER_STEPS: u32 = 8;
+
+/// Assistant role (`roles.assistant`, older name `roles.advisor`): a second model next to main,
+/// as a thinker (main asks it) or a worker (main hands it tasks).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdvisorConfig {
     /// `models` key of the advisor.
@@ -582,6 +588,34 @@ pub struct AdvisorConfig {
     pub reasoning: ReasoningEffort,
     /// Transcript token budget per consultation.
     pub context_tokens: u32,
+    /// What happens to a wisp-managed advisor server after each consultation. `None` keeps
+    /// it loaded from daemon start (the default); otherwise it starts on demand.
+    pub after: Option<ChildLifelinePolicy>,
+    /// `thinker` (main asks it) or `worker` (main hands it tasks).
+    pub works_as: WorksAs,
+    /// Step cap for one delegated task (`worker` only).
+    pub max_steps: u32,
+}
+
+impl AdvisorConfig {
+    /// An assistant on `backend` with the documented defaults (`when = { "ask", "stuck" }`,
+    /// 3 calls, 512 tokens, high reasoning, 4096 context tokens, kept loaded).
+    #[must_use]
+    pub fn with_defaults(model_key: &str, backend: BackendConfig) -> Self {
+        Self {
+            model_key: model_key.to_string(),
+            backend,
+            on_ask: true,
+            on_stuck: true,
+            max_calls: 3,
+            max_tokens: 512,
+            reasoning: ReasoningEffort::High,
+            context_tokens: 4096,
+            after: None,
+            works_as: WorksAs::Thinker,
+            max_steps: DEFAULT_WORKER_STEPS,
+        }
+    }
 }
 
 /// `models` keys bound to the built-in roles.
@@ -629,6 +663,14 @@ pub struct ToolPolicyConfig {
     pub find_ignore: Vec<String>,
     /// Unified context lines returned by `git_diff`.
     pub git_diff_context: u32,
+    /// Let file tools reach paths outside the workspace (absolute paths, `..`, symlinks out).
+    pub allow_outside_workspace: bool,
+    /// Secret-looking environment variables still passed to shell commands (e.g. `GITHUB_TOKEN`).
+    pub keep_env: Vec<String>,
+    /// Command globs that run without asking (simple commands only: no `;`, `|`, `&`, `>`, ...).
+    pub allow_commands: Vec<String>,
+    /// Command globs that are always refused, even with auto-approve.
+    pub deny_commands: Vec<String>,
 }
 
 impl Default for ToolPolicyConfig {
@@ -644,6 +686,10 @@ impl Default for ToolPolicyConfig {
                 "node_modules".to_string(),
             ],
             git_diff_context: 3,
+            allow_outside_workspace: false,
+            keep_env: Vec::new(),
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
         }
     }
 }
@@ -687,9 +733,32 @@ pub struct PromptConfig {
     pub chat_template_kwargs: BTreeMap<String, serde_json::Value>,
     /// Default stop sequences passed to inference backends.
     pub stop: Vec<String>,
+    /// Project instruction file names tried per directory (`None` = `AGENTS.md`, `CLAUDE.md`;
+    /// empty = disabled).
+    pub instruction_files: Option<Vec<String>>,
+    /// Byte cap for project instructions in the system prompt (`None` = 32 KiB).
+    pub instructions_max_bytes: Option<usize>,
 }
 
 impl PromptConfig {
+    /// Instruction file names to look for, with defaults applied.
+    #[must_use]
+    pub fn instruction_file_names(&self) -> Vec<String> {
+        self.instruction_files.clone().unwrap_or_else(|| {
+            crate::context::instructions::DEFAULT_INSTRUCTION_FILES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        })
+    }
+
+    /// Byte cap for project instructions, with the default applied.
+    #[must_use]
+    pub fn instructions_byte_cap(&self) -> usize {
+        self.instructions_max_bytes
+            .unwrap_or(crate::context::instructions::DEFAULT_INSTRUCTIONS_MAX_BYTES)
+    }
+
     /// Format `prompt` with configured `user_prefix` and `user_suffix`.
     #[must_use]
     pub fn format_user_prompt(&self, prompt: &str) -> String {

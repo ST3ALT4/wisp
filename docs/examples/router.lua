@@ -1,24 +1,25 @@
 -- docs/examples/router.lua
 --
 -- Routing and compaction policy written in Lua. wisp's Rust core only provides the
--- mechanisms (roles, providers, on-demand servers, lifelines); everything below is policy
+-- mechanisms (roles, providers, on-demand servers, `after` policies); everything below is policy
 -- you can copy into `~/.config/wisp/init.lua` (or `require` it from there) and change.
 --
 -- It needs two roles. `fast` is an ordinary custom role: any `models` key on any backend.
 --
 --   wisp.setup({
+--     backends = { laptop = { dirs = { "~/models" } } },  -- holds a 3b and a 0.5b GGUF
 --     models = {
---       small = { file = "~/models/qwen2.5-coder-3b-q4_k_m.gguf" },
---       tiny  = { file = "~/models/qwen2.5-coder-0.5b-q4_k_m.gguf", preload = false, placement = "side" },
+--       ["0.5b"] = { placement = "side" },               -- tune by any unique part of the file name
 --     },
 --     roles = {
---       main = "small",
---       fast = { model = "tiny", reasoning_effort = "off", lifeline = "idle_ttl", idle_ttl_secs = 120 },
+--       main = "coder-3b",
+--       fast = { model = "0.5b", reasoning_effort = "off", after = "keep_warm", keep_warm_secs = 120 },
 --     },
 --   })
 --
--- Because `tiny` is managed and not preloaded, wisp starts its llama-server on the first
--- turn routed to `fast` (on the reserved "side" core) and stops it after 120 s idle.
+-- The 0.5b model is not used by `main`, so it is not loaded at start: wisp starts its
+-- llama-server on the first turn routed to `fast` (on the reserved "side" core) and, per
+-- `after = "keep_warm"`, stops it after 120 s idle.
 
 local M = {}
 

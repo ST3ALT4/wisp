@@ -271,12 +271,39 @@ impl UiContext {
     #[must_use]
     pub fn render_config_show(&self, cfg: &ConfigShowReport) -> String {
         let g = self.glyphs();
+        let m = &cfg.machine;
+        let gib = |mib: u64| format!("{:.1} GiB", mib as f64 / 1024.0);
+        let mut budget = format!(
+            "keeps {} core{} and {} MiB free {} models use up to {}% of RAM",
+            cfg.os_reserved_cores,
+            if cfg.os_reserved_cores == 1 { "" } else { "s" },
+            cfg.min_avail_ram_mib,
+            g.bullet,
+            cfg.max_ram_pct
+        );
+        if let Some(t) = cfg.active_mode.max_threads {
+            budget.push_str(&format!(" {} {t} threads max", g.bullet));
+        }
+        if let Some(c) = cfg.active_mode.max_ctx_cap {
+            budget.push_str(&format!(" {} ctx {c} max", g.bullet));
+        }
         let mut rows = vec![
-            KvRow::plain("profile", cfg.profile.as_str()),
+            KvRow::plain(
+                "machine",
+                format!(
+                    "{} {} {} cores, {} ({} free)",
+                    cfg.profile,
+                    g.bullet,
+                    m.physical_cores,
+                    gib(m.total_ram_mib),
+                    gib(m.available_ram_mib)
+                ),
+            ),
+            KvRow::plain("budget", budget),
             KvRow::plain("main", format_role_summary(&cfg.roles.main, g.bullet)),
         ];
         if let Some(ref r) = cfg.roles.advisor {
-            rows.push(KvRow::plain("advisor", format_role_summary(r, g.bullet)));
+            rows.push(KvRow::plain("assistant", format_role_summary(r, g.bullet)));
         }
         for (name, r) in &cfg.roles.custom {
             rows.push(KvRow::plain(
@@ -287,6 +314,42 @@ impl UiContext {
         rows.push(KvRow::plain("init", cfg.init_lua.as_str()));
         let mut lines = Vec::new();
         push_kv_block(self, &mut lines, &rows);
+        if !cfg.model_details.is_empty() {
+            let key_w = cfg
+                .model_details
+                .iter()
+                .map(|d| d.key.len())
+                .max()
+                .unwrap_or(0);
+            lines.push(String::new());
+            lines.push("  models".to_string());
+            for d in &cfg.model_details {
+                let roles = if d.roles.is_empty() {
+                    "-".to_string()
+                } else {
+                    d.roles.join(", ")
+                };
+                let mut how = Vec::new();
+                if let Some(c) = d.ctx {
+                    how.push(format!("ctx {c}"));
+                }
+                if let Some(t) = d.threads {
+                    how.push(format!("{t} threads"));
+                }
+                match d.preload {
+                    Some(true) => how.push("loaded at start".to_string()),
+                    Some(false) => how.push("started on demand".to_string()),
+                    None => {}
+                }
+                lines.push(format!(
+                    "    {:<key_w$}  {:<24} {}  {}",
+                    d.key,
+                    roles,
+                    how.join(", "),
+                    self.style(false, style_muted(), &d.source)
+                ));
+            }
+        }
         lines.push(format!("  {}", self.style(false, style_muted(), JSON_HINT)));
         lines.join("\n")
     }

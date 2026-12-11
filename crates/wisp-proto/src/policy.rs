@@ -240,3 +240,43 @@ impl fmt::Display for ChildLifelinePolicy {
         }
     }
 }
+
+/// Where `roles.assistant` sits next to `main`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorksAs {
+    /// Main asks it for advice (`ask_assistant`, and after repeated failed fixes); it answers in
+    /// text and never edits. Use a bigger model than main.
+    #[default]
+    Thinker,
+    /// Main hands it tasks (`delegate`); it does them with the same tools and approvals, then
+    /// reports back. Use a smaller, faster model than main.
+    Worker,
+}
+
+impl WorksAs {
+    /// Parse `"thinker"` / `"worker"` (case-insensitive).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "thinker" => Some(Self::Thinker),
+            "worker" => Some(Self::Worker),
+            _ => None,
+        }
+    }
+
+    /// `"thinker"` or `"worker"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Thinker => "thinker",
+            Self::Worker => "worker",
+        }
+    }
+}
+
+impl fmt::Display for WorksAs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}

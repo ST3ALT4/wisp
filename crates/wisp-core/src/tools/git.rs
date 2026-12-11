@@ -44,6 +44,7 @@ impl ToolExecutor {
             self.nice_level,
             self.max_build_jobs,
             10,
+            &self.keep_env,
         )
         .await?;
         Ok(ToolExecutionOutcome {

@@ -138,7 +138,7 @@ pub async fn backend_healthy(backend: &BackendConfig) -> bool {
         .is_ok()
 }
 
-/// Start `backend`'s server and wait until it is healthy (`exec.ready_timeout_secs`, max 120 s).
+/// Start `backend`'s server and wait until it is healthy (see [`ready_timeout`]).
 ///
 /// # Errors
 /// Returns [`CoreError`] if the launch spec is invalid, the process exits early, or it never
@@ -148,6 +148,7 @@ pub async fn start_managed_server(
     backend: &BackendConfig,
 ) -> Result<ManagedServer, CoreError> {
     let spec = launch_spec_for(config, backend)?;
+    remove_dead_socket(backend).await;
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(&spec.args)
         .stdin(Stdio::null())
@@ -166,8 +167,7 @@ pub async fn start_managed_server(
     let pid = child.id();
     let mut server = ManagedServer { child, pid };
 
-    let deadline =
-        Instant::now() + Duration::from_secs(backend.exec.ready_timeout_secs.clamp(1, 120));
+    let deadline = Instant::now() + ready_timeout(backend);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = server.child.try_wait() {
             return Err(CoreError::Inference(format!(
@@ -185,6 +185,37 @@ pub async fn start_managed_server(
         "timed out waiting for `{}` at {}",
         spec.program, spec.endpoint
     )))
+}
+
+/// A server killed without cleanup (e.g. by a daemon restart) leaves its unix socket file
+/// behind, and `llama-server` refuses to bind an existing path. Remove it when it is a socket
+/// that nothing answers on.
+async fn remove_dead_socket(backend: &BackendConfig) {
+    use std::os::unix::fs::FileTypeExt;
+    let host = backend.llama.host.trim_start_matches("unix://");
+    if !host.starts_with('/') {
+        return;
+    }
+    let is_socket = std::fs::symlink_metadata(host).is_ok_and(|m| m.file_type().is_socket());
+    if is_socket && !backend_healthy(backend).await {
+        tracing::info!(socket = %host, "removing stale model server socket");
+        let _ = std::fs::remove_file(host);
+    }
+}
+
+/// How long a starting server may take: `exec.ready_timeout_secs`, but at least what loading
+/// its GGUF needs (about 15 s plus 6 s per GiB, e.g. ~2 min for a 20 GiB model with `mlock`),
+/// at most 5 minutes.
+fn ready_timeout(backend: &BackendConfig) -> Duration {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let file_gib = backend
+        .llama
+        .model
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len().div_ceil(GIB));
+    let by_size = 15 + 6 * file_gib;
+    Duration::from_secs(backend.exec.ready_timeout_secs.max(by_size).clamp(1, 300))
 }
 
 /// CPU placement for a managed server (`server_cfg.side` = the reserved side cores).
@@ -447,6 +478,45 @@ mod tests {
         cfg.model = Some("/m/3b.gguf".to_string());
         cfg.host = "/run/wisp-small.sock".to_string();
         cfg
+    }
+
+    #[tokio::test]
+    async fn a_dead_socket_is_removed_but_other_files_are_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let sock = dir.path().join("wisp-x.sock");
+        // Bind then drop the listener: the socket file stays, nothing answers.
+        drop(std::os::unix::net::UnixListener::bind(&sock)?);
+        let mut backend = BackendConfig::primary_default();
+        backend.llama.host = sock.display().to_string();
+        remove_dead_socket(&backend).await;
+        assert!(!sock.exists(), "stale socket removed");
+
+        let plain = dir.path().join("not-a-socket");
+        std::fs::write(&plain, "keep me")?;
+        backend.llama.host = plain.display().to_string();
+        remove_dead_socket(&backend).await;
+        assert!(plain.exists(), "regular files are never removed");
+        Ok(())
+    }
+
+    #[test]
+    fn big_models_get_more_time_to_load() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let gguf = dir.path().join("big.gguf");
+        // Sparse: 20 GiB on paper, nothing on disk.
+        std::fs::File::create(&gguf)?.set_len(20 * 1024 * 1024 * 1024)?;
+        let mut backend = BackendConfig::primary_default();
+        backend.llama.model = Some(gguf.display().to_string());
+        assert_eq!(ready_timeout(&backend), Duration::from_secs(15 + 6 * 20));
+
+        // A small model keeps the configured timeout; an unreadable path falls back to it.
+        backend.llama.model = Some("/nonexistent/x.gguf".to_string());
+        assert_eq!(
+            ready_timeout(&backend),
+            Duration::from_secs(backend.exec.ready_timeout_secs.max(15))
+        );
+        Ok(())
     }
 
     // 155H-like: P-core primaries 0,2,4,6 + 8..15 (one id per core), E-cores 16..23.

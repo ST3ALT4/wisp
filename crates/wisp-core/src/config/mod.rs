@@ -27,8 +27,8 @@ pub use paths::{
 };
 pub use types::{
     AdvisorConfig, AgentPolicyConfig, BackendCapabilitiesConfig, BackendConfig, BackendExecConfig,
-    BackendPathsConfig, IdeConfig, LlamaServerConfig, ModeSpec, ModelsConfig, PromptConfig,
-    ResourcePolicyConfig, RoleConfig, RoleKeys, RolesConfig, SamplingOverride,
+    BackendPathsConfig, DEFAULT_WORKER_STEPS, IdeConfig, LlamaServerConfig, ModeSpec, ModelsConfig,
+    PromptConfig, ResourcePolicyConfig, RoleConfig, RoleKeys, RolesConfig, SamplingOverride,
     SamplingProfilesConfig, SandboxConfig, SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
 };
 
@@ -424,6 +424,98 @@ impl WispConfig {
         )))
     }
 
+    /// Resolve a model reference from a client: the exact `models` key, else the one key that
+    /// contains it (case-insensitive), e.g. `27b` for `qwen3.5-27b-q4_k_m`.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::CoreError::Config`] when nothing or more than one key matches.
+    pub fn find_model_key(&self, raw: &str) -> Result<String, crate::error::CoreError> {
+        let raw = raw.trim();
+        if self.model_endpoints.contains_key(raw) {
+            return Ok(raw.to_string());
+        }
+        let needle = raw.to_ascii_lowercase();
+        let hits: Vec<&String> = self
+            .model_endpoints
+            .keys()
+            .filter(|k| k.to_ascii_lowercase().contains(&needle))
+            .collect();
+        let have = || {
+            self.model_endpoints
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match hits.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(crate::error::CoreError::Config(format!(
+                "unknown model `{raw}` (have: {})",
+                have()
+            ))),
+            many => Err(crate::error::CoreError::Config(format!(
+                "model `{raw}` is ambiguous: {}",
+                many.iter()
+                    .map(|k| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
+    /// The `models` key currently configured for a switchable role (`main` or `assistant`).
+    #[must_use]
+    pub fn role_model_key(&self, role: &str) -> Option<&str> {
+        match role {
+            "main" => self.role_keys.main.as_deref(),
+            _ => self.advisor.as_ref().map(|a| a.model_key.as_str()),
+        }
+    }
+
+    /// Point a switchable role at another `models` key for one run (the daemon has already
+    /// loaded its server). An assistant that `init.lua` does not define gets the defaults.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::CoreError::Config`] for an unknown key or role.
+    pub fn bind_role_model(
+        &mut self,
+        role: &str,
+        key: &str,
+    ) -> Result<(), crate::error::CoreError> {
+        let ep = self
+            .model_endpoints
+            .get(key)
+            .cloned()
+            .ok_or_else(|| crate::error::CoreError::Config(format!("unknown model `{key}`")))?;
+        match role {
+            "main" => {
+                self.models.main = ep.model.clone();
+                self.models.threads = ep.llama.threads;
+                self.models.num_ctx = ep.llama.ctx_size;
+                self.backend = ep;
+                self.role_keys.main = Some(key.to_string());
+            }
+            "assistant" => {
+                match self.advisor.as_mut() {
+                    Some(a) => {
+                        a.backend = ep;
+                        a.model_key = key.to_string();
+                        // The daemon keeps the switched model loaded; no per-call start/stop.
+                        a.after = None;
+                    }
+                    None => self.advisor = Some(AdvisorConfig::with_defaults(key, ep)),
+                }
+                self.role_keys.advisor = Some(key.to_string());
+            }
+            other => {
+                return Err(crate::error::CoreError::Config(format!(
+                    "role `{other}` cannot be switched per run (use main or assistant; other roles switch from on_route)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Served model name of `roles.main` (`models.<key>.name`), if configured.
     #[must_use]
     pub fn main_model_override(&self) -> Option<&str> {
@@ -438,6 +530,35 @@ impl WispConfig {
 mod tests {
     use super::*;
     use wisp_proto::BackendKind;
+
+    #[test]
+    fn short_model_refs_resolve_and_roles_bind_per_run() -> Result<(), crate::error::CoreError> {
+        let mut cfg = WispConfig::default();
+        for key in ["qwen3.5-27b-q4", "qwen3.5-35b-a3b-q4", "qwen3.5-9b-q4"] {
+            let mut ep = BackendConfig::primary_default();
+            ep.url = Some(format!("http://127.0.0.1/{key}"));
+            ep.llama.ctx_size = Some(8192);
+            cfg.model_endpoints.insert(key.to_string(), ep);
+        }
+        assert_eq!(cfg.find_model_key("27b")?, "qwen3.5-27b-q4");
+        assert_eq!(cfg.find_model_key("qwen3.5-9b-q4")?, "qwen3.5-9b-q4");
+        assert!(cfg.find_model_key("qwen").is_err(), "ambiguous");
+        assert!(cfg.find_model_key("70b").is_err(), "unknown");
+
+        cfg.bind_role_model("main", "qwen3.5-27b-q4")?;
+        assert_eq!(cfg.role_keys.main.as_deref(), Some("qwen3.5-27b-q4"));
+        assert_eq!(cfg.models.num_ctx, Some(8192));
+        assert_eq!(
+            cfg.backend.url.as_deref(),
+            Some("http://127.0.0.1/qwen3.5-27b-q4")
+        );
+
+        assert!(cfg.advisor.is_none());
+        cfg.bind_role_model("assistant", "qwen3.5-9b-q4")?;
+        assert_eq!(cfg.role_model_key("assistant"), Some("qwen3.5-9b-q4"));
+        assert!(cfg.bind_role_model("fast", "qwen3.5-9b-q4").is_err());
+        Ok(())
+    }
 
     #[test]
     fn baseline_mode_specs_and_resolved_active_mode_preserve_explicit_descriptions() {

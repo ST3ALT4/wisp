@@ -144,6 +144,10 @@ pub struct LuaBackendSpec {
     pub capabilities: Option<LuaBackendCapabilitiesOverrides>,
     /// Generic backend process launcher (works with any backend kind).
     pub exec: Option<LuaBackendExecOverrides>,
+    /// Folders scanned for `*.gguf` files; each file becomes a model named after its file
+    /// stem (wisp-managed `llama_cpp` backends only).
+    #[serde(default, deserialize_with = "deserialize_lua_list")]
+    pub dirs: Vec<String>,
 }
 
 /// Speculative decoding settings for one managed model (`models.<key>.speculative`).
@@ -231,10 +235,13 @@ pub struct LuaAgentOverrides {
 pub struct LuaRoleSpec {
     /// Key of the `models` entry this role uses (default: `roles.main`).
     pub model: Option<String>,
-    /// Lifeline after completion (`"free_immediately"`, `"idle_ttl"`, `"wait_for_user"`).
-    pub lifeline: Option<String>,
-    /// Idle TTL in seconds when `lifeline == "idle_ttl"`.
-    pub idle_ttl_secs: Option<u64>,
+    /// What happens when this role's turn finishes: `"unload"` (default), `"keep_warm"`, or
+    /// `"keep"`. Older spelling: `lifeline` (`"free_immediately"`, `"idle_ttl"`, `"wait_for_user"`).
+    #[serde(alias = "lifeline")]
+    pub after: Option<String>,
+    /// Seconds to stay loaded when `after = "keep_warm"` (default 30). Older spelling: `idle_ttl_secs`.
+    #[serde(alias = "idle_ttl_secs")]
+    pub keep_warm_secs: Option<u64>,
     /// Optional role-specific system prompt.
     pub system_prompt: Option<String>,
     /// Reasoning effort (`"off"`, `"low"`, `"high"`).
@@ -251,9 +258,15 @@ pub struct LuaRoleSpec {
 pub struct LuaAdvisorRole {
     /// Key of the `models` entry.
     pub model: Option<String>,
-    /// Triggers: `"ask"` (an `ask_advisor` tool) and/or `"stuck"` (repeated verify failures). Default both.
-    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
-    pub on: Option<Vec<String>>,
+    /// When to call it: `"ask"` (main gets an `ask_assistant` / `delegate` tool) and/or `"stuck"` (after
+    /// repeated failed fixes). Default both. Older spelling: `on`.
+    #[serde(default, alias = "on", deserialize_with = "deserialize_opt_lua_list")]
+    pub when: Option<Vec<String>>,
+    /// What happens to the advisor's model after each consultation: `"unload"`, `"keep_warm"`,
+    /// or `"keep"`. Unset: loaded when the daemon starts and kept.
+    pub after: Option<String>,
+    /// Seconds to stay loaded when `after = "keep_warm"` (default 30).
+    pub keep_warm_secs: Option<u64>,
     /// Maximum consultations per run (default 3).
     pub max_calls: Option<u32>,
     /// Advice length cap in tokens (default 512).
@@ -262,6 +275,11 @@ pub struct LuaAdvisorRole {
     pub reasoning: Option<String>,
     /// Transcript token budget sent per consultation (default 4096).
     pub context_tokens: Option<u32>,
+    /// `"thinker"` (main asks it for advice; default) or `"worker"` (main hands it tasks with
+    /// a `delegate` tool and it does them with the same tools).
+    pub works_as: Option<String>,
+    /// Step cap for one delegated task (`worker` only, default 8).
+    pub max_steps: Option<u32>,
 }
 
 /// Tool exposure and execution policy overrides declared in `wisp.setup({ tools = ... })`.
@@ -283,6 +301,17 @@ pub struct LuaToolsOverrides {
     pub find_ignore: Option<Vec<String>>,
     /// Unified context lines returned by `git_diff` (default 3).
     pub git_diff_context: Option<u32>,
+    /// Let file tools reach paths outside the workspace (default false).
+    pub allow_outside_workspace: Option<bool>,
+    /// Secret-looking environment variables still passed to shell commands.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub keep_env: Option<Vec<String>>,
+    /// Command globs that run without asking (simple commands only).
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub allow_commands: Option<Vec<String>>,
+    /// Command globs that are always refused.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub deny_commands: Option<Vec<String>>,
 }
 
 /// Verification pipeline overrides declared in `wisp.setup({ verify = ... })`.
@@ -344,6 +373,12 @@ pub struct LuaPromptOverrides {
     /// Default stop sequences passed to inference backends.
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub stop: Option<Vec<String>>,
+    /// Project instruction file names tried per directory, first match wins
+    /// (default `{ "AGENTS.md", "CLAUDE.md" }`; `{}` disables).
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub instruction_files: Option<Vec<String>>,
+    /// Byte cap for project instructions in the system prompt (default 32768).
+    pub instructions_max_bytes: Option<usize>,
 }
 
 /// Sampling parameters overriding defaults for one reasoning effort tier.
@@ -421,10 +456,70 @@ pub struct LuaModeSpec {
     pub concurrency_gate: Option<String>,
 }
 
+/// What this machine is and how much of it wisp may use (`wisp.setup({ machine = ... })`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum LuaMachine {
+    /// Just a preset name: `machine = "daily_driver"`.
+    Preset(String),
+    /// A preset plus overrides: `machine = { preset = "eco", max_ram_pct = 50 }`.
+    Table(LuaMachineSpec),
+}
+
+impl<'de> Deserialize<'de> for LuaMachine {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Decoded by hand so a typo inside the table reports the field, not "no variant matched".
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(s) => Ok(Self::Preset(s)),
+            v @ serde_json::Value::Object(_) => serde_json::from_value(v)
+                .map(Self::Table)
+                .map_err(serde::de::Error::custom),
+            _ => Err(serde::de::Error::custom(
+                "expected a preset name (\"daily_driver\") or a table ({ preset = ..., max_ram_pct = ... })",
+            )),
+        }
+    }
+}
+
+impl LuaMachine {
+    /// The preset name, if one was given.
+    #[must_use]
+    pub fn preset(&self) -> Option<&str> {
+        match self {
+            Self::Preset(p) => Some(p.as_str()),
+            Self::Table(t) => t.preset.as_deref(),
+        }
+    }
+}
+
+/// Table form of [`LuaMachine`]; every field is optional and overrides the preset.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaMachineSpec {
+    /// Preset to start from (`"daily_driver"`, `"pure_ai"`, `"eco"`, or a `register_mode` name).
+    pub preset: Option<String>,
+    /// Physical cores kept free for the OS, editor and LSP.
+    #[serde(alias = "os_reserved_cores")]
+    pub reserve_cores: Option<usize>,
+    /// RAM (MiB) always left free for the OS and page cache.
+    #[serde(alias = "min_avail_ram_mib")]
+    pub keep_free_ram_mib: Option<u64>,
+    /// Largest share (`10..=95` %) of available RAM that models may use.
+    pub max_ram_pct: Option<u64>,
+    /// Swap use (MiB) above which wisp stops loading more models.
+    pub max_swap_used_mib: Option<u64>,
+    /// Upper bound on inference threads.
+    pub max_threads: Option<usize>,
+    /// Upper bound on any model's context window.
+    pub max_ctx: Option<u32>,
+}
+
 /// Streamlined, strict `wisp.setup({...})` declaration decoded from `init.lua`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaConfigOverrides {
+    /// What this machine is and how much of it wisp may use (preferred over `profile` + `resources`).
+    pub machine: Option<LuaMachine>,
     /// Active machine profile preset (`"daily_driver"`, `"pure_ai"`, `"eco"`) or custom mode name.
     pub profile: Option<String>,
     /// Where models run, by name.
