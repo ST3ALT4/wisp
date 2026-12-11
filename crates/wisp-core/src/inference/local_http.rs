@@ -136,6 +136,42 @@ pub struct LocalHttpClient {
     endpoint: EndpointKind,
     pool: PoolClient,
     default_headers: Vec<(HeaderName, HeaderValue)>,
+    stream_policy: StreamPolicy,
+}
+
+/// Retry and stall rules for streaming completions ([`LocalHttpClient::post_json_stream`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamPolicy {
+    /// Extra attempts after the first when the request fails before any data streams
+    /// (connection errors, HTTP 429 / 500 / 502 / 503 / 504).
+    pub retries: u32,
+    /// Delay before the first retry; doubles each time (capped at 30 s). `Retry-After` wins.
+    pub initial_backoff: Duration,
+    /// Longest wait for the first body chunk. CPU prompt processing can take minutes.
+    pub first_chunk_timeout: Duration,
+    /// Longest gap between later chunks before the stream counts as stalled.
+    pub idle_timeout: Duration,
+}
+
+impl Default for StreamPolicy {
+    fn default() -> Self {
+        Self {
+            retries: 3,
+            initial_backoff: Duration::from_millis(500),
+            first_chunk_timeout: Duration::from_secs(900),
+            idle_timeout: Duration::from_secs(180),
+        }
+    }
+}
+
+/// Longest backoff between stream retries.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// A failed request, with whether trying again could help.
+struct SendFailure {
+    err: CoreError,
+    retryable: bool,
+    retry_after: Option<Duration>,
 }
 
 impl std::fmt::Debug for LocalHttpClient {
@@ -190,6 +226,7 @@ impl LocalHttpClient {
                 endpoint,
                 pool: PoolClient::Unix(client),
                 default_headers: parsed_headers,
+                stream_policy: StreamPolicy::default(),
             });
         }
 
@@ -241,6 +278,7 @@ impl LocalHttpClient {
             },
             pool: PoolClient::Tcp(client),
             default_headers: parsed_headers,
+            stream_policy: StreamPolicy::default(),
         })
     }
 
@@ -266,18 +304,63 @@ impl LocalHttpClient {
         .map_err(|_| CoreError::Http(format!("POST {path} timed out")))?
     }
 
+    /// Replace the retry and stall rules used by [`Self::post_json_stream`].
+    #[must_use]
+    pub const fn with_stream_policy(mut self, policy: StreamPolicy) -> Self {
+        self.stream_policy = policy;
+        self
+    }
+
     /// Perform a streaming HTTP `POST` with JSON bytes, returning decoded payload chunks.
     pub async fn post_json_stream(
         &self,
         path: &str,
         body: &[u8],
     ) -> Result<mpsc::Receiver<Result<Bytes, CoreError>>, CoreError> {
-        let resp = self.send_request(Method::POST, path, Some(body)).await?;
+        let policy = self.stream_policy;
+        let mut attempt = 0u32;
+        let resp = loop {
+            match self.send_classified(Method::POST, path, Some(body)).await {
+                Ok(resp) => break resp,
+                Err(f) if f.retryable && attempt < policy.retries => {
+                    // Nothing has streamed yet, so resending cannot duplicate output.
+                    let backoff = f.retry_after.unwrap_or_else(|| {
+                        policy
+                            .initial_backoff
+                            .saturating_mul(2u32.saturating_pow(attempt))
+                    });
+                    let wait = backoff.min(MAX_BACKOFF);
+                    attempt += 1;
+                    tracing::warn!(
+                        error = %f.err,
+                        attempt,
+                        wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                        "inference request failed; retrying"
+                    );
+                    tokio::time::sleep(wait).await;
+                }
+                Err(f) => return Err(f.err),
+            }
+        };
         let (tx, rx) = mpsc::channel(64);
 
         tokio::spawn(async move {
             let mut body_stream = std::pin::pin!(resp.into_body());
-            while let Some(frame_res) = body_stream.frame().await {
+            let mut wait = policy.first_chunk_timeout;
+            loop {
+                let Ok(next) = timeout(wait, body_stream.frame()).await else {
+                    let _ = tx
+                        .send(Err(CoreError::Http(format!(
+                            "inference stream stalled: no data for {}s",
+                            wait.as_secs()
+                        ))))
+                        .await;
+                    return;
+                };
+                let Some(frame_res) = next else {
+                    return;
+                };
+                wait = policy.idle_timeout;
                 match frame_res {
                     Ok(frame) => {
                         if let Ok(chunk) = frame.into_data()
@@ -314,7 +397,24 @@ impl LocalHttpClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<hyper::Response<Incoming>, CoreError> {
-        let uri = self.build_uri(path)?;
+        self.send_classified(method, path, body)
+            .await
+            .map_err(|f| f.err)
+    }
+
+    /// Send once, classifying failures: connection errors and 429/5xx-overload are retryable.
+    async fn send_classified(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<hyper::Response<Incoming>, SendFailure> {
+        let fatal = |err: CoreError| SendFailure {
+            err,
+            retryable: false,
+            retry_after: None,
+        };
+        let uri = self.build_uri(path).map_err(fatal)?;
         let mut builder = Request::builder().method(method).uri(uri);
         for (k, v) in &self.default_headers {
             builder = builder.header(k, v);
@@ -329,27 +429,45 @@ impl LocalHttpClient {
             Some(bytes) => Either::Right(Full::new(Bytes::copy_from_slice(bytes))),
             None => Either::Left(Empty::new()),
         };
-        let req = builder
-            .body(req_body)
-            .map_err(|e| CoreError::Http(format!("failed building request for {path}: {e}")))?;
+        let req = builder.body(req_body).map_err(|e| {
+            fatal(CoreError::Http(format!(
+                "failed building request for {path}: {e}"
+            )))
+        })?;
 
+        // A transport failure (refused, reset, server restarting) may well succeed next time.
         let resp = match &self.pool {
             PoolClient::Tcp(client) => client.request(req).await,
             PoolClient::Unix(client) => client.request(req).await,
         }
-        .map_err(|e| CoreError::Http(e.to_string()))?;
+        .map_err(|e| SendFailure {
+            err: CoreError::Http(e.to_string()),
+            retryable: true,
+            retry_after: None,
+        })?;
 
         let status = resp.status();
         if !status.is_success() {
+            let retry_after = resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs);
             let err_bytes = collect_bounded_body(resp.into_body(), MAX_ERROR_BODY_BYTES)
                 .await
                 .unwrap_or_default();
             let preview = String::from_utf8_lossy(&err_bytes);
-            return Err(CoreError::Inference(format!(
-                "backend returned HTTP {}: {}",
-                status.as_u16(),
-                preview.trim()
-            )));
+            return Err(SendFailure {
+                err: CoreError::Inference(format!(
+                    "backend returned HTTP {}: {}",
+                    status.as_u16(),
+                    preview.trim()
+                )),
+                // Overload / still loading: worth another try. Other 4xx/5xx are not.
+                retryable: matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504),
+                retry_after,
+            });
         }
 
         Ok(resp)
@@ -588,6 +706,109 @@ mod tests {
             .ok_or("expected cap error")?;
         assert!(cap_err.to_string().contains("exceeded"));
         server.await??;
+        Ok(())
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    fn fast_policy() -> StreamPolicy {
+        StreamPolicy {
+            retries: 3,
+            initial_backoff: Duration::from_millis(10),
+            first_chunk_timeout: Duration::from_millis(300),
+            idle_timeout: Duration::from_millis(300),
+        }
+    }
+
+    /// Accept one connection, read the request, write `response`, close.
+    async fn serve_once(listener: &TcpListener, response: &[u8]) -> TestResult {
+        let (mut sock, _) = listener.accept().await?;
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await?;
+        sock.write_all(response).await?;
+        sock.shutdown().await?;
+        Ok(())
+    }
+
+    async fn drain(mut rx: mpsc::Receiver<Result<Bytes, CoreError>>) -> Result<String, CoreError> {
+        let mut out = String::new();
+        while let Some(chunk) = rx.recv().await {
+            out.push_str(&String::from_utf8_lossy(&chunk?));
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn stream_retries_overload_then_succeeds() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let busy = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 7\r\nConnection: close\r\n\r\nloading";
+            serve_once(&listener, busy).await?;
+            let limited = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow";
+            serve_once(&listener, limited).await?;
+            let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+            serve_once(&listener, ok).await
+        });
+        let client = LocalHttpClient::new(&format!("http://{addr}"), Duration::from_secs(2))?
+            .with_stream_policy(fast_policy());
+        let rx = client
+            .post_json_stream("/v1/chat/completions", b"{}")
+            .await?;
+        assert_eq!(drain(rx).await?, "hello");
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_does_not_retry_client_errors() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let bad = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbad input";
+            serve_once(&listener, bad).await
+        });
+        let client = LocalHttpClient::new(&format!("http://{addr}"), Duration::from_secs(2))?
+            .with_stream_policy(fast_policy());
+        let err = client
+            .post_json_stream("/v1/chat/completions", b"{}")
+            .await
+            .err()
+            .ok_or("expected a 400 error")?;
+        assert!(err.to_string().contains("400"));
+        // Only one connection was served; a retry would have hung on accept.
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_reports_a_stall() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await?;
+            // Headers and one chunk, then silence (but keep the socket open).
+            sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n")
+                .await?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        });
+        let client = LocalHttpClient::new(&format!("http://{addr}"), Duration::from_secs(2))?
+            .with_stream_policy(fast_policy());
+        let mut rx = client
+            .post_json_stream("/v1/chat/completions", b"{}")
+            .await?;
+        let first = rx.recv().await.ok_or("no chunk")??;
+        assert_eq!(&first[..], b"hi");
+        let stalled = rx.recv().await.ok_or("no stall error")?;
+        assert!(
+            stalled
+                .err()
+                .is_some_and(|e| e.to_string().contains("stalled"))
+        );
+        server.abort();
         Ok(())
     }
 }
