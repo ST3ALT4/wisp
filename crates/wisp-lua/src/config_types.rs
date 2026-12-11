@@ -225,6 +225,10 @@ pub struct LuaAgentOverrides {
     pub auto_approve: Option<bool>,
     /// Rolling compaction token threshold.
     pub compaction_trigger_tokens: Option<u32>,
+    /// Role (e.g. `"fast"`) that writes notes on top of the deterministic compaction digest.
+    pub compaction_summarizer: Option<String>,
+    /// Seconds to wait for `compaction_summarizer` before using the digest alone.
+    pub compaction_timeout_secs: Option<u64>,
     /// Default custom harness name or script path.
     pub default_harness: Option<String>,
 }

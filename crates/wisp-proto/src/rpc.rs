@@ -241,6 +241,10 @@ pub enum AgentEvent {
         dropped_turns: usize,
         /// Whether a Lua `on_compact` hook supplied the summary.
         lua_summary: bool,
+        /// What wrote the summary: `"digest"` (deterministic), `"llm:<role>"` (digest plus
+        /// notes from that role's model) or `"lua"` (an `on_compact` hook).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summarizer: Option<String>,
     },
     /// Emitted when the memory watchdog detects low `MemAvailable` and trims context/slots.
     MemoryPressure {

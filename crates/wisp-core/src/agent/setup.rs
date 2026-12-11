@@ -51,6 +51,10 @@ pub(super) struct PreparedSession {
     pub(super) verify_fail_streak: u32,
     pub(super) initial_language_id: Option<String>,
     pub(super) log_events: Vec<AgentEvent>,
+    /// Role that adds notes to compaction digests (`agent.compaction_summarizer`).
+    pub(super) compaction_summarizer: Option<String>,
+    /// Longest wait for the compaction summarizer.
+    pub(super) compaction_timeout: std::time::Duration,
 }
 
 pub(super) struct PrepareSessionParams<'a> {
@@ -336,6 +340,8 @@ where
         verify_fail_streak: 0,
         initial_language_id,
         log_events,
+        compaction_summarizer: config.agent.compaction_summarizer.clone(),
+        compaction_timeout: std::time::Duration::from_secs(config.agent.compaction_timeout_secs),
     })
 }
 

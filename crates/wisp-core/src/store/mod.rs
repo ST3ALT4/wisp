@@ -479,9 +479,11 @@ fn format_event_plain(ev: &AgentEvent) -> String {
             after_tokens,
             dropped_turns,
             lua_summary,
+            summarizer,
             ..
         } => format!(
-            "before={before_tokens} after={after_tokens} dropped={dropped_turns} lua={lua_summary}"
+            "before={before_tokens} after={after_tokens} dropped={dropped_turns} lua={lua_summary} by={}",
+            summarizer.as_deref().unwrap_or("digest")
         ),
         AgentEvent::MemoryPressure {
             available_ram_mib,

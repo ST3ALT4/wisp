@@ -194,6 +194,8 @@
 ---@field max_steps? integer Default max steps per `wisp run` session (default `8`).
 ---@field auto_approve? boolean Auto-approve file edits and shell commands by default (default `false`).
 ---@field compaction_trigger_tokens? integer Rolling history compaction token trigger (`nil` = auto from context budget).
+---@field compaction_summarizer? string Role (e.g. `"fast"`) whose model adds a few lines of notes (decisions, current plan, what remains) to the deterministic compaction digest. `nil` (default) = digest only. Never used for emergency compaction under memory pressure.
+---@field compaction_timeout_secs? integer Longest wait for `compaction_summarizer` before using the digest alone (default `120`).
 ---@field default_harness? string Default custom Lua harness name or standalone `.lua` script path.
 
 ---@class WispToolsConfig

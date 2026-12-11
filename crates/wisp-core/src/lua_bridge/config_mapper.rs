@@ -229,6 +229,13 @@ fn apply_agent_overrides(cfg: &mut WispConfig, a: &LuaAgentOverrides) {
     if let Some(tok) = a.compaction_trigger_tokens {
         cfg.agent.compaction_trigger_tokens = Some(tok);
     }
+    if let Some(ref role) = a.compaction_summarizer {
+        let role = role.trim();
+        cfg.agent.compaction_summarizer = (!role.is_empty()).then(|| role.to_string());
+    }
+    if let Some(secs) = a.compaction_timeout_secs {
+        cfg.agent.compaction_timeout_secs = secs.clamp(5, 900);
+    }
     if let Some(ref h) = a.default_harness {
         cfg.agent.default_harness = Some(h.clone());
     }
@@ -392,6 +399,8 @@ mod tests {
             max_steps: Some(24),
             auto_approve: Some(true),
             compaction_trigger_tokens: Some(4096),
+            compaction_summarizer: Some("fast".to_string()),
+            compaction_timeout_secs: Some(60),
             default_harness: Some("custom".to_string()),
         });
         // Decoded the way Lua sends it: an empty Lua table arrives as `{}` and disables
@@ -425,6 +434,8 @@ mod tests {
         assert_eq!(cfg.main_model_override(), Some("gpt-4o-mini"));
         assert_eq!(cfg.resources.max_ram_pct, Some(85));
         assert_eq!(cfg.agent.max_steps, 24);
+        assert_eq!(cfg.agent.compaction_summarizer.as_deref(), Some("fast"));
+        assert_eq!(cfg.agent.compaction_timeout_secs, 60);
         assert_eq!(cfg.prompt.system.as_deref(), Some("Be concise."));
         assert!(cfg.prompt.instruction_file_names().is_empty());
         assert_eq!(cfg.prompt.instructions_byte_cap(), 4096);

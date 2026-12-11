@@ -242,6 +242,7 @@ where
             &mut sess,
             1,
             true,
+            true,
             &mut emit,
         )
         .await?;
@@ -1402,6 +1403,234 @@ end)
                     && m.content.contains("messages: mock response")),
             "compacted history should carry the Lua summary"
         );
+        Ok(())
+    }
+
+    /// Run four `read_file` turns with compaction forced on every step; returns the events
+    /// and the last request the main model saw.
+    async fn run_compacting(
+        dir: &std::path::Path,
+        cfg: &WispConfig,
+        worker: Option<Arc<LuaWorker>>,
+    ) -> Result<(Vec<AgentEvent>, crate::inference::ChatRequest), Box<dyn std::error::Error>> {
+        // Budget compaction only: keep the host's own RAM/swap state from forcing the
+        // emergency path (which never asks an LLM).
+        let mut cfg = cfg.clone();
+        cfg.resources.min_avail_ram_mib = Some(0);
+        cfg.resources.max_swap_used_mib = 0;
+        let cfg = &cfg;
+        fs::write(dir.join("notes.txt"), "hello\n")?;
+        let read_turn = MockTurn {
+            tool_calls: vec![ToolCall {
+                id: "call_r".to_string(),
+                name: "read_file".to_string(),
+                arguments: r#"{"path":"notes.txt"}"#.to_string(),
+            }],
+            ..MockTurn::default()
+        };
+        let model = ModelProfile {
+            name: "coder".to_string(),
+            backend: BackendKind::Mock,
+            param_billions: 4.0,
+            quantization: None,
+            size_mib: 3200,
+            max_ctx_trained: Some(32768),
+            class: ModelClass::Small,
+            supports_tools: true,
+        };
+        let provider = Arc::new(MockProvider::scripted(
+            vec![model],
+            vec![
+                read_turn.clone(),
+                read_turn.clone(),
+                read_turn.clone(),
+                read_turn,
+            ],
+        ));
+        let req = RunRequest {
+            prompt: "read notes".to_string(),
+            cwd: dir.display().to_string(),
+            auto_approve: true,
+            max_steps: 4,
+            ..RunRequest::default()
+        };
+        let mut events = Vec::new();
+        let _ = run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-compact-llm",
+                req: &req,
+                config: cfg,
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: provider.clone(),
+                main_model: "coder".to_string(),
+                gates: InferenceGates::default(),
+                advisor_provider: None,
+                lua_worker: worker,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |ev| {
+                events.push(ev);
+                Ok(())
+            },
+        )
+        .await?;
+        let last = provider
+            .recorded_requests()?
+            .last()
+            .cloned()
+            .ok_or("no requests recorded")?;
+        Ok((events, last))
+    }
+
+    fn compacted_by(events: &[AgentEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ContextCompacted {
+                    summarizer: Some(s),
+                    dropped_turns,
+                    ..
+                } if *dropped_turns > 0 => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn compaction_digest_records_tool_facts() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut cfg = WispConfig::default();
+        cfg.agent.compaction_trigger_tokens = Some(1);
+        let (events, last) = run_compacting(dir.path(), &cfg, None).await?;
+        let by = compacted_by(&events);
+        assert!(!by.is_empty() && by.iter().all(|s| s == "digest"), "{by:?}");
+        assert!(
+            last.messages
+                .iter()
+                .any(|m| m.content.contains("Files read:\n- notes.txt")),
+            "the digest should list the file the agent read"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compaction_summarizer_adds_llm_notes_on_top_of_the_digest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if !lua_on_path() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.setup({
+  backends = {
+    here = { kind = "mock", url = "http://127.0.0.1:1" },
+    there = { kind = "mock", url = "http://127.0.0.1:2" },
+  },
+  models = { coder = { backend = "here", name = "coder" }, tiny = { backend = "there", name = "tiny" } },
+  roles = { main = "coder", fast = "tiny" },
+  agent = { compaction_summarizer = "fast", compaction_trigger_tokens = 1 },
+})
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        let (events, last) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
+        let by = compacted_by(&events);
+        assert!(by.iter().any(|s| s == "llm:fast"), "{by:?}");
+        let summary = last
+            .messages
+            .iter()
+            .find(|m| m.content.contains("[Compacted Earlier History"))
+            .ok_or("no summary message")?;
+        // The facts stay deterministic; the model only adds notes.
+        assert!(
+            summary.content.contains("Files read:\n- notes.txt"),
+            "{}",
+            summary.content
+        );
+        assert!(
+            summary.content.contains("Notes:\n- mock response"),
+            "{}",
+            summary.content
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::TokenDelta { text, .. } if text.contains("mock response"))),
+            "the summarizer's text must not be streamed as the agent's reply"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compaction_summarizer_failure_or_timeout_falls_back_to_the_digest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Unknown role: the infer call fails at once.
+        let dir = TempDir::new()?;
+        let mut cfg = WispConfig::default();
+        cfg.agent.compaction_trigger_tokens = Some(1);
+        cfg.agent.compaction_summarizer = Some("missing".to_string());
+        let (events, last) = run_compacting(dir.path(), &cfg, None).await?;
+        assert!(compacted_by(&events).iter().all(|s| s == "digest"));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Notice { text, .. } if text.contains("compaction notes from role `missing` failed")
+        )));
+        assert!(
+            last.messages
+                .iter()
+                .any(|m| m.content.contains("Files read:\n- notes.txt"))
+        );
+
+        // A server that accepts but never answers: the timeout gives up and keeps the digest.
+        if !lua_on_path() {
+            return Ok(());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let hold = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                open.push(sock);
+            }
+        });
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            format!(
+                r#"
+wisp.setup({{
+  backends = {{
+    here = {{ kind = "mock", url = "http://127.0.0.1:1" }},
+    slow = {{ kind = "openai", url = "http://127.0.0.1:{port}" }},
+  }},
+  models = {{ coder = {{ backend = "here", name = "coder" }}, tiny = {{ backend = "slow", name = "tiny" }} }},
+  roles = {{ main = "coder", fast = "tiny" }},
+  agent = {{ compaction_summarizer = "fast", compaction_trigger_tokens = 1 }},
+}})
+"#
+            ),
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        cfg.agent.compaction_timeout_secs = 1;
+        let started = std::time::Instant::now();
+        let (events, _) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
+        hold.abort();
+        assert!(compacted_by(&events).iter().all(|s| s == "digest"));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Notice { text, .. } if text.contains("no answer within 1s")
+        )));
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
         Ok(())
     }
 

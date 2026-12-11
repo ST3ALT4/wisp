@@ -13,7 +13,7 @@ use super::verify::{RouteHookInput, SdkDrain, apply_lua_route_hook, call_hook_dr
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
 use crate::config::parsers::parse_child_lifeline;
-use crate::context::budget::{apply_compaction, deterministic_digest, split_for_compaction};
+use crate::context::budget::{apply_compaction, split_for_compaction, work_digest};
 use crate::error::CoreError;
 use crate::inference::{ChatRequest, CollectedDelta, CollectedTurn, collect_stream_events};
 use crate::routing::{MAIN_ROLE, TurnAssignment};
@@ -48,7 +48,7 @@ where
         };
         sess.budgeter
             .clamp_max_ctx((profile.max_num_ctx / 2).max(2048));
-        compact_history(session_id, lua_worker, sess, 2, true, emit).await?;
+        compact_history(session_id, lua_worker, sess, 2, true, false, emit).await?;
         for (cid, cmodel, reason) in child_mgr.reap_idle_and_pressure(true).await {
             let ev_rel = AgentEvent::ChildReleased {
                 session_id: session_id.to_string(),
@@ -74,19 +74,21 @@ where
         sess.log_events.push(ev_mem);
     }
 
-    compact_history(session_id, lua_worker, sess, 4, false, emit).await
+    compact_history(session_id, lua_worker, sess, 4, false, true, emit).await
 }
 
 /// Fold older turns into one summary message when the budget says so (or `force`).
 ///
-/// The summary is a deterministic digest unless a Lua `on_compact` hook returns
-/// `{ summary = "..." }` (for example from `wisp.infer{ role = "fast", ... }`).
+/// The summary is a structured deterministic digest. With `agent.compaction_summarizer` set
+/// (and `allow_llm`), that role's model adds a few lines of notes on top; the recorded facts
+/// stay deterministic. A Lua `on_compact` hook returning `{ summary = "..." }` overrides both.
 pub(super) async fn compact_history<F>(
     session_id: &str,
     lua_worker: Option<&Arc<LuaWorker>>,
     sess: &mut PreparedSession,
     keep_recent: usize,
     force: bool,
+    allow_llm: bool,
     emit: &mut F,
 ) -> Result<(), CoreError>
 where
@@ -99,19 +101,21 @@ where
     let Some((_, middle, _)) = split_for_compaction(&sess.messages, keep_recent) else {
         return Ok(());
     };
-    let digest = deterministic_digest(middle);
+    let mut digest = work_digest(middle);
+    let digest_text = digest.render();
+    let recent_agent_text = recent_assistant_text(middle);
     let payload = serde_json::json!({
         "messages": middle
             .iter()
             .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
             .collect::<Vec<_>>(),
-        "digest": digest,
+        "digest": digest_text,
         "before_tokens": before,
         "forced": force,
     });
 
-    let mut summary = digest;
-    let mut lua_summary = false;
+    let mut summary = digest_text.clone();
+    let mut source = "digest".to_string();
     if let Some(worker) = lua_worker
         && worker.has_hook(HookEvent::OnCompact)
         && let Ok(Some(patch)) = call_hook_draining(
@@ -130,7 +134,26 @@ where
         && !text.trim().is_empty()
     {
         summary = text.to_string();
-        lua_summary = true;
+        source = "lua".to_string();
+    } else if allow_llm && let Some(role) = sess.compaction_summarizer.clone() {
+        let messages = summarizer_messages(&digest_text, &recent_agent_text);
+        match run_summarizer(sess, &role, messages, emit).await? {
+            Ok(notes) => {
+                digest.set_notes(&notes);
+                summary = digest.render();
+                source = format!("llm:{role}");
+            }
+            Err(why) => {
+                let ev = AgentEvent::Notice {
+                    session_id: session_id.to_string(),
+                    text: format!(
+                        "compaction notes from role `{role}` failed ({why}); kept the deterministic digest"
+                    ),
+                };
+                emit(ev.clone())?;
+                sess.log_events.push(ev);
+            }
+        }
     }
 
     let dropped = apply_compaction(&mut sess.messages, &summary, keep_recent);
@@ -142,11 +165,124 @@ where
         before_tokens: before,
         after_tokens: sess.budgeter.estimate_tokens(&sess.messages),
         dropped_turns: dropped,
-        lua_summary,
+        lua_summary: source == "lua",
+        summarizer: Some(source),
     };
     emit(ev.clone())?;
     sess.log_events.push(ev);
     Ok(())
+}
+
+/// Most recent assistant prose sent to the compaction summarizer.
+const SUMMARIZER_AGENT_MESSAGES: usize = 8;
+const SUMMARIZER_MESSAGE_CHARS: usize = 600;
+const SUMMARIZER_TOTAL_CHARS: usize = 4000;
+/// Output cap for the summarizer: a handful of bullets.
+const SUMMARIZER_MAX_TOKENS: u64 = 300;
+
+const SUMMARIZER_SYSTEM: &str = "You keep the working notes of a coding agent. Its older messages are being removed to free context. \
+The recorded facts below (files, commands, problems) are kept automatically. \
+Write at most 6 short bullet points covering only what the facts do not: decisions made and why, the current plan, and what is left to do. \
+Earlier notes appear under \"Notes:\"; carry forward what still matters. \
+Do not repeat file lists or commands. Do not guess: leave out anything unclear. Output only the bullets.";
+
+/// The agent's latest prose in `middle`, oldest first, bounded for a small summarizer prompt.
+fn recent_assistant_text(middle: &[crate::inference::ChatMessage]) -> String {
+    let mut picked: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for m in middle.iter().rev().filter(|m| m.role == "assistant") {
+        let text = m.content.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let cut: String = text.chars().take(SUMMARIZER_MESSAGE_CHARS).collect();
+        total += cut.len();
+        if total > SUMMARIZER_TOTAL_CHARS || picked.len() >= SUMMARIZER_AGENT_MESSAGES {
+            break;
+        }
+        picked.push(cut);
+    }
+    picked.reverse();
+    picked
+        .iter()
+        .map(|t| format!("- {t}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Chat messages for the summarizer: the digest plus recent agent prose, never the raw
+/// transcript, so the prompt stays around 1-2k tokens even on a full context.
+fn summarizer_messages(digest: &str, recent_agent_text: &str) -> Value {
+    let recent = if recent_agent_text.is_empty() {
+        "(none)"
+    } else {
+        recent_agent_text
+    };
+    serde_json::json!([
+        { "role": "system", "content": SUMMARIZER_SYSTEM },
+        {
+            "role": "user",
+            "content": format!(
+                "Recorded facts:\n{digest}\n\nRecent agent messages (oldest first):\n{recent}"
+            ),
+        },
+    ])
+}
+
+/// Ask `role` for compaction notes through the Host SDK `infer` path (so on-demand role
+/// servers, leases and gates work as for `wisp.infer`), bounded by the session timeout.
+///
+/// The outer error is a failed `emit` (client gone); the inner one is why no notes came back.
+async fn run_summarizer<F>(
+    sess: &mut PreparedSession,
+    role: &str,
+    messages: Value,
+    emit: &mut F,
+) -> Result<Result<String, String>, CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    use wisp_lua::runtime::HostSdkHandler;
+    let params = serde_json::json!({
+        "role": role,
+        "messages": messages,
+        "reasoning_effort": "off",
+        "sampling": { "max_tokens": SUMMARIZER_MAX_TOKENS, "temperature": 0.2 },
+    });
+    let limit = sess.compaction_timeout;
+    let bridge = Arc::clone(&sess.sdk_bridge);
+    let fut = tokio::time::timeout(limit, bridge.handle_sdk_call("infer", params));
+    tokio::pin!(fut);
+    // The notes are not the agent's reply: keep other events, drop streamed text.
+    let mut forward = |ev: AgentEvent, log: &mut Vec<AgentEvent>| -> Result<(), CoreError> {
+        if matches!(
+            ev,
+            AgentEvent::TokenDelta { .. } | AgentEvent::ReasoningDelta { .. }
+        ) {
+            return Ok(());
+        }
+        emit(ev.clone())?;
+        log.push(ev);
+        Ok(())
+    };
+    let res = loop {
+        tokio::select! {
+            biased;
+            Some(ev) = sess.sdk_rx.recv() => forward(ev, &mut sess.log_events)?,
+            res = &mut fut => break res,
+        }
+    };
+    while let Ok(ev) = sess.sdk_rx.try_recv() {
+        forward(ev, &mut sess.log_events)?;
+    }
+    Ok(match res {
+        Err(_) => Err(format!("no answer within {}s", limit.as_secs())),
+        Ok(Err(e)) => Err(e.to_string()),
+        Ok(Ok(v)) => match v.get("text").and_then(Value::as_str).map(str::trim) {
+            Some(text) if !text.is_empty() => Ok(text.to_string()),
+            _ => Err("empty answer".to_string()),
+        },
+    })
 }
 
 pub(super) struct TurnExecutionInput<'a> {

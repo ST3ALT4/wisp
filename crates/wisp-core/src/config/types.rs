@@ -482,6 +482,11 @@ pub struct AgentPolicyConfig {
     pub auto_approve: bool,
     /// Optional token threshold triggering rolling history compaction (`WISP_COMPACT_AT_TOKENS`).
     pub compaction_trigger_tokens: Option<u32>,
+    /// Role whose model adds short notes (decisions, plan) to the deterministic compaction
+    /// digest. `None` (default) = deterministic digest only.
+    pub compaction_summarizer: Option<String>,
+    /// Longest wait for `compaction_summarizer` before falling back to the digest.
+    pub compaction_timeout_secs: u64,
     /// Optional default custom Lua harness name or path (`WISP_HARNESS`).
     pub default_harness: Option<String>,
 }
@@ -492,6 +497,8 @@ impl Default for AgentPolicyConfig {
             max_steps: 8,
             auto_approve: false,
             compaction_trigger_tokens: None,
+            compaction_summarizer: None,
+            compaction_timeout_secs: 120,
             default_harness: None,
         }
     }

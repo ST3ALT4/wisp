@@ -67,6 +67,26 @@ impl UiContext {
                 );
                 Some(self.style(true, style_muted(), &line))
             }
+            AgentEvent::ContextCompacted {
+                before_tokens,
+                after_tokens,
+                dropped_turns,
+                summarizer,
+                lua_summary,
+                ..
+            } if *dropped_turns > 0 => {
+                let by = summarizer
+                    .clone()
+                    .unwrap_or_else(|| if *lua_summary { "lua" } else { "digest" }.to_string());
+                let line = truncate_display(
+                    &format!(
+                        "  compacted {dropped_turns} messages (~{before_tokens} -> ~{after_tokens} tokens, {by})"
+                    ),
+                    max_w,
+                    g.ellipsis,
+                );
+                Some(self.style(true, style_muted(), &line))
+            }
             AgentEvent::Notice { text, .. } => Some(text.clone()),
             _ => None,
         }
