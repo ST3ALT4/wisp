@@ -211,6 +211,7 @@ pub(crate) fn build_config_show_report(
         max_ram_pct: cfg.effective_max_ram_pct(),
         max_swap_used_mib: cfg.resources.max_swap_used_mib,
         max_mem_stall_pct: cfg.resources.max_mem_stall_pct,
+        idle_unload_secs: cfg.resources.idle_unload_secs,
         harness_cpus: cfg.resources.harness_cpus.clone(),
         max_steps: cfg.agent.max_steps,
         auto_approve: cfg.agent.auto_approve,
