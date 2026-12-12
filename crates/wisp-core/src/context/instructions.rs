@@ -1,4 +1,4 @@
-//! Project instruction files (`AGENTS.md`, `CLAUDE.md`, …) folded into the system prompt.
+//! Project instruction files (`AGENTS.md`) folded into the system prompt.
 //!
 //! Discovery follows the common `AGENTS.md` convention:
 //! 1. a global file in the wisp config dir (`~/.config/wisp/AGENTS.md`), then
@@ -14,8 +14,6 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Default instruction file names checked in each directory (first match wins).
-pub const DEFAULT_INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
 /// Default cap on instruction bytes injected into the system prompt.
 pub const DEFAULT_INSTRUCTIONS_MAX_BYTES: usize = 32 * 1024;
 /// Never read more than this from a single instruction file.
@@ -256,10 +254,7 @@ mod tests {
     use super::*;
 
     fn names() -> Vec<String> {
-        DEFAULT_INSTRUCTION_FILES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()
+        ["AGENTS.md"].iter().map(|s| (*s).to_string()).collect()
     }
 
     #[test]
@@ -271,8 +266,7 @@ mod tests {
         fs::create_dir_all(repo.join(".git"))?;
         fs::write(tmp.path().join("AGENTS.md"), "ABOVE ROOT must not load")?;
         fs::write(repo.join("AGENTS.md"), "root rules")?;
-        fs::write(repo.join("CLAUDE.md"), "shadowed by AGENTS.md")?;
-        fs::write(sub.join("CLAUDE.md"), "core rules")?;
+        fs::write(sub.join("AGENTS.md"), "core rules")?;
         let global = tmp.path().join("global");
         fs::create_dir_all(&global)?;
         fs::write(global.join("AGENTS.md"), "global rules")?;
@@ -289,8 +283,7 @@ mod tests {
         let c = got.text.find("core rules").ok_or("core missing")?;
         assert!(g < r && r < c, "order must be general to specific");
         assert!(!got.text.contains("ABOVE ROOT"));
-        assert!(!got.text.contains("shadowed"));
-        assert!(got.text.contains("## crates/core/CLAUDE.md"));
+        assert!(got.text.contains("## crates/core/AGENTS.md"));
         assert_eq!(got.sources.len(), 3);
         Ok(())
     }

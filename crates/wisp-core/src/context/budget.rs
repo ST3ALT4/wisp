@@ -14,6 +14,9 @@ pub const DEFAULT_MAX_TOOL_BYTES: usize = 8 * 1024;
 /// Characters per token assumed until the backend reports real prompt token counts.
 pub const DEFAULT_CHARS_PER_TOKEN: f64 = 3.6;
 
+/// Smallest size a message is shrunk to by `ContextBudgeter::fit_to_window`.
+const MIN_SHRUNK_BYTES: usize = 512;
+
 /// Slice verbose tool output in a single pass without trial allocations, preserving `head_lines` + `tail_lines`.
 #[must_use]
 pub fn truncate_tool_output(
@@ -184,6 +187,48 @@ impl ContextBudgeter {
     #[must_use]
     pub fn should_compact(&self, messages: &[ChatMessage]) -> bool {
         messages.len() > 5 && self.estimate_tokens(messages) >= self.compaction_trigger
+    }
+
+    /// Shrink the largest non-system messages (head + tail kept) until the estimate fits
+    /// `5/8` of the context window, leaving room for tool schemas and the reply.
+    ///
+    /// Fixed per-item caps (`@file` snippets, tool output) ignore the window size, so a small
+    /// window can still be overrun by one large item. Returns how many messages were shrunk.
+    pub fn fit_to_window(&self, messages: &mut [ChatMessage]) -> usize {
+        let target = ((u64::from(self.max_num_ctx) * 5) / 8) as u32;
+        let mut shrunk = 0;
+        for _ in 0..16 {
+            let est = self.estimate_tokens(messages);
+            if est <= target {
+                break;
+            }
+            let Some((idx, len)) = messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.role != "system")
+                .map(|(i, m)| (i, m.content.len()))
+                .max_by_key(|&(_, len)| len)
+            else {
+                break;
+            };
+            let excess_bytes = (f64::from(est - target) * self.chars_per_token).ceil() as usize;
+            let new_max = len.saturating_sub(excess_bytes).max(MIN_SHRUNK_BYTES);
+            if new_max >= len {
+                break;
+            }
+            let (cut, _) = truncate_tool_output(
+                &messages[idx].content,
+                DEFAULT_HEAD_LINES,
+                DEFAULT_TAIL_LINES,
+                new_max,
+            );
+            if cut.len() >= len {
+                break;
+            }
+            messages[idx].content = cut;
+            shrunk += 1;
+        }
+        shrunk
     }
 
     /// Current active context window limit.
@@ -359,6 +404,26 @@ mod tests {
         assert!(sliced.contains("135 lines"));
         assert!(sliced.contains("log line 161\n"));
         assert!(sliced.ends_with("log line 200"));
+    }
+
+    #[test]
+    fn fit_to_window_shrinks_oversized_user_prompt_and_keeps_system() {
+        let big: String = (1..=600)
+            .map(|i| format!("snippet line {i} with some padding text\n"))
+            .collect();
+        let mut msgs = vec![
+            ChatMessage::system("SYS"),
+            ChatMessage::user(format!("explain this\n{big}")),
+        ];
+        let b = ContextBudgeter::new(4096, None);
+        assert!(b.estimate_tokens(&msgs) > 4096);
+        assert_eq!(b.fit_to_window(&mut msgs), 1);
+        assert!(b.estimate_tokens(&msgs) <= 4096 * 5 / 8);
+        assert_eq!(msgs[0].content, "SYS");
+        assert!(msgs[1].content.starts_with("explain this"));
+        assert!(msgs[1].content.contains("omitted"));
+        let mut small = vec![ChatMessage::user("hi")];
+        assert_eq!(b.fit_to_window(&mut small), 0);
     }
 
     #[test]

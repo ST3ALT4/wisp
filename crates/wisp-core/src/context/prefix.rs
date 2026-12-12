@@ -20,8 +20,6 @@ Rules:\n\
 pub struct DynamicSuffixContext {
     /// Current working directory.
     pub cwd: Option<String>,
-    /// Compact `git status --short` snapshot.
-    pub git_status: Option<String>,
     /// Active IDE buffer path, cursor line, and visual selection snippet.
     pub editor_snapshot: Option<String>,
     /// Scoped LSP errors/warnings from IDE or compiler output.
@@ -35,9 +33,6 @@ impl DynamicSuffixContext {
         let mut sections = Vec::new();
         if let Some(cwd) = self.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
             sections.push(format!("cwd: {}", cwd.trim()));
-        }
-        if let Some(git) = self.git_status.as_deref().filter(|s| !s.trim().is_empty()) {
-            sections.push(format!("git_status:\n{}", git.trim()));
         }
         if let Some(editor) = self
             .editor_snapshot

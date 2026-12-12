@@ -1,4 +1,4 @@
-//! `@path` mentions in prompts: `@src/lib.rs`, `@src/lib.rs:42`, `@src/lib.rs:12-30`.
+//! `@path:L-R` mentions in prompts: `@src/lib.rs:42`, `@src/lib.rs:12-30`. A bare `@path` is ignored.
 //!
 //! Each mention of an existing file (inside `cwd`) is appended as a fenced snippet, so a range sent
 //! from the editor (`:WispSend`) reaches the model verbatim. Unknown paths stay plain text.
@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 /// Most mentions expanded per prompt.
 const MAX_MENTIONS: usize = 8;
 /// Most lines included per mention.
-const MAX_LINES: usize = 400;
+const MAX_LINES: usize = 120;
 /// Most bytes included per mention.
 const MAX_BYTES: usize = 32 * 1024;
 
@@ -119,6 +119,8 @@ pub fn expand_mentions(prompt: &str, cwd: &Path) -> String {
 }
 
 fn render_snippet(m: &Mention, text: &str) -> Option<String> {
+    // A bare `@path` would attach the whole file; only explicit line ranges are expanded.
+    m.start?;
     let lines: Vec<&str> = text.lines().collect();
     let first = m.start.unwrap_or(1);
     if first > lines.len().max(1) {
@@ -194,7 +196,10 @@ mod tests {
         assert!(!out.contains("passwd\n```"));
         assert_eq!(expand_mentions("no mentions", dir.path()), "no mentions");
         let whole = expand_mentions("@a.rs", dir.path());
-        assert!(whole.contains("@a.rs\n```rs\nline1\n"));
+        assert_eq!(
+            whole, "@a.rs",
+            "a bare mention must not attach the whole file"
+        );
         Ok(())
     }
 
@@ -203,9 +208,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let body: String = (1..=1000).map(|n| format!("{n}\n")).collect();
         std::fs::write(dir.path().join("big.txt"), &body)?;
-        let out = expand_mentions("@big.txt", dir.path());
-        assert!(out.contains("@big.txt:1-400\n"));
-        assert!(!out.contains("\n401\n"));
+        let out = expand_mentions("@big.txt:1-900", dir.path());
+        assert!(out.contains("@big.txt:1-120\n"));
+        assert!(!out.contains("\n121\n"));
         Ok(())
     }
 }
