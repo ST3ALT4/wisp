@@ -129,7 +129,7 @@ pub struct LuaBackendExecOverrides {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaBackendSpec {
-    /// Protocol kind (`"llama_cpp"`, `"ollama"`, `"openai"`, `"mock"`, or aliases like `"vllm"`, `"lmstudio"`, `"openrouter"`).
+    /// Protocol kind (`"llama_cpp"`, `"ollama"`, `"openai"`, `"mock"`; anything else is an error, so vLLM, LM Studio, OpenRouter etc. use `"openai"`).
     pub kind: Option<String>,
     /// Endpoint URL (`unix:///...`, `http://...`, `https://...`); omit for wisp-managed `llama_cpp`.
     pub url: Option<String>,
@@ -214,6 +214,8 @@ pub struct LuaResourcesOverrides {
     pub max_swap_used_mib: Option<u64>,
     /// Memory-stall share (PSI `some avg10`, percent, `0..=100`) that counts as pressure.
     pub max_mem_stall_pct: Option<u8>,
+    /// Idle seconds before wisp stops its model servers to free RAM (`0` = never).
+    pub idle_unload_secs: Option<u64>,
     /// Explicit logical CPU list pinned to `wispd` + tools.
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub harness_cpus: Option<Vec<usize>>,
@@ -250,6 +252,9 @@ pub struct LuaRoleSpec {
     /// Seconds to stay loaded when `after = "keep_warm"` (default 30). Older spelling: `idle_ttl_secs`.
     #[serde(alias = "idle_ttl_secs")]
     pub keep_warm_secs: Option<u64>,
+    /// What happens to its server when a turn fails: `"unload"` (default: free it so the next task
+    /// starts clean) or `"keep"` (follow `after`).
+    pub on_error: Option<String>,
     /// Optional role-specific system prompt.
     pub system_prompt: Option<String>,
     /// Reasoning effort (`"off"`, `"low"`, `"high"`).
@@ -275,6 +280,9 @@ pub struct LuaAdvisorRole {
     pub after: Option<String>,
     /// Seconds to stay loaded when `after = "keep_warm"` (default 30).
     pub keep_warm_secs: Option<u64>,
+    /// What happens to its server when a turn fails: `"unload"` (default: free it so the next task
+    /// starts clean) or `"keep"` (follow `after`).
+    pub on_error: Option<String>,
     /// Maximum consultations per run (default 3).
     pub max_calls: Option<u32>,
     /// Advice length cap in tokens (default 512).
@@ -382,7 +390,7 @@ pub struct LuaPromptOverrides {
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub stop: Option<Vec<String>>,
     /// Project instruction file names tried per directory, first match wins
-    /// (default `{ "AGENTS.md", "CLAUDE.md" }`; `{}` disables).
+    /// (default `{ "AGENTS.md" }`; `{}` disables).
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub instruction_files: Option<Vec<String>>,
     /// Byte cap for project instructions in the system prompt (default 32768).
@@ -565,6 +573,8 @@ pub struct LuaMachineSpec {
     pub max_swap_used_mib: Option<u64>,
     /// Memory-stall share (PSI `some avg10`, percent, `0..=100`) that counts as pressure.
     pub max_mem_stall_pct: Option<u8>,
+    /// Idle seconds before wisp stops its model servers to free RAM (`0` = never).
+    pub idle_unload_secs: Option<u64>,
     /// Upper bound on inference threads.
     pub max_threads: Option<usize>,
     /// Upper bound on any model's context window.

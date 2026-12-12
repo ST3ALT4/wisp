@@ -17,8 +17,8 @@ pub use lua_init::{
     render_default_profiles_lua, render_default_ui_lua, render_luarc_json, render_minimal_init_lua,
 };
 pub use parsers::{
-    apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind,
-    parse_backend_kind_strict, parse_child_lifeline, parse_concurrency_gate_strict, parse_cpu_list,
+    apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind_strict,
+    parse_child_lifeline, parse_concurrency_gate_strict, parse_cpu_list,
     parse_machine_profile_strict, parse_reasoning_effort, parse_warmup_mode,
 };
 pub use paths::{

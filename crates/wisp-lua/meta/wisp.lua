@@ -91,13 +91,13 @@
 ---@field host? string Bind host or Unix socket path (Linux default: `$XDG_RUNTIME_DIR/wisp-<model key>.sock`).
 ---@field port? integer Bind TCP port when using a TCP host.
 ---@field parallel? integer Parallel KV slots `-np` (default `1`).
----@field flash_attn? boolean Flash Attention `-fa on` (default `true`).
----@field cache_type_k? string KV cache K quantization `-ctk` (default `"q8_0"`).
----@field cache_type_v? string KV cache V quantization `-ctv` (default `"q8_0"`).
----@field batch_size? integer Logical batch size `-b` (default `512`).
----@field ubatch_size? integer Physical ubatch size `-ub` (default `256`).
+---@field flash_attn? boolean Flash Attention `-fa on` (default off).
+---@field cache_type_k? string KV cache K quantization `-ctk` (default: llama-server's own).
+---@field cache_type_v? string KV cache V quantization `-ctv` (default: llama-server's own).
+---@field batch_size? integer Logical batch size `-b` (default: llama-server's own).
+---@field ubatch_size? integer Physical ubatch size `-ub` (default: llama-server's own).
 ---@field lazy_mode? boolean `--lazy-mode on` (default `false`).
----@field cache_reuse? integer Reuse cached KV chunks of at least N tokens after edits/compaction (`--cache-reuse`, default `256`, `0` = off).
+---@field cache_reuse? integer Reuse cached KV chunks of at least N tokens after edits/compaction (`--cache-reuse`, default off).
 ---@field load_mode? string Weight loading `-lm` (`"auto"`, `"mmap"`, `"mlock"`, `"mmap+mlock"`). `mlock` pins weights so they are never re-read from disk, but on a tight host it pushes other memory into swap.
 ---@field poll? integer Busy-poll level `0..100` while waiting for work (`--poll`).
 ---@field extra_args? string[] Extra flags appended to `llama-server` (e.g. `{ "--jinja" }`).
@@ -137,7 +137,7 @@
 ---@field threads? integer Decode threads `-t` (`nil` = from profile and sysprobe).
 ---@field threads_batch? integer Prompt-processing threads `-tb` (`nil` = from topology).
 ---@field speculative? WispSpeculative Speculative decoding (managed models only; measure with `wisp server bench`).
----@field preload? boolean Start this model's managed server when `wispd` starts. Default: `true` for declared models and for found models used by `main`/`assistant`; found models used by nothing else start on demand.
+---@field preload? boolean Start this model's managed server when `wispd` starts. Default: `false` for every model; set `preload = true` to have `wispd` start it at boot, otherwise it starts on demand when first used.
 ---@field supports_tools? boolean Model handles OpenAI tool calls (default `true`).
 ---@field llama? WispLlamaConfig Advanced `llama-server` flags.
 ---@field placement? "main"|"side" CPU cores for a managed model: `"main"` (default) shares the inference cores; `"side"` gets a reserved core so it can run next to main.
@@ -146,10 +146,11 @@
 ---@class WispAdvisorRole
 ---@field model WispModelRef The assistant's model (bigger for a thinker, smaller and faster for a worker).
 ---@field works_as? WispWorksAs `"thinker"` (default) or `"worker"`.
----@field when? WispAdvisorWhen[] When it is called (thinker default: `"ask"` and `"stuck"`; worker: `"ask"`). Older name: `on`.
+---@field when? WispAdvisorWhen[] When it is called. Required, no default: `"ask"` and/or `"stuck"` (`"stuck"` is thinker-only). Older name: `on`.
 ---@field max_steps? integer Worker only: step cap for one delegated task (default `8`).
 ---@field after? WispAfter What happens to its server after each consultation. Unset: loaded when the daemon starts and kept loaded.
 ---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`).
+---@field on_error? "unload"|"keep" What happens to its server when a consultation or task fails (default `"unload"`; `"keep"` follows `after`).
 ---@field max_calls? integer Calls (advice or tasks) per run (default `3`).
 ---@field max_tokens? integer Advice length cap (default `512`).
 ---@field reasoning? WispReasoningEffort Advisor reasoning effort (default `"high"`).
@@ -159,6 +160,7 @@
 ---@field model? WispModelRef The model this role uses (default: `roles.main`'s). Runs on that model's own backend; a wisp-run model that is not preloaded starts on demand.
 ---@field after? WispAfter What happens to its server after the role's turn (default `"unload"`). Older name: `lifeline`.
 ---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`; setting it alone implies `"keep_warm"`). Older name: `idle_ttl_secs`.
+---@field on_error? "unload"|"keep" What happens to its server when a turn fails (default `"unload"`: free it and its KV slot, so the next task starts on a clean server). `"keep"` follows `after` instead.
 ---@field system_prompt? string Optional role-specific system prompt.
 ---@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
 ---@field max_tokens? integer Maximum generated tokens.
@@ -180,6 +182,7 @@
 ---@field max_ram_pct? integer Largest share (`10..=95` %) of available RAM that models may use.
 ---@field max_swap_used_mib? integer Swap in use (MiB) that counts as memory pressure, only when PSI (`/proc/pressure/memory`) is unavailable and available RAM is under twice the floor (default `512`; `0` disables this fallback). Occupied swap alone never triggers anything.
 ---@field max_mem_stall_pct? integer Memory-stall share (PSI `some avg10`, percent) that counts as pressure (default `10`; `0` disables PSI).
+---@field idle_unload_secs? integer Seconds without any run or ask after which wisp stops its model servers to free RAM (default `0` = never). The next request starts them again.
 ---@field max_threads? integer Upper bound on inference threads.
 ---@field max_ctx? integer Upper bound on any model's context window.
 
@@ -190,6 +193,7 @@
 ---@field max_ram_pct? integer Override maximum percentage (`10..=95`) of available RAM budgeted for models (`nil` = from active `profile`).
 ---@field max_swap_used_mib? integer Swap in use (MiB) that counts as pressure only when PSI is unavailable and available RAM is under twice the floor (default `512`; `0` disables this fallback).
 ---@field max_mem_stall_pct? integer Memory-stall share (PSI `some avg10`, percent, `0`-`100`) that counts as pressure (default `10`; `0` disables PSI).
+---@field idle_unload_secs? integer Seconds without any run or ask after which wisp stops its model servers to free RAM (default `0` = never). The next request starts them again.
 ---@field harness_cpus? integer[] Explicit logical CPU IDs pinned to `wispd` + tools (`nil` = auto non-inference CPUs).
 
 ---@class WispAgentConfig
@@ -205,7 +209,7 @@
 ---@field enabled? string[] Optional explicit allowlist of built-in tool names.
 ---@field disabled? string[] Built-in tool names excluded from schemas and execution (default `{}`).
 ---@field command_timeout_secs? integer Default timeout in seconds for `run_command` (default `30`).
----@field find_ignore? string[] Directory/file names skipped by `find_files` (default `{ ".git", "target", "node_modules" }`).
+---@field find_ignore? string[] Directory/file names skipped by `find_files` (default none; the starter `init.lua` sets `{ ".git", "target", "node_modules" }`).
 ---@field allow_outside_workspace? boolean Let file tools read/write outside the workspace via absolute paths, `..` or symlinks (default false).
 ---@field keep_env? string[] Secret-looking environment variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, ...) that shell commands may still see; all others are removed (default `{}`).
 ---@field allow_commands? string[] Command globs that run without asking, e.g. `{ "cargo test*", "git status" }`. Only simple commands match: anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks.
@@ -231,7 +235,7 @@
 ---@field user_suffix? string Optional suffix appended to each user prompt turn.
 ---@field chat_template_kwargs? table<string, any> Extra `chat_template_kwargs` forwarded when supported.
 ---@field stop? string[] Default stop sequences passed to inference backends.
----@field instruction_files? string[] Project instruction files tried in each directory from the git root down to cwd, first match wins (default `{ "AGENTS.md", "CLAUDE.md" }`; `{}` disables). `~/.config/wisp/AGENTS.md` is always read first.
+---@field instruction_files? string[] Project instruction files tried in each directory from the git root down to cwd, first match wins (default `{ "AGENTS.md" }`; `{}` disables). `~/.config/wisp/AGENTS.md` is always read first.
 ---@field instructions_max_bytes? integer Byte cap for project instructions in the system prompt (default 32768, and never more than a quarter of the context window).
 
 ---@class WispSamplingOverride

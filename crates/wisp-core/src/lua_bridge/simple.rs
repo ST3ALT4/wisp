@@ -7,8 +7,8 @@
 //!   an existing `models` key, `"<backend>/<name>"`, or a unique part of a found file's name.
 //!   `"<backend>/<name>"` on a remote backend creates `{ backend, name }` when it is missing.
 //! - A `models` entry without `file` / `name` / `backend` only tunes the model it refers to.
-//! - Models used by `main` or `advisor` (without `after`) are preloaded; other found models
-//!   start on demand.
+//! - No model is preloaded by default; set `preload = true` in Lua on the ones `wispd` should
+//!   start with. Models start on demand otherwise.
 //! - With no `roles.main` and exactly one model, that model is `main`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,11 +19,8 @@ use serde_json::{Map, Value};
 use wisp_lua::{LuaBackendSpec, LuaConfigOverrides, LuaRoleSpec};
 use wisp_proto::BackendKind;
 
-use crate::config::parsers::parse_backend_kind;
+use crate::config::parsers::parse_backend_kind_strict;
 use crate::error::CoreError;
-
-/// Built-in roles whose model is loaded when `wispd` starts.
-const PRELOADED_ROLES: &[&str] = &["main", "assistant"];
 
 /// Fields that make a `models` entry a full declaration rather than tuning for a found model.
 const DECLARING_FIELDS: &[&str] = &["file", "name", "backend"];
@@ -160,24 +157,6 @@ pub(crate) fn desugar(
         out.roles.insert("main".into(), Value::String(only.clone()));
     }
 
-    // Found models that a preloaded role uses start with wispd (an assistant with `after`
-    // starts per consultation instead).
-    for role in PRELOADED_ROLES {
-        let key = match out.roles.get(*role) {
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(Value::Object(m)) if !m.contains_key("after") => {
-                m.get("model").and_then(Value::as_str).map(str::to_string)
-            }
-            _ => None,
-        };
-        if let Some(key) = key
-            && auto_loaded.contains(&key)
-            && let Some(Value::Object(m)) = models.get_mut(&key)
-        {
-            m.insert("preload".into(), Value::Bool(true));
-        }
-    }
-
     out.models = models;
     Ok((out, registered))
 }
@@ -284,7 +263,10 @@ fn scan_backend_dirs(
         let kind = spec
             .kind
             .as_deref()
-            .map_or(BackendKind::LlamaCpp, parse_backend_kind);
+            .map_or(Ok(BackendKind::LlamaCpp), |k| {
+                parse_backend_kind_strict(k)
+                    .ok_or_else(|| super::roles::unknown_kind(&format!("backends.{bname}.kind"), k))
+            })?;
         if kind != BackendKind::LlamaCpp || spec.url.is_some() {
             return Err(cfg_err(format!(
                 "backends.{bname}.dirs: only for backends wisp runs itself (kind = \"llama_cpp\", no url); \
@@ -419,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn one_model_in_a_folder_becomes_main_and_preloads() -> TestResult {
+    fn one_model_in_a_folder_becomes_main() -> TestResult {
         let dir = folder(&["Qwen2.5-Coder-3B-Q4_K_M.gguf", "notes.txt"])?;
         let out = run(dirs_cfg(&dir))?;
         assert_eq!(
@@ -428,7 +410,7 @@ mod tests {
         );
         let m = &out.models["qwen2.5-coder-3b-q4_k_m"];
         assert_eq!(m["backend"], "laptop");
-        assert_eq!(m["preload"], true);
+        assert_eq!(m["preload"], false);
         assert!(m["file"].as_str().is_some_and(|f| f.ends_with(".gguf")));
         Ok(())
     }
@@ -464,8 +446,8 @@ mod tests {
         assert_eq!(out.roles["assistant"]["model"], "qwen-coder-14b");
         assert_eq!(out.roles["tiny"], "tiny-0.5b");
         assert_eq!(out.models["qwen-coder-3b"]["ctx"], 16384);
-        assert_eq!(out.models["qwen-coder-3b"]["preload"], true);
-        assert_eq!(out.models["qwen-coder-14b"]["preload"], true);
+        assert_eq!(out.models["qwen-coder-3b"]["preload"], false);
+        assert_eq!(out.models["qwen-coder-14b"]["preload"], false);
         assert_eq!(out.models["tiny-0.5b"]["preload"], false);
         assert!(!out.models.contains_key("3b"));
         Ok(())

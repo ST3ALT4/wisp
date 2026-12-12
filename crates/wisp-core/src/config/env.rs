@@ -23,10 +23,7 @@ impl WispConfig {
         if let Some(v) = env::var_os("WISP_SOCKET").filter(|v| !v.is_empty()) {
             self.socket_path = PathBuf::from(v);
         }
-        if let Some(v) = env::var_os("WISP_SESSIONS_DIR")
-            .or_else(|| env::var_os("WISP_DB_PATH"))
-            .filter(|v| !v.is_empty())
-        {
+        if let Some(v) = env::var_os("WISP_SESSIONS_DIR").filter(|v| !v.is_empty()) {
             self.db_path = PathBuf::from(v);
         }
         if let Some(s) = non_empty_env("WISP_HARNESS_CPUS") {

@@ -64,7 +64,7 @@ struct RoleLease {
     threads: usize,
     id_slot: i32,
     gate: Option<Arc<Semaphore>>,
-    child: Option<(String, ChildLifelinePolicy)>,
+    child: Option<(String, ChildLifelinePolicy, bool)>,
 }
 
 #[async_trait]
@@ -169,6 +169,7 @@ impl CoreSdkBridge {
         let acq = self
             .child_manager
             .acquire_child(ChildAcquireRequest {
+                owner: &self.session_id,
                 child_id: &child_id,
                 role: name,
                 model: &role.model,
@@ -198,15 +199,24 @@ impl CoreSdkBridge {
             threads: role.threads,
             id_slot,
             gate: role.gate.clone(),
-            child: Some((acq.child_id, lifeline)),
+            child: Some((acq.child_id, lifeline, role.keep_on_error)),
         })
     }
 
-    async fn finish_lease(&self, child: Option<(String, ChildLifelinePolicy)>) {
-        let Some((child_id, lifeline)) = child else {
+    async fn finish_lease(&self, child: Option<(String, ChildLifelinePolicy, bool)>, failed: bool) {
+        let Some((child_id, lifeline, keep_on_error)) = child else {
             return;
         };
-        let ev = match self.child_manager.finish_child(&child_id, lifeline).await {
+        let outcome = self
+            .child_manager
+            .finish_child_as(
+                Some(&self.session_id),
+                &child_id,
+                lifeline,
+                failed && !keep_on_error,
+            )
+            .await;
+        let ev = match outcome {
             Some(ChildFinishOutcome::Waiting { model, lifeline }) => AgentEvent::ChildWaiting {
                 session_id: self.session_id.clone(),
                 child_id,
@@ -316,7 +326,7 @@ impl CoreSdkBridge {
         let res = self
             .execute_stream_with_semaphore(Arc::clone(&lease.provider), lease.gate.clone(), req)
             .await;
-        self.finish_lease(lease.child).await;
+        self.finish_lease(lease.child, res.is_err()).await;
         res
     }
 
@@ -608,7 +618,7 @@ impl CoreSdkBridge {
         let res = self
             .execute_stream_with_semaphore(Arc::clone(&lease.provider), lease.gate.clone(), req)
             .await;
-        self.finish_lease(lease.child).await;
+        self.finish_lease(lease.child, res.is_err()).await;
         res
     }
 

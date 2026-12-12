@@ -14,7 +14,7 @@ use wisp_lua::{
 use wisp_proto::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WarmupMode, WorksAs};
 
 use crate::config::parsers::{
-    normalize_http_url, parse_backend_kind, parse_child_lifeline, parse_reasoning_effort,
+    normalize_http_url, parse_backend_kind_strict, parse_child_lifeline, parse_reasoning_effort,
 };
 use crate::config::paths::default_llama_unix_socket;
 use crate::config::{
@@ -73,8 +73,8 @@ pub fn resolve_roles(
     let backends: BTreeMap<&str, BackendConfig> = over
         .backends
         .iter()
-        .map(|(name, spec)| (name.as_str(), backend_from_spec(spec)))
-        .collect();
+        .map(|(name, spec)| Ok((name.as_str(), backend_from_spec(name, spec)?)))
+        .collect::<Result<_, CoreError>>()?;
 
     let mut models: BTreeMap<String, ResolvedModel> = BTreeMap::new();
     for (key, raw) in &over.models {
@@ -119,6 +119,7 @@ pub fn resolve_roles(
                 "when",
                 "after",
                 "keep_warm_secs",
+                "on_error",
                 "on",
                 "max_calls",
                 "max_tokens",
@@ -240,10 +241,17 @@ fn role_table<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
-fn backend_from_spec(spec: &LuaBackendSpec) -> BackendConfig {
+pub(super) fn unknown_kind(field: &str, got: &str) -> CoreError {
+    cfg_err(format!(
+        "{field}: unknown `{got}` (use \"llama_cpp\", \"ollama\", \"openai\" or \"mock\")"
+    ))
+}
+
+fn backend_from_spec(name: &str, spec: &LuaBackendSpec) -> Result<BackendConfig, CoreError> {
     let mut dst = BackendConfig::primary_default();
     if let Some(ref k) = spec.kind {
-        dst.kind = parse_backend_kind(k);
+        dst.kind = parse_backend_kind_strict(k)
+            .ok_or_else(|| unknown_kind(&format!("backends.{name}.kind"), k))?;
     }
     if let Some(u) = spec.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         dst.url = Some(normalize_http_url(u));
@@ -266,7 +274,7 @@ fn backend_from_spec(spec: &LuaBackendSpec) -> BackendConfig {
     if let Some(ref exec) = spec.exec {
         apply_exec(&mut dst.exec, exec);
     }
-    dst
+    Ok(dst)
 }
 
 fn non_empty(s: Option<&str>) -> Option<String> {
@@ -353,7 +361,7 @@ fn resolve_model(
             .display()
             .to_string();
     }
-    let preload = spec.preload.unwrap_or(true);
+    let preload = spec.preload.unwrap_or(false);
 
     match (spec.file.as_deref(), spec.name.as_deref()) {
         (Some(_), Some(_)) => {
@@ -499,11 +507,13 @@ fn advisor_from_spec(
             ))
         })?,
     };
-    // A worker is only called when main delegates; a thinker also when main is stuck.
-    let (mut on_ask, mut on_stuck) = (true, works_as == WorksAs::Thinker);
-    if let Some(ref list) = spec.when {
-        on_ask = false;
-        on_stuck = false;
+    let Some(ref list) = spec.when else {
+        return Err(cfg_err(
+            "roles.assistant.when is required: { \"ask\" } (main can ask it, or hands it tasks as a worker) and/or { \"stuck\" } (thinker, called after repeated failed fixes)".to_string(),
+        ));
+    };
+    let (mut on_ask, mut on_stuck) = (false, false);
+    {
         for t in list {
             match t.trim().to_ascii_lowercase().as_str() {
                 "ask" => on_ask = true,
@@ -534,6 +544,7 @@ fn advisor_from_spec(
             .map_or(ReasoningEffort::High, parse_reasoning_effort),
         context_tokens: spec.context_tokens.unwrap_or(4096).max(512),
         after: parse_after("assistant", spec.after.as_deref(), spec.keep_warm_secs)?,
+        keep_on_error: parse_on_error("assistant", spec.on_error.as_deref())?,
         works_as,
         max_steps: spec.max_steps.unwrap_or(DEFAULT_WORKER_STEPS).clamp(1, 24),
     })
@@ -551,6 +562,7 @@ fn custom_role(
         backend: own.map(|m| m.endpoint.clone()),
         model: own.and_then(|m| m.endpoint.model.clone()),
         lifeline: parse_after(name, spec.after.as_deref(), spec.keep_warm_secs)?,
+        keep_on_error: parse_on_error(name, spec.on_error.as_deref())?,
         system_prompt: spec.system_prompt.clone(),
         reasoning_effort: spec.reasoning_effort.as_deref().map(parse_reasoning_effort),
         max_tokens: spec.max_tokens,
@@ -568,6 +580,19 @@ const AFTER_VALUES: &[&str] = &[
     "idle_ttl",
     "wait_for_user",
 ];
+
+/// Parse `roles.<name>.on_error`: `"unload"` (default) frees the server after a failed turn,
+/// `"keep"` leaves it to `after`. Returns whether to keep.
+fn parse_on_error(role: &str, raw: Option<&str>) -> Result<bool, CoreError> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("unload") => Ok(false),
+        Some("keep") => Ok(true),
+        Some(other) => Err(cfg_err(format!(
+            "roles.{role}.on_error: unknown `{other}` (use \"unload\" = free the server so the next \
+             task starts clean, \"keep\" = follow `after`)"
+        ))),
+    }
+}
 
 /// Parse `after` strictly; `keep_warm_secs` alone means `keep_warm`.
 fn parse_after(
@@ -785,6 +810,37 @@ mod tests {
     }
 
     #[test]
+    fn on_error_defaults_to_unload_and_accepts_keep() -> Result<(), Box<dyn std::error::Error>> {
+        let mut v = json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "small": { "file": "/m/3b.gguf" }, "big": { "file": "/m/14b.gguf" } }
+        });
+        v["roles"] = json!({
+            "main": "small",
+            "a": { "model": "big", "after": "keep" },
+            "b": { "model": "big", "after": "keep", "on_error": "keep" },
+            "c": { "model": "big", "on_error": "unload" },
+            "assistant": { "model": "big", "on_error": "keep", "when": ["ask"] }
+        });
+        let cfg = resolve(v.clone())?;
+        let keep = |n: &str| cfg.roles.custom.get(n).map(|r| r.keep_on_error);
+        assert_eq!(keep("a"), Some(false));
+        assert_eq!(keep("b"), Some(true));
+        assert_eq!(keep("c"), Some(false));
+        assert!(
+            cfg.advisor
+                .as_ref()
+                .ok_or("assistant missing")?
+                .keep_on_error
+        );
+
+        v["roles"] = json!({ "main": "small", "x": { "model": "big", "on_error": "sleep" } });
+        let e = resolve_err(v)?;
+        assert!(e.contains("roles.x.on_error: unknown `sleep`"), "{e}");
+        Ok(())
+    }
+
+    #[test]
     fn after_and_when_are_documented_enums() -> Result<(), Box<dyn std::error::Error>> {
         let base = json!({
             "backends": { "laptop": { "kind": "llama_cpp" } },
@@ -824,9 +880,9 @@ mod tests {
         let e = resolve_err(v)?;
         assert!(e.contains("roles.assistant.when: unknown `always`"), "{e}");
 
-        // works_as: worker defaults to when = { "ask" }; "stuck" is for thinkers only.
+        // works_as: a worker takes when = { "ask" }; "stuck" is for thinkers only.
         let mut v = base.clone();
-        v["roles"] = json!({ "main": "small", "assistant": { "model": "big", "works_as": "worker", "max_steps": 5 } });
+        v["roles"] = json!({ "main": "small", "assistant": { "model": "big", "works_as": "worker", "when": ["ask"], "max_steps": 5 } });
         let cfg = resolve(v)?;
         let a = cfg.advisor.ok_or("assistant missing")?;
         assert_eq!(a.works_as, wisp_proto::WorksAs::Worker);

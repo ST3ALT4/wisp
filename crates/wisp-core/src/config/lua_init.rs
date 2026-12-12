@@ -45,7 +45,7 @@ impl Default for InitLuaBootstrapSpec {
             backend: BackendKind::LlamaCpp,
             profile: MachineProfile::DailyDriver,
             llama_model: None,
-            preload: true,
+            preload: false,
             backend_url: None,
             model: None,
             api_key_env: None,
@@ -162,23 +162,19 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
             if spec.preload {
                 let _ = writeln!(
                     out,
-                    "  -- models = {{\n  --   [\"{esc}\"] = {{ ctx = 16384 }},\n  -- }},\n"
+                    "  models = {{\n    [\"{esc}\"] = {{ preload = true }},\n  }},\n"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "  models = {{\n    [\"{esc}\"] = {{ preload = false }},\n  }},\n"
+                    "  -- models = {{\n  --   [\"{esc}\"] = {{ ctx = 16384, preload = true }},\n  -- }},\n"
                 );
             }
             Some(stem.clone())
         }
         (None, true) => match spec.llama_model {
             Some(ref file) => {
-                let preload = if spec.preload {
-                    ""
-                } else {
-                    ", preload = false"
-                };
+                let preload = if spec.preload { ", preload = true" } else { "" };
                 let _ = writeln!(
                     out,
                     "  models = {{\n    main = {{ backend = \"{name}\", file = \"{}\"{preload} }},\n  }},\n",
@@ -213,6 +209,9 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
         },
     };
 
+    out.push_str(
+        "  -- Off until set: idle unload, ignored dirs for find_files, project instruction files.\n  resources = { idle_unload_secs = 1800 },\n  tools = { find_ignore = { \".git\", \"target\", \"node_modules\" } },\n  prompt = { instruction_files = { \"AGENTS.md\" } },\n\n",
+    );
     out.push_str(
         "  -- Who does what. Switch per task from Lua with `on_route` (docs/examples/router.lua).\n",
     );
@@ -388,7 +387,7 @@ mod tests {
             assert!(local.contains(r#"file = "C:\\models\\qwen-\"4b\".gguf""#));
             assert!(local.contains("main = \"main\","));
         }
-        assert!(local.contains("preload = false"));
+        assert!(!local.contains("preload"));
 
         let folder = render_minimal_init_lua(&InitLuaBootstrapSpec {
             llama_model: Some("/home/me/models/Qwen2.5-Coder-3B-Q4_K_M.gguf".to_string()),

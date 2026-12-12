@@ -10,20 +10,12 @@ use super::WispConfig;
 #[must_use]
 pub fn parse_backend_kind_strict(raw: &str) -> Option<BackendKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "llama_cpp" | "llamacpp" | "llama-server" => Some(BackendKind::LlamaCpp),
+        "llama_cpp" => Some(BackendKind::LlamaCpp),
         "ollama" => Some(BackendKind::Ollama),
-        "openai" | "openai_compat" | "openai-compat" | "openai_compatible" | "custom"
-        | "generic" | "vllm" | "lmstudio" | "lm_studio" | "sglang" | "litellm" | "openrouter"
-        | "llamafile" | "localai" | "tabby" | "tabbyapi" => Some(BackendKind::OpenAi),
+        "openai" => Some(BackendKind::OpenAi),
         "mock" => Some(BackendKind::Mock),
         _ => None,
     }
-}
-
-/// Parse a backend name, defaulting unrecognized strings to [`BackendKind::LlamaCpp`].
-#[must_use]
-pub fn parse_backend_kind(raw: &str) -> BackendKind {
-    parse_backend_kind_strict(raw).unwrap_or(BackendKind::LlamaCpp)
 }
 
 /// Parse a built-in [`MachineProfile`] preset strictly.

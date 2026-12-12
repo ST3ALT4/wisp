@@ -114,15 +114,15 @@ impl LlamaServerConfig {
             threads: None,
             threads_batch: None,
             speculative: None,
-            cache_reuse: 256,
+            cache_reuse: 0,
             load_mode: None,
             poll: None,
             parallel: 1,
-            flash_attn: true,
-            cache_type_k: Some("q8_0".to_string()),
-            cache_type_v: Some("q8_0".to_string()),
-            batch_size: Some(512),
-            ubatch_size: Some(256),
+            flash_attn: false,
+            cache_type_k: None,
+            cache_type_v: None,
+            batch_size: None,
+            ubatch_size: None,
             lazy_mode: false,
             extra_args: Vec::new(),
             auto_start: false,
@@ -461,6 +461,9 @@ pub struct ResourcePolicyConfig {
     pub max_swap_used_mib: u64,
     /// Memory-stall share (PSI `some avg10`, percent) that counts as pressure (`0` = PSI off).
     pub max_mem_stall_pct: u8,
+    /// Seconds without any run or ask after which wisp stops its managed model servers and frees
+    /// their RAM (`0` = never). The next request starts them again.
+    pub idle_unload_secs: u64,
     /// Optional explicit list of logical CPU IDs for `wispd` + tools (`WISP_HARNESS_CPUS`).
     pub harness_cpus: Option<Vec<usize>>,
 }
@@ -473,6 +476,7 @@ impl Default for ResourcePolicyConfig {
             max_ram_pct: None,
             max_swap_used_mib: DEFAULT_MAX_SWAP_USED_MIB,
             max_mem_stall_pct: DEFAULT_MAX_MEM_STALL_PCT,
+            idle_unload_secs: 0,
             harness_cpus: None,
         }
     }
@@ -567,6 +571,9 @@ pub struct RoleConfig {
     pub model: Option<String>,
     /// What happens to an on-demand server after a turn (`None` = `roles` default).
     pub lifeline: Option<ChildLifelinePolicy>,
+    /// Keep the server per `lifeline` even after a failed turn (default: free it so the next
+    /// task starts on a clean server and KV slot).
+    pub keep_on_error: bool,
     /// Optional role-specific system prompt.
     pub system_prompt: Option<String>,
     /// Reasoning effort level for this role.
@@ -603,6 +610,8 @@ pub struct AdvisorConfig {
     /// What happens to a wisp-managed advisor server after each consultation. `None` keeps
     /// it loaded from daemon start (the default); otherwise it starts on demand.
     pub after: Option<ChildLifelinePolicy>,
+    /// Keep the server per `after` even after a failed consultation (default: free it).
+    pub keep_on_error: bool,
     /// `thinker` (main asks it) or `worker` (main hands it tasks).
     pub works_as: WorksAs,
     /// Step cap for one delegated task (`worker` only).
@@ -617,13 +626,14 @@ impl AdvisorConfig {
         Self {
             model_key: model_key.to_string(),
             backend,
-            on_ask: true,
-            on_stuck: true,
+            on_ask: false,
+            on_stuck: false,
             max_calls: 3,
             max_tokens: 512,
             reasoning: ReasoningEffort::High,
             context_tokens: 4096,
             after: None,
+            keep_on_error: false,
             works_as: WorksAs::Thinker,
             max_steps: DEFAULT_WORKER_STEPS,
         }
@@ -692,11 +702,7 @@ impl Default for ToolPolicyConfig {
             enabled: None,
             disabled: Vec::new(),
             command_timeout_secs: 30,
-            find_ignore: vec![
-                ".git".to_string(),
-                "target".to_string(),
-                "node_modules".to_string(),
-            ],
+            find_ignore: Vec::new(),
             git_diff_context: 3,
             allow_outside_workspace: false,
             keep_env: Vec::new(),
@@ -745,7 +751,7 @@ pub struct PromptConfig {
     pub chat_template_kwargs: BTreeMap<String, serde_json::Value>,
     /// Default stop sequences passed to inference backends.
     pub stop: Vec<String>,
-    /// Project instruction file names tried per directory (`None` = `AGENTS.md`, `CLAUDE.md`;
+    /// Project instruction file names tried per directory (`None` = `AGENTS.md` only;
     /// empty = disabled).
     pub instruction_files: Option<Vec<String>>,
     /// Byte cap for project instructions in the system prompt (`None` = 32 KiB).
@@ -756,12 +762,7 @@ impl PromptConfig {
     /// Instruction file names to look for, with defaults applied.
     #[must_use]
     pub fn instruction_file_names(&self) -> Vec<String> {
-        self.instruction_files.clone().unwrap_or_else(|| {
-            crate::context::instructions::DEFAULT_INSTRUCTION_FILES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect()
-        })
+        self.instruction_files.clone().unwrap_or_default()
     }
 
     /// Byte cap for project instructions, with the default applied.
