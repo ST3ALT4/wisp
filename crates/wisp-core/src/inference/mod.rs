@@ -108,8 +108,8 @@ impl ChatMessage {
 pub struct ChatRequest {
     /// Model identifier to invoke.
     pub model: String,
-    /// Ordered chat messages (system prefix first for KV-cache reuse), shared to avoid cloning.
-    pub messages: Arc<[ChatMessage]>,
+    /// Ordered chat messages (system prefix first for KV-cache reuse), shared with the caller (which takes its history back after the call) to avoid cloning.
+    pub messages: Arc<Vec<ChatMessage>>,
     /// Context window (`num_ctx`) computed by the adaptive governor.
     pub num_ctx: u32,
     /// CPU inference thread count computed by the adaptive governor.

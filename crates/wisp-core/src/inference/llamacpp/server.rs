@@ -477,6 +477,7 @@ mod tests {
         let mut cfg = LlamaServerConfig::primary_default();
         cfg.model = Some("/m/3b.gguf".to_string());
         cfg.host = "/run/wisp-small.sock".to_string();
+        cfg.cache_reuse = 256;
         cfg
     }
 

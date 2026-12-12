@@ -429,7 +429,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let req = ChatRequest {
             model: "gpt-4o-mini".to_string(),
-            messages: Arc::from([ChatMessage::system("sys"), ChatMessage::user("hi")]),
+            messages: Arc::new(vec![ChatMessage::system("sys"), ChatMessage::user("hi")]),
             num_ctx: 8192,
             num_thread: 4,
             keep_alive: None,
@@ -529,7 +529,7 @@ mod tests {
         let rx = provider
             .stream_chat(ChatRequest {
                 model: "qwen3-coder:30b".to_string(),
-                messages: Arc::from([ChatMessage::user("hi")]),
+                messages: Arc::new(vec![ChatMessage::user("hi")]),
                 num_ctx: 4096,
                 num_thread: 4,
                 keep_alive: None,

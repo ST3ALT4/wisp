@@ -290,7 +290,7 @@ mod tests {
         let raw_tools = pre_serialize_tools(&tools);
         let req = ChatRequest {
             model: "qwen4-35b-a3b".to_string(),
-            messages: Arc::from([ChatMessage::system("sys"), ChatMessage::user("hi")]),
+            messages: Arc::new(vec![ChatMessage::system("sys"), ChatMessage::user("hi")]),
             num_ctx: 12288,
             num_thread: 5,
             keep_alive: None,
@@ -334,6 +334,8 @@ mod tests {
         let mut cfg = LlamaServerConfig::primary_default();
         cfg.model = Some("/models/qwen4.gguf".to_string());
         cfg.lazy_mode = true;
+        cfg.flash_attn = true;
+        cfg.cache_type_k = Some("q8_0".to_string());
         cfg.extra_args = vec!["--jinja".to_string()];
 
         let place = |cpus: Vec<usize>, threads: usize, ctx: u32| ServerPlacement {
