@@ -199,6 +199,18 @@ pub enum CollectedDelta {
     Token(String),
 }
 
+impl CollectedDelta {
+    /// The streamed [`wisp_proto::AgentEvent`] for this chunk in `session_id`.
+    #[must_use]
+    pub fn into_event(self, session_id: &str) -> wisp_proto::AgentEvent {
+        let session_id = session_id.to_string();
+        match self {
+            Self::Reasoning(text) => wisp_proto::AgentEvent::ReasoningDelta { session_id, text },
+            Self::Token(text) => wisp_proto::AgentEvent::TokenDelta { session_id, text },
+        }
+    }
+}
+
 /// Drain an inference stream, invoking a callback for deltas while assembling [`CollectedTurn`].
 pub async fn collect_stream_events<F>(
     mut rx: mpsc::Receiver<Result<StreamEvent, CoreError>>,

@@ -69,7 +69,7 @@
 ---| "pre_tool_call"
 ---| "post_edit"
 ---| "on_verify"
----| "on_verify_fail"
+---| "on_verify_fail" # After a failed verification: `{ diagnostics, failures, fail_streak }`; return `{ consult = true|false, question? }` to force or skip asking the thinker assistant (default: ask after 2 failures in a row when `roles.assistant.on` has `"stuck"`).
 ---| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `"allow"`, `"deny"`, a boolean, or `{ action, reason }`; `nil` asks the user as usual. SDK calls are unavailable here.
 ---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary = "..." }` to replace the deterministic digest.
 ---| "on_assistant" # After a thinker assistant answers: `{ works_as, trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.

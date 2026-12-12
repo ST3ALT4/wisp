@@ -7,6 +7,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::capabilities::{Capability, CapabilitySet};
 
+/// Default Lua VM instruction budget per hook or tool call.
+pub const DEFAULT_MAX_INSTRUCTIONS_PER_HOOK: u32 = 250_000;
+
+/// Default Lua worker heap limit in KiB.
+pub const DEFAULT_MAX_MEMORY_KIB: usize = 16 * 1024;
+
 /// Configuration for the LuaJIT runtime and resource quotas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LuaRuntimeConfig {
@@ -32,13 +38,9 @@ impl Default for LuaRuntimeConfig {
             user_init_path: None,
             workspace_init_path: None,
             trust_path: None,
-            max_instructions_per_hook: 250_000,
-            max_memory_kib: 16 * 1024,
-            capabilities: CapabilitySet::from_iter_caps([
-                Capability::FsRead,
-                Capability::IdeRpc,
-                Capability::Infer,
-            ]),
+            max_instructions_per_hook: DEFAULT_MAX_INSTRUCTIONS_PER_HOOK,
+            max_memory_kib: DEFAULT_MAX_MEMORY_KIB,
+            capabilities: crate::runtime::default_worker_capabilities(),
             harness_cpus: Vec::new(),
         }
     }
@@ -405,6 +407,53 @@ pub struct LuaSamplingOverrides {
     pub max_tokens: Option<u32>,
 }
 
+impl LuaSamplingOverrides {
+    /// Layer `other` on top: every field it sets replaces this one's.
+    pub fn merge(&mut self, other: &Self) {
+        let Self {
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            presence_penalty,
+            repeat_penalty,
+            max_tokens,
+        } = other;
+        self.temperature = temperature.or(self.temperature);
+        self.top_p = top_p.or(self.top_p);
+        self.top_k = top_k.or(self.top_k);
+        self.min_p = min_p.or(self.min_p);
+        self.presence_penalty = presence_penalty.or(self.presence_penalty);
+        self.repeat_penalty = repeat_penalty.or(self.repeat_penalty);
+        self.max_tokens = max_tokens.or(self.max_tokens);
+    }
+
+    /// Overwrite the fields of `base` that this override sets.
+    pub fn apply_to(&self, base: &mut wisp_proto::SamplingParams) {
+        if let Some(v) = self.temperature {
+            base.temperature = v;
+        }
+        if let Some(v) = self.top_p {
+            base.top_p = v;
+        }
+        if let Some(v) = self.top_k {
+            base.top_k = v;
+        }
+        if self.min_p.is_some() {
+            base.min_p = self.min_p;
+        }
+        if let Some(v) = self.presence_penalty {
+            base.presence_penalty = v;
+        }
+        if self.repeat_penalty.is_some() {
+            base.repeat_penalty = self.repeat_penalty;
+        }
+        if self.max_tokens.is_some() {
+            base.max_tokens = self.max_tokens;
+        }
+    }
+}
+
 /// Sampling overrides grouped by reasoning effort (`off`, `low`, `high`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -552,9 +601,6 @@ pub struct LuaConfigOverrides {
     pub sampling: Option<LuaSamplingProfiles>,
     /// Lua sandbox capability and quota overrides.
     pub sandbox: Option<LuaSandboxOverrides>,
-    /// Custom or overridden machine mode specs (`wisp.setup({ modes = ... })`).
-    #[serde(default)]
-    pub modes: BTreeMap<String, LuaModeSpec>,
 }
 
 fn deserialize_lua_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -594,8 +640,10 @@ pub struct LuaToolDescriptor {
     /// Tool function name.
     pub name: String,
     /// Concise description exposed to the model.
+    #[serde(default)]
     pub description: String,
-    /// JSON Schema for tool arguments.
+    /// JSON Schema for tool arguments (default: an object with no properties).
+    #[serde(default = "default_tool_parameters")]
     pub parameters: serde_json::Value,
     /// Capability required to execute this tool.
     #[serde(default = "default_fs_read_cap")]
@@ -604,6 +652,10 @@ pub struct LuaToolDescriptor {
 
 const fn default_fs_read_cap() -> Capability {
     Capability::FsRead
+}
+
+fn default_tool_parameters() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {} })
 }
 
 /// Custom harness registered from Lua (`wisp.register_harness`).
@@ -658,8 +710,7 @@ mod tests {
             },
             "resources": { "harness_cpus": {} },
             "tools": { "max_tools": 4, "disabled": {}, "find_ignore": [".git", "target"] },
-            "prompt": { "system": "custom sys", "stop": {} },
-            "modes": { "daily_driver": { "description": "Balanced" } }
+            "prompt": { "system": "custom sys", "stop": {} }
         });
         let parsed: LuaConfigOverrides = serde_json::from_value(val)?;
         assert_eq!(parsed.backends.len(), 2);

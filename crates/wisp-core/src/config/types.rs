@@ -522,8 +522,8 @@ impl Default for SandboxConfig {
         Self {
             init_path: None,
             capabilities: None,
-            max_instructions_per_hook: 250_000,
-            max_memory_kib: 16 * 1024,
+            max_instructions_per_hook: wisp_lua::DEFAULT_MAX_INSTRUCTIONS_PER_HOOK,
+            max_memory_kib: wisp_lua::DEFAULT_MAX_MEMORY_KIB,
         }
     }
 }
@@ -785,24 +785,8 @@ impl PromptConfig {
     }
 }
 
-/// Sampling overrides for a single reasoning effort tier.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SamplingOverride {
-    /// Sampling temperature.
-    pub temperature: Option<f32>,
-    /// Nucleus sampling `top_p`.
-    pub top_p: Option<f32>,
-    /// Top-K cutoff.
-    pub top_k: Option<u32>,
-    /// Optional `min_p` cutoff.
-    pub min_p: Option<f32>,
-    /// Presence penalty.
-    pub presence_penalty: Option<f32>,
-    /// Optional repetition penalty.
-    pub repeat_penalty: Option<f32>,
-    /// Maximum generated tokens per turn.
-    pub max_tokens: Option<u32>,
-}
+/// Sampling overrides for a single reasoning effort tier (the same type Lua `sampling` decodes to).
+pub type SamplingOverride = wisp_lua::LuaSamplingOverrides;
 
 /// Per-reasoning-effort sampling overrides (Lua `wisp.setup({ sampling = ... })`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -828,26 +812,11 @@ impl SamplingProfilesConfig {
             ReasoningEffort::Low => &self.low,
             ReasoningEffort::High => &self.high,
         };
-        if let Some(v) = ov.temperature {
-            base.temperature = v;
-        }
-        if let Some(v) = ov.top_p {
-            base.top_p = v;
-        }
-        if let Some(v) = ov.top_k {
-            base.top_k = v;
-        }
-        if let Some(v) = ov.min_p {
-            base.min_p = Some(v);
-        }
-        if let Some(v) = ov.presence_penalty {
-            base.presence_penalty = v;
-        }
-        if let Some(v) = ov.repeat_penalty {
-            base.repeat_penalty = Some(v);
-        }
-        if base.max_tokens.is_none() {
-            base.max_tokens = ov.max_tokens;
+        // A per-call `max_tokens` (role or request) wins over the tier default.
+        let max_tokens = base.max_tokens;
+        ov.apply_to(&mut base);
+        if max_tokens.is_some() {
+            base.max_tokens = max_tokens;
         }
         base
     }

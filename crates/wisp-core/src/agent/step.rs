@@ -15,7 +15,7 @@ use crate::config::WispConfig;
 use crate::config::parsers::parse_child_lifeline;
 use crate::context::budget::{apply_compaction, split_for_compaction, work_digest};
 use crate::error::CoreError;
-use crate::inference::{ChatRequest, CollectedDelta, CollectedTurn, collect_stream_events};
+use crate::inference::{ChatRequest, CollectedTurn, collect_stream_events};
 use crate::routing::{MAIN_ROLE, TurnAssignment};
 use crate::sysprobe::probe_memory_snapshot;
 
@@ -388,19 +388,7 @@ where
     };
     let sid = input.session_id;
     let streamed = match assignment.provider.stream_chat(chat_req).await {
-        Ok(rx) => {
-            collect_stream_events(rx, |delta| match delta {
-                CollectedDelta::Reasoning(r) => emit(AgentEvent::ReasoningDelta {
-                    session_id: sid.to_string(),
-                    text: r,
-                }),
-                CollectedDelta::Token(t) => emit(AgentEvent::TokenDelta {
-                    session_id: sid.to_string(),
-                    text: t,
-                }),
-            })
-            .await
-        }
+        Ok(rx) => collect_stream_events(rx, |delta| emit(delta.into_event(sid))).await,
         Err(e) => Err(e),
     };
     drop(permit);

@@ -11,7 +11,7 @@ use tokio::sync::Semaphore;
 use wisp_proto::{ChildLifelinePolicy, InferenceStats, SamplingParams, WorksAs};
 
 use crate::config::{AdvisorConfig, BackendConfig};
-use crate::context::budget::truncate_tool_output;
+use crate::context::budget::{DEFAULT_CHARS_PER_TOKEN, truncate_tool_output};
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
 
@@ -30,17 +30,11 @@ You are a worker model. The main model handed you one task. Do exactly that task
 then stop calling tools and reply with a short report: what you changed (files), what you checked, \
 and anything left undone. Do not ask questions back.";
 
-/// Consecutive failed verifications on the main model that count as "stuck".
-pub(super) const STUCK_AFTER_FAILURES: u32 = 2;
-
 const ADVISOR_SYSTEM_PROMPT: &str = "\
 You are a senior engineer advising a smaller coding model that is working on a task with tools. \
 You see its transcript. Reply with concrete next steps only: what to inspect or change (files, \
 functions, lines), what to verify, and what it got wrong, if anything. At most 12 short lines. \
 Do not write whole files and do not call tools.";
-
-/// Approximate characters per token used to fit transcripts into `context_tokens`.
-const CHARS_PER_TOKEN: usize = 4;
 
 /// Why the advisor is consulted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,10 +134,14 @@ impl Advisor {
     }
 
     /// Whether repeated verification failures trigger a consultation (thinkers only).
-    pub(super) fn wants_stuck_consult(&self) -> bool {
-        self.cfg.works_as == WorksAs::Thinker
-            && self.cfg.on_stuck
-            && self.calls < self.cfg.max_calls
+    /// A thinker that has consultations left (Lua `on_verify_fail` can still force a consult).
+    pub(super) fn can_consult(&self) -> bool {
+        self.cfg.works_as == WorksAs::Thinker && self.calls < self.cfg.max_calls
+    }
+
+    /// `roles.assistant.on` includes `"stuck"` (the built-in trigger).
+    pub(super) const fn consults_on_stuck(&self) -> bool {
+        self.cfg.on_stuck
     }
 
     /// `thinker` or `worker`.
@@ -209,9 +207,8 @@ impl Advisor {
                 .push(ChatMessage::system(ADVISOR_SYSTEM_PROMPT));
         }
         let start = self.seen.min(transcript.len());
-        let budget_chars = usize::try_from(self.cfg.context_tokens)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(CHARS_PER_TOKEN);
+        // Same chars-per-token assumption as the main context budget.
+        let budget_chars = (f64::from(self.cfg.context_tokens) * DEFAULT_CHARS_PER_TOKEN) as usize;
         let rendered = render_transcript(&transcript[start..], budget_chars);
         self.seen = transcript.len();
         let mut content = String::new();
@@ -461,7 +458,7 @@ mod tests {
         let third = adv.consult("again?", &transcript, &sem).await?;
         assert!(!third.consulted);
         assert!(third.text.contains("budget used"));
-        assert!(!adv.wants_stuck_consult());
+        assert!(!adv.can_consult());
         Ok(())
     }
 

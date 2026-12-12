@@ -722,6 +722,112 @@ mod tests {
         Ok(())
     }
 
+    /// `on_verify_fail` can skip the built-in stuck consult or force one with its own question.
+    #[tokio::test]
+    async fn on_verify_fail_overrides_the_stuck_consult() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let has_lua = std::env::var_os("PATH")
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
+            })
+            .unwrap_or(false);
+        if !has_lua {
+            return Ok(());
+        }
+
+        // (hook return, roles.assistant.on includes "stuck", expected consults)
+        for (ret, on_stuck, expected) in [
+            ("{ consult = false }", true, 0),
+            (
+                r#"{ consult = true, question = "Is a.txt locked?" }"#,
+                false,
+                2,
+            ),
+            ("nil", false, 0),
+        ] {
+            let dir = TempDir::new()?;
+            fs::write(dir.path().join("a.txt"), "one\n")?;
+            let init_lua = dir.path().join("init.lua");
+            fs::write(
+                &init_lua,
+                format!("wisp.on(\"on_verify_fail\", function(ev) return {ret} end)\n"),
+            )?;
+            let edit = |id: &str, from: &str, to: &str| MockTurn {
+                tool_calls: vec![ToolCall {
+                    id: id.to_string(),
+                    name: "edit_file".to_string(),
+                    arguments: format!(
+                        r#"{{"path":"a.txt","blocks":[{{"search":"{from}\n","replace":"{to}\n"}}]}}"#
+                    ),
+                }],
+                ..MockTurn::default()
+            };
+            let main = Arc::new(MockProvider::scripted(
+                Vec::new(),
+                vec![
+                    edit("c1", "one", "two"),
+                    edit("c2", "two", "three"),
+                    MockTurn {
+                        chunks: vec!["ok".to_string()],
+                        ..MockTurn::default()
+                    },
+                ],
+            ));
+            let advisor = Arc::new(MockProvider::sample(vec!["advice".to_string()]));
+
+            let mut advisor_cfg = test_advisor_cfg(false);
+            advisor_cfg.on_stuck = on_stuck;
+            let mut cfg = WispConfig {
+                advisor: Some(advisor_cfg),
+                ..WispConfig::default()
+            };
+            cfg.verify.auto_verify = true;
+            cfg.verify.lsp_diagnostics = false;
+            cfg.verify.command = Some("false".to_string());
+            cfg.sandbox.init_path = Some(init_lua);
+            let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+            let worker = Arc::new(LuaWorker::new(lua_cfg));
+            worker.load_configured_scripts().await?;
+            let req = RunRequest {
+                prompt: "change a.txt".to_string(),
+                cwd: dir.path().display().to_string(),
+                auto_approve: true,
+                max_steps: 4,
+                ..RunRequest::default()
+            };
+
+            run_agent_loop(
+                AgentLoopContext {
+                    session_id: "sess-verify-fail",
+                    req: &req,
+                    config: &cfg,
+                    profile: &sample_profile(),
+                    harness_cpus: &[],
+                    main_provider: main.clone(),
+                    main_model: "small".to_string(),
+                    gates: InferenceGates::default(),
+                    advisor_provider: Some(advisor.clone()),
+                    lua_worker: Some(Arc::clone(&worker)),
+                    child_manager: None,
+                    prior_chat: Vec::new(),
+                    approver: None,
+                    edit_journal: None,
+                },
+                |_| Ok(()),
+            )
+            .await?;
+
+            let adv_reqs = advisor.recorded_requests()?;
+            assert_eq!(adv_reqs.len(), expected, "hook returned {ret}");
+            if expected > 0 {
+                let asked = adv_reqs[0].messages.last().ok_or("empty advisor request")?;
+                assert!(asked.content.contains("Is a.txt locked?"));
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn agent_loop_executes_search_replace_tool_and_completes()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -836,11 +942,13 @@ mod tests {
 wisp.register_harness("lua_editor", {
   description = "Custom Lua harness editing via Rust SEARCH/REPLACE tool",
   run = function(ctx)
+    local est = wisp.context.estimate_tokens({ { role = "user", content = "hello world" } })
     local inf = wisp.infer({
       role = "main",
       id_slot = 0,
       reasoning_effort = "off",
-      messages = { { role = "user", content = ctx.prompt } },
+      sampling = { top_k = 5 },
+      messages = { { role = "user", content = ctx.prompt .. " est=" .. est.tokens } },
     })
     local tool_res = wisp.tool("edit_file", {
       path = "app.rs",
@@ -878,7 +986,7 @@ wisp.register_harness("lua_editor", {
                 config: &cfg,
                 profile: &sample_profile(),
                 harness_cpus: &[],
-                main_provider: provider,
+                main_provider: provider.clone(),
                 main_model: "mock-think:4b".to_string(),
                 gates: InferenceGates::default(),
                 advisor_provider: None,
@@ -896,6 +1004,23 @@ wisp.register_harness("lua_editor", {
         .await?;
 
         assert!(fs::read_to_string(&target)?.contains("let v = 99;"));
+        // `wisp.infer` sampling overrides reach the request, and `estimate_tokens` is the same
+        // estimate compaction uses.
+        let infer_req = provider
+            .recorded_requests()?
+            .into_iter()
+            .next()
+            .ok_or("no infer")?;
+        assert_eq!(infer_req.sampling.top_k, 5);
+        let expected = crate::context::budget::estimate_tokens_at(
+            &[crate::inference::ChatMessage::user("hello world")],
+            crate::context::budget::DEFAULT_CHARS_PER_TOKEN,
+        );
+        assert!(
+            infer_req.messages[0]
+                .content
+                .ends_with(&format!(" est={expected}"))
+        );
         assert!(
             events
                 .iter()

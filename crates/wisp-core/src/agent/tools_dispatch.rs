@@ -9,10 +9,7 @@ use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, InferenceStats, WorksAs};
 
-use super::advisor::{
-    ASK_ADVISOR_TOOL, ASK_ASSISTANT_TOOL, AdviceTrigger, Advisor, DELEGATE_TOOL,
-    STUCK_AFTER_FAILURES,
-};
+use super::advisor::{ASK_ADVISOR_TOOL, ASK_ASSISTANT_TOOL, AdviceTrigger, Advisor, DELEGATE_TOOL};
 use super::setup::PreparedSession;
 use super::step::{is_main, render_text_result};
 use super::verify::{
@@ -27,6 +24,7 @@ use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, ToolCall, collect_stream_events};
 use crate::lua_bridge::drain_sdk_events;
+use crate::routing::REPAIRS_BEFORE_ESCALATION;
 
 pub(super) struct ToolDispatchInput<'a> {
     pub(super) session_id: &'a str,
@@ -55,6 +53,7 @@ where
 {
     let mut edited_files = Vec::new();
     let mut last_failure: Option<String> = None;
+    let (mut consult_override, mut consult_question) = (None, None);
     let mut text_batch: Vec<String> = Vec::new();
     for tc in input.tool_calls {
         let mut active_call = tc.clone();
@@ -252,6 +251,7 @@ where
                 nice_level: sess.nice_level,
                 edited_files: &edited_files,
                 prior_has_lsp_diagnostics: sess.has_lsp_diagnostics,
+                prior_fail_streak: sess.verify_fail_streak,
                 ide: input.ide,
                 lua_worker: input.lua_worker,
                 sdk: sess.sdk_bridge.as_ref(),
@@ -264,6 +264,8 @@ where
         )
         .await;
         sess.has_lsp_diagnostics = verify_out.has_lsp_diagnostics;
+        consult_override = verify_out.consult;
+        consult_question = verify_out.consult_question;
         if verify_out.failed {
             *repair_attempt += 1;
             if is_main(input.role) {
@@ -283,17 +285,20 @@ where
         }
     }
 
-    if sess.verify_fail_streak >= STUCK_AFTER_FAILURES
-        && sess
-            .advisor
-            .as_ref()
-            .is_some_and(super::advisor::Advisor::wants_stuck_consult)
-    {
+    // Built-in rule: consult after repeated failures. Lua `on_verify_fail` may force or skip it.
+    let wants_consult = consult_override.unwrap_or_else(|| {
+        sess.verify_fail_streak >= REPAIRS_BEFORE_ESCALATION
+            && sess
+                .advisor
+                .as_ref()
+                .is_some_and(Advisor::consults_on_stuck)
+    });
+    if wants_consult && sess.advisor.as_ref().is_some_and(Advisor::can_consult) {
         sess.verify_fail_streak = 0;
-        let question = match last_failure {
+        let question = consult_question.unwrap_or_else(|| match last_failure {
             Some(diag) => format!("My edits keep failing verification. Latest failure:\n{diag}"),
             None => "My edits keep failing verification. What am I missing?".to_string(),
-        };
+        });
         let advice = consult_advisor(&input, AdviceTrigger::Stuck, &question, sess, emit).await?;
         sess.messages
             .push(ChatMessage::user(format!("[assistant] {advice}")));

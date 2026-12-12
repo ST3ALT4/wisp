@@ -69,11 +69,9 @@ local function triage(prompt)
 end
 
 wisp.on("on_route", function(ev)
-  -- Only route the first step; repairs stay on main and escalate effort.
+  -- Only route the first step. Repairs stay on main, and wisp already raises effort to
+  -- `high` after two failed verifications.
   if ev.step > 1 then
-    if (ev.repair_attempt or 0) >= 2 then
-      return { reasoning_effort = "high" }
-    end
     return nil
   end
 
@@ -94,29 +92,9 @@ wisp.on("on_route", function(ev)
   return nil -- default: main, low effort
 end)
 
--- 3. Compaction: keep wisp's deterministic digest (files, commands, problems) and let `fast`
---    add notes on top. `agent = { compaction_summarizer = "fast" }` does the same without a
---    hook; this shows how to customize the prompt.
-wisp.on("on_compact", function(ev)
-  local parts = {}
-  for _, m in ipairs(ev.messages) do
-    if m.role == "assistant" and m.content ~= "" then
-      parts[#parts + 1] = "- " .. m.content:sub(1, 400)
-    end
-  end
-  local ok, res = pcall(wisp.infer, {
-    role = "fast",
-    reasoning_effort = "off",
-    sampling = { max_tokens = 256 },
-    messages = {
-      { role = "system", content = "Given an agent's recorded facts and recent messages, write at most 5 terse bullets: decisions, current plan, what is left. Do not repeat files or commands." },
-      { role = "user", content = ev.digest .. "\n\nRecent agent messages:\n" .. table.concat(parts, "\n") },
-    },
-  })
-  if ok and res and res.text and res.text ~= "" then
-    return { summary = ev.digest .. "\nNotes:\n" .. res.text }
-  end
-  return nil -- keep wisp's deterministic digest
-end)
+-- 3. Compaction needs no hook: wisp folds history into a deterministic digest, and
+--    `agent = { compaction_summarizer = "fast" }` in `wisp.setup` lets `fast` add notes on top
+--    (bounded prompt, timeout, digest fallback). Use `wisp.on("on_compact", fn)` returning
+--    `{ summary = "..." }` only to replace that with your own summary.
 
 return M

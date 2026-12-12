@@ -34,9 +34,7 @@ use crate::context::instructions::{
 use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
 use crate::inference::sampling::sampling_for_effort;
-use crate::inference::{
-    ChatMessage, ChatRequest, CollectedDelta, InferenceProvider, collect_stream_events,
-};
+use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
 use crate::routing::{MAIN_ROLE, default_effort};
 use crate::store::{ChatTurn, unix_epoch_secs};
 use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config, resolve_harness_cpus};
@@ -275,17 +273,7 @@ async fn handle_ask(
     let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<AgentEvent>(RPC_EVENT_CAPACITY);
     let sid = session_id.clone();
     let collect_fut = collect_stream_events(rx, move |delta| {
-        let ev = match delta {
-            CollectedDelta::Reasoning(r) => AgentEvent::ReasoningDelta {
-                session_id: sid.clone(),
-                text: r,
-            },
-            CollectedDelta::Token(t) => AgentEvent::TokenDelta {
-                session_id: sid.clone(),
-                text: t,
-            },
-        };
-        let _ = ev_tx.try_send(ev);
+        let _ = ev_tx.try_send(delta.into_event(&sid));
         Ok(())
     });
 

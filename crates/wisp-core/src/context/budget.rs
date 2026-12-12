@@ -11,6 +11,9 @@ pub const DEFAULT_TAIL_LINES: usize = 40;
 /// Default hard byte ceiling for a single tool response (`8 KiB`).
 pub const DEFAULT_MAX_TOOL_BYTES: usize = 8 * 1024;
 
+/// Characters per token assumed until the backend reports real prompt token counts.
+pub const DEFAULT_CHARS_PER_TOKEN: f64 = 3.6;
+
 /// Slice verbose tool output in a single pass without trial allocations, preserving `head_lines` + `tail_lines`.
 #[must_use]
 pub fn truncate_tool_output(
@@ -153,7 +156,7 @@ impl ContextBudgeter {
         Self {
             max_num_ctx,
             compaction_trigger,
-            chars_per_token: 3.6,
+            chars_per_token: DEFAULT_CHARS_PER_TOKEN,
             last_reported_prompt_tokens: 0,
         }
     }
@@ -174,10 +177,7 @@ impl ContextBudgeter {
     /// Estimate total tokens across `messages` using calibrated characters-per-token ratio.
     #[must_use]
     pub fn estimate_tokens(&self, messages: &[ChatMessage]) -> u32 {
-        let total_chars: usize = messages.iter().map(message_char_len).sum();
-        let raw = ((total_chars as f64) / self.chars_per_token).ceil() as u32;
-        let msg_overhead = (messages.len() as u32).saturating_mul(6);
-        raw.saturating_add(msg_overhead)
+        estimate_tokens_at(messages, self.chars_per_token)
     }
 
     /// Return `true` when estimated context crosses the compaction threshold.
@@ -199,6 +199,15 @@ impl ContextBudgeter {
             .compaction_trigger
             .min(((u64::from(self.max_num_ctx) * 3) / 4) as u32);
     }
+}
+
+/// Estimate tokens across `messages` at `chars_per_token`, plus a small per-message overhead.
+#[must_use]
+pub fn estimate_tokens_at(messages: &[ChatMessage], chars_per_token: f64) -> u32 {
+    let total_chars: usize = messages.iter().map(message_char_len).sum();
+    let raw = ((total_chars as f64) / chars_per_token).ceil() as u32;
+    let msg_overhead = (messages.len() as u32).saturating_mul(6);
+    raw.saturating_add(msg_overhead)
 }
 
 fn message_char_len(m: &ChatMessage) -> usize {

@@ -6,7 +6,7 @@ mod state;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -71,6 +71,10 @@ impl HostSdkHandler for NoopSdkHandler {
 pub struct LuaWorker {
     runtime_cfg: LuaRuntimeConfig,
     hook_mask: AtomicU32,
+    /// Instruction quota sent with each `load`: the host config, or `wisp.setup({ sandbox })`.
+    max_instructions: AtomicU32,
+    /// Heap quota (KiB) sent with each `load`, chosen like `max_instructions`.
+    max_memory_kib: AtomicUsize,
     inner: Mutex<Option<WorkerProcess>>,
     loaded: Mutex<LoadedLuaState>,
     loaded_mtimes: Mutex<Vec<(PathBuf, Option<SystemTime>)>>,
@@ -80,9 +84,15 @@ impl LuaWorker {
     /// Create a new lazy Lua worker manager (spawns `luajit` only when scripts exist or are requested).
     #[must_use]
     pub fn new(runtime_cfg: LuaRuntimeConfig) -> Self {
+        let (max_instructions, max_memory_kib) = (
+            runtime_cfg.max_instructions_per_hook,
+            runtime_cfg.max_memory_kib,
+        );
         Self {
             runtime_cfg,
             hook_mask: AtomicU32::new(0),
+            max_instructions: AtomicU32::new(max_instructions),
+            max_memory_kib: AtomicUsize::new(max_memory_kib),
             inner: Mutex::new(None),
             loaded: Mutex::new(LoadedLuaState::default()),
             loaded_mtimes: Mutex::new(Vec::new()),
@@ -126,24 +136,46 @@ impl LuaWorker {
             return Ok(empty);
         }
 
-        let req = serde_json::json!({
+        let mut req = serde_json::json!({
             "op": "load",
             "scripts": resolved.scripts,
             "package_paths": resolved.package_paths,
             "sources": resolved.sources,
             "locked_dirs": resolved.locked_dirs,
             "sys_info": sys_info.unwrap_or_default(),
-            "max_instructions": self.runtime_cfg.max_instructions_per_hook,
-            "max_memory_kib": self.runtime_cfg.max_memory_kib,
+            "max_instructions": self.max_instructions.load(Ordering::Relaxed),
+            "max_memory_kib": self.max_memory_kib.load(Ordering::Relaxed),
         });
         let noop = NoopSdkHandler;
-        let res = self.exec_worker_op(req, &noop).await?;
-        let state = parse_loaded_state(&res)?;
+        let mut state = parse_loaded_state(&self.exec_worker_op(req.clone(), &noop).await?)?;
+        // The worker enforces quotas but never sets them: limits from `wisp.setup({ sandbox })`
+        // are adopted here (positive values only) and the scripts load once more under them.
+        let (instructions, memory_kib) = self.quotas_for(&state.config);
+        let prev_instructions = self.max_instructions.swap(instructions, Ordering::Relaxed);
+        let prev_memory_kib = self.max_memory_kib.swap(memory_kib, Ordering::Relaxed);
+        if (instructions, memory_kib) != (prev_instructions, prev_memory_kib) {
+            req["max_instructions"] = instructions.into();
+            req["max_memory_kib"] = memory_kib.into();
+            state = parse_loaded_state(&self.exec_worker_op(req, &noop).await?)?;
+        }
         let mask = compute_hook_mask(&state.hook_events);
         self.hook_mask.store(mask, Ordering::Relaxed);
         *self.loaded.lock().await = state.clone();
         *self.loaded_mtimes.lock().await = mtimes;
         Ok(state)
+    }
+
+    /// Quotas for the next load: positive `sandbox` overrides from `config`, else the host's.
+    fn quotas_for(&self, config: &LuaConfigOverrides) -> (u32, usize) {
+        let sb = config.sandbox.as_ref();
+        (
+            sb.and_then(|s| s.max_instructions_per_hook)
+                .filter(|n| *n > 0)
+                .unwrap_or(self.runtime_cfg.max_instructions_per_hook),
+            sb.and_then(|s| s.max_memory_kib)
+                .filter(|n| *n > 0)
+                .unwrap_or(self.runtime_cfg.max_memory_kib),
+        )
     }
 
     /// Reload scripts only when their filesystem paths or modification times changed.
@@ -820,5 +852,111 @@ return {
         assert!(crate::WISP_META_LUA.contains("daily_driver"));
         assert!(crate::WISP_META_LUA.contains("WispBackendSpec"));
         assert!(crate::WISP_META_LUA.contains("wisp.setup"));
+    }
+
+    /// Load `script` as the user `init.lua` into a fresh worker (`None` when no Lua binary).
+    async fn worker_with(
+        dir: &TempDir,
+        script: &str,
+    ) -> Result<Option<(LuaWorker, LoadedLuaState)>, Box<dyn std::error::Error>> {
+        if find_lua_binary().is_none() {
+            return Ok(None);
+        }
+        let init_lua = dir.path().join("init.lua");
+        fs::write(&init_lua, script)?;
+        let worker = LuaWorker::new(LuaRuntimeConfig {
+            user_init_path: Some(init_lua),
+            ..LuaRuntimeConfig::default()
+        });
+        let state = worker.load_configured_scripts().await?;
+        Ok(Some((worker, state)))
+    }
+
+    #[tokio::test]
+    async fn scripts_cannot_disable_their_quota_but_can_tighten_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let Some((worker, _)) = worker_with(
+            &dir,
+            r#"
+wisp.setup({ sandbox = { max_instructions_per_hook = 0, max_memory_kib = 0 } })
+wisp.on("on_route", function() while true do end end)
+"#,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let err = worker
+            .call_hook(HookEvent::OnRoute, serde_json::json!({}), &NoopSdkHandler)
+            .await;
+        assert!(err.is_err(), "a quota of 0 must not disable the limit");
+
+        // ~40k instructions: fine under the default quota, over a limit of 1000.
+        let hook = r#"
+wisp.on("on_route", function() local n = 0; for i = 1, 10000 do n = n + i end; return { n = n } end)
+"#;
+        for (setup, should_fail) in [
+            ("", false),
+            (
+                "wisp.setup({ sandbox = { max_instructions_per_hook = 1000 } })",
+                true,
+            ),
+        ] {
+            let dir = TempDir::new()?;
+            let Some((worker, _)) = worker_with(&dir, &format!("{setup}\n{hook}")).await? else {
+                return Ok(());
+            };
+            let res = worker
+                .call_hook(HookEvent::OnRoute, serde_json::json!({}), &NoopSdkHandler)
+                .await;
+            assert_eq!(res.is_err(), should_fail, "setup: {setup:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn json_decoder_keeps_non_ascii_escapes() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let Some((worker, _)) = worker_with(
+            &dir,
+            r#"
+wisp.on("on_route", function()
+  return { text = wisp.json.decode('"caf\\u00e9 \\ud83d\\ude00 \\u20ac"') }
+end)
+"#,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let out = worker
+            .call_hook(HookEvent::OnRoute, serde_json::json!({}), &NoopSdkHandler)
+            .await?
+            .ok_or("hook not handled")?;
+        assert_eq!(out["text"], "café 😀 €");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_descriptor_defaults_come_from_rust() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let Some((_, state)) = worker_with(
+            &dir,
+            r#"wisp.register_tool({ name = "bare", execute = function() return {} end })"#,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let tool = state.tools.first().ok_or("tool not registered")?;
+        assert_eq!(tool.name, "bare");
+        assert_eq!(tool.description, "");
+        assert_eq!(tool.capability, Capability::FsRead);
+        assert_eq!(
+            tool.parameters,
+            serde_json::json!({ "type": "object", "properties": {} })
+        );
+        Ok(())
     }
 }

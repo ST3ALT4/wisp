@@ -361,6 +361,8 @@ async fn collect_git_status(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut cmd = tokio::process::Command::from(std_cmd);
+    // A timed-out `git` must not outlive the call.
+    cmd.kill_on_drop(true);
     let out = timeout(Duration::from_secs(2), cmd.output())
         .await
         .ok()?

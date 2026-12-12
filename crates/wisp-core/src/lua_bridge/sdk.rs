@@ -17,9 +17,12 @@ use wisp_proto::{
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
 use crate::config::parsers::{parse_child_lifeline, parse_reasoning_effort};
-use crate::context::budget::truncate_tool_output;
+use crate::context::budget::{
+    DEFAULT_CHARS_PER_TOKEN, DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES,
+    estimate_tokens_at, truncate_tool_output,
+};
 use crate::inference::{
-    ChatMessage, ChatRequest, CollectedDelta, InferenceProvider, ToolCall, collect_stream_events,
+    ChatMessage, ChatRequest, InferenceProvider, ToolCall, collect_stream_events,
     pre_serialize_tools,
 };
 use crate::routing::{MAIN_ROLE, ResolvedRole, RoleRegistry};
@@ -86,7 +89,7 @@ impl HostSdkHandler for CoreSdkBridge {
             "http_get" => sdk_http_get(&params).await,
             "config_get" => Ok(self.sdk_config_get()),
             "truncate" => Ok(self.sdk_truncate(params)),
-            "estimate_tokens" => Ok(self.sdk_estimate_tokens(params)),
+            "estimate_tokens" => self.sdk_estimate_tokens(&params),
             "ram_mib" => Ok(serde_json::json!(fast_available_ram_mib())),
             "sys_info" => Ok(serde_json::to_value(collect_lua_sys_info()).unwrap_or(Value::Null)),
             "cpus" => Ok(serde_json::json!({ "harness_cpus": self.harness_cpus })),
@@ -234,41 +237,20 @@ impl CoreSdkBridge {
             .map(parse_reasoning_effort)
             .or(role.reasoning_effort);
 
-        let samp = params.get("sampling");
-        let sampling = SamplingParams {
-            temperature: samp
-                .and_then(|s| s.get("temperature"))
-                .and_then(Value::as_f64)
-                .map_or_else(|| role.temperature.unwrap_or(0.7), |v| v as f32),
-            top_p: samp
-                .and_then(|s| s.get("top_p"))
-                .and_then(Value::as_f64)
-                .map_or(0.9, |v| v as f32),
-            top_k: samp
-                .and_then(|s| s.get("top_k"))
-                .and_then(|s| s.get("top_k"))
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(20),
-            presence_penalty: samp
-                .and_then(|s| s.get("presence_penalty"))
-                .and_then(Value::as_f64)
-                .map_or(0.0, |v| v as f32),
-            min_p: samp
-                .and_then(|s| s.get("min_p"))
-                .and_then(Value::as_f64)
-                .map(|v| v as f32),
-            repeat_penalty: samp
-                .and_then(|s| s.get("repeat_penalty"))
-                .and_then(Value::as_f64)
-                .map(|v| v as f32),
-            max_tokens: samp
-                .and_then(|s| s.get("max_tokens"))
-                .or_else(|| params.get("max_tokens"))
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-                .or(role.max_tokens),
-        };
+        // Same sampling as a routed turn on this role and effort, then the call's overrides.
+        let mut sampling = self.roles.assign(role, reasoning_effort, 0).sampling;
+        if let Some(mt) = params
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            sampling.max_tokens = Some(mt);
+        }
+        if let Some(samp) = params.get("sampling") {
+            serde_json::from_value::<wisp_lua::LuaSamplingOverrides>(samp.clone())
+                .map_err(|e| LuaRuntimeError::Runtime(format!("invalid wisp.infer sampling: {e}")))?
+                .apply_to(&mut sampling);
+        }
 
         let tools_vec = select_tools_for_lua(params.get("tools"), self.profile.max_tools_exposed);
         let tools_raw_json = pre_serialize_tools(&tools_vec);
@@ -360,17 +342,7 @@ impl CoreSdkBridge {
         let tx = &self.event_tx;
         let sid = &self.session_id;
         let collected = collect_stream_events(rx, |delta| {
-            let ev = match delta {
-                CollectedDelta::Reasoning(r) => AgentEvent::ReasoningDelta {
-                    session_id: sid.clone(),
-                    text: r,
-                },
-                CollectedDelta::Token(t) => AgentEvent::TokenDelta {
-                    session_id: sid.clone(),
-                    text: t,
-                },
-            };
-            let _ = tx.try_send(ev);
+            let _ = tx.try_send(delta.into_event(sid));
             Ok(())
         })
         .await
@@ -734,38 +706,28 @@ impl CoreSdkBridge {
     }
 
     fn sdk_truncate(&self, params: Value) -> Value {
+        let size = |key: &str, default: usize| {
+            params
+                .get(key)
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(default)
+        };
         let text = params.get("text").and_then(Value::as_str).unwrap_or("");
-        let head = params
-            .get("head")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(25);
-        let tail = params
-            .get("tail")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(40);
-        let max_bytes = params
-            .get("max_bytes")
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(8192);
-        let (output, truncated) = truncate_tool_output(text, head, tail, max_bytes);
+        let (output, truncated) = truncate_tool_output(
+            text,
+            size("head", DEFAULT_HEAD_LINES),
+            size("tail", DEFAULT_TAIL_LINES),
+            size("max_bytes", DEFAULT_MAX_TOOL_BYTES),
+        );
         serde_json::json!({ "output": output, "truncated": truncated })
     }
 
-    fn sdk_estimate_tokens(&self, params: Value) -> Value {
-        let chars: usize = params
-            .get("messages")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| m.get("content").and_then(Value::as_str))
-                    .map(str::len)
-                    .sum()
-            })
-            .unwrap_or(0);
-        serde_json::json!({ "tokens": (chars / 4).max(1) })
+    /// The estimate compaction uses, at the default ratio (no backend calibration here).
+    fn sdk_estimate_tokens(&self, params: &Value) -> Result<Value, LuaRuntimeError> {
+        let messages = parse_lua_messages(params.get("messages"))?;
+        let tokens = estimate_tokens_at(&messages, DEFAULT_CHARS_PER_TOKEN);
+        Ok(serde_json::json!({ "tokens": tokens }))
     }
 }
 

@@ -11,9 +11,7 @@ use wisp_lua::{
 };
 
 use crate::config::parsers::{apply_profile_or_mode, parse_concurrency_gate_strict};
-use crate::config::{
-    ModeSpec, SamplingOverride, WispConfig, default_lua_init_path, default_trust_path,
-};
+use crate::config::{ModeSpec, WispConfig, default_lua_init_path, default_trust_path};
 use crate::error::CoreError;
 use crate::lua_bridge::roles::resolve_roles;
 use crate::lua_bridge::simple::desugar;
@@ -37,7 +35,10 @@ pub fn build_lua_runtime_config(
 
     let raw_caps = config.sandbox.capabilities.as_deref();
     let capabilities = if let Some(list) = raw_caps {
-        let caps: Vec<Capability> = list.iter().filter_map(|s| parse_capability(s)).collect();
+        let caps: Vec<Capability> = list
+            .iter()
+            .filter_map(|s| Capability::from_name(s))
+            .collect();
         CapabilitySet::from_iter_caps(caps)
     } else if allow_all_tools {
         CapabilitySet::from_iter_caps([
@@ -59,18 +60,6 @@ pub fn build_lua_runtime_config(
         max_memory_kib: config.sandbox.max_memory_kib,
         capabilities,
         harness_cpus: harness_cpus.to_vec(),
-    }
-}
-
-fn parse_capability(raw: &str) -> Option<Capability> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "fs_read" | "read" => Some(Capability::FsRead),
-        "fs_write" | "write" => Some(Capability::FsWrite),
-        "shell" => Some(Capability::Shell),
-        "net" => Some(Capability::Net),
-        "ide_rpc" | "ide" => Some(Capability::IdeRpc),
-        "infer" => Some(Capability::Infer),
-        _ => None,
     }
 }
 
@@ -150,13 +139,13 @@ fn apply_overrides(
     }
     if let Some(ref samp) = over.sampling {
         if let Some(ref off) = samp.off {
-            apply_sampling_override(&mut cfg.sampling.off, off);
+            cfg.sampling.off.merge(off);
         }
         if let Some(ref low) = samp.low {
-            apply_sampling_override(&mut cfg.sampling.low, low);
+            cfg.sampling.low.merge(low);
         }
         if let Some(ref high) = samp.high {
-            apply_sampling_override(&mut cfg.sampling.high, high);
+            cfg.sampling.high.merge(high);
         }
     }
     if let Some(ref sb) = over.sandbox {
@@ -350,30 +339,6 @@ fn apply_prompt_overrides(cfg: &mut WispConfig, pr: &wisp_lua::LuaPromptOverride
     }
     if let Some(ref stop) = pr.stop {
         cfg.prompt.stop = stop.clone();
-    }
-}
-
-fn apply_sampling_override(dst: &mut SamplingOverride, src: &wisp_lua::LuaSamplingOverrides) {
-    if let Some(v) = src.temperature {
-        dst.temperature = Some(v);
-    }
-    if let Some(v) = src.top_p {
-        dst.top_p = Some(v);
-    }
-    if let Some(v) = src.top_k {
-        dst.top_k = Some(v);
-    }
-    if let Some(v) = src.min_p {
-        dst.min_p = Some(v);
-    }
-    if let Some(v) = src.presence_penalty {
-        dst.presence_penalty = Some(v);
-    }
-    if let Some(v) = src.repeat_penalty {
-        dst.repeat_penalty = Some(v);
-    }
-    if let Some(v) = src.max_tokens {
-        dst.max_tokens = Some(v);
     }
 }
 

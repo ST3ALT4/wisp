@@ -57,6 +57,21 @@ function json.encode(val)
   return "null"
 end
 
+-- UTF-8 bytes for a code point (a lone surrogate becomes U+FFFD).
+local function utf8_char(code)
+  if code >= 0xD800 and code <= 0xDFFF then code = 0xFFFD end
+  if code < 0x80 then return string.char(code) end
+  if code < 0x800 then
+    return string.char(0xC0 + math.floor(code / 0x40), 0x80 + code % 0x40)
+  end
+  if code < 0x10000 then
+    return string.char(0xE0 + math.floor(code / 0x1000), 0x80 + math.floor(code / 0x40) % 0x40,
+      0x80 + code % 0x40)
+  end
+  return string.char(0xF0 + math.floor(code / 0x40000), 0x80 + math.floor(code / 0x1000) % 0x40,
+    0x80 + math.floor(code / 0x40) % 0x40, 0x80 + code % 0x40)
+end
+
 do
   local pos, str, len
   local function skip_ws()
@@ -95,10 +110,18 @@ do
       elseif esc == 'r' then out[#out + 1] = '\r'
       elseif esc == 't' then out[#out + 1] = '\t'
       elseif esc == 'u' then
-        local hex = str:sub(esc_pos + 1, esc_pos + 4)
-        local code = tonumber(hex, 16) or 63
-        out[#out + 1] = (code < 128) and string.char(code) or "?"
+        local code = tonumber(str:sub(esc_pos + 1, esc_pos + 4), 16)
+        if not code then error("invalid \\u escape at " .. esc_pos) end
         esc_pos = esc_pos + 4
+        -- A high surrogate followed by a low one encodes a code point above U+FFFF.
+        if code >= 0xD800 and code <= 0xDBFF and str:sub(esc_pos + 1, esc_pos + 2) == "\\u" then
+          local low = tonumber(str:sub(esc_pos + 3, esc_pos + 6), 16)
+          if low and low >= 0xDC00 and low <= 0xDFFF then
+            code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
+            esc_pos = esc_pos + 6
+          end
+        end
+        out[#out + 1] = utf8_char(code)
       else
         out[#out + 1] = esc
       end
@@ -188,8 +211,9 @@ local state = {
   sys_info = {},
   in_load = false,
   next_rpc_id = 1,
-  max_instructions = 250000,
-  max_memory_kib = 16384,
+  -- Quotas come only from the host's `load` request; scripts cannot change them.
+  max_instructions = 0,
+  max_memory_kib = 0,
   -- Trust-verified workspace sources (path -> text) and the dirs they must come from.
   sources = {},
   locked_dirs = {},
@@ -293,15 +317,6 @@ wisp = {
         state.config_overrides[k] = v
       end
     end
-    local sb = opts.sandbox
-    if type(sb) == "table" then
-      if type(sb.max_instructions_per_hook) == "number" then
-        state.max_instructions = sb.max_instructions_per_hook
-      end
-      if type(sb.max_memory_kib) == "number" then
-        state.max_memory_kib = sb.max_memory_kib
-      end
-    end
   end,
   on = function(event_name, fn)
     if type(event_name) ~= "string" or type(fn) ~= "function" then
@@ -399,12 +414,8 @@ wisp = {
   ide = ide_api,
   context = {
     truncate = function(text, head, tail, max_bytes)
-      return host_rpc("truncate", {
-        text = text or "",
-        head = head or 25,
-        tail = tail or 40,
-        max_bytes = max_bytes or 8192,
-      })
+      -- Omitted sizes fall back to the host's defaults.
+      return host_rpc("truncate", { text = text or "", head = head, tail = tail, max_bytes = max_bytes })
     end,
     estimate_tokens = function(messages)
       return host_rpc("estimate_tokens", { messages = messages or {} })
@@ -442,6 +453,14 @@ wisp = {
 -- `loadfile`, `getfenv`/`setfenv`, and only a harmless subset of `os`. File, shell and
 -- network access go through the capability-gated Host SDK (`wisp.*`) instead.
 local real_io, real_setfenv, real_loadstring, real_load = io, setfenv, loadstring, load
+
+-- LuaJIT never runs count hooks inside compiled traces, so with the JIT on a hot loop in a
+-- hook would escape the instruction quota and hang the worker. Scripts here are small and
+-- mostly wait on host RPCs, so the interpreter costs little.
+if jit and jit.off then
+  jit.off()
+  jit.flush()
+end
 
 local function copy_table(t)
   local out = {}
@@ -583,9 +602,10 @@ local function list_metadata()
   for name, spec in pairs(state.tools) do
     tools[#tools + 1] = {
       name = name,
-      description = spec.description or "",
-      capability = spec.capability or "fs_read",
-      parameters = spec.parameters or { type = "object", properties = {} },
+      -- Omitted fields take the defaults of `LuaToolDescriptor` on the Rust side.
+      description = spec.description,
+      capability = spec.capability,
+      parameters = spec.parameters,
     }
   end
   local harnesses = setmetatable({}, { __is_array = true })
@@ -617,8 +637,8 @@ local function handle_request(req)
     state.modes = {}
     state.sys_info = req.sys_info or {}
     state.in_load = true
-    state.max_instructions = req.max_instructions or 250000
-    state.max_memory_kib = req.max_memory_kib or 16384
+    state.max_instructions = tonumber(req.max_instructions) or 0
+    state.max_memory_kib = tonumber(req.max_memory_kib) or 0
     for k, _ in pairs(package.loaded) do
       if not base_loaded[k] then
         package.loaded[k] = nil

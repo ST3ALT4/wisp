@@ -87,6 +87,8 @@ impl ToolExecutor {
             .stderr(Stdio::piped());
 
         let mut cmd = tokio::process::Command::from(std_cmd);
+        // A timed-out `git diff` must not outlive the call.
+        cmd.kill_on_drop(true);
         let out = timeout(Duration::from_secs(10), cmd.output())
             .await
             .map_err(|_| CoreError::Inference("git_diff timed out".to_string()))??;

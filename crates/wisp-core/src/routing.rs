@@ -19,6 +19,10 @@ use crate::inference::sampling::sampling_for_effort;
 /// Name of the role that runs every step unless Lua routes elsewhere.
 pub const MAIN_ROLE: &str = "main";
 
+/// Failed verifications after which effort escalates to `high` and a thinker assistant is
+/// consulted. Lua `on_route` / `on_verify_fail` can override either.
+pub const REPAIRS_BEFORE_ESCALATION: u32 = 2;
+
 /// Daemon-wide permits that keep inference from oversubscribing the local CPU cores.
 #[derive(Clone)]
 pub struct InferenceGates {
@@ -269,11 +273,13 @@ pub fn default_effort(
     role: Option<ReasoningEffort>,
     repair_attempt: u32,
 ) -> ReasoningEffort {
-    explicit.or(role).unwrap_or(if repair_attempt >= 2 {
-        ReasoningEffort::High
-    } else {
-        ReasoningEffort::Low
-    })
+    explicit
+        .or(role)
+        .unwrap_or(if repair_attempt >= REPAIRS_BEFORE_ESCALATION {
+            ReasoningEffort::High
+        } else {
+            ReasoningEffort::Low
+        })
 }
 
 #[cfg(test)]

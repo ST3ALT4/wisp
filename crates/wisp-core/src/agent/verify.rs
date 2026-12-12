@@ -49,6 +49,8 @@ pub(super) struct VerifyContext<'a> {
     pub nice_level: Option<i8>,
     pub edited_files: &'a [String],
     pub prior_has_lsp_diagnostics: bool,
+    /// Consecutive failed verifications on main before this one (`fail_streak` for Lua).
+    pub prior_fail_streak: u32,
     pub ide: &'a Arc<Mutex<Option<DynIdeBridge>>>,
     pub lua_worker: Option<&'a Arc<LuaWorker>>,
     pub sdk: &'a dyn HostSdkHandler,
@@ -60,6 +62,11 @@ pub(super) struct VerifyOutcome {
     /// Verification found diagnostics or failures (input to the advisor "stuck" trigger).
     pub failed: bool,
     pub suffix: Option<DynamicSuffixContext>,
+    /// `on_verify_fail` override of the "stuck" consult: `Some(true)` forces one, `Some(false)`
+    /// suppresses it, `None` keeps the built-in streak rule.
+    pub consult: Option<bool>,
+    /// Question for that consult chosen by `on_verify_fail`.
+    pub consult_question: Option<String>,
 }
 
 pub(super) async fn call_hook_draining<F>(
@@ -141,31 +148,9 @@ where
     }
     assignment.reason = "chosen by Lua on_route".to_string();
     if let Some(samp) = patch.get("sampling") {
-        let s = &mut assignment.sampling;
-        if let Some(t) = samp.get("temperature").and_then(Value::as_f64) {
-            s.temperature = t as f32;
-        }
-        if let Some(p) = samp.get("top_p").and_then(Value::as_f64) {
-            s.top_p = p as f32;
-        }
-        if let Some(k) = samp.get("top_k").and_then(Value::as_u64)
-            && let Ok(k32) = u32::try_from(k)
-        {
-            s.top_k = k32;
-        }
-        if let Some(pp) = samp.get("presence_penalty").and_then(Value::as_f64) {
-            s.presence_penalty = pp as f32;
-        }
-        if let Some(mp) = samp.get("min_p").and_then(Value::as_f64) {
-            s.min_p = Some(mp as f32);
-        }
-        if let Some(rp) = samp.get("repeat_penalty").and_then(Value::as_f64) {
-            s.repeat_penalty = Some(rp as f32);
-        }
-        if let Some(mt) = samp.get("max_tokens").and_then(Value::as_u64)
-            && let Ok(mt32) = u32::try_from(mt)
-        {
-            s.max_tokens = Some(mt32);
+        match serde_json::from_value::<wisp_lua::LuaSamplingOverrides>(samp.clone()) {
+            Ok(ov) => ov.apply_to(&mut assignment.sampling),
+            Err(e) => tracing::warn!("on_route returned invalid sampling, ignoring it: {e}"),
         }
     }
 
@@ -306,21 +291,29 @@ where
         verify_failures.push(msg.to_string());
     }
 
+    let (mut consult, mut consult_question) = (None, None);
     if (has_lsp_diagnostics || !verify_failures.is_empty())
         && let Some(worker) = ctx.lua_worker
         && worker.has_hook(HookEvent::OnVerifyFail)
-    {
-        let _ = call_hook_draining(
+        && let Ok(Some(patch)) = call_hook_draining(
             worker,
             HookEvent::OnVerifyFail,
             serde_json::json!({
                 "diagnostics": verify_snap.as_ref().map(|s| &s.diagnostics),
                 "failures": verify_failures,
+                "fail_streak": ctx.prior_fail_streak.saturating_add(1),
             }),
             ctx.sdk,
             drain,
         )
-        .await;
+        .await
+    {
+        consult = patch.get("consult").and_then(Value::as_bool);
+        consult_question = patch
+            .get("question")
+            .and_then(Value::as_str)
+            .filter(|q| !q.trim().is_empty())
+            .map(ToString::to_string);
     }
 
     let mut sfx = build_suffix(
@@ -354,6 +347,8 @@ where
         has_lsp_diagnostics,
         failed: has_lsp_diagnostics || !verify_failures.is_empty(),
         suffix,
+        consult,
+        consult_question,
     }
 }
 

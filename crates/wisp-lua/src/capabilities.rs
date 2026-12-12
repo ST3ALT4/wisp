@@ -129,6 +129,23 @@ pub enum Capability {
     Infer,
 }
 
+impl Capability {
+    /// Parse a capability name as written in `sandbox.capabilities` or `WISP_LUA_CAPS`
+    /// (`fs_read`/`read`, `fs_write`/`write`, `shell`, `net`, `ide_rpc`/`ide`, `infer`).
+    #[must_use]
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fs_read" | "read" => Some(Self::FsRead),
+            "fs_write" | "write" => Some(Self::FsWrite),
+            "shell" => Some(Self::Shell),
+            "net" => Some(Self::Net),
+            "ide_rpc" | "ide" => Some(Self::IdeRpc),
+            "infer" => Some(Self::Infer),
+            _ => None,
+        }
+    }
+}
+
 /// Immutable permission set enforced by the LuaJIT runtime sandbox.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySet {
@@ -160,5 +177,27 @@ impl CapabilitySet {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.granted.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_names_and_aliases_parse() {
+        for (raw, cap) in [
+            ("fs_read", Capability::FsRead),
+            ("read", Capability::FsRead),
+            (" Write ", Capability::FsWrite),
+            ("shell", Capability::Shell),
+            ("net", Capability::Net),
+            ("ide", Capability::IdeRpc),
+            ("ide_rpc", Capability::IdeRpc),
+            ("infer", Capability::Infer),
+        ] {
+            assert_eq!(Capability::from_name(raw), Some(cap), "{raw}");
+        }
+        assert_eq!(Capability::from_name("root"), None);
     }
 }
