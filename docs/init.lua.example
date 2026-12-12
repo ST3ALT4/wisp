@@ -31,7 +31,7 @@ wisp.setup({
   --    Keys are a file name, a unique part of one ("coder-3b"), or "<backend>/<model>".
   --    threads / threads_batch / ctx default to values computed from your CPU, RAM and machine.
   -- models = {
-  --   ["coder-3b"] = { ctx = 16384, llama = { cache_type_k = "q8_0" } },
+  --   ["coder-3b"] = { ctx = 16384, llama = { flash_attn = true, cache_type_k = "q8_0", cache_type_v = "q8_0" } },
   --   ["tower/qwen2.5-coder-14b"] = { ctx = 32768 },
   -- },
 
@@ -40,11 +40,19 @@ wisp.setup({
   --    docs/examples/router.lua).
   -- roles = {
   --   main    = "coder-3b",
-  --   assistant = { model = "coder-14b", works_as = "thinker", after = "unload" },  -- or a small model as "worker"
+  --   assistant = { model = "coder-14b", works_as = "thinker", when = { "ask", "stuck" }, after = "unload" },  -- or a small model as "worker"
   --   fast    = { model = "0.5b", after = "keep_warm", keep_warm_secs = 120 },
   -- },
 
-  -- Other defaults (hover any field in your editor or run `wisp config show`):
+  -- Behavior below is off until you set it here. The values shown are the recommended ones.
+  resources = { idle_unload_secs = 1800 },  -- stop model servers after 30 idle minutes (0 = never)
+  tools = { find_ignore = { ".git", "target", "node_modules" } },
+  prompt = { instruction_files = { "AGENTS.md" } },  -- {} = no project instructions
+  -- Per-model llama-server flags (nothing is passed unless set), e.g. on a `models` entry:
+  --   llama = { flash_attn = true, cache_type_k = "q8_0", cache_type_v = "q8_0", batch_size = 512, ubatch_size = 256, cache_reuse = 256 }
+  -- assistant roles need `when = { "ask" }` and/or `{ "stuck" }` (thinker only).
+
+  -- Other settings (hover any field in your editor or run `wisp config show`):
   -- agent = { max_steps = 8, auto_approve = false },
   -- verify = { auto_verify = true, lsp_diagnostics = true },
   -- ide = { adapter = "auto", max_diagnostics = 15, interactive_approval = true },

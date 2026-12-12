@@ -70,9 +70,9 @@ Models, roles (`main`, `advisor`, custom roles), routing and reasoning are confi
 
 ---
 
-### `@path` mentions (`ask` and `run`)
+### `@path:L-R` mentions (`ask` and `run`)
 
-`@src/lib.rs`, `@src/lib.rs:42`, or `@src/lib.rs:12-30` in a prompt attaches that file or range (relative to the current directory) as a fenced snippet. Up to 8 mentions, 400 lines / 32 KiB each; unknown paths stay plain text. `:WispSend` in Neovim types these for you.
+`@src/lib.rs:42` or `@src/lib.rs:12-30` in a prompt attaches exactly those lines (relative to the current directory) as a fenced snippet. A bare `@src/lib.rs` stays plain text: whole files are never attached automatically. Up to 8 mentions, 120 lines / 32 KiB each; unknown paths stay plain text. `:WispSend` in Neovim types these for you.
 
 ### Editor attachment
 
@@ -132,7 +132,7 @@ Clients other than the CLI can opt in too: set `interactive_approval: true` in t
 
 ## `wisp chat [--auto-approve] [--max-steps N] [--continue ID] [--no-daemon]`
 
-A continuous conversation in the terminal. Every message is a normal `wisp run` that continues the previous one, so terminal approvals, `wisp undo`, `AGENTS.md`, `@path` mentions and the session log all work the same.
+A continuous conversation in the terminal. Every message is a normal `wisp run` that continues the previous one, so terminal approvals, `wisp undo`, `AGENTS.md`, `@path:L-R` mentions and the session log all work the same.
 
 ```text
 wisp chat · /help for commands · Ctrl-D to quit
@@ -261,7 +261,7 @@ wisp daemon stop
 - **`edit_file`**: targeted `SEARCH/REPLACE` blocks, via the connected IDE's diff review when available.
 - **`write_file`**: create or atomically overwrite a file.
 - **`grep_search`**: bounded workspace regex search (ripgrep; without it `grep -E`, skipping `tools.find_ignore` dirs; a literal substring walk as the last resort).
-- **`find_files`**: list workspace files in sorted order (reporting how many were cut), filtered by a glob (`*.rs`, `src/**/mod.rs`; `*` stays in one directory, `**` crosses them) or a plain substring, skipping `tools.find_ignore` (default `.git`, `target`, `node_modules`).
+- **`find_files`**: list workspace files in sorted order (reporting how many were cut), filtered by a glob (`*.rs`, `src/**/mod.rs`; `*` stays in one directory, `**` crosses them) or a plain substring, skipping the `tools.find_ignore` dirs (none unless set, e.g. `.git`, `target`, `node_modules`).
 - **`lsp_query`**: `diagnostics`, `definition`, `references`, `hover`, `symbols` through the IDE's LSP.
 - **`git_status`** / **`git_diff`**: compact, bounded git views.
 - **`run_command`**: shell commands pinned to harness CPUs (timeout up to 300 s; on timeout the whole process group is killed), output truncated head+tail to 8 KiB.

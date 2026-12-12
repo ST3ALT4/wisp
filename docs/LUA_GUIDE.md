@@ -50,7 +50,7 @@ wisp.setup({
   },
   roles = {
     main = "coder-3b",                                 -- optional with a single model
-    -- assistant = { model = "coder-14b", works_as = "thinker", after = "unload" },
+    -- assistant = { model = "coder-14b", works_as = "thinker", when = { "ask", "stuck" }, after = "unload" },
   },
 
   agent = {

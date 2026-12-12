@@ -100,7 +100,7 @@ The presets are written out in `~/.config/wisp/lua/profiles.lua` so you can read
 | Field | Meaning |
 | :--- | :--- |
 | `dirs` | Folders scanned for `*.gguf` (plus one level of subfolders). wisp runs these models itself. |
-| `kind` | `"llama_cpp"` (default), `"ollama"`, `"openai"`, `"mock"` (aliases: `vllm`, `lmstudio`, `openrouter`, …) |
+| `kind` | `"llama_cpp"` (default), `"ollama"`, `"openai"`, `"mock"` (no aliases; use `"openai"` for vLLM, LM Studio, OpenRouter, …) |
 | `url` | `unix://`, `http://`, `https://` of a server that already runs. Omit when wisp runs the models. |
 | `api_key_env` / `api_key` | Bearer token (prefer the env var) |
 | `headers`, `paths`, `capabilities` | Extra headers; endpoint path overrides; `supports_tools`, `send_llama_fields`, `send_reasoning_effort` |
@@ -127,10 +127,10 @@ Optional. An entry with only tuning fields (no `file`, `name` or `backend`) tune
 | :--- | :--- |
 | `ctx`, `threads`, `threads_batch` | `-c`, `-t` (decode), `-tb` (prefill). Defaults come from the machine and CPU topology. |
 | `speculative` | `{ type, draft, max, min, p_min, threads }`. `type`: `ngram-mod`, `ngram-simple`, `ngram-cache` (no extra RAM) or `draft-simple` (needs `draft`). |
-| `preload` | Start with the daemon. Default: yes for models used by `main` (and an `assistant` without `after`), and for models declared with `file`; other found models start on demand. |
+| `preload` | Start with the daemon. Default: no. No model loads at boot unless Lua sets `preload = true` on it; otherwise it starts on demand when first used. |
 | `placement` | `"main"` (default) or `"side"`: a side model gets a reserved core so it can run next to main |
 | `supports_tools` | Model handles tool calls (default `true`) |
-| `llama` | `bin`, `host`, `port`, `parallel`, `flash_attn`, `cache_type_k/v`, `batch_size`, `ubatch_size`, `cache_reuse` (default 256), `load_mode`, `poll`, `lazy_mode`, `extra_args` |
+| `llama` | `bin`, `host`, `port`, `parallel`, `flash_attn`, `cache_type_k/v`, `batch_size`, `ubatch_size`, `cache_reuse` (default off), `load_mode`, `poll`, `lazy_mode`, `extra_args` |
 | `backend`, `file`, `name` | Declare a model explicitly (a GGUF outside `dirs`, or a served model under a short key) |
 
 ---
@@ -163,11 +163,11 @@ An `assistant` without `after` is loaded when the daemon starts and stays loaded
 ```lua
 roles = {
   main      = "35b-a3b",                                    -- plans and checks
-  assistant = { model = "9b", works_as = "worker" },        -- does the legwork
+  assistant = { model = "9b", works_as = "worker", when = { "ask" } },  -- does the legwork
 }
 ```
 
-**`when`**: `"ask"` gives `main` the tool; `"stuck"` (thinker only) calls it after 2 failed verifications in a row. Default: both for a thinker, `"ask"` for a worker.
+**`when`** (required): `"ask"` gives `main` the tool; `"stuck"` (thinker only) calls it after 2 failed verifications in a row. There is no default; an assistant without `when` is a config error.
 
 **Switching per task or stage** is Lua, not config: return `{ role = "review" }` from `wisp.on("on_route", fn)` to run a turn on another role's model. See the [Lua guide](LUA_GUIDE.md#routing-and-compaction-are-lua) and [`examples/router.lua`](examples/router.lua).
 
@@ -267,4 +267,4 @@ Models and backends are defined only in Lua. Environment variables cover machine
 | `WISP_LUA_CAPS` | Comma-separated Lua sandbox capabilities |
 | `WISP_IDE_ADAPTER` / `WISP_IDE_SOCKET` | IDE bridge adapter / socket |
 | `WISP_SOCKET` | Daemon Unix socket path |
-| `WISP_SESSIONS_DIR` (alias `WISP_DB_PATH`) | Session transcript directory |
+| `WISP_SESSIONS_DIR` | Session transcript directory |

@@ -100,12 +100,12 @@ wisp.setup({
   },
   roles = {
     main = "coder-3b",
-    assistant = { model = "tower/qwen2.5-coder-14b", works_as = "thinker", max_calls = 3 },
+    assistant = { model = "tower/qwen2.5-coder-14b", works_as = "thinker", when = { "ask", "stuck" }, max_calls = 3 },
   },
 })
 ```
 
-A local assistant works too: put its GGUF in `~/models` and name it (`model = "coder-14b"`). The two never decode at the same time, so both can use the P-cores. Add `after = "unload"` to start the assistant only when it is called and free its RAM right after (or `"keep_warm"` / `"keep"`). To try another model without editing the config: `wisp run --role assistant=27b ...` (or `:Wisp model assistant 27b` in Neovim) unloads the old one and loads the new one.
+A local assistant works too: put its GGUF in `~/models` and name it (`model = "coder-14b"`). The two never decode at the same time, so both can use the P-cores. Add `after = "unload"` to start the assistant only when it is called and free its RAM right after (or `"keep_warm"` / `"keep"`). If one of its turns fails, its server is freed whatever `after` says, so the next task starts on a clean server; set `on_error = "keep"` on the role to follow `after` instead. A run that is interrupted or errors out also frees any child server it still held. To try another model without editing the config: `wisp run --role assistant=27b ...` (or `:Wisp model assistant 27b` in Neovim) unloads the old one and loads the new one.
 
 ### Option C: Ollama or any OpenAI-compatible server
 
@@ -223,7 +223,7 @@ wisp.setup({
 Every `ask` and `run` folds project instruction files into the system prompt, the same convention Codex, Claude Code and others use:
 
 1. `~/.config/wisp/AGENTS.md` (your global rules), then
-2. one file per directory from the **git root down to the working directory**: the first of `AGENTS.md`, `CLAUDE.md` that exists in each directory. Without a git root only the working directory is checked.
+2. one file per directory from the **git root down to the working directory**, for each name in `prompt.instruction_files` (the starter `init.lua` sets `{ "AGENTS.md" }`; unset means nothing is loaded). Without a git root only the working directory is checked.
 
 Files appear general-to-specific, so rules nearer your working directory come last and win. They sit in the static system prompt, so llama.cpp keeps them in the cached KV prefix instead of re-reading them every turn. The total is capped at `instructions_max_bytes` (default 32 KiB) **and** at a quarter of the model's context window, so a 3B model with a 4K context gets about 3 KiB. The budget goes to the most specific files first; a cut file ends with a note telling the model to `read_file` the rest.
 
@@ -232,7 +232,7 @@ The run prints a muted `instructions AGENTS.md, crates/core/AGENTS.md` line; `--
 ```lua
 wisp.setup({
   prompt = {
-    instruction_files = { "AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md" },
+    instruction_files = { "AGENTS.md", ".github/copilot-instructions.md" },
     instructions_max_bytes = 16384,
     -- instruction_files = {},  -- turn project instructions off
   },
@@ -286,7 +286,7 @@ wisp run "make the parser accept trailing commas"   # no flags: finds the Neovim
 
 - **Discovery:** Neovim writes `$XDG_RUNTIME_DIR/wisp/ide/<pid>.json`; `wisp run` attaches to the editor whose working directory contains yours (see [IDE_PROTOCOL.md](IDE_PROTOCOL.md#finding-the-editor)).
 - **Review in real diffs:** each proposed edit opens a tab with `:diffthis` (current vs proposed). Tweak the right side freely, then `ga` (or `:w`) to accept, `gr` / `q` to reject.
-- **Send code:** `:'<,'>WispSend` types `@src/parser.rs:40-72 ` into the wisp prompt (the `:Wisp` terminal, else your tmux pane). `wisp` expands `@path[:L-R]` mentions into the snippet.
+- **Send code:** `:'<,'>WispSend` types `@src/parser.rs:40-72 ` into the wisp prompt (the `:Wisp` terminal, else your tmux pane). `wisp` expands `@path:L-R` into that line range.
 - **Status:** `require("wisp").statusline()` shows `wisp ▸ edit_file`, `wisp ▸ assistant (stuck)`, `wisp ✓ 18.2 tok/s`.
 - **LSP without duplicates:** `lsp_query` goes through Neovim's attached clients.
 - **Inline completion:** ghost text from a small local FIM model declared like any other model and started on demand:
