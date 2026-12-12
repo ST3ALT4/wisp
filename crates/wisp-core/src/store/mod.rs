@@ -25,15 +25,7 @@ pub struct EventStore {
 impl EventStore {
     /// Open or initialize the plain-text session directory at `dir`.
     pub fn open(dir: &Path) -> Result<Self, CoreError> {
-        // Normalize legacy file paths like `.../wisp.db` cleanly to a `sessions` directory.
-        let root_dir = if dir.extension().is_some_and(|ext| ext == "db") {
-            dir.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .join("sessions")
-        } else {
-            dir.to_path_buf()
-        };
+        let root_dir = dir.to_path_buf();
         fs::create_dir_all(&root_dir)?;
         Ok(Self {
             root_dir,

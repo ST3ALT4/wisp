@@ -68,11 +68,7 @@ impl Default for ToolPolicy {
             disabled_tools: Vec::new(),
             command_timeout_secs: 30,
             interactive_approval: true,
-            find_ignore: vec![
-                ".git".to_string(),
-                "target".to_string(),
-                "node_modules".to_string(),
-            ],
+            find_ignore: Vec::new(),
             git_diff_context: 3,
             allow_outside_workspace: false,
             keep_env: Vec::new(),
@@ -611,12 +607,17 @@ mod tests {
         fs::write(dir.path().join("src/main.rs"), "fn main() {}\n")?;
         fs::write(dir.path().join("target/debug/bin"), "ignored")?;
 
-        let exec = ToolExecutor::new(
+        let exec = ToolExecutor::with_policy(
             dir.path(),
             Vec::new(),
             1,
             ConcurrencyGate::ThrottledConcurrent,
             true,
+            None,
+            ToolPolicy {
+                find_ignore: vec!["target".to_string()],
+                ..ToolPolicy::default()
+            },
         );
 
         let found = exec

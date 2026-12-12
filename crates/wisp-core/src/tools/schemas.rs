@@ -59,7 +59,7 @@ pub fn tool_schemas_filtered(
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a bounded line range from a file (max 120 lines per call).",
+                "description": "Read specific lines of a file (max 120 per call, 60 if end_line is omitted). Locate the code with grep_search first, then read only the lines you need; do not page through whole files.",
                 "parameters": {
                     "type": "object",
                     "required": ["path"],

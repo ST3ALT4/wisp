@@ -17,6 +17,8 @@ use crate::sysprobe::build_pinned_command_with_nice;
 
 /// Default maximum lines returned by `read_file` in a single call.
 const MAX_READ_LINES: usize = 120;
+/// Lines returned when `end_line` is omitted, so an unscoped read stays small.
+const DEFAULT_READ_LINES: usize = 60;
 
 /// Default maximum matches returned by `grep_search`.
 const DEFAULT_MAX_GREP_MATCHES: usize = 40;
@@ -66,7 +68,7 @@ impl ToolExecutor {
         let start = args.start_line.unwrap_or(1).max(1);
         let end = args
             .end_line
-            .unwrap_or(start + MAX_READ_LINES - 1)
+            .unwrap_or(start + DEFAULT_READ_LINES - 1)
             .min(start + MAX_READ_LINES - 1)
             .min(lines.len().max(1));
 
@@ -621,12 +623,17 @@ mod grep_tests {
             dir.path().join("target").join("gen.rs"),
             "fn fooobar() {}\n",
         )?;
-        let exec = ToolExecutor::new(
+        let exec = ToolExecutor::with_policy(
             dir.path(),
             Vec::new(),
             1,
             ConcurrencyGate::MutualExclusion,
             false,
+            None,
+            crate::tools::ToolPolicy {
+                find_ignore: vec!["target".to_string()],
+                ..crate::tools::ToolPolicy::default()
+            },
         );
         let Some(out) = exec.run_search("grep", "fo+bar", dir.path()).await else {
             return Ok(()); // no grep on this machine
