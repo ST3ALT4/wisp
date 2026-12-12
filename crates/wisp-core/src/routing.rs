@@ -63,6 +63,8 @@ pub struct ResolvedRole {
     pub system_prompt: Option<String>,
     /// What happens to an on-demand server after a turn.
     pub lifeline: ChildLifelinePolicy,
+    /// Keep the server per `lifeline` even after a failed turn.
+    pub keep_on_error: bool,
     /// Endpoint wisp starts on demand for this role (its own wisp-managed server), if any.
     pub on_demand: Option<BackendConfig>,
     /// Served by main's server (same provider as `main`).
@@ -127,6 +129,7 @@ impl RoleRegistry {
             temperature: None,
             system_prompt: None,
             lifeline: config.roles.lifeline,
+            keep_on_error: false,
             on_demand: None,
             on_main_server: true,
             gate: Some(Arc::clone(&gates.main)),
@@ -195,6 +198,7 @@ impl RoleRegistry {
                     temperature: spec.temperature,
                     system_prompt: spec.system_prompt.clone(),
                     lifeline: spec.lifeline.unwrap_or(config.roles.lifeline),
+                    keep_on_error: spec.keep_on_error,
                     on_demand,
                     on_main_server: own.is_none(),
                     gate,

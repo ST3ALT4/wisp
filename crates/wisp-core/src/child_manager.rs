@@ -40,6 +40,9 @@ pub enum ChildFinishOutcome {
 
 /// Parameters passed to [`ChildLifecycleManager::acquire_child`].
 pub struct ChildAcquireRequest<'a> {
+    /// Run or session that holds the lease; [`ChildLifecycleManager::end_session`] frees it if the
+    /// run ends without finishing the turn (error, interrupt).
+    pub owner: &'a str,
     /// Logical child identifier (`role:<name>`, or a `wisp.child.run` `child_id`).
     pub child_id: &'a str,
     /// Role name.
@@ -85,7 +88,10 @@ struct ChildEntry {
     lifeline: ChildLifelinePolicy,
     last_used: Instant,
     waiting_for_user: bool,
-    active_leases: usize,
+    /// One entry per active lease, naming the run that holds it.
+    owners: Vec<String>,
+    /// A turn on this child failed: it is freed (and never reused) once its last lease ends.
+    dirty: bool,
     managed: Option<ManagedServer>,
 }
 
@@ -119,7 +125,7 @@ impl ChildLifecycleManager {
                     .as_mut()
                     .is_none_or(ManagedServer::is_running);
                 if alive {
-                    existing.active_leases = existing.active_leases.saturating_add(1);
+                    existing.owners.push(req.owner.to_string());
                     existing.waiting_for_user = false;
                     existing.last_used = Instant::now();
                     existing.lifeline = req.lifeline;
@@ -158,7 +164,8 @@ impl ChildLifecycleManager {
             lifeline: req.lifeline,
             last_used: Instant::now(),
             waiting_for_user: false,
-            active_leases: 1,
+            owners: vec![req.owner.to_string()],
+            dirty: false,
             managed,
         };
         self.entries
@@ -181,13 +188,38 @@ impl ChildLifecycleManager {
         child_id: &str,
         effective_lifeline: ChildLifelinePolicy,
     ) -> Option<ChildFinishOutcome> {
+        self.finish_child_as(None, child_id, effective_lifeline, false)
+            .await
+    }
+
+    /// Like [`Self::finish_child`], for the lease held by `owner`. With `failed`, the child is
+    /// freed whatever its lifeline says (once its last lease ends) so the next task starts on a
+    /// fresh server and an empty KV slot instead of reusing state a failed turn may have left.
+    pub async fn finish_child_as(
+        &self,
+        owner: Option<&str>,
+        child_id: &str,
+        effective_lifeline: ChildLifelinePolicy,
+        failed: bool,
+    ) -> Option<ChildFinishOutcome> {
         let removed = {
             let mut guard = self.entries.lock().await;
             let entry = guard.get_mut(child_id)?;
-            entry.active_leases = entry.active_leases.saturating_sub(1);
-            if entry.active_leases > 0 {
+            let pos = owner
+                .and_then(|o| entry.owners.iter().position(|x| x == o))
+                .or_else(|| entry.owners.len().checked_sub(1));
+            if let Some(pos) = pos {
+                entry.owners.remove(pos);
+            }
+            entry.dirty |= failed;
+            if !entry.owners.is_empty() {
                 return Some(ChildFinishOutcome::StillInUse);
             }
+            let effective_lifeline = if entry.dirty {
+                ChildLifelinePolicy::FreeImmediately
+            } else {
+                effective_lifeline
+            };
             entry.lifeline = effective_lifeline;
             entry.last_used = Instant::now();
             match effective_lifeline {
@@ -211,13 +243,60 @@ impl ChildLifecycleManager {
 
         if let Some(entry) = removed {
             let model = entry.model.clone();
+            let reason = if entry.dirty {
+                "error"
+            } else {
+                "free_immediately"
+            };
             cleanup_child_entry(entry).await;
             return Some(ChildFinishOutcome::Released {
                 model,
-                reason: "free_immediately".to_string(),
+                reason: reason.to_string(),
             });
         }
         None
+    }
+
+    /// End every lease `owner` still holds (the run finished, failed or was interrupted without
+    /// finishing its turn). A `failed` run frees those children whatever their lifeline says;
+    /// otherwise each child follows its own lifeline. Returns `(child_id, model, reason)` for
+    /// every child freed.
+    pub async fn end_session(&self, owner: &str, failed: bool) -> Vec<(String, String, String)> {
+        let doomed: Vec<(ChildEntry, &'static str)> = {
+            let mut guard = self.entries.lock().await;
+            let mut ids = Vec::new();
+            for (id, entry) in guard.iter_mut() {
+                let before = entry.owners.len();
+                entry.owners.retain(|o| o != owner);
+                if entry.owners.len() == before {
+                    continue;
+                }
+                entry.dirty |= failed;
+                entry.last_used = Instant::now();
+                if entry.owners.is_empty()
+                    && (entry.dirty || entry.lifeline == ChildLifelinePolicy::FreeImmediately)
+                {
+                    ids.push((
+                        id.clone(),
+                        if entry.dirty {
+                            "error"
+                        } else {
+                            "free_immediately"
+                        },
+                    ));
+                }
+            }
+            ids.into_iter()
+                .filter_map(|(id, why)| guard.remove(&id).map(|e| (e, why)))
+                .collect()
+        };
+        let mut released = Vec::with_capacity(doomed.len());
+        for (entry, why) in doomed {
+            let (id, model) = (entry.child_id.clone(), entry.model.clone());
+            cleanup_child_entry(entry).await;
+            released.push((id, model, why.to_string()));
+        }
+        released
     }
 
     /// Reap any idle `IdleTtl` children whose timeout elapsed, or any inactive children when `under_pressure`.
@@ -229,7 +308,7 @@ impl ChildLifecycleManager {
             let mut guard = self.entries.lock().await;
             let mut doomed: Vec<(String, &'static str)> = Vec::new();
             for (id, entry) in guard.iter() {
-                if entry.active_leases > 0 {
+                if !entry.owners.is_empty() {
                     continue;
                 }
                 if under_pressure {
@@ -270,12 +349,12 @@ impl ChildLifecycleManager {
             let keys: Vec<String> = match target {
                 Some(id) => guard
                     .get(id)
-                    .filter(|e| e.active_leases == 0)
+                    .filter(|e| e.owners.is_empty())
                     .map(|_| vec![id.to_string()])
                     .unwrap_or_default(),
                 None => guard
                     .iter()
-                    .filter(|(_, e)| e.active_leases == 0)
+                    .filter(|(_, e)| e.owners.is_empty())
                     .map(|(k, _)| k.clone())
                     .collect(),
             };
@@ -324,11 +403,14 @@ impl ChildLifecycleManager {
 }
 
 async fn cleanup_child_entry(mut entry: ChildEntry) {
-    let _ = entry.provider.erase_slot(entry.slot_id).await;
-    let _ = entry.provider.unload_model(&entry.model).await;
+    // A server wisp started dies with its process: asking it to erase and unload first only
+    // adds round trips (each up to 5 s on a swapped-out server) before the kill.
     if let Some(server) = entry.managed.take() {
         server.stop().await;
+        return;
     }
+    let _ = entry.provider.erase_slot(entry.slot_id).await;
+    let _ = entry.provider.unload_model(&entry.model).await;
 }
 
 #[cfg(test)]
@@ -423,6 +505,7 @@ mod tests {
 
         let _acq = mgr
             .acquire_child(ChildAcquireRequest {
+                owner: "test",
                 child_id: "role:fast",
                 role: "fast",
                 model: "child:0.6b",
@@ -448,6 +531,7 @@ mod tests {
 
         let _acq2 = mgr
             .acquire_child(ChildAcquireRequest {
+                owner: "test",
                 child_id: "role:fast",
                 role: "fast",
                 model: "child:0.6b",
@@ -481,6 +565,111 @@ mod tests {
         Ok(())
     }
 
+    async fn acquire(
+        mgr: &ChildLifecycleManager,
+        owner: &str,
+        life: ChildLifelinePolicy,
+        prov: &Arc<dyn InferenceProvider>,
+    ) -> Result<(), CoreError> {
+        let cfg = WispConfig::baseline();
+        mgr.acquire_child(ChildAcquireRequest {
+            owner,
+            child_id: "role:w",
+            role: "w",
+            model: "child:0.6b",
+            slot_id: 3,
+            lifeline: life,
+            config: &cfg,
+            backend: None,
+            provider: Arc::clone(prov),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_frees_the_child_whatever_its_lifeline_says()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mgr = ChildLifecycleManager::new();
+        let (rec, slots, _models) = RecordingProvider::new();
+        let prov: Arc<dyn InferenceProvider> = Arc::new(rec);
+
+        // A successful turn keeps a `wait_for_user` child warm...
+        acquire(&mgr, "s1", ChildLifelinePolicy::WaitForUser, &prov).await?;
+        let ok = mgr
+            .finish_child_as(
+                Some("s1"),
+                "role:w",
+                ChildLifelinePolicy::WaitForUser,
+                false,
+            )
+            .await;
+        assert!(matches!(ok, Some(ChildFinishOutcome::Waiting { .. })));
+
+        // ...a failed one frees it, so the next task starts clean.
+        acquire(&mgr, "s2", ChildLifelinePolicy::WaitForUser, &prov).await?;
+        let failed = mgr
+            .finish_child_as(Some("s2"), "role:w", ChildLifelinePolicy::WaitForUser, true)
+            .await;
+        assert!(
+            matches!(&failed, Some(ChildFinishOutcome::Released { reason, .. }) if reason == "error"),
+            "{failed:?}"
+        );
+        assert!(mgr.list_children().await.is_empty());
+        assert_eq!(*slots.lock().map_err(|e| e.to_string())?, vec![3]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failure_waits_for_the_other_subworkers_then_frees()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mgr = ChildLifecycleManager::new();
+        let (rec, _slots, _models) = RecordingProvider::new();
+        let prov: Arc<dyn InferenceProvider> = Arc::new(rec);
+        acquire(&mgr, "a", ChildLifelinePolicy::WaitForUser, &prov).await?;
+        acquire(&mgr, "b", ChildLifelinePolicy::WaitForUser, &prov).await?;
+
+        let first = mgr
+            .finish_child_as(Some("a"), "role:w", ChildLifelinePolicy::WaitForUser, true)
+            .await;
+        assert_eq!(first, Some(ChildFinishOutcome::StillInUse));
+        assert_eq!(mgr.list_children().await.len(), 1);
+
+        let last = mgr
+            .finish_child_as(Some("b"), "role:w", ChildLifelinePolicy::WaitForUser, false)
+            .await;
+        assert!(matches!(last, Some(ChildFinishOutcome::Released { .. })));
+        assert!(mgr.list_children().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ending_a_session_frees_leases_it_never_finished()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mgr = ChildLifecycleManager::new();
+        let (rec, _slots, models) = RecordingProvider::new();
+        let prov: Arc<dyn InferenceProvider> = Arc::new(rec);
+
+        // Interrupted run: even a `wait_for_user` child is freed, not stuck as "in use".
+        acquire(&mgr, "run1", ChildLifelinePolicy::WaitForUser, &prov).await?;
+        assert!(mgr.reap_idle_and_pressure(true).await.is_empty());
+        let freed = mgr.end_session("run1", true).await;
+        assert_eq!(freed.len(), 1);
+        assert_eq!(freed[0].2, "error");
+        assert!(mgr.list_children().await.is_empty());
+
+        // A run that ends cleanly leaves a warm child to its lifeline.
+        acquire(&mgr, "run2", ChildLifelinePolicy::WaitForUser, &prov).await?;
+        assert!(mgr.end_session("run2", false).await.is_empty());
+        assert_eq!(mgr.list_children().await.len(), 1);
+
+        // Another run's lease is untouched.
+        acquire(&mgr, "run3", ChildLifelinePolicy::WaitForUser, &prov).await?;
+        assert!(mgr.end_session("other", true).await.is_empty());
+        assert_eq!(models.lock().map_err(|e| e.to_string())?.len(), 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn idle_ttl_and_memory_pressure_reap_waiting_children()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -490,6 +679,7 @@ mod tests {
         let prov: Arc<dyn InferenceProvider> = Arc::new(rec);
 
         mgr.acquire_child(ChildAcquireRequest {
+            owner: "test",
             child_id: "triage",
             role: "triage",
             model: "child:0.6b",
@@ -508,6 +698,7 @@ mod tests {
         assert_eq!(reaped[0].2, "idle_ttl");
 
         mgr.acquire_child(ChildAcquireRequest {
+            owner: "test",
             child_id: "sticky",
             role: "sticky",
             model: "child:0.6b",

@@ -151,6 +151,7 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                     }
                 }
                 _ = interval.tick() => {
+                    rt_watch.unload_if_idle().await;
                     let mem = probe_memory_snapshot();
                     let cfg = rt_watch.config.read().await;
                     let policy = cfg.pressure_policy(mem.total_mib);

@@ -248,7 +248,7 @@ async fn handle_ask(
     let formatted_user = cfg.prompt.format_user_prompt(&full_prompt);
     let chat_req = ChatRequest {
         model,
-        messages: Arc::from([
+        messages: Arc::new(vec![
             ChatMessage::system(sys_prompt),
             ChatMessage::user(formatted_user),
         ]),
@@ -438,6 +438,7 @@ async fn handle_run(
         Ok(res) => res,
         Err(e) => {
             // Client went away (Ctrl-C) or the run failed: keep what happened so far.
+            end_run_leases(rt, &session_id, true).await;
             persist_interrupted_run(
                 rt,
                 &session_id,
@@ -450,6 +451,7 @@ async fn handle_run(
             return Err(e);
         }
     };
+    end_run_leases(rt, &session_id, false).await;
     log_events.extend(run_res.log_events);
     // Every run saves its chat, so any session can be continued with `--continue <id>`.
     if let Err(e) = rt.store.save_chat(&session_id, &run_res.chat) {
@@ -608,6 +610,14 @@ fn persist_interrupted_run(
     }
     if let Err(e) = rt.store.save_chat(session_id, &chat) {
         tracing::warn!(error = %e, session = %session_id, "could not save interrupted chat");
+    }
+}
+
+/// Free any child server this run still holds a lease on: a run that failed or was interrupted
+/// mid-turn never reached its normal release, and a leased child is exempt from reaping.
+async fn end_run_leases(rt: &DaemonRuntime, session_id: &str, failed: bool) {
+    for (child, model, reason) in rt.child_manager.end_session(session_id, failed).await {
+        tracing::info!(%child, %model, %reason, "released child server at end of run");
     }
 }
 

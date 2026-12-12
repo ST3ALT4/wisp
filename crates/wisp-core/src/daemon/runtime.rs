@@ -64,6 +64,10 @@ pub struct DaemonRuntime {
     /// Runs hold it shared; swapping a role's server takes it exclusively, so a swap waits for
     /// in-flight runs instead of stopping a server under them.
     swap_lock: RwLock<()>,
+    /// Milliseconds since `started_at` of the last run or ask (and of the last check that found one in flight).
+    last_activity_ms: std::sync::atomic::AtomicU64,
+    /// Managed servers were stopped for being idle; the next request starts them again.
+    idle_unloaded: std::sync::atomic::AtomicBool,
     /// Signalled by the `Shutdown` RPC to stop `serve_until_shutdown`.
     pub(super) shutdown_signal: tokio::sync::Notify,
 }
@@ -99,6 +103,8 @@ impl DaemonRuntime {
             managed_roles: Mutex::new(HashMap::new()),
             role_models: Mutex::new(HashMap::new()),
             swap_lock: RwLock::new(()),
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            idle_unloaded: std::sync::atomic::AtomicBool::new(false),
             shutdown_signal: tokio::sync::Notify::new(),
         }
     }
@@ -194,6 +200,8 @@ impl DaemonRuntime {
         cfg: &WispConfig,
         want: &[(&str, String)],
     ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, Vec<RoleSwitch>), CoreError> {
+        self.touch();
+        self.resume_after_idle(cfg).await?;
         if self.pending_switches(cfg, want).await.is_empty() {
             return Ok((self.swap_lock.read().await, Vec::new()));
         }
@@ -276,6 +284,11 @@ impl DaemonRuntime {
 
     async fn stop_managed_primary(&self) {
         self.role_models.lock().await.clear();
+        self.stop_managed_servers().await;
+    }
+
+    /// Stop every managed model server, keeping which model each switchable role was set to.
+    async fn stop_managed_servers(&self) {
         let roles: Vec<Mutex<Option<ManagedServer>>> = self
             .managed_roles
             .lock()
@@ -292,6 +305,70 @@ impl DaemonRuntime {
                 let _ = tokio::time::timeout(Duration::from_secs(3), existing.stop()).await;
             }
         }
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_activity_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Stop the managed model servers once nothing has run for `resources.idle_unload_secs`.
+    ///
+    /// Called by the watchdog. A run holds `swap_lock` shared for its whole length, so a held
+    /// lock means work is in flight: that refreshes the idle clock instead of unloading.
+    pub(super) async fn unload_if_idle(&self) {
+        use std::sync::atomic::Ordering;
+        let secs = self.config.read().await.resources.idle_unload_secs;
+        if secs == 0 || self.idle_unloaded.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(_exclusive) = self.swap_lock.try_write() else {
+            self.touch();
+            return;
+        };
+        let last = Duration::from_millis(self.last_activity_ms.load(Ordering::Relaxed));
+        if self.started_at.elapsed().saturating_sub(last) < Duration::from_secs(secs) {
+            return;
+        }
+        tracing::info!(idle_secs = secs, "idle: stopping model servers to free RAM");
+        self.child_manager.release_child(None, "idle_unload").await;
+        self.stop_managed_servers().await;
+        self.idle_unloaded.store(true, Ordering::Release);
+    }
+
+    /// Start the servers again after an idle unload, honouring models a client switched to.
+    async fn resume_after_idle(&self, cfg: &WispConfig) -> Result<(), CoreError> {
+        use std::sync::atomic::Ordering;
+        if !self.idle_unloaded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _exclusive = self.swap_lock.write().await;
+        if !self.idle_unloaded.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        tracing::info!("loading model servers after idle unload");
+        let switched = self.role_models.lock().await.clone();
+        let advisor_wanted = cfg.advisor.as_ref().is_some_and(|a| a.after.is_none());
+        for (role, slot) in [
+            ("main", &self.managed_primary),
+            ("assistant", &self.managed_advisor),
+        ] {
+            if let Some(key) = switched.get(role) {
+                let ep = cfg
+                    .model_endpoints
+                    .get(key)
+                    .ok_or_else(|| CoreError::Config(format!("unknown model `{key}`")))?;
+                if ep.is_wisp_managed() && !backend_healthy(ep).await {
+                    *slot.lock().await = Some(start_managed_server(cfg, ep).await?);
+                }
+            } else if role == "main" {
+                Self::ensure_server_started(cfg, &cfg.backend, slot).await;
+            } else if let (true, Some(adv)) = (advisor_wanted, cfg.advisor.as_ref()) {
+                Self::ensure_server_started(cfg, &adv.backend, slot).await;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn discover_models_cached(
@@ -581,6 +658,47 @@ mod tests {
             dir.path().join("wisp.sock"),
         );
         Ok((rt, cfg))
+    }
+
+    #[tokio::test]
+    async fn idle_unload_waits_for_inflight_runs_then_flags_a_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        let dir = TempDir::new()?;
+        let (rt, mut cfg) = runtime(&dir)?;
+        cfg.resources.idle_unload_secs = 1;
+        *rt.config.write().await = cfg.clone();
+
+        // Not idle long enough yet.
+        rt.unload_if_idle().await;
+        assert!(!rt.idle_unloaded.load(Ordering::Acquire));
+
+        // A run in flight (shared lock) blocks the unload and restarts the idle clock.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (guard, _) = rt
+            .ensure_role_models(&cfg, &[("main", "coder-3b".to_string())])
+            .await?;
+        rt.unload_if_idle().await;
+        assert!(!rt.idle_unloaded.load(Ordering::Acquire));
+        drop(guard);
+
+        // Idle past the limit with nothing running: unloaded, and the next request resumes.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        rt.unload_if_idle().await;
+        assert!(rt.idle_unloaded.load(Ordering::Acquire));
+        let (guard, _) = rt
+            .ensure_role_models(&cfg, &[("main", "coder-3b".to_string())])
+            .await?;
+        drop(guard);
+        assert!(!rt.idle_unloaded.load(Ordering::Acquire));
+
+        // `0` never unloads.
+        cfg.resources.idle_unload_secs = 0;
+        *rt.config.write().await = cfg;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        rt.unload_if_idle().await;
+        assert!(!rt.idle_unloaded.load(Ordering::Acquire));
+        Ok(())
     }
 
     #[tokio::test]
