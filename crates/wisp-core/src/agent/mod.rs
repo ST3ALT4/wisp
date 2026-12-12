@@ -1543,6 +1543,7 @@ end)
         let mut cfg = cfg.clone();
         cfg.resources.min_avail_ram_mib = Some(0);
         cfg.resources.max_swap_used_mib = 0;
+        cfg.resources.max_mem_stall_pct = 0;
         let cfg = &cfg;
         fs::write(dir.join("notes.txt"), "hello\n")?;
         let read_turn = MockTurn {

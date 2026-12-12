@@ -320,6 +320,7 @@ pub(crate) struct ConfigShowReport {
     pub(crate) min_avail_ram_mib: u64,
     pub(crate) max_ram_pct: u64,
     pub(crate) max_swap_used_mib: u64,
+    pub(crate) max_mem_stall_pct: u8,
     pub(crate) harness_cpus: Option<Vec<usize>>,
     pub(crate) max_steps: u32,
     pub(crate) auto_approve: bool,

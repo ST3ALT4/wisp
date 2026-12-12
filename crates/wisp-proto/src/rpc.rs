@@ -246,7 +246,8 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summarizer: Option<String>,
     },
-    /// Emitted when the memory watchdog detects low `MemAvailable` and trims context/slots.
+    /// Emitted when the memory guard acts on real pressure (RAM below the floor, or a memory
+    /// stall); `action_taken` names the trigger and the actions. Occupied swap alone never fires it.
     MemoryPressure {
         /// Active session ID if applicable.
         session_id: Option<String>,

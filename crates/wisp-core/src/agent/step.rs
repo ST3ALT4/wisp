@@ -17,7 +17,7 @@ use crate::context::budget::{apply_compaction, split_for_compaction, work_digest
 use crate::error::CoreError;
 use crate::inference::{ChatRequest, CollectedTurn, collect_stream_events};
 use crate::routing::{MAIN_ROLE, TurnAssignment};
-use crate::sysprobe::probe_memory_snapshot;
+use crate::sysprobe::{PressureLevel, classify_pressure, probe_memory_psi, probe_memory_snapshot};
 
 pub(super) async fn mitigate_memory_and_compact<F>(
     session_id: &str,
@@ -32,24 +32,22 @@ where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
     let mem = probe_memory_snapshot();
-    let active_floor = config.effective_min_avail_ram_mib(mem.total_mib);
-    let under_ram_pressure = mem.available_mib > 0 && mem.available_mib < active_floor;
-    let under_swap_pressure = config.resources.max_swap_used_mib > 0
-        && mem.swap_used_mib > config.resources.max_swap_used_mib;
+    let policy = config.pressure_policy(mem.total_mib);
+    let psi = probe_memory_psi();
+    let level = classify_pressure(&mem, psi, &policy);
 
-    if under_ram_pressure || under_swap_pressure {
-        let mut action = if under_swap_pressure {
-            format!(
-                "swap_pressure({}MiB)->emergency_compaction",
-                mem.swap_used_mib
-            )
-        } else {
-            "emergency_compaction".to_string()
-        };
-        sess.budgeter
-            .clamp_max_ctx((profile.max_num_ctx / 2).max(2048));
-        compact_history(session_id, lua_worker, sess, 2, true, false, emit).await?;
+    // Occupied swap alone is not pressure; act once per episode, not on every step.
+    if let Some(level) = sess.mem_latch.admit(level) {
+        let mut actions: Vec<String> = Vec::new();
+        if level >= PressureLevel::Low {
+            let cap = (profile.max_num_ctx / 2).max(2048);
+            sess.budgeter.clamp_max_ctx(cap);
+            compact_history(session_id, lua_worker, sess, 2, true, false, emit).await?;
+            actions.push(format!("clamp_ctx({cap})+compact"));
+        }
+        let mut reaped = 0usize;
         for (cid, cmodel, reason) in child_mgr.reap_idle_and_pressure(true).await {
+            reaped += 1;
             let ev_rel = AgentEvent::ChildReleased {
                 session_id: session_id.to_string(),
                 child_id: cid,
@@ -59,19 +57,32 @@ where
             emit(ev_rel.clone())?;
             sess.log_events.push(ev_rel);
         }
-        if under_ram_pressure && mem.available_mib < active_floor.saturating_sub(512).max(1024) {
+        if reaped > 0 {
+            actions.push(format!("reap({reaped})"));
+        }
+        if level == PressureLevel::Critical {
             let main = sess.roles.main();
             let _ = main.provider.erase_slot(main.id_slot).await;
-            action.push_str("+erase_slot");
+            actions.push("erase_slot".to_string());
         }
-        let ev_mem = AgentEvent::MemoryPressure {
-            session_id: Some(session_id.to_string()),
-            available_ram_mib: mem.available_mib,
-            threshold_mib: active_floor,
-            action_taken: action,
-        };
-        emit(ev_mem.clone())?;
-        sess.log_events.push(ev_mem);
+        if !actions.is_empty() {
+            let trigger = match (level, psi) {
+                (PressureLevel::Stall, Some(p)) => format!("mem_stall(psi={p:.1}%)"),
+                (PressureLevel::Stall, None) => {
+                    format!("swap({}MiB)+low_headroom", mem.swap_used_mib)
+                }
+                (PressureLevel::Low, _) => "ram_low".to_string(),
+                _ => "ram_critical".to_string(),
+            };
+            let ev_mem = AgentEvent::MemoryPressure {
+                session_id: Some(session_id.to_string()),
+                available_ram_mib: mem.available_mib,
+                threshold_mib: policy.floor_mib,
+                action_taken: format!("{trigger}->{}", actions.join("+")),
+            };
+            emit(ev_mem.clone())?;
+            sess.log_events.push(ev_mem);
+        }
     }
 
     compact_history(session_id, lua_worker, sess, 4, false, true, emit).await

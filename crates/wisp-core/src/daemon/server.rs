@@ -14,7 +14,9 @@ use super::handlers::handle_connection;
 use super::runtime::DaemonRuntime;
 use crate::error::CoreError;
 use crate::lua_bridge::apply_lua_state;
-use crate::sysprobe::probe_memory_snapshot;
+use crate::sysprobe::{
+    PressureLatch, PressureLevel, classify_pressure, probe_memory_psi, probe_memory_snapshot,
+};
 
 /// Bind a Unix Domain Socket listener, cleaning up stale sockets from crashed daemons.
 pub async fn bind_unix_socket(socket_path: &Path) -> Result<UnixListener, CoreError> {
@@ -140,6 +142,7 @@ pub async fn serve_single_stream(
 fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch::Receiver<bool>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
+        let mut latch = PressureLatch::default();
         loop {
             tokio::select! {
                 _ = watch_shutdown.changed() => {
@@ -150,22 +153,20 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                 _ = interval.tick() => {
                     let mem = probe_memory_snapshot();
                     let cfg = rt_watch.config.read().await;
-                    let floor = cfg.effective_min_avail_ram_mib(mem.total_mib);
-                    let critical_ram = mem.available_mib > 0 && mem.available_mib < floor.saturating_sub(512).max(1024);
-                    let swap_crit = cfg.resources.max_swap_used_mib > 0
-                        && mem.swap_used_mib > cfg.resources.max_swap_used_mib * 2;
+                    let policy = cfg.pressure_policy(mem.total_mib);
                     let slot = cfg.models.primary_slot;
                     drop(cfg);
+                    let level = classify_pressure(&mem, probe_memory_psi(), &policy);
 
                     for (cid, model, reason) in rt_watch
                         .child_manager
-                        .reap_idle_and_pressure(critical_ram || swap_crit)
+                        .reap_idle_and_pressure(level >= PressureLevel::Stall)
                         .await
                     {
                         tracing::info!(child = %cid, model = %model, reason = %reason, "reaped child worker");
                     }
 
-                    if (critical_ram || swap_crit)
+                    if latch.admit(level) == Some(PressureLevel::Critical)
                         && let Ok(_permit) = rt_watch.gates.main.try_acquire()
                     {
                         let provider = rt_watch.primary_provider().await;

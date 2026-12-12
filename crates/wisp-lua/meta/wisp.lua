@@ -98,7 +98,7 @@
 ---@field ubatch_size? integer Physical ubatch size `-ub` (default `256`).
 ---@field lazy_mode? boolean `--lazy-mode on` (default `false`).
 ---@field cache_reuse? integer Reuse cached KV chunks of at least N tokens after edits/compaction (`--cache-reuse`, default `256`, `0` = off).
----@field load_mode? string Weight loading `-lm` (`"auto"`, `"mmap"`, `"mlock"`, `"mmap+mlock"`).
+---@field load_mode? string Weight loading `-lm` (`"auto"`, `"mmap"`, `"mlock"`, `"mmap+mlock"`). `mlock` pins weights so they are never re-read from disk, but on a tight host it pushes other memory into swap.
 ---@field poll? integer Busy-poll level `0..100` while waiting for work (`--poll`).
 ---@field extra_args? string[] Extra flags appended to `llama-server` (e.g. `{ "--jinja" }`).
 
@@ -178,7 +178,8 @@
 ---@field reserve_cores? integer Physical cores kept free for the OS, editor and LSP.
 ---@field keep_free_ram_mib? integer RAM (MiB) always left free for the OS and page cache.
 ---@field max_ram_pct? integer Largest share (`10..=95` %) of available RAM that models may use.
----@field max_swap_used_mib? integer Swap use (MiB) above which wisp stops loading more models (default `512`).
+---@field max_swap_used_mib? integer Swap in use (MiB) that counts as memory pressure, only when PSI (`/proc/pressure/memory`) is unavailable and available RAM is under twice the floor (default `512`; `0` disables this fallback). Occupied swap alone never triggers anything.
+---@field max_mem_stall_pct? integer Memory-stall share (PSI `some avg10`, percent) that counts as pressure (default `10`; `0` disables PSI).
 ---@field max_threads? integer Upper bound on inference threads.
 ---@field max_ctx? integer Upper bound on any model's context window.
 
@@ -187,7 +188,8 @@
 ---@field os_reserved_cores? integer Override physical cores reserved for OS/editor/LSP (`nil` = from active `profile`).
 ---@field min_avail_ram_mib? integer Override minimum available RAM reserve in MiB (`nil` = from active `profile`).
 ---@field max_ram_pct? integer Override maximum percentage (`10..=95`) of available RAM budgeted for models (`nil` = from active `profile`).
----@field max_swap_used_mib? integer Swap ceiling in MiB before triggering pressure compaction (default `512`; `0` = strict zero-swap).
+---@field max_swap_used_mib? integer Swap in use (MiB) that counts as pressure only when PSI is unavailable and available RAM is under twice the floor (default `512`; `0` disables this fallback).
+---@field max_mem_stall_pct? integer Memory-stall share (PSI `some avg10`, percent, `0`-`100`) that counts as pressure (default `10`; `0` disables PSI).
 ---@field harness_cpus? integer[] Explicit logical CPU IDs pinned to `wispd` + tools (`nil` = auto non-inference CPUs).
 
 ---@class WispAgentConfig

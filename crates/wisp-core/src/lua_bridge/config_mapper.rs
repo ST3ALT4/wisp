@@ -169,6 +169,7 @@ fn apply_machine(cfg: &mut WispConfig, machine: &LuaMachine) {
             min_avail_ram_mib: m.keep_free_ram_mib,
             max_ram_pct: m.max_ram_pct,
             max_swap_used_mib: m.max_swap_used_mib,
+            max_mem_stall_pct: m.max_mem_stall_pct,
             harness_cpus: None,
         },
     );
@@ -198,6 +199,9 @@ fn apply_resources_overrides(cfg: &mut WispConfig, r: &LuaResourcesOverrides) {
     }
     if let Some(swap) = r.max_swap_used_mib {
         cfg.resources.max_swap_used_mib = swap;
+    }
+    if let Some(pct) = r.max_mem_stall_pct {
+        cfg.resources.max_mem_stall_pct = pct.min(100);
     }
     if let Some(ref cpus) = r.harness_cpus
         && !cpus.is_empty()

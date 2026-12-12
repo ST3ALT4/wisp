@@ -45,6 +45,8 @@ pub const DEFAULT_MIN_AVAIL_RAM_MIB: u64 = 1536;
 
 /// Default maximum swap usage (MiB) before triggering swap-thrashing memory pressure.
 pub const DEFAULT_MAX_SWAP_USED_MIB: u64 = 512;
+/// Default memory-stall share (PSI `some avg10`, percent) that counts as pressure.
+pub const DEFAULT_MAX_MEM_STALL_PCT: u8 = 10;
 
 /// Maximum stdin context bytes read by one-shot CLI requests (256 KiB).
 pub const MAX_STDIN_CONTEXT_BYTES: usize = 256 * 1024;
@@ -327,6 +329,16 @@ impl WispConfig {
             .os_reserved_cores
             .unwrap_or(0);
         base.min(preferred_cores.saturating_sub(1))
+    }
+
+    /// Memory-pressure thresholds for the live guard (step loop and daemon watchdog).
+    #[must_use]
+    pub fn pressure_policy(&self, total_ram_mib: u64) -> crate::sysprobe::PressurePolicy {
+        crate::sysprobe::PressurePolicy {
+            floor_mib: self.effective_min_avail_ram_mib(total_ram_mib),
+            swap_ceiling_mib: self.resources.max_swap_used_mib,
+            stall_pct: self.resources.max_mem_stall_pct,
+        }
     }
 
     /// Compute the effective minimum available RAM reserve (MiB) protecting OS and page cache.

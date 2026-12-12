@@ -55,6 +55,8 @@ pub(super) struct PreparedSession {
     pub(super) compaction_summarizer: Option<String>,
     /// Longest wait for the compaction summarizer.
     pub(super) compaction_timeout: std::time::Duration,
+    /// Acts on memory pressure once per episode instead of on every step.
+    pub(super) mem_latch: crate::sysprobe::PressureLatch,
 }
 
 pub(super) struct PrepareSessionParams<'a> {
@@ -342,6 +344,7 @@ where
         log_events,
         compaction_summarizer: config.agent.compaction_summarizer.clone(),
         compaction_timeout: std::time::Duration::from_secs(config.agent.compaction_timeout_secs),
+        mem_latch: crate::sysprobe::PressureLatch::default(),
     })
 }
 

@@ -8,7 +8,9 @@ use wisp_proto::{
 };
 
 use super::paths::default_llama_unix_socket;
-use super::{DEFAULT_MAX_SWAP_USED_MIB, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL};
+use super::{
+    DEFAULT_MAX_MEM_STALL_PCT, DEFAULT_MAX_SWAP_USED_MIB, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL,
+};
 use crate::error::CoreError;
 
 /// Speculative decoding flags for a managed `llama-server` (`models.<key>.speculative`).
@@ -457,6 +459,8 @@ pub struct ResourcePolicyConfig {
     pub max_ram_pct: Option<u64>,
     /// Maximum swap usage (MiB) allowed before memory pressure trimming triggers.
     pub max_swap_used_mib: u64,
+    /// Memory-stall share (PSI `some avg10`, percent) that counts as pressure (`0` = PSI off).
+    pub max_mem_stall_pct: u8,
     /// Optional explicit list of logical CPU IDs for `wispd` + tools (`WISP_HARNESS_CPUS`).
     pub harness_cpus: Option<Vec<usize>>,
 }
@@ -468,6 +472,7 @@ impl Default for ResourcePolicyConfig {
             min_avail_ram_mib: None,
             max_ram_pct: None,
             max_swap_used_mib: DEFAULT_MAX_SWAP_USED_MIB,
+            max_mem_stall_pct: DEFAULT_MAX_MEM_STALL_PCT,
             harness_cpus: None,
         }
     }

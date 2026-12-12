@@ -210,8 +210,10 @@ pub struct LuaResourcesOverrides {
     pub min_avail_ram_mib: Option<u64>,
     /// Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
     pub max_ram_pct: Option<u64>,
-    /// Maximum swap usage (MiB) before triggering pressure trim.
+    /// Swap in use (MiB) that counts as pressure only when PSI is unavailable and RAM is thin.
     pub max_swap_used_mib: Option<u64>,
+    /// Memory-stall share (PSI `some avg10`, percent, `0..=100`) that counts as pressure.
+    pub max_mem_stall_pct: Option<u8>,
     /// Explicit logical CPU list pinned to `wispd` + tools.
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub harness_cpus: Option<Vec<usize>>,
@@ -559,8 +561,10 @@ pub struct LuaMachineSpec {
     pub keep_free_ram_mib: Option<u64>,
     /// Largest share (`10..=95` %) of available RAM that models may use.
     pub max_ram_pct: Option<u64>,
-    /// Swap use (MiB) above which wisp stops loading more models.
+    /// Swap in use (MiB) that counts as pressure only when PSI is unavailable and RAM is thin.
     pub max_swap_used_mib: Option<u64>,
+    /// Memory-stall share (PSI `some avg10`, percent, `0..=100`) that counts as pressure.
+    pub max_mem_stall_pct: Option<u8>,
     /// Upper bound on inference threads.
     pub max_threads: Option<usize>,
     /// Upper bound on any model's context window.
