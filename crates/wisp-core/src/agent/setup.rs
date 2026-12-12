@@ -1,14 +1,10 @@
 //! Initial session setup: IDE snapshot, git status, tool schemas, `PrefixManager`, and startup Lua hooks.
 
 use std::collections::BTreeSet;
-use std::path::Path;
-use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
-use tokio::time::timeout;
 use wisp_ide::DynIdeBridge;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
@@ -30,7 +26,6 @@ use crate::inference::{ChatMessage, InferenceProvider};
 use crate::lua_bridge::CoreSdkBridge;
 use crate::routing::RoleRegistry;
 use crate::store::ChatTurn;
-use crate::sysprobe::build_pinned_command_with_nice;
 use crate::tools::{ToolExecutor, build_tool_executor, tool_schemas_filtered};
 
 pub(super) struct PreparedSession {
@@ -121,13 +116,7 @@ where
     let has_lsp_diagnostics = initial_snap.is_some_and(|s| !s.diagnostics.is_empty());
     let initial_language_id = initial_snap.and_then(|s| s.language_id.clone());
     let nice_level = config.effective_nice_level();
-    let git_status = collect_git_status(&req.cwd, harness_cpus, nice_level).await;
-    let mut suffix = build_suffix(
-        &req.cwd,
-        git_status,
-        initial_snap,
-        config.ide.max_diagnostics,
-    );
+    let mut suffix = build_suffix(&req.cwd, initial_snap, config.ide.max_diagnostics);
 
     let mut tools = tool_schemas_filtered(
         profile.max_tools_exposed,
@@ -241,7 +230,6 @@ where
             HookEvent::OnContextPack,
             serde_json::json!({
                 "cwd": req.cwd,
-                "git_status": suffix.git_status,
                 "editor": suffix.editor_snapshot,
                 "diagnostics": suffix.diagnostics,
             }),
@@ -346,38 +334,4 @@ where
         compaction_timeout: std::time::Duration::from_secs(config.agent.compaction_timeout_secs),
         mem_latch: crate::sysprobe::PressureLatch::default(),
     })
-}
-
-async fn collect_git_status(
-    cwd: &str,
-    harness_cpus: &[usize],
-    nice_level: Option<i8>,
-) -> Option<String> {
-    if !Path::new(cwd).join(".git").exists() {
-        return None;
-    }
-    let mut std_cmd =
-        build_pinned_command_with_nice(std::ffi::OsStr::new("git"), harness_cpus, nice_level);
-    std_cmd
-        .args(["status", "--short"])
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut cmd = tokio::process::Command::from(std_cmd);
-    // A timed-out `git` must not outlive the call.
-    cmd.kill_on_drop(true);
-    let out = timeout(Duration::from_secs(2), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let trimmed: Vec<&str> = text.lines().take(20).collect();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.join("\n"))
-    }
 }

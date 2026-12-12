@@ -318,7 +318,6 @@ where
 
     let mut sfx = build_suffix(
         ctx.cwd,
-        None,
         verify_snap.as_ref(),
         ctx.config.ide.max_diagnostics,
     );
@@ -354,7 +353,6 @@ where
 
 pub(super) fn build_suffix(
     cwd: &str,
-    git_status: Option<String>,
     snap: Option<&EditorSnapshot>,
     max_diagnostics: usize,
 ) -> DynamicSuffixContext {
@@ -391,7 +389,6 @@ pub(super) fn build_suffix(
 
     DynamicSuffixContext {
         cwd: Some(cwd.to_string()),
-        git_status,
         editor_snapshot,
         diagnostics,
     }

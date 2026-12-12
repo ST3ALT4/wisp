@@ -118,6 +118,11 @@ impl Advisor {
             .map(|policy| (policy, b))
     }
 
+    /// Whether a failed call leaves its on-demand server to `after` instead of freeing it.
+    pub(super) const fn keep_on_error(&self) -> bool {
+        self.cfg.keep_on_error
+    }
+
     /// Current provider (shared handle).
     pub(super) fn provider(&self) -> Arc<dyn InferenceProvider> {
         Arc::clone(&self.provider)
@@ -172,7 +177,7 @@ impl Advisor {
     ) -> ChatRequest {
         ChatRequest {
             model: self.model.clone(),
-            messages: Arc::from(messages),
+            messages: Arc::new(messages.to_vec()),
             num_ctx,
             num_thread: self.num_thread,
             keep_alive: None,
@@ -248,7 +253,7 @@ impl Advisor {
 
         let req = ChatRequest {
             model: self.model.clone(),
-            messages: Arc::from(self.history.as_slice()),
+            messages: Arc::new(self.history.clone()),
             num_ctx: self.cfg.context_tokens.saturating_mul(4).clamp(8192, 32768),
             num_thread: self.num_thread,
             keep_alive: None,
@@ -419,6 +424,7 @@ mod tests {
             reasoning: ReasoningEffort::High,
             context_tokens: 4096,
             after: None,
+            keep_on_error: false,
             works_as: WorksAs::Thinker,
             max_steps: 8,
         }

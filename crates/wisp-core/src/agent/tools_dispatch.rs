@@ -327,6 +327,7 @@ where
     let acq = input
         .child_mgr
         .acquire_child(ChildAcquireRequest {
+            owner: input.session_id,
             child_id: ASSISTANT_CHILD_ID,
             role: "assistant",
             model: &model,
@@ -356,6 +357,7 @@ where
 async fn release_assistant_server<F>(
     input: &ToolDispatchInput<'_>,
     policy: ChildLifelinePolicy,
+    failed: bool,
     sess: &mut PreparedSession,
     emit: &mut F,
 ) -> Result<(), CoreError>
@@ -364,7 +366,7 @@ where
 {
     let ev = match input
         .child_mgr
-        .finish_child(ASSISTANT_CHILD_ID, policy)
+        .finish_child_as(Some(input.session_id), ASSISTANT_CHILD_ID, policy, failed)
         .await
     {
         Some(ChildFinishOutcome::Waiting { model, lifeline }) => AgentEvent::ChildWaiting {
@@ -418,9 +420,10 @@ where
     let result = advisor
         .consult(question, &sess.messages, input.inference_semaphore)
         .await;
+    let failed = result.is_err() && !advisor.keep_on_error();
     sess.advisor = Some(advisor);
     if let Some(policy) = lease {
-        release_assistant_server(input, policy, sess, emit).await?;
+        release_assistant_server(input, policy, failed, sess, emit).await?;
     }
     let outcome = result?;
     let mut advice = outcome.text;
@@ -514,9 +517,10 @@ where
         }
     };
     let result = run_worker_turns(input, &worker, task, files, sess, emit).await;
+    let failed = result.is_err() && !worker.keep_on_error();
     sess.advisor = Some(worker);
     if let Some(policy) = lease {
-        release_assistant_server(input, policy, sess, emit).await?;
+        release_assistant_server(input, policy, failed, sess, emit).await?;
     }
     let (report, stats) = result?;
 

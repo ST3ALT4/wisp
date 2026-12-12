@@ -15,7 +15,7 @@ use crate::config::WispConfig;
 use crate::config::parsers::parse_child_lifeline;
 use crate::context::budget::{apply_compaction, split_for_compaction, work_digest};
 use crate::error::CoreError;
-use crate::inference::{ChatRequest, CollectedTurn, collect_stream_events};
+use crate::inference::{ChatMessage, ChatRequest, CollectedTurn, collect_stream_events};
 use crate::routing::{MAIN_ROLE, TurnAssignment};
 use crate::sysprobe::{PressureLevel, classify_pressure, probe_memory_psi, probe_memory_snapshot};
 
@@ -85,7 +85,16 @@ where
         }
     }
 
-    compact_history(session_id, lua_worker, sess, 4, false, true, emit).await
+    compact_history(session_id, lua_worker, sess, 4, false, true, emit).await?;
+    // Last line of defence: one oversized prompt or tool result must not exceed the window.
+    let shrunk = sess.budgeter.fit_to_window(&mut sess.messages);
+    if shrunk > 0 {
+        tracing::info!(
+            shrunk,
+            "shrunk oversized messages to fit the context window"
+        );
+    }
+    Ok(())
 }
 
 /// Fold older turns into one summary message when the budget says so (or `force`).
@@ -312,6 +321,7 @@ struct ChildLease {
     child_id: String,
     started_at: Instant,
     lifeline: ChildLifelinePolicy,
+    keep_on_error: bool,
 }
 
 /// Run one turn on `main`, or on whichever role Lua's `on_route` picks.
@@ -369,9 +379,11 @@ where
         sess.log_events.push(ev_del);
     }
 
+    // Lend the history to the request instead of copying it every step; it comes back below.
+    let history = Arc::new(std::mem::take(&mut sess.messages));
     let chat_req = ChatRequest {
         model: assignment.model.clone(),
-        messages: Arc::from(sess.messages.as_slice()),
+        messages: Arc::clone(&history),
         num_ctx: sess.budgeter.max_num_ctx(),
         num_thread: assignment.num_thread,
         keep_alive: None,
@@ -390,11 +402,21 @@ where
     };
 
     let permit = match assignment.gate.as_ref() {
-        Some(gate) => Some(
-            gate.acquire()
-                .await
-                .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?,
-        ),
+        Some(gate) => match gate.acquire().await {
+            Ok(p) => Some(p),
+            Err(_) => {
+                drop(chat_req);
+                if let Some(lease) = lease {
+                    let _ =
+                        finish_role_server(&input, lease, &assignment.model, "", true, sess, emit)
+                            .await;
+                }
+                sess.messages = reclaim_history(history);
+                return Err(CoreError::Internal(
+                    "inference semaphore closed".to_string(),
+                ));
+            }
+        },
         None => None,
     };
     let sid = input.session_id;
@@ -403,13 +425,15 @@ where
         Err(e) => Err(e),
     };
     drop(permit);
+    sess.messages = reclaim_history(history);
     let collected = match streamed {
         Ok(c) => c,
         Err(e) => {
             // Still hand the leased role server back so its lifeline applies; a failed
             // stream must not leave it running forever.
             if let Some(lease) = lease {
-                let _ = finish_role_server(&input, lease, &assignment.model, "", sess, emit).await;
+                let _ = finish_role_server(&input, lease, &assignment.model, "", true, sess, emit)
+                    .await;
             }
             return Err(e);
         }
@@ -421,12 +445,18 @@ where
             lease,
             &assignment.model,
             &collected.text,
+            false,
             sess,
             emit,
         )
         .await?;
     }
     Ok((assignment.role, collected))
+}
+
+/// Take the history back from a finished request; copies only if a provider task still holds it.
+fn reclaim_history(history: Arc<Vec<ChatMessage>>) -> Vec<ChatMessage> {
+    Arc::try_unwrap(history).unwrap_or_else(|shared| (*shared).clone())
 }
 
 /// Start (or reuse) the routed role's own server when wisp manages it on demand.
@@ -498,6 +528,7 @@ where
     let acq = input
         .child_mgr
         .acquire_child(ChildAcquireRequest {
+            owner: input.session_id,
             child_id: &child_id,
             role: &role.name,
             model: &assignment.model,
@@ -524,6 +555,7 @@ where
         child_id: acq.child_id,
         started_at: Instant::now(),
         lifeline,
+        keep_on_error: role.keep_on_error,
     }))
 }
 
@@ -533,6 +565,7 @@ async fn finish_role_server<F>(
     lease: ChildLease,
     model: &str,
     output_text: &str,
+    failed: bool,
     sess: &mut PreparedSession,
     emit: &mut F,
 ) -> Result<(), CoreError>
@@ -543,6 +576,7 @@ where
         child_id,
         started_at,
         mut lifeline,
+        keep_on_error,
     } = lease;
     if let Some(worker) = input.lua_worker
         && worker.has_hook(HookEvent::OnChildDone)
@@ -570,7 +604,16 @@ where
         lifeline = parse_child_lifeline(action, ttl);
     }
 
-    let ev = match input.child_mgr.finish_child(&child_id, lifeline).await {
+    let ev = match input
+        .child_mgr
+        .finish_child_as(
+            Some(input.session_id),
+            &child_id,
+            lifeline,
+            failed && !keep_on_error,
+        )
+        .await
+    {
         Some(ChildFinishOutcome::Waiting { model, lifeline }) => AgentEvent::ChildWaiting {
             session_id: input.session_id.to_string(),
             child_id,

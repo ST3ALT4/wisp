@@ -517,6 +517,7 @@ mod tests {
             reasoning: wisp_proto::ReasoningEffort::High,
             context_tokens: 4096,
             after: None,
+            keep_on_error: false,
             works_as: wisp_proto::WorksAs::Thinker,
             max_steps: 8,
         }
@@ -2085,7 +2086,8 @@ end)
             dir.path().join("AGENTS.md"),
             "# Rules\nALWAYS-RUN-CARGO-FMT before finishing.\n",
         )?;
-        let cfg = WispConfig::default();
+        let mut cfg = WispConfig::default();
+        cfg.prompt.instruction_files = Some(vec!["AGENTS.md".to_string()]);
         let model = ModelProfile {
             name: "coder".to_string(),
             backend: BackendKind::Mock,
