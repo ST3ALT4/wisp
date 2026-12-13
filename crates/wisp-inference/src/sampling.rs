@@ -2,8 +2,8 @@
 
 use wisp_proto::{ReasoningEffort, SamplingParams};
 
-use crate::config::SamplingProfilesConfig;
-use crate::inference::ChatMessage;
+use crate::ChatMessage;
+use wisp_config::SamplingProfilesConfig;
 
 /// Sampling parameters for `effort`, with the Lua `sampling` profile overrides applied.
 #[must_use]

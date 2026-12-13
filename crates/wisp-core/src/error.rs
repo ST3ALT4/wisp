@@ -92,3 +92,19 @@ impl From<wisp_store::StoreError> for CoreError {
         }
     }
 }
+
+impl From<wisp_inference::InferenceError> for CoreError {
+    fn from(err: wisp_inference::InferenceError) -> Self {
+        use wisp_inference::InferenceError as E;
+        match err {
+            E::Config(msg) => Self::Config(msg),
+            E::Backend(msg) => Self::Inference(msg),
+            E::Http(msg) => Self::Http(msg),
+            E::Internal(msg) => Self::Internal(msg),
+            E::Protocol(e) => Self::Protocol(e),
+            E::Json(e) => Self::Json(e),
+            E::Io(e) => Self::Io(e),
+            E::ConfigResolve(e) => e.into(),
+        }
+    }
+}

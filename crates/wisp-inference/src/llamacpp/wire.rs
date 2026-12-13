@@ -5,8 +5,8 @@ use serde::Deserialize;
 use wisp_proto::BackendKind;
 
 use super::super::openai::{OpenAiChatRequest, build_openai_payload};
-use crate::config::BackendCapabilitiesConfig;
-use crate::inference::ChatRequest;
+use crate::ChatRequest;
+use wisp_config::BackendCapabilitiesConfig;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct LlamaModelsResponse {
@@ -56,9 +56,9 @@ pub(super) fn parse_llama_sse_line(
     model_name: &str,
     started: std::time::Instant,
     ttft_ms: &mut Option<u64>,
-    tool_acc: &mut crate::inference::openai_sse::ToolCallAccumulator,
-) -> Result<Vec<crate::inference::openai_sse::SseOutcome>, crate::error::CoreError> {
-    crate::inference::openai_sse::parse_sse_line(
+    tool_acc: &mut crate::openai_sse::ToolCallAccumulator,
+) -> Result<Vec<crate::openai_sse::SseOutcome>, crate::InferenceError> {
+    crate::openai_sse::parse_sse_line(
         line,
         model_name,
         BackendKind::LlamaCpp,

@@ -603,7 +603,7 @@ where
             .await
             .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?;
         let rx = worker.provider().stream_chat(req).await?;
-        let collected = collect_stream_events(rx, |_| Ok(())).await?;
+        let collected = collect_stream_events(rx, |_| Ok::<(), CoreError>(())).await?;
         drop(permit);
         stats = collected.stats.or(stats);
 

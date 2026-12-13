@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use tokio::process::Child;
 use wisp_proto::BackendKind;
 
-use crate::config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list};
-use crate::error::CoreError;
-use crate::inference::local_http::LocalHttpClient;
-use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config};
+use crate::InferenceError;
+use crate::local_http::LocalHttpClient;
+use wisp_config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list};
+use wisp_sysprobe::{compute_adaptive_profile, probe_host_for_config};
 
 /// Resolved launch specification (`program`, `args`, `endpoint`) for a managed backend process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,12 +35,12 @@ pub enum ServerTarget<'a> {
 pub fn resolve_backend_launch_spec(
     config: &WispConfig,
     target: ServerTarget<'_>,
-) -> Result<LlamaLaunchSpec, CoreError> {
+) -> Result<LlamaLaunchSpec, InferenceError> {
     let backend_cfg = match target {
         ServerTarget::Model(key) if config.role_keys.main.as_deref() != Some(key) => {
             config.model_endpoints.get(key).ok_or_else(|| {
                 let have: Vec<&str> = config.model_endpoints.keys().map(String::as_str).collect();
-                CoreError::Config(format!(
+                InferenceError::Config(format!(
                     "no models.{key} in init.lua (have: {})",
                     if have.is_empty() {
                         "none".to_string()
@@ -59,12 +59,12 @@ pub fn resolve_backend_launch_spec(
 pub fn launch_spec_for(
     config: &WispConfig,
     backend_cfg: &BackendConfig,
-) -> Result<LlamaLaunchSpec, CoreError> {
+) -> Result<LlamaLaunchSpec, InferenceError> {
     if backend_cfg.exec.cmd.is_none()
         && backend_cfg.llama.model.is_none()
         && let Some(url) = backend_cfg.url.as_deref()
     {
-        return Err(CoreError::Config(format!(
+        return Err(InferenceError::Config(format!(
             "this model is served by {url}; wisp only starts models declared with `file = ...`"
         )));
     }
@@ -78,7 +78,7 @@ pub fn launch_spec_for(
     }
 
     if backend_cfg.kind != BackendKind::LlamaCpp {
-        return Err(CoreError::Config(format!(
+        return Err(InferenceError::Config(format!(
             "backend kind '{}' requires `exec.cmd` in init.lua to launch or manage its server process",
             backend_cfg.kind
         )));
@@ -141,12 +141,12 @@ pub async fn backend_healthy(backend: &BackendConfig) -> bool {
 /// Start `backend`'s server and wait until it is healthy (see [`ready_timeout`]).
 ///
 /// # Errors
-/// Returns [`CoreError`] if the launch spec is invalid, the process exits early, or it never
+/// Returns [`InferenceError`] if the launch spec is invalid, the process exits early, or it never
 /// becomes healthy in time.
 pub async fn start_managed_server(
     config: &WispConfig,
     backend: &BackendConfig,
-) -> Result<ManagedServer, CoreError> {
+) -> Result<ManagedServer, InferenceError> {
     let spec = launch_spec_for(config, backend)?;
     if let Some(warning) = parallel_slot_warning(config, backend) {
         tracing::warn!("{warning}");
@@ -166,14 +166,14 @@ pub async fn start_managed_server(
     }
     let child = cmd
         .spawn()
-        .map_err(|e| CoreError::Inference(format!("cannot start `{}`: {e}", spec.program)))?;
+        .map_err(|e| InferenceError::Backend(format!("cannot start `{}`: {e}", spec.program)))?;
     let pid = child.id();
     let mut server = ManagedServer { child, pid };
 
     let deadline = Instant::now() + ready_timeout(backend);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = server.child.try_wait() {
-            return Err(CoreError::Inference(format!(
+            return Err(InferenceError::Backend(format!(
                 "`{}` exited early with {status}",
                 spec.program
             )));
@@ -184,7 +184,7 @@ pub async fn start_managed_server(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     server.stop().await;
-    Err(CoreError::Inference(format!(
+    Err(InferenceError::Backend(format!(
         "timed out waiting for `{}` at {}",
         spec.program, spec.endpoint
     )))
@@ -344,9 +344,9 @@ pub fn cpu_mask_hex(cpus: &[usize]) -> String {
 pub fn build_llama_server_argv(
     cfg: &LlamaServerConfig,
     place: &ServerPlacement,
-) -> Result<(String, Vec<String>), CoreError> {
+) -> Result<(String, Vec<String>), InferenceError> {
     let model = cfg.model.as_deref().ok_or_else(|| {
-        CoreError::Config(
+        InferenceError::Config(
             "no GGUF to load: set `file = \"/path/model.gguf\"` on the model in init.lua"
                 .to_string(),
         )
@@ -420,7 +420,7 @@ pub fn build_llama_server_argv(
         };
         for k in kind.split(',') {
             if !SPEC_TYPES.contains(&k.trim()) {
-                return Err(CoreError::Config(format!(
+                return Err(InferenceError::Config(format!(
                     "speculative.type = \"{k}\": expected one of {}",
                     SPEC_TYPES.join(", ")
                 )));
@@ -428,7 +428,7 @@ pub fn build_llama_server_argv(
         }
         let uses_draft = kind.split(',').any(|k| k.trim().starts_with("draft"));
         if uses_draft && sp.draft.is_none() && kind.contains("draft-simple") {
-            return Err(CoreError::Config(
+            return Err(InferenceError::Config(
                 "speculative.type = \"draft-simple\" needs `draft = \"/path/draft.gguf\"`"
                     .to_string(),
             ));
@@ -499,7 +499,7 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::SpeculativeConfig;
+    use wisp_config::SpeculativeConfig;
 
     fn base_cfg() -> LlamaServerConfig {
         let mut cfg = LlamaServerConfig::primary_default();
@@ -570,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_pass_tuned_flags_and_overrides_drop_them() -> Result<(), CoreError> {
+    fn defaults_pass_tuned_flags_and_overrides_drop_them() -> Result<(), InferenceError> {
         let mut cfg = LlamaServerConfig::primary_default();
         cfg.model = Some("/m/3b.gguf".to_string());
         let (_, args) = build_llama_server_argv(&cfg, &hybrid_placement())?;
@@ -597,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_placement_splits_decode_and_prefill_cores() -> Result<(), CoreError> {
+    fn hybrid_placement_splits_decode_and_prefill_cores() -> Result<(), InferenceError> {
         let (prog, args) = build_llama_server_argv(&base_cfg(), &hybrid_placement())?;
         if cfg!(target_os = "linux") {
             assert_eq!(prog, "taskset");
@@ -625,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn speculative_flags_follow_type() -> Result<(), CoreError> {
+    fn speculative_flags_follow_type() -> Result<(), InferenceError> {
         let mut cfg = base_cfg();
         cfg.load_mode = Some("mlock".to_string());
         cfg.poll = Some(0);

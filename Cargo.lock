@@ -1332,15 +1332,9 @@ name = "wisp-core"
 version = "0.1.3"
 dependencies = [
  "async-trait",
- "bytes",
  "dirs",
  "futures-util",
- "http",
- "http-body-util",
  "hyper",
- "hyper-rustls",
- "hyper-util",
- "rustls",
  "serde",
  "serde_json",
  "sysinfo",
@@ -1348,11 +1342,11 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "tower-service",
  "tracing",
  "uuid",
  "wisp-config",
  "wisp-ide",
+ "wisp-inference",
  "wisp-lua",
  "wisp-proto",
  "wisp-store",
@@ -1370,6 +1364,30 @@ dependencies = [
  "thiserror",
  "tokio",
  "wisp-proto",
+]
+
+[[package]]
+name = "wisp-inference"
+version = "0.1.3"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower-service",
+ "tracing",
+ "wisp-config",
+ "wisp-proto",
+ "wisp-sysprobe",
 ]
 
 [[package]]

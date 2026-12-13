@@ -12,8 +12,8 @@ use wisp_proto::{BackendKind, ModelClass, ModelProfile, ReasoningEffort};
 use super::local_http::LocalHttpClient;
 use super::openai_sse::spawn_openai_sse_stream;
 use super::{ChatMessage, ChatRequest, InferenceProvider, StreamEvent, estimate_params_billions};
-use crate::config::BackendCapabilitiesConfig;
-use crate::error::CoreError;
+use crate::InferenceError;
+use wisp_config::BackendCapabilitiesConfig;
 
 /// Configuration parameters customizing [`OpenAiProvider`] endpoint paths and dialect behavior.
 #[derive(Debug, Clone)]
@@ -55,7 +55,7 @@ pub struct OpenAiProvider {
 
 impl OpenAiProvider {
     /// Construct an OpenAI-compatible provider with default paths and no custom headers.
-    pub fn new(base_url: impl Into<String>) -> Result<Self, CoreError> {
+    pub fn new(base_url: impl Into<String>) -> Result<Self, InferenceError> {
         Self::with_options(base_url, OpenAiProviderOptions::default())
     }
 
@@ -63,7 +63,7 @@ impl OpenAiProvider {
     pub fn with_options(
         base_url: impl Into<String>,
         opts: OpenAiProviderOptions,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, InferenceError> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let client =
             LocalHttpClient::with_headers(&base_url, Duration::from_secs(5), &opts.headers)?;
@@ -75,7 +75,7 @@ impl OpenAiProvider {
     }
 
     /// Probe the configured health endpoint for readiness.
-    pub async fn health_check(&self) -> Result<bool, CoreError> {
+    pub async fn health_check(&self) -> Result<bool, InferenceError> {
         Ok(self
             .client
             .get_bytes(&self.opts.health_path, Duration::from_secs(2))
@@ -94,7 +94,7 @@ impl InferenceProvider for OpenAiProvider {
         &self.base_url
     }
 
-    async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError> {
+    async fn discover_models(&self) -> Result<Vec<ModelProfile>, InferenceError> {
         let supports_tools = self.opts.capabilities.supports_tools;
         match self
             .client
@@ -142,7 +142,7 @@ impl InferenceProvider for OpenAiProvider {
     async fn stream_chat(
         &self,
         req: ChatRequest,
-    ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError> {
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, InferenceError>>, InferenceError> {
         let body_bytes = {
             let payload = build_openai_payload(&req, &self.opts.capabilities, true, None);
             serde_json::to_vec(&payload)?
@@ -159,7 +159,7 @@ impl InferenceProvider for OpenAiProvider {
         ))
     }
 
-    async fn warmup(&self, req: ChatRequest) -> Result<(), CoreError> {
+    async fn warmup(&self, req: ChatRequest) -> Result<(), InferenceError> {
         let body_bytes = {
             let payload = build_openai_payload(&req, &self.opts.capabilities, false, Some(1));
             serde_json::to_vec(&payload)?
@@ -422,7 +422,7 @@ mod tests {
     use wisp_proto::SamplingParams;
 
     use super::*;
-    use crate::inference::collect_stream_events;
+    use crate::collect_stream_events;
 
     #[test]
     fn strict_openai_payload_omits_llama_extensions_by_default()
@@ -547,7 +547,7 @@ mod tests {
                 chat_template_kwargs: BTreeMap::new(),
             })
             .await?;
-        let turn = collect_stream_events(rx, |_| Ok(())).await?;
+        let turn = collect_stream_events(rx, |_| Ok::<(), InferenceError>(())).await?;
         assert_eq!(turn.reasoning, "plan");
         assert_eq!(turn.text, "hi");
         assert_eq!(turn.stats.as_ref().map(|s| s.prompt_tokens), Some(10));

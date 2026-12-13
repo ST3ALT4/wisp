@@ -20,8 +20,8 @@ use wire::{LlamaModelsResponse, LlamaPropsResponse, build_llama_payload};
 use super::local_http::LocalHttpClient;
 use super::openai_sse::spawn_openai_sse_stream;
 use super::{ChatRequest, InferenceProvider, StreamEvent, estimate_params_billions};
-use crate::config::BackendCapabilitiesConfig;
-use crate::error::CoreError;
+use crate::InferenceError;
+use wisp_config::BackendCapabilitiesConfig;
 
 /// Optional path, header, and capability overrides for [`LlamaCppProvider`].
 #[derive(Debug, Clone)]
@@ -67,7 +67,7 @@ pub struct LlamaCppProvider {
 
 impl LlamaCppProvider {
     /// Construct a `llama-server` provider backed by a persistent keep-alive `hyper` connection pool.
-    pub fn new(base_url: impl Into<String>) -> Result<Self, CoreError> {
+    pub fn new(base_url: impl Into<String>) -> Result<Self, InferenceError> {
         Self::with_options(base_url, LlamaCppProviderOptions::default())
     }
 
@@ -75,7 +75,7 @@ impl LlamaCppProvider {
     pub fn with_options(
         base_url: impl Into<String>,
         opts: LlamaCppProviderOptions,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, InferenceError> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let client =
             LocalHttpClient::with_headers(&base_url, Duration::from_secs(5), &opts.headers)?;
@@ -87,7 +87,7 @@ impl LlamaCppProvider {
     }
 
     /// Probe `/health` on `llama-server` to check readiness during managed launch.
-    pub async fn health_check(&self) -> Result<bool, CoreError> {
+    pub async fn health_check(&self) -> Result<bool, InferenceError> {
         Ok(self
             .client
             .get_bytes(&self.opts.health_path, Duration::from_secs(2))
@@ -115,7 +115,7 @@ impl InferenceProvider for LlamaCppProvider {
         &self.base_url
     }
 
-    async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError> {
+    async fn discover_models(&self) -> Result<Vec<ModelProfile>, InferenceError> {
         let body = self
             .client
             .get_bytes(&self.opts.models_path, Duration::from_secs(8))
@@ -169,7 +169,7 @@ impl InferenceProvider for LlamaCppProvider {
     async fn stream_chat(
         &self,
         req: ChatRequest,
-    ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError> {
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, InferenceError>>, InferenceError> {
         let body_bytes = {
             let payload = build_llama_payload(&req, &self.opts.capabilities, true, None);
             serde_json::to_vec(&payload)?
@@ -186,7 +186,7 @@ impl InferenceProvider for LlamaCppProvider {
         ))
     }
 
-    async fn warmup(&self, req: ChatRequest) -> Result<(), CoreError> {
+    async fn warmup(&self, req: ChatRequest) -> Result<(), InferenceError> {
         let body_bytes = {
             let payload = build_llama_payload(&req, &self.opts.capabilities, false, Some(1));
             serde_json::to_vec(&payload)?
@@ -198,7 +198,7 @@ impl InferenceProvider for LlamaCppProvider {
         Ok(())
     }
 
-    async fn erase_slot(&self, slot_id: i32) -> Result<(), CoreError> {
+    async fn erase_slot(&self, slot_id: i32) -> Result<(), InferenceError> {
         let path = format!("/slots/{slot_id}?action=erase");
         let _ = self
             .client
@@ -207,7 +207,7 @@ impl InferenceProvider for LlamaCppProvider {
         Ok(())
     }
 
-    async fn unload_model(&self, model: &str) -> Result<(), CoreError> {
+    async fn unload_model(&self, model: &str) -> Result<(), InferenceError> {
         let body = serde_json::to_vec(&serde_json::json!({ "model": model }))?;
         let _ = self
             .client
@@ -227,9 +227,9 @@ mod tests {
 
     use super::wire::parse_llama_sse_line;
     use super::*;
-    use crate::config::LlamaServerConfig;
-    use crate::inference::openai_sse::{SseOutcome, ToolCallAccumulator};
-    use crate::inference::{ChatMessage, pre_serialize_tools};
+    use crate::openai_sse::{SseOutcome, ToolCallAccumulator};
+    use crate::{ChatMessage, pre_serialize_tools};
+    use wisp_config::LlamaServerConfig;
 
     #[test]
     fn parses_llamacpp_sse_reasoning_tool_calls_timings_and_done()

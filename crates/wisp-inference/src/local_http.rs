@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tower_service::Service;
 
-use crate::error::CoreError;
+use crate::InferenceError;
 
 /// Maximum buffered one-shot JSON response size (`4 MiB`).
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -169,7 +169,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// A failed request, with whether trying again could help.
 struct SendFailure {
-    err: CoreError,
+    err: InferenceError,
     retryable: bool,
     retry_after: Option<Duration>,
 }
@@ -190,7 +190,7 @@ impl std::fmt::Debug for LocalHttpClient {
 
 impl LocalHttpClient {
     /// Parse a local/remote `http://host:port[/prefix]`, `https://host[/prefix]`, or `unix:///path/to.sock` endpoint.
-    pub fn new(base_url: &str, connect_timeout: Duration) -> Result<Self, CoreError> {
+    pub fn new(base_url: &str, connect_timeout: Duration) -> Result<Self, InferenceError> {
         Self::with_headers(base_url, connect_timeout, &BTreeMap::new())
     }
 
@@ -199,7 +199,7 @@ impl LocalHttpClient {
         base_url: &str,
         connect_timeout: Duration,
         headers: &BTreeMap<String, String>,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, InferenceError> {
         let parsed_headers = compile_headers(headers)?;
         let trimmed = base_url.trim().trim_end_matches('/');
 
@@ -208,7 +208,7 @@ impl LocalHttpClient {
             .or_else(|| trimmed.strip_prefix("http+unix://"))
         {
             if sock.is_empty() {
-                return Err(CoreError::Config("empty unix socket path".to_string()));
+                return Err(InferenceError::Config("empty unix socket path".to_string()));
             }
             let endpoint = EndpointKind::Unix {
                 base_path: String::new(),
@@ -235,17 +235,17 @@ impl LocalHttpClient {
         } else if trimmed.starts_with("http://") {
             "http"
         } else {
-            return Err(CoreError::Config(format!(
+            return Err(InferenceError::Config(format!(
                 "unsupported scheme in '{trimmed}' (expected http://, https://, or unix://)"
             )));
         };
 
         let uri: Uri = trimmed
             .parse()
-            .map_err(|e| CoreError::Config(format!("invalid URL '{trimmed}': {e}")))?;
+            .map_err(|e| InferenceError::Config(format!("invalid URL '{trimmed}': {e}")))?;
         let authority = uri
             .authority()
-            .ok_or_else(|| CoreError::Config(format!("missing host/port in '{trimmed}'")))?
+            .ok_or_else(|| InferenceError::Config(format!("missing host/port in '{trimmed}'")))?
             .as_str()
             .to_string();
         let base_path = match uri.path() {
@@ -283,10 +283,14 @@ impl LocalHttpClient {
     }
 
     /// Perform a bounded HTTP `GET` returning raw response bytes.
-    pub async fn get_bytes(&self, path: &str, req_timeout: Duration) -> Result<Vec<u8>, CoreError> {
+    pub async fn get_bytes(
+        &self,
+        path: &str,
+        req_timeout: Duration,
+    ) -> Result<Vec<u8>, InferenceError> {
         timeout(req_timeout, self.request_bytes(Method::GET, path, None))
             .await
-            .map_err(|_| CoreError::Http(format!("GET {path} timed out")))?
+            .map_err(|_| InferenceError::Http(format!("GET {path} timed out")))?
     }
 
     /// Perform a bounded HTTP `POST` with JSON bytes, returning raw response bytes.
@@ -295,13 +299,13 @@ impl LocalHttpClient {
         path: &str,
         body: &[u8],
         req_timeout: Duration,
-    ) -> Result<Vec<u8>, CoreError> {
+    ) -> Result<Vec<u8>, InferenceError> {
         timeout(
             req_timeout,
             self.request_bytes(Method::POST, path, Some(body)),
         )
         .await
-        .map_err(|_| CoreError::Http(format!("POST {path} timed out")))?
+        .map_err(|_| InferenceError::Http(format!("POST {path} timed out")))?
     }
 
     /// Replace the retry and stall rules used by [`Self::post_json_stream`].
@@ -316,7 +320,7 @@ impl LocalHttpClient {
         &self,
         path: &str,
         body: &[u8],
-    ) -> Result<mpsc::Receiver<Result<Bytes, CoreError>>, CoreError> {
+    ) -> Result<mpsc::Receiver<Result<Bytes, InferenceError>>, InferenceError> {
         let policy = self.stream_policy;
         let mut attempt = 0u32;
         let resp = loop {
@@ -350,7 +354,7 @@ impl LocalHttpClient {
             loop {
                 let Ok(next) = timeout(wait, body_stream.frame()).await else {
                     let _ = tx
-                        .send(Err(CoreError::Http(format!(
+                        .send(Err(InferenceError::Http(format!(
                             "inference stream stalled: no data for {}s",
                             wait.as_secs()
                         ))))
@@ -371,7 +375,7 @@ impl LocalHttpClient {
                         }
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(CoreError::Http(err.to_string()))).await;
+                        let _ = tx.send(Err(InferenceError::Http(err.to_string()))).await;
                         return;
                     }
                 }
@@ -386,7 +390,7 @@ impl LocalHttpClient {
         method: Method,
         path: &str,
         body: Option<&[u8]>,
-    ) -> Result<Vec<u8>, CoreError> {
+    ) -> Result<Vec<u8>, InferenceError> {
         let resp = self.send_request(method, path, body).await?;
         collect_bounded_body(resp.into_body(), MAX_BODY_BYTES).await
     }
@@ -396,7 +400,7 @@ impl LocalHttpClient {
         method: Method,
         path: &str,
         body: Option<&[u8]>,
-    ) -> Result<hyper::Response<Incoming>, CoreError> {
+    ) -> Result<hyper::Response<Incoming>, InferenceError> {
         self.send_classified(method, path, body)
             .await
             .map_err(|f| f.err)
@@ -409,7 +413,7 @@ impl LocalHttpClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<hyper::Response<Incoming>, SendFailure> {
-        let fatal = |err: CoreError| SendFailure {
+        let fatal = |err: InferenceError| SendFailure {
             err,
             retryable: false,
             retry_after: None,
@@ -430,7 +434,7 @@ impl LocalHttpClient {
             None => Either::Left(Empty::new()),
         };
         let req = builder.body(req_body).map_err(|e| {
-            fatal(CoreError::Http(format!(
+            fatal(InferenceError::Http(format!(
                 "failed building request for {path}: {e}"
             )))
         })?;
@@ -441,7 +445,7 @@ impl LocalHttpClient {
             PoolClient::Unix(client) => client.request(req).await,
         }
         .map_err(|e| SendFailure {
-            err: CoreError::Http(e.to_string()),
+            err: InferenceError::Http(e.to_string()),
             retryable: true,
             retry_after: None,
         })?;
@@ -459,7 +463,7 @@ impl LocalHttpClient {
                 .unwrap_or_default();
             let preview = String::from_utf8_lossy(&err_bytes);
             return Err(SendFailure {
-                err: CoreError::Inference(format!(
+                err: InferenceError::Backend(format!(
                     "backend returned HTTP {}: {}",
                     status.as_u16(),
                     preview.trim()
@@ -473,7 +477,7 @@ impl LocalHttpClient {
         Ok(resp)
     }
 
-    fn build_uri(&self, path: &str) -> Result<Uri, CoreError> {
+    fn build_uri(&self, path: &str) -> Result<Uri, InferenceError> {
         let norm_path = if path.starts_with('/') {
             path.to_string()
         } else {
@@ -489,32 +493,33 @@ impl LocalHttpClient {
             }
         };
         raw.parse::<Uri>()
-            .map_err(|e| CoreError::Http(format!("invalid request URI '{raw}': {e}")))
+            .map_err(|e| InferenceError::Http(format!("invalid request URI '{raw}': {e}")))
     }
 }
 
 fn compile_headers(
     headers: &BTreeMap<String, String>,
-) -> Result<Vec<(HeaderName, HeaderValue)>, CoreError> {
+) -> Result<Vec<(HeaderName, HeaderValue)>, InferenceError> {
     let mut out = Vec::with_capacity(headers.len());
     for (k, v) in headers {
         let name = HeaderName::from_bytes(k.trim().as_bytes())
-            .map_err(|e| CoreError::Config(format!("invalid HTTP header name '{k}': {e}")))?;
-        let val = HeaderValue::from_str(v.trim())
-            .map_err(|e| CoreError::Config(format!("invalid HTTP header value for '{k}': {e}")))?;
+            .map_err(|e| InferenceError::Config(format!("invalid HTTP header name '{k}': {e}")))?;
+        let val = HeaderValue::from_str(v.trim()).map_err(|e| {
+            InferenceError::Config(format!("invalid HTTP header value for '{k}': {e}"))
+        })?;
         out.push((name, val));
     }
     Ok(out)
 }
 
-async fn collect_bounded_body(body: Incoming, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+async fn collect_bounded_body(body: Incoming, max_bytes: usize) -> Result<Vec<u8>, InferenceError> {
     let mut out = Vec::new();
     let mut stream = std::pin::pin!(body);
     while let Some(frame_res) = stream.frame().await {
-        let frame = frame_res.map_err(|e| CoreError::Http(e.to_string()))?;
+        let frame = frame_res.map_err(|e| InferenceError::Http(e.to_string()))?;
         if let Ok(chunk) = frame.into_data() {
             if out.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(CoreError::Http(format!(
+                return Err(InferenceError::Http(format!(
                     "response body exceeded {max_bytes} byte cap"
                 )));
             }
@@ -665,7 +670,7 @@ mod tests {
         );
 
         let err = LocalHttpClient::new("ftp://example.com:8080", Duration::from_secs(2));
-        assert!(matches!(err, Err(CoreError::Config(_))));
+        assert!(matches!(err, Err(InferenceError::Config(_))));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -730,7 +735,9 @@ mod tests {
         Ok(())
     }
 
-    async fn drain(mut rx: mpsc::Receiver<Result<Bytes, CoreError>>) -> Result<String, CoreError> {
+    async fn drain(
+        mut rx: mpsc::Receiver<Result<Bytes, InferenceError>>,
+    ) -> Result<String, InferenceError> {
         let mut out = String::new();
         while let Some(chunk) = rx.recv().await {
             out.push_str(&String::from_utf8_lossy(&chunk?));

@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use wisp_proto::{BackendKind, InferenceStats};
 
 use super::{MAX_STREAM_LINE_BYTES, StreamEvent, ToolCall, for_each_complete_line};
-use crate::error::CoreError;
+use crate::InferenceError;
 
 #[derive(Debug, Default)]
 struct PartialToolCall {
@@ -157,7 +157,7 @@ pub fn parse_sse_line(
     started: Instant,
     ttft_ms: &mut Option<u64>,
     tool_acc: &mut ToolCallAccumulator,
-) -> Result<Vec<SseOutcome>, CoreError> {
+) -> Result<Vec<SseOutcome>, InferenceError> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(':') {
         return Ok(Vec::new());
@@ -248,10 +248,10 @@ pub fn parse_sse_line(
 /// Spawn a bounded background task decoding raw HTTP SSE chunks into [`StreamEvent`]s.
 #[must_use]
 pub fn spawn_openai_sse_stream(
-    mut stream: mpsc::Receiver<Result<Bytes, CoreError>>,
+    mut stream: mpsc::Receiver<Result<Bytes, InferenceError>>,
     model_name: String,
     backend_kind: BackendKind,
-) -> mpsc::Receiver<Result<StreamEvent, CoreError>> {
+) -> mpsc::Receiver<Result<StreamEvent, InferenceError>> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let started = Instant::now();

@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use wisp_proto::{ChildLifelinePolicy, ChildStatus};
 
-use crate::config::{BackendConfig, WispConfig};
-use crate::error::CoreError;
-use crate::inference::InferenceProvider;
-use crate::inference::llamacpp::{ManagedServer, backend_healthy, start_managed_server};
+use crate::InferenceError;
+use crate::InferenceProvider;
+use crate::llamacpp::{ManagedServer, backend_healthy, start_managed_server};
+use wisp_config::{BackendConfig, WispConfig};
 
 /// Outcome of releasing or parking a child model after a completed turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,11 +111,11 @@ impl ChildLifecycleManager {
     /// Acquire `req.child_id` (starting its server if needed) and register a lease.
     ///
     /// # Errors
-    /// Returns [`CoreError`] when the role's managed server cannot be started.
+    /// Returns [`InferenceError`] when the role's managed server cannot be started.
     pub async fn acquire_child(
         &self,
         req: ChildAcquireRequest<'_>,
-    ) -> Result<AcquiredChild, CoreError> {
+    ) -> Result<AcquiredChild, InferenceError> {
         let child_id = req.child_id;
         {
             let mut guard = self.entries.lock().await;
@@ -422,7 +422,7 @@ mod tests {
     use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
     use super::*;
-    use crate::inference::{ChatRequest, StreamEvent};
+    use crate::{ChatRequest, StreamEvent};
 
     type SlotLog = Arc<StdMutex<Vec<i32>>>;
     type ModelLog = Arc<StdMutex<Vec<String>>>;
@@ -459,7 +459,7 @@ mod tests {
             &self.base_url
         }
 
-        async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError> {
+        async fn discover_models(&self) -> Result<Vec<ModelProfile>, InferenceError> {
             Ok(vec![ModelProfile {
                 name: "child:0.6b".to_string(),
                 backend: BackendKind::Mock,
@@ -475,19 +475,19 @@ mod tests {
         async fn stream_chat(
             &self,
             _req: ChatRequest,
-        ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError> {
+        ) -> Result<mpsc::Receiver<Result<StreamEvent, InferenceError>>, InferenceError> {
             let (_tx, rx) = mpsc::channel(1);
             Ok(rx)
         }
 
-        async fn erase_slot(&self, slot_id: i32) -> Result<(), CoreError> {
+        async fn erase_slot(&self, slot_id: i32) -> Result<(), InferenceError> {
             if let Ok(mut g) = self.erased_slots.lock() {
                 g.push(slot_id);
             }
             Ok(())
         }
 
-        async fn unload_model(&self, model: &str) -> Result<(), CoreError> {
+        async fn unload_model(&self, model: &str) -> Result<(), InferenceError> {
             if let Ok(mut g) = self.unloaded_models.lock() {
                 g.push(model.to_string());
             }
@@ -570,7 +570,7 @@ mod tests {
         owner: &str,
         life: ChildLifelinePolicy,
         prov: &Arc<dyn InferenceProvider>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), InferenceError> {
         let cfg = WispConfig::baseline();
         mgr.acquire_child(ChildAcquireRequest {
             owner,

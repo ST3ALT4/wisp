@@ -14,7 +14,7 @@ use super::{
     ChatMessage, ChatRequest, InferenceProvider, MAX_STREAM_LINE_BYTES, StreamEvent, ToolCall,
     estimate_params_billions, for_each_complete_line, parse_param_billions,
 };
-use crate::error::CoreError;
+use crate::InferenceError;
 
 /// Optional path, header, and capability overrides for [`OllamaProvider`].
 #[derive(Debug, Clone)]
@@ -50,7 +50,7 @@ pub struct OllamaProvider {
 
 impl OllamaProvider {
     /// Construct an Ollama provider with a Tailscale-resilient connect timeout.
-    pub fn new(base_url: impl Into<String>) -> Result<Self, CoreError> {
+    pub fn new(base_url: impl Into<String>) -> Result<Self, InferenceError> {
         Self::with_options(base_url, OllamaProviderOptions::default())
     }
 
@@ -58,7 +58,7 @@ impl OllamaProvider {
     pub fn with_options(
         base_url: impl Into<String>,
         opts: OllamaProviderOptions,
-    ) -> Result<Self, CoreError> {
+    ) -> Result<Self, InferenceError> {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let client =
             LocalHttpClient::with_headers(&base_url, Duration::from_secs(5), &opts.headers)?;
@@ -90,7 +90,7 @@ impl InferenceProvider for OllamaProvider {
         &self.base_url
     }
 
-    async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError> {
+    async fn discover_models(&self) -> Result<Vec<ModelProfile>, InferenceError> {
         let bytes = self
             .client
             .get_bytes(&self.opts.models_path, Duration::from_secs(8))
@@ -116,7 +116,7 @@ impl InferenceProvider for OllamaProvider {
     async fn stream_chat(
         &self,
         req: ChatRequest,
-    ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError> {
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, InferenceError>>, InferenceError> {
         let body = {
             let send_tools = self.opts.supports_tools_override != Some(false);
             let payload = OllamaChatRequest {
@@ -210,7 +210,7 @@ impl InferenceProvider for OllamaProvider {
         Ok(rx)
     }
 
-    async fn unload_model(&self, model: &str) -> Result<(), CoreError> {
+    async fn unload_model(&self, model: &str) -> Result<(), InferenceError> {
         let body = serde_json::to_vec(&serde_json::json!({
             "model": model,
             "messages": [],
@@ -415,10 +415,10 @@ fn parse_ollama_chat_line(
     started: Instant,
     ttft_ms: &mut Option<u64>,
     calls: &mut Vec<ToolCall>,
-) -> Result<Vec<StreamEvent>, CoreError> {
+) -> Result<Vec<StreamEvent>, InferenceError> {
     let chunk: OllamaChatStreamChunk = serde_json::from_str(line)?;
     if let Some(err) = chunk.error {
-        return Err(CoreError::Inference(err));
+        return Err(InferenceError::Backend(err));
     }
 
     let mut events = Vec::new();

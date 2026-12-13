@@ -1,5 +1,8 @@
 //! Inference backend abstractions, local HTTP/UDS transport, and zero-copy stream helpers.
 
+pub mod child_manager;
+pub mod error;
+mod factory;
 pub mod llamacpp;
 pub mod local_http;
 pub mod ollama;
@@ -18,7 +21,8 @@ use wisp_proto::{
     BackendKind, InferenceStats, ModelClass, ModelProfile, ReasoningEffort, SamplingParams,
 };
 
-use crate::error::CoreError;
+pub use error::InferenceError;
+pub use factory::{build_provider, build_provider_for_backend};
 
 /// Maximum buffered line length allowed while parsing streaming HTTP responses (1 MiB).
 pub const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
@@ -212,12 +216,13 @@ impl CollectedDelta {
 }
 
 /// Drain an inference stream, invoking a callback for deltas while assembling [`CollectedTurn`].
-pub async fn collect_stream_events<F>(
-    mut rx: mpsc::Receiver<Result<StreamEvent, CoreError>>,
+pub async fn collect_stream_events<F, E>(
+    mut rx: mpsc::Receiver<Result<StreamEvent, InferenceError>>,
     mut on_delta: F,
-) -> Result<CollectedTurn, CoreError>
+) -> Result<CollectedTurn, E>
 where
-    F: FnMut(CollectedDelta) -> Result<(), CoreError>,
+    F: FnMut(CollectedDelta) -> Result<(), E>,
+    E: From<InferenceError>,
 {
     let mut out = CollectedTurn::default();
     while let Some(item) = rx.recv().await {
@@ -252,26 +257,26 @@ pub trait InferenceProvider: Send + Sync {
     fn base_url(&self) -> &str;
 
     /// Probe the backend and return normalized metadata for all available models.
-    async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError>;
+    async fn discover_models(&self) -> Result<Vec<ModelProfile>, InferenceError>;
 
     /// Start a streaming chat completion and return a bounded receiver of deltas + stats.
     async fn stream_chat(
         &self,
         req: ChatRequest,
-    ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError>;
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, InferenceError>>, InferenceError>;
 
     /// Run a non-streaming or 1-token warm-up request to fault mmap'd pages and KV prefix.
-    async fn warmup(&self, _req: ChatRequest) -> Result<(), CoreError> {
+    async fn warmup(&self, _req: ChatRequest) -> Result<(), InferenceError> {
         Ok(())
     }
 
     /// Best-effort hint to erase a specific KV slot (e.g., Slot 0 under memory pressure).
-    async fn erase_slot(&self, _slot_id: i32) -> Result<(), CoreError> {
+    async fn erase_slot(&self, _slot_id: i32) -> Result<(), InferenceError> {
         Ok(())
     }
 
     /// Best-effort hint to unload a previously resident model when swapping tiers on low RAM.
-    async fn unload_model(&self, _model: &str) -> Result<(), CoreError> {
+    async fn unload_model(&self, _model: &str) -> Result<(), InferenceError> {
         Ok(())
     }
 }
@@ -317,16 +322,16 @@ pub fn for_each_complete_line<F>(
     buf: &mut Vec<u8>,
     max_line_bytes: usize,
     mut on_line: F,
-) -> Result<(), CoreError>
+) -> Result<(), InferenceError>
 where
-    F: FnMut(&str) -> Result<(), CoreError>,
+    F: FnMut(&str) -> Result<(), InferenceError>,
 {
     let mut start = 0usize;
-    let res = (|| -> Result<(), CoreError> {
+    let res = (|| -> Result<(), InferenceError> {
         while let Some(rel_nl) = buf[start..].iter().position(|&b| b == b'\n') {
             let nl_idx = start + rel_nl;
             if nl_idx - start > max_line_bytes {
-                return Err(CoreError::Inference(format!(
+                return Err(InferenceError::Backend(format!(
                     "streaming response line exceeded {max_line_bytes} bytes"
                 )));
             }
@@ -335,13 +340,14 @@ where
             } else {
                 nl_idx
             };
-            let text = std::str::from_utf8(&buf[start..end])
-                .map_err(|e| CoreError::Inference(format!("invalid UTF-8 in stream line: {e}")))?;
+            let text = std::str::from_utf8(&buf[start..end]).map_err(|e| {
+                InferenceError::Backend(format!("invalid UTF-8 in stream line: {e}"))
+            })?;
             on_line(text)?;
             start = nl_idx + 1;
         }
         if buf.len() - start > max_line_bytes {
-            return Err(CoreError::Inference(format!(
+            return Err(InferenceError::Backend(format!(
                 "streaming response line exceeded {max_line_bytes} bytes"
             )));
         }
@@ -445,11 +451,11 @@ impl MockProvider {
     }
 
     /// Inspect recorded requests received by this mock provider.
-    pub fn recorded_requests(&self) -> Result<Vec<ChatRequest>, CoreError> {
+    pub fn recorded_requests(&self) -> Result<Vec<ChatRequest>, InferenceError> {
         let guard = self
             .requests
             .lock()
-            .map_err(|_| CoreError::Internal("mock request mutex poisoned".to_string()))?;
+            .map_err(|_| InferenceError::Internal("mock request mutex poisoned".to_string()))?;
         Ok(guard.clone())
     }
 }
@@ -464,19 +470,19 @@ impl InferenceProvider for MockProvider {
         "mock://localhost"
     }
 
-    async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError> {
+    async fn discover_models(&self) -> Result<Vec<ModelProfile>, InferenceError> {
         Ok(self.models.clone())
     }
 
     async fn stream_chat(
         &self,
         req: ChatRequest,
-    ) -> Result<mpsc::Receiver<Result<StreamEvent, CoreError>>, CoreError> {
+    ) -> Result<mpsc::Receiver<Result<StreamEvent, InferenceError>>, InferenceError> {
         {
             let mut guard = self
                 .requests
                 .lock()
-                .map_err(|_| CoreError::Internal("mock request mutex poisoned".to_string()))?;
+                .map_err(|_| InferenceError::Internal("mock request mutex poisoned".to_string()))?;
             guard.push(req.clone());
         }
 
@@ -484,14 +490,14 @@ impl InferenceProvider for MockProvider {
             let mut queue = self
                 .scripted_turns
                 .lock()
-                .map_err(|_| CoreError::Internal("mock turns mutex poisoned".to_string()))?;
+                .map_err(|_| InferenceError::Internal("mock turns mutex poisoned".to_string()))?;
             queue.pop_front().unwrap_or_else(|| MockTurn {
                 chunks: self.fallback_chunks.clone(),
                 ..MockTurn::default()
             })
         };
         if let Some(err) = turn.error {
-            return Err(CoreError::Inference(err));
+            return Err(InferenceError::Backend(err));
         }
 
         let (tx, rx) = mpsc::channel(32);
@@ -560,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn in_place_line_scanner_handles_partial_chunks_and_caps_size() -> Result<(), CoreError> {
+    fn in_place_line_scanner_handles_partial_chunks_and_caps_size() -> Result<(), InferenceError> {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"{\"a\":1}\r\n{\"b\":");
         let mut seen = Vec::new();

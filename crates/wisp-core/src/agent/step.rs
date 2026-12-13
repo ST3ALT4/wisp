@@ -441,7 +441,7 @@ where
     let sid = input.session_id;
     let streamed = match assignment.provider.stream_chat(chat_req).await {
         Ok(rx) => collect_stream_events(rx, |delta| emit(delta.into_event(sid))).await,
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     };
     drop(permit);
     sess.messages = reclaim_history(history);

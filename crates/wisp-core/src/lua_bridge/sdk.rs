@@ -353,7 +353,7 @@ impl CoreSdkBridge {
         let sid = &self.session_id;
         let collected = collect_stream_events(rx, |delta| {
             let _ = tx.try_send(delta.into_event(sid));
-            Ok(())
+            Ok::<(), crate::inference::InferenceError>(())
         })
         .await
         .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
