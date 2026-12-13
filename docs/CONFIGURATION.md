@@ -1,16 +1,15 @@
 # Configuration Reference
 
-`wisp` layers configuration from explicit built-in defaults, environment variables, Lua scripts, and CLI flags:
+Defaults live in wisp itself; Lua only says what differs. Layers, lowest first:
 
-1. **Built-in Adaptive Defaults** (computed from hardware topology & `/proc/meminfo`)
-2. **`WISP_*` Environment Variables**
-3. **User Lua Bundle** (`$XDG_CONFIG_HOME/wisp/` — default `~/.config/wisp/`)
-   - `init.lua` (`wisp.setup({ ... })`)
-   - `lua/profiles.lua` (explicitly defines & describes `daily_driver`, `pure_ai`, `eco`)
-   - `lua/ui.lua` (extra CLI output via `wisp.notify`, e.g. the run footer)
-   - `lua/wisp_meta.lua` (LuaLS `---@meta` type definitions)
-   - `.luarc.json` (LuaLS workspace configuration)
-4. **Workspace Lua Override** (`$PWD/.wisp/init.lua`, SHA-256 trust-gated)
+1. **Built-in defaults**, computed from the CPU topology and `/proc/meminfo` (threads, context, llama-server flags) and one fallback machine mode for when Lua defines none.
+2. **`WISP_*` environment variables**
+3. **Your config** (`$XDG_CONFIG_HOME/wisp/`, default `~/.config/wisp/`)
+   - `init.lua`: settings, `wisp.setup({ ... })`. Optional: without it wisp runs on its defaults and tells you when it needs a model.
+   - `plugin/**/*.lua`: hooks, tools, roles, modes and harnesses, like nvim's `plugin/`: every file at any depth loads after `init.lua`, named after its file (`plugin/git/router.lua` is `router`). `wisp config init` writes `plugin/profiles.lua` and `plugin/ui.lua`.
+   - `lua/*.lua`: modules for `require(...)` (not loaded unless required).
+   - `lua/wisp_meta.lua` + `.luarc.json`: editor completion. wisp owns these and rewrites the stubs on `daemon start` and `config show` when an upgrade changed them.
+4. **Workspace** (`$PWD/.wisp/init.lua` and `.wisp/plugin/**/*.lua`, each file SHA-256 trust-gated)
 5. **CLI Flags** (`--model <key>` on `ask` / `run` picks another `models` entry for one run)
 
 Inspect the resolved configuration and active profile description at any time:
@@ -74,24 +73,24 @@ wisp.setup({
 
 ## `machine`
 
-Either a preset name or a table that starts from a preset and overrides parts of it.
+Either a mode name or a table that starts from a mode and overrides parts of it.
 
-| Preset | For |
+Modes exist only when Lua defines them. `wisp config init` writes `~/.config/wisp/plugin/profiles.lua` with three of them; that file is yours: edit the numbers, delete a `wisp.register_mode` block to remove a mode, or add your own with `wisp.register_mode("<name>", function(sys) ... end)` (here or in `init.lua`). Choosing a mode that is not defined is a config error. With no `machine` set and no mode defined, wisp uses one built-in fallback with the `daily_driver` numbers.
+
+| Mode (in `profiles.lua`) | For |
 | :--- | :--- |
 | `daily_driver` *(default)* | Desktop or laptop you also work on: keeps a core and some RAM free, models use up to 65% of RAM, tools run at lower priority. |
-| `pure_ai` | Dedicated inference box: every core, up to 80% of RAM. |
+| `max` | Dedicated inference box: every core, up to 80% of RAM, context floor 16384 on hosts with >10 GiB free, prefill on E-cores too. |
 | `eco` | Battery and quiet: keeps up to 2 cores free, 55% of RAM, context capped at 4096. |
 
 | Field | Meaning |
 | :--- | :--- |
-| `preset` | Preset to start from (or a name registered with `wisp.register_mode`) |
+| `preset` | Mode to start from (any name registered with `wisp.register_mode`) |
 | `reserve_cores` | Physical cores kept free for the OS, editor and LSP |
 | `keep_free_ram_mib` | RAM always left free |
 | `max_ram_pct` | Largest share (10–95 %) of available RAM models may use |
 | `max_swap_used_mib` | Swap use above which wisp stops loading more models (default 512) |
 | `max_threads`, `max_ctx` | Upper bounds on inference threads and context |
-
-The presets are written out in `~/.config/wisp/lua/profiles.lua` so you can read and change them.
 
 ---
 
@@ -130,7 +129,7 @@ Optional. An entry with only tuning fields (no `file`, `name` or `backend`) tune
 | `preload` | Start with the daemon. Default: no. No model loads at boot unless Lua sets `preload = true` on it; otherwise it starts on demand when first used. |
 | `placement` | `"main"` (default) or `"side"`: a side model gets a reserved core so it can run next to main |
 | `supports_tools` | Model handles tool calls (default `true`) |
-| `llama` | `bin`, `host`, `port`, `parallel`, `flash_attn`, `cache_type_k/v`, `batch_size`, `ubatch_size`, `cache_reuse` (default off), `load_mode`, `poll`, `lazy_mode`, `extra_args` |
+| `llama` | `bin`, `host`, `port`, `parallel`, `flash_attn` (default `true`), `cache_type_k/v` (default `"q8_0"`), `batch_size` (512), `ubatch_size` (256), `cache_reuse` (256, `0` = off), `load_mode`, `poll`, `lazy_mode`, `extra_args`. The defaults apply to servers wisp runs; set a field to change it (`flash_attn = false`, `cache_type_k = "f16"`, `cache_reuse = 0`). |
 | `backend`, `file`, `name` | Declare a model explicitly (a GGUF outside `dirs`, or a served model under a short key) |
 
 ---
@@ -139,9 +138,9 @@ Optional. An entry with only tuning fields (no `file`, `name` or `backend`) tune
 
 | Role | Fields |
 | :--- | :--- |
-| `main` | A model reference, or `{ model }`. Runs every step with all compute threads and KV slot 0. Optional when exactly one model exists. |
-| `assistant` | `model`, `works_as` (`"thinker"`), `when`, `after`, `keep_warm_secs`, `max_calls` (3), `max_steps` (8, worker), `max_tokens` (512), `reasoning` (`"high"`), `context_tokens` (4096) |
-| any other | `model`, `after`, `keep_warm_secs`, `system_prompt`, `reasoning_effort`, `max_tokens`, `temperature` (same as `wisp.register_role`) |
+| `main` | A model reference, or `{ model, reasoning_effort, max_tokens, keep_thinking }`. `reasoning_effort` (`"off"`, `"low"` default, `"high"`) is the thinking level for every main turn, so `"off"` makes a thinking model answer directly. `max_tokens` caps tokens generated per turn, thinking included. `on_route` can still override per turn. `keep_thinking` (default `true`) sends main's thinking back with the later steps of a run; `false` keeps it out of history, which saves context on models that think a lot. Runs every step with all compute threads and KV slot 0. Optional when exactly one model exists. |
+| `assistant` | Must be a model on its own server (not main's model or main's llama-server: main keeps that server's KV cache to itself). `model`, `works_as` (`"thinker"`), `when`, `after`, `keep_warm_secs`, `max_calls` (3), `max_steps` (8, worker), `max_tokens` (512), `reasoning` (`"high"`), `context_tokens` (4096) |
+| any other | `model`, `after`, `keep_warm_secs`, `system_prompt`, `reasoning_effort`, `max_tokens`, `temperature`, `keep_thinking` (same as `wisp.register_role`) |
 
 **`after`**: what happens to the role's model when it finishes:
 
@@ -218,11 +217,12 @@ wisp.setup({
 })
 ```
 
-The summarizer reads the digest plus the agent's last few messages (about 1-2k tokens, never the raw transcript), and its bullets go under `Notes:`. The file, command and problem lists stay deterministic, so the model cannot invent them. If it fails or takes longer than the timeout, wisp keeps the digest and prints a notice. It is never used for emergency compaction under memory pressure. An `on_compact` Lua hook that returns `{ summary = "..." }` overrides both.
+The summarizer reads the digest plus the agent's last few messages (about 1-2k tokens, never the raw transcript), and its bullets go under `Notes:`. The file, command and problem lists stay deterministic, so the model cannot invent them. The summarizer role must run on a model with its own server: a role on main's server would replace main's cached prompt, and the next step would re-read the whole conversation, so wisp keeps the digest there and prints a notice once per session. If it fails or takes longer than the timeout, wisp keeps the digest and prints a notice. It is never used for emergency compaction under memory pressure. An `on_compact` Lua hook that returns `{ summary = "..." }` overrides both.
 
 ### Rules
 - With no `models` and no `roles`, wisp uses a default `llama_cpp` endpoint on `unix://$XDG_RUNTIME_DIR/wisp-llama.sock`.
 - wisp runs one `llama-server` per model it manages, on `unix://$XDG_RUNTIME_DIR/wisp-<model>.sock`, pinned to the right cores. Roles that name the same model share it.
+- Main's server should keep `parallel = 1`: wisp uses one KV slot for main, and llama-server splits `-c` between slots, so each slot only gets `ctx / parallel` tokens. A server with `parallel` above 1 logs a warning with the per-slot context when wisp starts it.
 - Typos fail loudly and say what exists, e.g. `roles.main = "smal": no models.smal (have: big, small)` or ``roles.x.after: unknown `sleep` (use "unload" …)``.
 
 ### Older names
@@ -250,13 +250,30 @@ These still work, so existing configs keep running:
 
 ---
 
+## `plugins`: turning plugin files on and off
+
+Plugins are Lua files that add behaviour with the same API as `init.lua` (`wisp.on`, `wisp.register_tool`, `wisp.register_role`, `wisp.register_harness`, `wisp.register_mode`). wisp loads, in order:
+
+1. `init.lua`, then the trusted workspace `.wisp/init.lua`
+2. every `~/.config/wisp/plugin/**/*.lua`, then every trusted `.wisp/plugin/**/*.lua` (subfolders included, sorted by path)
+
+`wisp config init` writes two of them: `plugin/profiles.lua` (the machine modes) and `plugin/ui.lua` (the stats footer after `wisp run`). They are ordinary files you own; deleting one removes what it defines. `wisp config init` puts back any that are missing, and `--force` overwrites them (and `init.lua`) with this build's versions.
+
+Each one is named after its file. Turn any of them off in `init.lua`:
+
+```lua
+wisp.setup({ plugins = { ui = false, router = false } })
+```
+
+---
+
 ## Environment Variables (`WISP_*`)
 
 Models and backends are defined only in Lua. Environment variables cover machine policy and paths:
 
 | Variable | Description |
 | :--- | :--- |
-| `WISP_PROFILE` | Workload profile or custom mode (`daily_driver`, `pure_ai`, `eco`, …) |
+| `WISP_PROFILE` | Machine mode to use; must be defined in Lua (`daily_driver`, `max`, `eco`, …) |
 | `WISP_OS_CORES` | Physical cores reserved for the OS/editor (`auto` or a number) |
 | `WISP_MIN_AVAIL_RAM_MIB` | Minimum available RAM reserve (MiB, or `auto`) |
 | `WISP_MAX_SWAP_MIB` | Swap ceiling before pressure handling (MiB) |

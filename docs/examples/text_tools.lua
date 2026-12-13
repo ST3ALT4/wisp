@@ -12,9 +12,7 @@
 -- `<tool_response name="...">...</tool_response>` blocks, and its own turns stay plain text,
 -- so the chat template never sees `tool` roles it doesn't understand.
 --
--- Use it from `~/.config/wisp/init.lua`:
---
---   require("text_tools")        -- after copying this file to ~/.config/wisp/lua/text_tools.lua
+-- Install: copy this file to `~/.config/wisp/plugin/text_tools.lua` (loaded automatically).
 --
 -- It sets `prompt.append`; if you also set `prompt.append` yourself, merge the two texts.
 -- Models with native tool calls are left alone: their calls arrive as real tool calls and the

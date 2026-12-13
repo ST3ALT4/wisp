@@ -2,7 +2,9 @@
 --
 -- Routing and compaction policy written in Lua. wisp's Rust core only provides the
 -- mechanisms (roles, providers, on-demand servers, `after` policies); everything below is policy
--- you can copy into `~/.config/wisp/init.lua` (or `require` it from there) and change.
+-- you can change. Install it as a plugin: copy this file to
+-- `~/.config/wisp/plugin/router.lua` (loaded automatically; `plugins = { router = false }`
+-- turns it off).
 --
 -- It needs two roles. `fast` is an ordinary custom role: any `models` key on any backend.
 --

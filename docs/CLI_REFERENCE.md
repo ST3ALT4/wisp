@@ -72,7 +72,7 @@ Models, roles (`main`, `advisor`, custom roles), routing and reasoning are confi
 
 ### `@path:L-R` mentions (`ask` and `run`)
 
-`@src/lib.rs:42` or `@src/lib.rs:12-30` in a prompt attaches exactly those lines (relative to the current directory) as a fenced snippet. A bare `@src/lib.rs` stays plain text: whole files are never attached automatically. Up to 8 mentions, 120 lines / 32 KiB each; unknown paths stay plain text. `:WispSend` in Neovim types these for you.
+`@src/lib.rs:42` or `@src/lib.rs:12-30` in a prompt attaches exactly those lines (relative to the current directory) as a fenced snippet. A bare `@src/lib.rs` attaches only a one-line size header (`@src/lib.rs: 204 lines`), never the file, so the model greps and reads just the range it needs. Up to 8 mentions, 120 lines / 32 KiB each; unknown paths stay plain text. `:WispSend` in Neovim types these for you.
 
 ### Editor attachment
 
@@ -182,12 +182,12 @@ Three lines: host (cores, free RAM, profile), backend (URL, reachable), and sele
 ```bash
 wisp config init            # interactive setup in a terminal
 wisp config init --defaults # write defaults without prompts (--force to overwrite)
-wisp config show            # active profile, backend(s), init.lua path
+wisp config show            # active machine mode, defined modes, backend(s), init.lua path
 wisp --json config show     # every resolved setting
 wisp config path            # config, Lua, trust, sessions, and socket paths
 ```
 
-`init` writes `init.lua`, `lua/profiles.lua`, `lua/ui.lua`, `lua/wisp_meta.lua`, and `.luarc.json` under `$XDG_CONFIG_HOME/wisp/`.
+`init` writes `init.lua`, the default plugins `plugin/profiles.lua` (machine modes `daily_driver`, `max`, `eco`) and `plugin/ui.lua` (run footer), plus `lua/wisp_meta.lua` and `.luarc.json` for editor completion, under `$XDG_CONFIG_HOME/wisp/`. The plugins are yours: delete one and it stays deleted; run `wisp config init` again to put back missing ones, `--force` to reset all of them. Without a terminal, wisp never writes it on its own: commands run on the built-in defaults and say when a model is missing.
 
 ---
 
@@ -257,10 +257,10 @@ wisp daemon stop
 
 `wisp run` always offers the five core tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `run_command`) and adds optional ones up to `profile.max_tools_exposed` (filter them with `wisp.setup({ tools = ... })`). File tools are confined to the workspace unless `tools.allow_outside_workspace = true`:
 
-- **`read_file`**: up to 120 lines per call (`path`, optional `start_line`, `end_line`); says where to continue when the file is longer.
+- **`read_file`**: up to 120 lines per call (`path`, optional `start_line`, `end_line`), as `N|text`. A file over 120 lines needs a range: without one, the tool returns only the line count and points the model at `grep_search`. `start_line` alone reads 60 lines.
 - **`edit_file`**: targeted `SEARCH/REPLACE` blocks, via the connected IDE's diff review when available.
 - **`write_file`**: create or atomically overwrite a file.
-- **`grep_search`**: bounded workspace regex search (ripgrep; without it `grep -E`, skipping `tools.find_ignore` dirs; a literal substring walk as the last resort).
+- **`grep_search`**: bounded workspace regex search (ripgrep; without it `grep -E`, skipping `tools.find_ignore` dirs; a literal substring walk as the last resort). Hits show workspace-relative paths, cut at 200 characters per line.
 - **`find_files`**: list workspace files in sorted order (reporting how many were cut), filtered by a glob (`*.rs`, `src/**/mod.rs`; `*` stays in one directory, `**` crosses them) or a plain substring, skipping the `tools.find_ignore` dirs (none unless set, e.g. `.git`, `target`, `node_modules`).
 - **`lsp_query`**: `diagnostics`, `definition`, `references`, `hover`, `symbols` through the IDE's LSP.
 - **`git_status`** / **`git_diff`**: compact, bounded git views.

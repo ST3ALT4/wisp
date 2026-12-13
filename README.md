@@ -9,7 +9,7 @@
 | Guide | What You'll Learn |
 | :--- | :--- |
 | **[Complete User & Developer Guide](docs/GUIDE.md)** | End-to-end setup, local UDS `llama-server`, `backend.exec`, modular Lua, custom `sysinfo` modes, prompt/sampling tuning, and Neovim usage |
-| **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, `backends` → `models` → `roles`, the assistant (thinker or worker), switching models per run, and `WISP_*` env vars |
+| **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine modes, `llama-server` / `Ollama`, remote Tailscale setup, `backends` → `models` → `roles`, the assistant (thinker or worker), switching models per run, and `WISP_*` env vars |
 | **[CLI Reference](docs/CLI_REFERENCE.md)** | The 11 `wisp` commands, `--json` / `--color` rules, and the 9 built-in tools |
 | **[LuaJIT & Modular Config Guide](docs/LUA_GUIDE.md)** | Minimal `init.lua`, `lua/*.lua` (`require`), `wisp trust`, `wisp.register_mode` + `wisp.sys.info()`, lifecycle hooks, custom roles/tools/harnesses, and Host SDK |
 | **[Universal IDE Protocol](docs/IDE_PROTOCOL.md)** | NDJSON over Unix Domain Socket contract (`SocketIdeBridge`) for connecting any external editor |
@@ -55,12 +55,7 @@ cargo build --release --workspace
 wisp config init            # Interactive setup wizard in TTY (or --defaults for non-interactive)
 ```
 
-This writes a streamlined, explicit config bundle under `$XDG_CONFIG_HOME/wisp/`:
-- `init.lua` (`wisp.setup({...})`)
-- `lua/profiles.lua` (explicitly defines and describes `daily_driver`, `pure_ai`, and `eco`)
-- `lua/ui.lua` (optional extra CLI output, such as the `wisp run` stats footer, via `wisp.notify`)
-- `lua/wisp_meta.lua` (LuaLS `---@meta` type definitions)
-- `.luarc.json` (LuaLS workspace config for `~/.config/wisp/`)
+This writes `init.lua` under `$XDG_CONFIG_HOME/wisp/`: your settings, only what differs from wisp's defaults (where models live, which one is `main`). It also writes two default plugins you own and can edit or delete: `plugin/profiles.lua` (the machine modes `daily_driver`, `max`, `eco`) and `plugin/ui.lua` (the stats footer after `wisp run`), plus `.luarc.json` and `lua/wisp_meta.lua` for editor completion (wisp keeps those two current after upgrades). Everything else (like llama-server flags) is built in. Add hooks and tools as more files under `~/.config/wisp/plugin/` (subfolders too, like nvim).
 
 *(In non-TTY environments, `wisp` creates the default bundle automatically if missing; running bare `wisp` in an interactive TTY launches first-run setup.)*
 
@@ -150,7 +145,7 @@ wisp run --auto-approve --max-steps 4 "Refactor parse_config"
 wisp run --harness quick_ask "What does ChildLifecycleManager do?"
 ```
 
-Roles, routing, role-server lifelines and reasoning effort live in `init.lua`, not in flags. Extra output such as the stats footer comes from `lua/ui.lua` (see the [Lua guide](docs/LUA_GUIDE.md#cli-output-is-yours-lua-ui)).
+Roles, routing, role-server lifelines and reasoning effort live in `init.lua`, not in flags. Extra output such as the stats footer comes from `plugin/ui.lua` (see the [Lua guide](docs/LUA_GUIDE.md#cli-output-is-yours-lua-ui)).
 
 ### Daemon & Sessions
 

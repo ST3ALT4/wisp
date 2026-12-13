@@ -1,22 +1,18 @@
--- ~/.config/wisp/init.lua — Wisp configuration entrypoint
--- Hover any field for docs (LuaLS: `.luarc.json` + `lua/wisp_meta.lua`).
--- `wisp config show` prints what wisp resolved: machine budget, models, roles.
-
--- Machine presets ("daily_driver", "pure_ai", "eco"), written out so you can read and edit them.
-require("profiles")
-
--- Extra `wisp run` output (stats footer etc.) lives in `lua/ui.lua`; delete this line for silent runs.
-require("ui")
+-- ~/.config/wisp/init.lua — your wisp settings.
+-- Only what you set here differs from wisp's defaults; `wisp config show` prints the result.
+-- Hover any field for docs (LuaLS reads `.luarc.json` + `lua/wisp_meta.lua`, kept current by wisp).
+-- Hooks, tools, routing and modes go in plugins: every ~/.config/wisp/plugin/**/*.lua is loaded.
 
 wisp.setup({
-  -- What this machine is, and how much of it wisp may use.
+  -- What this machine is, and how much of it wisp may use. The modes are defined in
+  -- plugin/profiles.lua (edit or delete them there; only modes defined in Lua exist).
   --   "daily_driver": desktop/laptop default — keeps a core and some RAM free, models use <= 65% RAM.
-  --   "pure_ai":      dedicated inference box — uses every core, models use <= 80% RAM.
+  --   "max":          dedicated inference box — uses every core, models use <= 80% RAM.
   --   "eco":          battery & quiet — keeps up to 2 cores free, <= 55% RAM, ctx <= 4096.
   machine = "daily_driver",
-  -- machine = { preset = "daily_driver", reserve_cores = 1, keep_free_ram_mib = 4096, max_ram_pct = 60 },
+  -- machine = { preset = "daily_driver", reserve_cores = 1, keep_free_ram_mib = 4096, idle_unload_secs = 1800 },
 
-  -- 1. Where models live.
+  -- 1. Where models live (required: wisp needs at least one model).
   --    `dirs`: every *.gguf in these folders becomes a model named after its file; wisp runs it.
   --    Servers that already run (Ollama, another machine, an API) get a `kind` and `url`;
   --    refer to their models as "<backend>/<model>", e.g. "ollama/qwen2.5-coder:7b".
@@ -27,33 +23,29 @@ wisp.setup({
     -- openai = { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY" },
   },
 
-  -- 2. How each model runs. Optional: only list the ones you want to tune.
+  -- 2. How each model runs. Optional: list only the ones you tune.
   --    Keys are a file name, a unique part of one ("coder-3b"), or "<backend>/<model>".
-  --    threads / threads_batch / ctx default to values computed from your CPU, RAM and machine.
+  --    threads / threads_batch / ctx come from your CPU, RAM and machine. wisp-run servers get
+  --    flash attention, a q8_0 KV cache, batch 512 / ubatch 256 and --cache-reuse 256 unless
+  --    you change them under `llama` (e.g. `flash_attn = false`, `cache_reuse = 0`).
   -- models = {
-  --   ["coder-3b"] = { ctx = 16384, llama = { flash_attn = true, cache_type_k = "q8_0", cache_type_v = "q8_0" } },
+  --   ["coder-3b"] = { ctx = 16384, threads = 6 },
   --   ["tower/qwen2.5-coder-14b"] = { ctx = 32768 },
   -- },
 
   -- 3. Who does what. With a single model it is `main` automatically.
-  --    One model can fill several roles. Switch roles per task from Lua (`on_route`, see
-  --    docs/examples/router.lua).
+  --    `reasoning_effort` ("off" | "low" | "high") and `max_tokens` set main's defaults;
+  --    switch roles per task from a plugin with `on_route` (docs/examples/router.lua).
   -- roles = {
-  --   main    = "coder-3b",
-  --   assistant = { model = "coder-14b", works_as = "thinker", when = { "ask", "stuck" }, after = "unload" },  -- or a small model as "worker"
-  --   fast    = { model = "0.5b", after = "keep_warm", keep_warm_secs = 120 },
+  --   main      = { model = "coder-3b", reasoning_effort = "low" },
+  --   assistant = { model = "coder-14b", works_as = "thinker", when = { "ask", "stuck" }, after = "unload" },
+  --   fast      = { model = "0.5b", reasoning_effort = "off", after = "keep_warm", keep_warm_secs = 120 },
   -- },
 
-  -- Behavior below is off until you set it here. The values shown are the recommended ones.
-  resources = { idle_unload_secs = 1800 },  -- stop model servers after 30 idle minutes (0 = never)
+  -- Off until you set them (the values shown are the recommended ones):
   tools = { find_ignore = { ".git", "target", "node_modules" } },
   prompt = { instruction_files = { "AGENTS.md" } },  -- {} = no project instructions
-  -- Per-model llama-server flags (nothing is passed unless set), e.g. on a `models` entry:
-  --   llama = { flash_attn = true, cache_type_k = "q8_0", cache_type_v = "q8_0", batch_size = 512, ubatch_size = 256, cache_reuse = 256 }
-  -- assistant roles need `when = { "ask" }` and/or `{ "stuck" }` (thinker only).
 
-  -- Other settings (hover any field in your editor or run `wisp config show`):
-  -- agent = { max_steps = 8, auto_approve = false },
-  -- verify = { auto_verify = true, lsp_diagnostics = true },
-  -- ide = { adapter = "auto", max_diagnostics = 15, interactive_approval = true },
+  -- Every plugin file is on; turn one off by its file name:
+  -- plugins = { ui = false },  -- no stats footer after `wisp run`
 })

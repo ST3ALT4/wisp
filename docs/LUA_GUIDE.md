@@ -10,9 +10,9 @@
 
 Both this repository and `~/.config/wisp/` include full LuaLS type definitions:
 - **Repository:** [`.luarc.json`](../.luarc.json) points `workspace.library` at [`crates/wisp-lua/meta`](../crates/wisp-lua/meta/wisp.lua).
-- **User Config (`~/.config/wisp/`):** `wisp config init` generates `~/.config/wisp/.luarc.json` and `~/.config/wisp/lua/wisp_meta.lua` automatically.
+- **User Config (`~/.config/wisp/`):** `wisp config init` writes `.luarc.json` and `lua/wisp_meta.lua`; wisp rewrites the stubs on `daemon start` and `config show` whenever an upgrade changed them, so completion always matches the installed binary.
 
-Open `~/.config/wisp/init.lua` or `~/.config/wisp/lua/profiles.lua` in any editor with `lua-language-server` for autocompletion, hover docs, and type checking of `wisp.setup({...})`, `wisp.register_mode(...)`, `wisp.on(...)`, and `wisp.sys.info()`.
+Open `~/.config/wisp/init.lua` or any `plugin/**/*.lua` in an editor with `lua-language-server` for autocompletion, hover docs, and type checking of `wisp.setup({...})`, `wisp.register_mode(...)`, `wisp.on(...)`, and `wisp.sys.info()`.
 
 ---
 
@@ -21,14 +21,16 @@ Open `~/.config/wisp/init.lua` or `~/.config/wisp/lua/profiles.lua` in any edito
 ```text
 ~/.config/wisp/
 ├── .luarc.json          # LuaLS workspace config (LuaJIT + lua/wisp_meta.lua)
-├── init.lua             # Concise user entrypoint: require("profiles"), require("ui"), wisp.setup({...})
+├── init.lua             # Your settings: wisp.setup({...}), only what differs from the defaults
+├── plugin/              # Every *.lua here loads after init.lua, subfolders too (hooks, tools, roles, modes)
+│   ├── profiles.lua     # Machine modes daily_driver, max, eco (yours: edit or delete)
+│   └── ui.lua           # Stats footer after `wisp run` (yours: edit or delete)
 └── lua/
-    ├── wisp_meta.lua    # Embedded LuaLS ---@meta definitions
-    ├── profiles.lua     # Explicit definitions of daily_driver, pure_ai, eco
-    └── ui.lua           # Extra CLI output (run footer) via wisp.notify
+    ├── wisp_meta.lua    # LuaLS ---@meta definitions (wisp-owned, kept current)
+    └── *.lua            # Optional modules for require(...)
 ```
 
-See [`docs/init.lua.example`](init.lua.example) and [`docs/profiles.lua.example`](profiles.lua.example) for starter templates.
+`wisp config init` writes `init.lua` and the two default plugins once; after that they are yours, and wisp never rewrites them (`--force` does). The only rule built into Rust is a fallback machine mode for when Lua defines none. See [`docs/init.lua.example`](init.lua.example) for the starter `init.lua`.
 
 ---
 
@@ -37,9 +39,6 @@ See [`docs/init.lua.example`](init.lua.example) and [`docs/profiles.lua.example`
 Unknown keys are rejected (`#[serde(deny_unknown_fields)]`) so typos fail loudly at startup.
 
 ```lua
-require("profiles")
-require("ui")
-
 wisp.setup({
   -- machine → where models live → how they run → who does what (full reference: CONFIGURATION.md)
   machine = "daily_driver", -- or { preset = "daily_driver", reserve_cores = 2, max_ram_pct = 65 }
@@ -64,7 +63,7 @@ wisp.setup({
 
 ## Custom Modes (`wisp.register_mode`) & Hardware Introspection
 
-`wisp.sys.info()` exposes a live snapshot (`physical_cores`, `preferred_cores`, `logical_cpus`, `total_ram_mib`, `available_ram_mib`, `swap_used_mib`, `load_avg_1m`) so `lua/profiles.lua` can compute explicit thread/RAM targets:
+`wisp.sys.info()` exposes a live snapshot (`physical_cores`, `preferred_cores`, `logical_cpus`, `total_ram_mib`, `available_ram_mib`, `swap_used_mib`, `load_avg_1m`) so a `register_mode` function can compute explicit thread/RAM targets:
 
 ```lua
 local sys = wisp.sys.info()
@@ -77,7 +76,7 @@ wisp.register_mode("daily_driver", {
 })
 ```
 
-Both `wisp.register_mode(name, spec)` and `wisp.setup({ modes = { [name] = spec } })` merge field-by-field into `state.modes`, so `init.lua` can override a single field (such as `max_ram_pct = 70`) without erasing `description` or other fields from `lua/profiles.lua`.
+Both `wisp.register_mode(name, spec)` and `wisp.setup({ modes = { [name] = spec } })` merge field-by-field into `state.modes`, so `init.lua` can override a single field (such as `max_ram_pct = 70`) without erasing `description` or other fields of the preset.
 
 ---
 
@@ -92,7 +91,7 @@ Both `wisp.register_mode(name, spec)` and `wisp.setup({ modes = { [name] = spec 
 
 ## Routing and Compaction Are Lua
 
-wisp has no built-in router. Every turn runs on `main` with `low` reasoning (`high` after two failed repairs) unless a hook says otherwise. Rust supplies the roles and their servers; Lua picks.
+wisp has no built-in router. Every turn runs on `main` with `low` reasoning (`high` after two failed repairs) unless a hook says otherwise. To change that default without a hook, set it on the role: `roles = { main = { model = "35b", reasoning_effort = "off", max_tokens = 1024 } }`. Rust supplies the roles and their servers; Lua picks.
 
 - **`on_route`** runs before each turn with `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, filetype, ... }`. Return any of `{ role, model, reasoning_effort, sampling, lifeline }` (`lifeline` takes the same values as `after`); `role` may be any registered role name (see `ev.roles`).
 - **`on_child_start` / `on_child_done`** run around turns whose role has an on-demand server (`child_id = "role:<name>"`). Return `{ cancel = true }` to run on `main` instead, or `{ action = "free" | "idle_ttl" | "wait_for_user" }` afterwards.
@@ -124,7 +123,7 @@ wisp.on("on_route", function(ev)
 end)
 ```
 
-[`docs/examples/router.lua`](examples/router.lua) is a complete routing policy: keyword heuristics and optional GBNF triage through the `fast` role. Effort escalation on repairs and model-written compaction notes (`agent.compaction_summarizer`) are built in, so it only adds what wisp does not already do.
+[`docs/examples/router.lua`](examples/router.lua) is a complete routing policy (install it by copying it to `~/.config/wisp/plugin/`): keyword heuristics and optional GBNF triage through the `fast` role. Effort escalation on repairs and model-written compaction notes (`agent.compaction_summarizer`) are built in, so it only adds what wisp does not already do.
 
 ---
 
@@ -136,7 +135,7 @@ The `wisp` CLI prints only the essentials: answer tokens on stdout, and tool/edi
 - `on_session_end` receives `{ session_id, steps, stats = { model, ttft_ms, prompt_tokens, prompt_eval_ms, decode_tokens, decode_ms, decode_tok_s, cache_hit_tokens }, profile = { threads, ctx } }`. `stats` is `nil` if the backend reported none.
 - `on_route`, `on_compact`, `on_child_done`, and the other hooks can `notify` too.
 
-`wisp config init` writes a starter `lua/ui.lua` that prints a one-line footer:
+`plugin/ui.lua` (written by `wisp config init`) prints a one-line footer:
 
 ```lua
 wisp.on("on_session_end", function(ev)
@@ -147,4 +146,4 @@ wisp.on("on_session_end", function(ev)
 end)
 ```
 
-Edit it to show more, or remove `require("ui")` from `init.lua` for silent runs. For machine consumption, use `wisp --json run ...`, which streams every `AgentEvent`.
+To show more, edit `~/.config/wisp/plugin/ui.lua` (it has commented-out examples); for silent runs delete it or set `wisp.setup({ plugins = { ui = false } })`. For machine consumption, use `wisp --json run ...`, which streams every `AgentEvent`.

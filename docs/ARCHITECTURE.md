@@ -1,6 +1,6 @@
 # `wisp` Architecture & Implementation Design
 
-> **Core Thesis:** Local CPU agent harnesses fail when they hardcode model names, over-subscribe memory bandwidth/OS RAM, blow the KV cache on tool outputs, or block fast CLI calls on Tokio runtime initialization. `wisp` keeps core execution loops in Rust, adapts live to host hardware + `MachineProfile`, delegates optional extensibility to sandboxed out-of-process LuaJIT, and decouples IDE control behind `wisp-ide`.
+> **Core Thesis:** Local CPU agent harnesses fail when they hardcode model names, over-subscribe memory bandwidth/OS RAM, blow the KV cache on tool outputs, or block fast CLI calls on Tokio runtime initialization. `wisp` keeps core execution loops in Rust, adapts live to host hardware + the Lua-defined machine mode, delegates optional extensibility to sandboxed out-of-process LuaJIT, and decouples IDE control behind `wisp-ide`.
 
 ---
 
@@ -8,7 +8,7 @@
 
 ```
 crates/
-├── wisp-proto/     # Pure DTOs, UDS NDJSON frames, AgentEvent, MachineProfile, MAX_RPC_LINE_BYTES
+├── wisp-proto/     # Pure DTOs, UDS NDJSON frames, AgentEvent, MAX_RPC_LINE_BYTES
 ├── wisp-ide/       # Editor-agnostic IdeBridge trait, SocketIdeBridge (NDJSON UDS), LspQuery, IdeCapabilities
 ├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, modular lua/ require loader, Host SDK RPC
 ├── wisp-core/      # sysprobe, AdaptiveProfile, hyper-backed LocalHttpClient, RoleRegistry, ChildLifecycleManager,
@@ -30,10 +30,10 @@ flowchart LR
 
 ---
 
-## 2. Adaptive Hardware Governor (`sysprobe` + `MachineProfile`)
+## 2. Adaptive Hardware Governor (`sysprobe` + machine modes)
 
 At daemon startup and before each session turn, `wisp-core::sysprobe` computes an [`AdaptiveProfile`](../crates/wisp-proto/src/hardware.rs):
-1. **CPU Topology & OS Headroom:** Probes physical/logical core counts and L3 cache groups. Under `MachineProfile::DailyDriver` and `Eco`, reserves physical cores for desktop responsiveness and pins `wisp` + tool/build subprocesses onto reserved non-inference cores with optional OS `nice`. `MachineProfile::PureAi` opens all physical cores and inference headroom.
+1. **CPU Topology & OS Headroom:** Probes physical/logical core counts and L3 cache groups. The active machine mode (a `ModeSpec` registered from Lua, normally `~/.config/wisp/plugin/profiles.lua`) decides how many physical cores stay reserved for desktop responsiveness, the OS `nice` level for `wisp` + tool/build subprocesses pinned onto those cores, RAM shares, context floor/cap and the build gate. `daily_driver` and `eco` keep cores free; `max` opens all physical cores and inference headroom. The governor never branches on a mode name: it reads only the resolved spec, and Rust keeps a single fallback spec for when Lua defines no mode.
 2. **Memory & Swap Ceiling:** Reads live `/proc/meminfo` (`MemAvailable`, `SwapTotal - SwapFree`). Scales `max_num_ctx`, picks the main model that fits the RAM budget, and enforces background RAM/swap watchdog checks.
 3. **Model Footprint Inspection:** Queries `/v1/models` and `/props` (on `llama-server`) or `/api/tags` + `/api/show` (on `Ollama`), preferring tool-capable models cleanly when running `wisp run`.
 
@@ -63,7 +63,7 @@ wisp's defining feature is that the harness is programmable end to end. Rust sup
 ### Configuration & role lifecycles
 
 1. **Layered Configuration (`config/` + `lua_bridge/`):**
-   - Built-in adaptive defaults -> `WISP_*` env vars -> `~/.config/wisp/init.lua` + `lua/profiles.lua` (`wisp.setup`, `wisp.register_mode`, plus LuaLS `lua/wisp_meta.lua` + `.luarc.json`) -> workspace `$PWD/.wisp/init.lua` (SHA-256 trust gated) -> CLI flags.
+   - Built-in adaptive defaults -> `WISP_*` env vars -> `~/.config/wisp/init.lua` (`wisp.setup`) + `plugin/**/*.lua` -> workspace `$PWD/.wisp/init.lua` + `.wisp/plugin/**/*.lua` (SHA-256 trust gated) -> CLI flags. Plugin files load recursively, like nvim's `plugin/`; every one (including the default `profiles.lua` and `ui.lua` that `wisp config init` writes) is switchable with `plugins = { name = false }`; nothing Lua is embedded in the binary except the worker runtime and LuaLS stubs.
    - `wisp daemon reload` hot-reloads Lua config, modules, hooks, harnesses, and tools, clears caches, and rebuilds the main HTTP provider and releases role servers live when backend kind or endpoint URLs change.
 2. **On-demand role servers (`ChildLifecycleManager`):**
    - A role whose model is wisp-managed (`file = ...` or `exec.cmd`) and not preloaded is started on its first routed turn and tracked as `role:<name>`. `placement = "side"` puts it on a reserved core next to main.
@@ -75,7 +75,7 @@ wisp's defining feature is that the harness is programmable end to end. Rust sup
 
 - **LuaJIT Sandboxing:** Runs `/usr/bin/luajit` (falling back to `lua`) out-of-process with a `16 MiB` (`16384 KiB`) memory limit (`max_memory_kib`), user scripts run in a separate environment without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile`, `getfenv`/`setfenv` or `os.execute` (only `os.time/clock/date/difftime/getenv`), with `require` and `load` re-implemented to stay inside that environment and reject bytecode; workspace `.wisp/*.lua` and `.wisp/lua/**` files must all be trusted and the worker runs the exact bytes that were hashed (files added or swapped after the check are never loaded), outbound HTTP only via `wisp.http.get` behind the opt-in `net` capability, instruction-count hook aborting runaway scripts (`max_instructions = 250000`), and O(1) bitmask hook gating.
 - **Bounded Framing & Responsive CLI Rendering:** The CLI client uses synchronous `StdUnixStream` + capped `BufReader` (`MAX_RPC_LINE_BYTES`) and formats output via `crates/wisp-cli/src/ui/` + `output.rs` (`terminal_size` + `unicode-width` + `anstyle`, respecting `COLUMNS`, `NO_COLOR`, `--color`, universal `--json`, and raw `stdout` token streaming); the daemon uses `LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES)` and bounded `tokio::sync::mpsc` / `Semaphore` channels.
-- **Minimal CLI, Lua-Rendered Extras:** Human CLI views stay short (`--json` keeps every field). Telemetry footers, routing, and child notes are printed by Lua hooks through `wisp.notify` → `AgentEvent::Notice` (stderr), starting from the generated `lua/ui.lua`.
+- **Minimal CLI, Lua-Rendered Extras:** Human CLI views stay short (`--json` keeps every field). Telemetry footers, routing, and child notes are printed by Lua hooks through `wisp.notify` → `AgentEvent::Notice` (stderr), starting from the default `plugin/ui.lua`.
 - **Plain-Text Transcripts:** Sessions persist under `$XDG_DATA_HOME/wisp/sessions/` in human-inspectable `index.tsv` and `<session_id>.log` files, guarded against path traversal.
 - **Daemon Socket Access:** the RPC socket is created `0600`, and every connection's peer UID (`SO_PEERCRED`) must match the socket owner, so other local users can't drive the agent even when the runtime directory is shared.
 - **Shell Environment:** `run_command`, `verify.command` and `wisp.verify.run` start without secret-looking variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, `*_PASSWORD`, `*API_KEY*`, ...) unless listed in `tools.keep_env`, so a prompt-injected `env` can't read your API keys.

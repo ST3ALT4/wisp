@@ -42,7 +42,7 @@ wisp config init            # Interactive terminal setup wizard (pass --defaults
 ```
 
 In an interactive terminal, running `wisp config init` (or bare `wisp` when no `init.lua` exists yet) walks you through hardware probing, backend choice, machine profile, and model/URL setup before writing a minimal:
-- **`~/.config/wisp/init.lua`** — keeps only strictly needed entrypoint settings (`wisp.setup(...)`) plus optional `require(...)` calls into `~/.config/wisp/lua/*.lua`. *Note: In non-TTY / scripted runs, `wisp` seeds minimal defaults automatically if `init.lua` does not exist yet.*
+- **`~/.config/wisp/init.lua`**: only what differs from wisp's built-in defaults (`wisp.setup(...)`). *In non-TTY / scripted runs nothing is written: wisp runs on its defaults and tells you if it needs a model.*
 
 Next, inspect your detected CPU topology, live `MemAvailable`, SIMD capabilities, backend reachability, and computed `AdaptiveProfile`:
 
@@ -146,7 +146,8 @@ You do not need to keep everything in a single `init.lua`. `wisp-lua` supports m
 
 ```text
 ~/.config/wisp/
-├── init.lua               # Minimal entrypoint (essential wisp.setup + require(...))
+├── init.lua               # Settings: wisp.setup({...})
+├── plugin/                # Every *.lua here loads automatically, subfolders too (hooks, tools, roles)
 └── lua/                   # Optional user modules loaded via require("...")
     ├── modes.lua
     ├── backends.lua
@@ -164,7 +165,7 @@ You do not need to keep everything in a single `init.lua`. `wisp-lua` supports m
 
 ## 5. Custom Modes with Live `sysinfo`
 
-Built-in presets are `daily_driver`, `pure_ai`, and `eco`. You can customize them or register new modes in Lua using `wisp.register_mode(name, spec_or_fn)`. When given a function, `wisp` passes a minimal raw numeric snapshot (`wisp.sys.info()`):
+The default modes `daily_driver`, `max` and `eco` are defined in `~/.config/wisp/plugin/profiles.lua` (written by `wisp config init`). Edit or delete them there, or register new modes in Lua with `wisp.register_mode(name, spec_or_fn)`. Only modes defined in Lua exist. When given a function, `wisp` passes a minimal raw numeric snapshot (`wisp.sys.info()`):
 
 - `physical_cores`
 - `logical_cpus`
@@ -247,7 +248,7 @@ wisp.setup({
 
 ### Terminal Pipelines (`wisp ask`)
 
-`stdout` receives **only the answer**; tool/edit lines and anything your `lua/ui.lua` prints go to `stderr`:
+`stdout` receives **only the answer**; tool/edit lines and anything Lua prints with `wisp.notify` (e.g. the footer from `plugin/ui.lua`) goes to `stderr`:
 
 ```bash
 git diff | wisp ask "Draft a concise commit message"
@@ -263,7 +264,7 @@ wisp run --auto-approve "Format and verify error paths"
 wisp run --harness quick_ask "Summarize README.md"
 ```
 
-Built-in tools are token-compact and workspace-bounded (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`). File tools refuse paths outside the workspace (absolute paths elsewhere, `..`, or symlinks pointing out) unless you set `tools.allow_outside_workspace = true`. `read_file`, `edit_file`, `write_file`, `grep_search` and `run_command` are always offered; `max_tools` only caps the optional ones. You can restrict or tune them in Lua via `wisp.setup({ tools = { max_tools = ..., enabled = ..., disabled = ..., find_ignore = ..., git_diff_context = ..., allow_outside_workspace = ... } })`.
+Built-in tools are token-compact and workspace-bounded (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`). File tools refuse paths outside the workspace (absolute paths elsewhere, `..`, or symlinks pointing out) unless you set `tools.allow_outside_workspace = true`. `read_file`, `edit_file`, `write_file`, `grep_search` and `run_command` are always offered; `max_tools` only caps the optional ones. You can restrict or tune them in Lua via `wisp.setup({ tools = { max_tools = ..., enabled = ..., disabled = ..., find_ignore = ..., git_diff_context = ..., allow_outside_workspace = ... } })`. If a server rejects a prompt as larger than its context, wisp shrinks the session to that server's real `n_ctx`, compacts, and retries the turn once.
 
 ### Inspecting Sessions & Daemon Health
 
@@ -274,7 +275,7 @@ wisp sessions --limit 15          # List recent sessions
 wisp sessions show <SESSION_ID>   # Print chronological plain-text transcript
 ```
 
-Want a stats footer, routing notes, or child-model events while `wisp run` streams? That output is rendered by Lua; edit `~/.config/wisp/lua/ui.lua` (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)).
+Want a stats footer, routing notes, or child-model events while `wisp run` streams? That output is rendered by Lua: `plugin/ui.lua`, which you can edit, delete, or turn off with `plugins = { ui = false }` (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)).
 
 ### Pairing with Neovim (`wisp.nvim`)
 
