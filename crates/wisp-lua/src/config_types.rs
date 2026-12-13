@@ -263,6 +263,9 @@ pub struct LuaRoleSpec {
     pub max_tokens: Option<u32>,
     /// Sampling temperature.
     pub temperature: Option<f32>,
+    /// Send this role's thinking back with later steps of the same run (default `true`).
+    /// `false` drops it from history: less context per step, at some loss of continuity.
+    pub keep_thinking: Option<bool>,
 }
 
 /// Bigger model consulted by `roles.main` (`roles.advisor`).
@@ -511,6 +514,10 @@ pub struct LuaModeSpec {
     pub max_threads: Option<usize>,
     /// Maximum context window (`num_ctx`) cap for this mode.
     pub max_ctx_cap: Option<u32>,
+    /// Context window floor for this mode (raises the host/model-class ceilings, never above the model's trained context).
+    pub min_ctx: Option<u32>,
+    /// Let llama-server prefill also use efficiency cores (hybrid CPUs).
+    pub prefill_e_cores: Option<bool>,
     /// OS `nice` priority applied to tool/build child processes (`-20..=19`).
     pub nice_level: Option<i8>,
     /// Tokio daemon worker thread count (`1..=4`).
@@ -559,7 +566,7 @@ impl LuaMachine {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaMachineSpec {
-    /// Preset to start from (`"daily_driver"`, `"pure_ai"`, `"eco"`, or a `register_mode` name).
+    /// Preset to start from (a `wisp.register_mode` name, e.g. `"daily_driver"`, `"max"`, `"eco"`).
     pub preset: Option<String>,
     /// Physical cores kept free for the OS, editor and LSP.
     #[serde(alias = "os_reserved_cores")]
@@ -587,7 +594,7 @@ pub struct LuaMachineSpec {
 pub struct LuaConfigOverrides {
     /// What this machine is and how much of it wisp may use (preferred over `profile` + `resources`).
     pub machine: Option<LuaMachine>,
-    /// Active machine profile preset (`"daily_driver"`, `"pure_ai"`, `"eco"`) or custom mode name.
+    /// Active machine profile preset (a `wisp.register_mode` name, e.g. `"daily_driver"`, `"max"`, `"eco"`).
     pub profile: Option<String>,
     /// Where models run, by name.
     #[serde(default)]
@@ -615,6 +622,10 @@ pub struct LuaConfigOverrides {
     pub sampling: Option<LuaSamplingProfiles>,
     /// Lua sandbox capability and quota overrides.
     pub sandbox: Option<LuaSandboxOverrides>,
+    /// Turn `plugin/**/*.lua` files on or off by file name (`{ ui = false }`).
+    /// Read by the Lua worker while loading; Rust only checks the shape.
+    #[serde(default)]
+    pub plugins: BTreeMap<String, bool>,
 }
 
 fn deserialize_lua_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>

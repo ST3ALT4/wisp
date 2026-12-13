@@ -128,7 +128,8 @@ impl LuaWorker {
     ) -> Result<LoadedLuaState, LuaRuntimeError> {
         let resolved = resolve_script_paths(&self.runtime_cfg)?;
         let mtimes = collect_script_mtimes(&resolved.watched_paths);
-        if resolved.scripts.is_empty() {
+        // No Lua files: nothing to run, the worker stays idle.
+        if resolved.scripts.is_empty() && resolved.plugins.is_empty() {
             let empty = LoadedLuaState::default();
             self.hook_mask.store(0, Ordering::Relaxed);
             *self.loaded.lock().await = empty.clone();
@@ -139,6 +140,7 @@ impl LuaWorker {
         let mut req = serde_json::json!({
             "op": "load",
             "scripts": resolved.scripts,
+            "plugins": resolved.plugins,
             "package_paths": resolved.package_paths,
             "sources": resolved.sources,
             "locked_dirs": resolved.locked_dirs,
@@ -718,6 +720,102 @@ wisp.register_tool({
             )
             .await?;
         assert_eq!(out["output"], "blocked");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugins_load_recursively_and_switch_by_name() -> Result<(), Box<dyn std::error::Error>>
+    {
+        if find_lua_binary().is_none() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        let worker = |init: &Path| {
+            LuaWorker::new(LuaRuntimeConfig {
+                user_init_path: Some(init.to_path_buf()),
+                ..LuaRuntimeConfig::default()
+            })
+        };
+        let tool_names =
+            |s: &LoadedLuaState| s.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+
+        // No files at all: nothing runs (no hidden defaults in the binary).
+        let state = worker(&init).load_configured_scripts().await?;
+        assert_eq!(state.hook_count, 0);
+        assert!(state.modes.is_empty());
+
+        // Every file under `plugin/` loads, subfolders included; `plugins = { name = false }` skips one.
+        let exts = dir.path().join("plugin");
+        fs::create_dir_all(exts.join("core"))?;
+        fs::write(
+            exts.join("core").join("ui.lua"),
+            "wisp.on('on_session_end', function() end)",
+        )?;
+        fs::write(
+            exts.join("profiles.lua"),
+            "wisp.register_mode('max', function() return { max_ram_pct = 80 } end)",
+        )?;
+        let tool = |name: &str| {
+            format!(
+                "wisp.register_tool({{ name = '{name}', execute = function() return {{}} end }})"
+            )
+        };
+        fs::write(exts.join("keep.lua"), tool("keep_tool"))?;
+        fs::write(exts.join("skip.lua"), tool("skip_tool"))?;
+        fs::write(
+            &init,
+            "wisp.setup({ plugins = { ui = false, skip = false } })",
+        )?;
+        let state = worker(&init).load_configured_scripts().await?;
+        assert!(!state.hook_events.contains(&HookEvent::OnSessionEnd));
+        assert!(state.modes.contains_key("max"));
+        assert_eq!(tool_names(&state), vec!["keep_tool".to_string()]);
+
+        // Deleting a file removes what it defined; `require` has no built-in fallback.
+        fs::remove_file(exts.join("profiles.lua"))?;
+        fs::write(&init, "")?;
+        let state = worker(&init).load_configured_scripts().await?;
+        assert!(state.modes.is_empty());
+        assert!(state.hook_events.contains(&HookEvent::OnSessionEnd));
+        fs::write(&init, "require('profiles')")?;
+        assert!(worker(&init).load_configured_scripts().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn workspace_plugins_need_trust() -> Result<(), Box<dyn std::error::Error>> {
+        if find_lua_binary().is_none() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let ws = dir.path().join(".wisp");
+        fs::create_dir_all(ws.join("plugin"))?;
+        let ext = ws.join("plugin").join("proj.lua");
+        fs::write(
+            &ext,
+            "wisp.register_tool({ name = 'proj_tool', execute = function() return {} end })",
+        )?;
+        let trust = dir.path().join("trust.tsv");
+        let cfg = LuaRuntimeConfig {
+            workspace_init_path: Some(ws.join("init.lua")),
+            trust_path: Some(trust.clone()),
+            ..LuaRuntimeConfig::default()
+        };
+        // No `.wisp/init.lua`, only a plugin: still trust-gated.
+        assert!(
+            LuaWorker::new(cfg.clone())
+                .load_configured_scripts()
+                .await
+                .is_err()
+        );
+        TrustRegistry::new(&trust).trust_file(&ext)?;
+        let state = LuaWorker::new(cfg).load_configured_scripts().await?;
+        assert_eq!(state.tools.len(), 1);
+        assert_eq!(
+            state.tools.first().map(|t| t.name.as_str()),
+            Some("proj_tool")
+        );
         Ok(())
     }
 

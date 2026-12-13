@@ -589,6 +589,12 @@ local function load_script_file(path)
   end
 end
 
+-- `wisp.setup({ plugins = { <name> = false } })` turns a plugin file off.
+local function plugin_enabled(name)
+  local off = state.config_overrides.plugins
+  return not (type(off) == "table" and off[name] == false)
+end
+
 local function list_metadata()
   local hook_count = 0
   local registered_hooks = setmetatable({}, { __is_array = true })
@@ -657,6 +663,12 @@ local function handle_request(req)
     local ok, err = pcall(function()
       for _, path in ipairs(req.scripts or {}) do
         run_with_quota(true, load_script_file, path)
+      end
+      -- Plugins run after every init.lua, so their on/off switch is already set.
+      for _, plugin in ipairs(req.plugins or {}) do
+        if plugin_enabled(plugin.name) then
+          run_with_quota(true, load_script_file, plugin.path)
+        end
       end
     end)
     state.in_load = false

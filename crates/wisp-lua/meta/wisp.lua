@@ -3,10 +3,13 @@
 -- Installed alongside `~/.config/wisp/.luarc.json` by `wisp config init`.
 
 ---@alias WispProfileName
+--- Only modes registered in Lua exist: these three come from `~/.config/wisp/plugin/profiles.lua`
+--- (written by `wisp config init`); delete one there to remove it. With no `machine` set and no
+--- mode registered, wisp uses one built-in fallback (the `daily_driver` numbers).
 ---| "daily_driver" # Balanced desktop/laptop default: reserves 1 physical core (+SMT) on >=6-core hosts, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, uses 1 daemon worker, and throttles concurrent builds.
----| "pure_ai" # Dedicated inference host: reserves 0 OS cores, keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, boosts context >=16384 on >10 GiB RAM hosts, runs tools at nice 0, and uses 2 daemon workers.
+---| "max" # Dedicated inference host, uses everything: reserves 0 OS cores, keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, boosts context >=16384 on >10 GiB RAM hosts, runs tools at nice 0, uses 2 daemon workers, and lets prefill use efficiency cores.
 ---| "eco" # Battery & cool-and-quiet mode: reserves up to 2 OS cores (>=6c) or 1 core (>=4c), keeps >=2048-6144 MiB RAM free, caps model RAM at 55% and context at 4096 tokens, runs tools at nice 10, and forces mutual exclusion between builds and inference.
----| string # Custom mode registered via `wisp.register_mode(name, spec_or_fn)` or `wisp.setup({ modes = ... })`.
+---| string # Your own mode, registered via `wisp.register_mode(name, spec_or_fn)` or `wisp.setup({ modes = ... })`.
 
 ---@alias WispBackendKind
 ---| "llama_cpp" # Local or remote `llama-server` (supports KV slot pinning, `unix://`, `http://`, `https://`, managed `llama`, and `/props`).
@@ -165,18 +168,26 @@
 ---@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
 ---@field max_tokens? integer Maximum generated tokens.
 ---@field temperature? number Sampling temperature.
+---@field keep_thinking? boolean Send this role's thinking back with later steps of the same run (default `true`); `false` saves context.
 
 ---Who does what by default. One model may fill several roles. To change who does what per
 ---task or stage, return `{ role = "<name>" }` from `wisp.on("on_route", fn)`.
+---`roles.main` as a table.
+---@class WispMainRole
+---@field model WispModelRef The model that runs every agent step.
+---@field reasoning_effort? WispReasoningEffort Default thinking for main's turns: `"off"`, `"low"` (default) or `"high"`. `on_route` can still override per turn.
+---@field max_tokens? integer Cap on tokens generated per turn (thinking included).
+---@field keep_thinking? boolean Send main's thinking back with later steps of the same run (default `true`); `false` keeps it out of history to save context.
+
 ---@class WispRoles
----@field main? WispModelRef|{model: WispModelRef} The model that runs every agent step (optional when exactly one model exists).
----@field assistant? WispModelRef|WispAdvisorRole Optional second model: a thinker main asks, or a worker main delegates to. Switch it per run with `wisp run --role assistant=<model>` (or `:Wisp model assistant` in Neovim).
+---@field main? WispModelRef|WispMainRole The model that runs every agent step (optional when exactly one model exists). Use the table form to set its thinking level and generation cap.|{model: WispModelRef} The model that runs every agent step (optional when exactly one model exists).
+---@field assistant? WispModelRef|WispAdvisorRole Optional second model: a thinker main asks, or a worker main delegates to. Must run on its own server, not main's. Switch it per run with `wisp run --role assistant=<model>` (or `:Wisp model assistant` in Neovim).
 ---@field advisor? WispModelRef|WispAdvisorRole Older name for `assistant` (a thinker).
 ---@field [string] WispModelRef|WispRoleSpec Custom roles (e.g. `fast`, `reviewer`); pick them with `on_route` or `wisp.infer{ role = ... }`.
 
----What this machine is and how much of it wisp may use. Every field overrides the preset.
+---What this machine is and how much of it wisp may use. Every field overrides the chosen mode.
 ---@class WispMachineSpec
----@field preset? WispProfileName Preset to start from (default `"daily_driver"`).
+---@field preset? WispProfileName Mode to start from (default `"daily_driver"`); must be registered in Lua.
 ---@field reserve_cores? integer Physical cores kept free for the OS, editor and LSP.
 ---@field keep_free_ram_mib? integer RAM (MiB) always left free for the OS and page cache.
 ---@field max_ram_pct? integer Largest share (`10..=95` %) of available RAM that models may use.
@@ -264,6 +275,8 @@
 ---@field max_ram_pct? integer Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
 ---@field max_threads? integer Maximum inference thread cap for this mode.
 ---@field max_ctx_cap? integer Maximum context window (`num_ctx`) cap for this mode.
+---@field min_ctx? integer Context window floor: lifts the host ceiling (and the model-size ceiling for medium/large models); never above the model's trained context.
+---@field prefill_e_cores? boolean Let llama-server prompt processing (prefill) also use efficiency cores on hybrid CPUs (default `false`).
 ---@field nice_level? integer OS `nice` priority applied to tool/build child processes (`-20..=19`).
 ---@field daemon_worker_threads? integer Tokio daemon worker thread count (`1..=4`).
 ---@field concurrency_gate? WispConcurrencyGate Build-vs-inference concurrency gate for this mode.
@@ -284,6 +297,7 @@
 ---@field prompt? WispPromptConfig System/user prompt and backend template customization.
 ---@field sampling? WispSamplingProfiles Per-reasoning-effort sampling curves.
 ---@field sandbox? WispSandboxConfig LuaJIT sandbox capabilities and resource limits.
+---@field plugins? table<string, boolean> Turn plugins on or off by name. Every `*.lua` under `~/.config/wisp/plugin/` and trusted `.wisp/plugin/` (subfolders included, like nvim) is loaded and named after its file (`plugin/git/router.lua` is `router`). `{ ui = false }` turns off the stats footer from `plugin/ui.lua`.
 ---@field modes? table<string, WispModeSpec|WispModeFactory> Declarative or hardware-computed machine modes.
 
 ---@class WispSysInfo
@@ -420,7 +434,7 @@
 ---@field register_tool fun(spec: WispToolSpec) Register a custom Lua tool exposed to the agent.
 ---@field register_harness fun(name: string, spec: WispHarnessSpec) Register a custom execution harness (`wisp run --harness`).
 ---@field register_role fun(name: string, spec: WispRoleSpec) Register a custom role (same as `roles.<name>` in `wisp.setup`; `main`/`assistant`/`advisor` are reserved).
----@field register_mode fun(name: string, spec_or_fn: WispModeSpec|WispModeFactory) Register or override a machine profile/mode.
+---@field register_mode fun(name: string, spec_or_fn: WispModeSpec|WispModeFactory) Register a machine mode (only registered modes can be chosen with `machine = "<name>"`).
 ---@field infer fun(opts: WispInferOpts): WispInferResult Execute a streaming inference turn via the Host SDK.
 ---@field tool fun(name: string, args?: table): { output: string, truncated: boolean, summary: string } Invoke a built-in Rust tool.
 ---@field child WispChildApi
