@@ -367,6 +367,8 @@ pub struct MockTurn {
     pub prompt_tokens: u32,
     /// Reported cached prefix token count.
     pub cache_hit_tokens: Option<u32>,
+    /// When set, the request fails with this inference error instead of streaming.
+    pub error: Option<String>,
 }
 
 impl Default for MockTurn {
@@ -377,6 +379,7 @@ impl Default for MockTurn {
             tool_calls: Vec::new(),
             prompt_tokens: 64,
             cache_hit_tokens: Some(48),
+            error: None,
         }
     }
 }
@@ -487,6 +490,9 @@ impl InferenceProvider for MockProvider {
                 ..MockTurn::default()
             })
         };
+        if let Some(err) = turn.error {
+            return Err(CoreError::Inference(err));
+        }
 
         let (tx, rx) = mpsc::channel(32);
         let model = req.model;

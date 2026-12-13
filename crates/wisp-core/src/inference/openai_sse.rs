@@ -236,7 +236,8 @@ pub fn parse_sse_line(
                 .and_then(|v| v.predicted_ms)
                 .map(|v| v.round() as u64)
                 .unwrap_or(0),
-            cache_hit_tokens: t.and_then(|v| v.cache_n),
+            // `cache_n` complements `prompt_n` only; `usage.prompt_tokens` already counts it.
+            cache_hit_tokens: t.filter(|v| v.prompt_n.is_some()).and_then(|v| v.cache_n),
         };
         outcomes.push(SseOutcome::Stats(stats));
     }

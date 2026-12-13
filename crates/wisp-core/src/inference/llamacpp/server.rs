@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tokio::process::Child;
-use wisp_proto::{BackendKind, MachineProfile};
+use wisp_proto::BackendKind;
 
 use crate::config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list};
 use crate::error::CoreError;
@@ -148,6 +148,9 @@ pub async fn start_managed_server(
     backend: &BackendConfig,
 ) -> Result<ManagedServer, CoreError> {
     let spec = launch_spec_for(config, backend)?;
+    if let Some(warning) = parallel_slot_warning(config, backend) {
+        tracing::warn!("{warning}");
+    }
     remove_dead_socket(backend).await;
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -185,6 +188,31 @@ pub async fn start_managed_server(
         "timed out waiting for `{}` at {}",
         spec.program, spec.endpoint
     )))
+}
+
+/// Warning for a wisp-run llama-server with `parallel` (`-np`) above 1: llama-server splits
+/// `-c` between its slots, so each conversation only gets `ctx / parallel` tokens. Main runs
+/// one conversation on one slot, so extra slots there only take memory and context.
+#[must_use]
+pub fn parallel_slot_warning(config: &WispConfig, backend: &BackendConfig) -> Option<String> {
+    let n = backend.llama.parallel;
+    if n <= 1 || backend.exec.cmd.is_some() || backend.kind != BackendKind::LlamaCpp {
+        return None;
+    }
+    let ctx = resolve_placement(config, &backend.llama).ctx.max(256);
+    let per_slot = ctx / n;
+    Some(if backend.same_server(&config.backend) {
+        format!(
+            "main's llama-server runs with parallel = {n}: wisp uses one slot for main, so each slot \
+             gets only {per_slot} of {ctx} context tokens and the rest is unused; set parallel = 1 on main's model"
+        )
+    } else {
+        format!(
+            "llama-server at {} runs with parallel = {n}: the {ctx}-token context is split, so each \
+             slot gets only {per_slot} tokens; raise ctx to give each slot more",
+            backend.effective_url()
+        )
+    })
 }
 
 /// A server killed without cleanup (e.g. by a daemon restart) leaves its unix socket file
@@ -239,10 +267,10 @@ pub fn resolve_placement(config: &WispConfig, server_cfg: &LlamaServerConfig) ->
         }
     } else {
         // Decode is bandwidth-bound and waits on the slowest thread: P-cores only.
-        // Prefill is compute-bound: add E-cores when the profile can spare them.
+        // Prefill is compute-bound: add E-cores when the mode allows it (`prefill_e_cores`).
         let cpus = host.compute_cpu_ids.clone();
         let use_e_cores = !host.efficiency_cpu_ids.is_empty()
-            && (server_cfg.threads_batch.is_some() || config.profile == MachineProfile::PureAi);
+            && (server_cfg.threads_batch.is_some() || config.prefill_e_cores());
         let mut batch_cpus = cpus.clone();
         if use_e_cores {
             batch_cpus.extend(host.efficiency_cpu_ids.iter().copied());
@@ -539,6 +567,26 @@ mod tests {
             .position(|a| a == name)
             .and_then(|i| args.get(i + 1))
             .map(String::as_str)
+    }
+
+    #[test]
+    fn defaults_pass_tuned_flags_and_overrides_drop_them() -> Result<(), CoreError> {
+        let mut cfg = LlamaServerConfig::primary_default();
+        cfg.model = Some("/m/3b.gguf".to_string());
+        let (_, args) = build_llama_server_argv(&cfg, &hybrid_placement())?;
+        assert_eq!(flag(&args, "-fa"), Some("on"));
+        assert_eq!(flag(&args, "-ctk"), Some("q8_0"));
+        assert_eq!(flag(&args, "-ctv"), Some("q8_0"));
+        assert_eq!(flag(&args, "-b"), Some("512"));
+        assert_eq!(flag(&args, "-ub"), Some("256"));
+        assert_eq!(flag(&args, "--cache-reuse"), Some("256"));
+
+        cfg.flash_attn = false;
+        cfg.cache_reuse = 0;
+        let (_, args) = build_llama_server_argv(&cfg, &hybrid_placement())?;
+        assert!(flag(&args, "-fa").is_none());
+        assert!(flag(&args, "--cache-reuse").is_none());
+        Ok(())
     }
 
     #[test]
