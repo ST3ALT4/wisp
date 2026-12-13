@@ -109,11 +109,13 @@ pub(super) async fn handle_connection(
             }
             RpcMethod::Ask(ask_req) => {
                 if let Err(err) = handle_ask(&rt, &req_id, ask_req, &mut framed).await {
+                    let err = explain_missing_model(&rt, err).await;
                     send_error(&mut framed, &req_id, &err).await?;
                 }
             }
             RpcMethod::Run(run_req) => {
                 if let Err(err) = handle_run(&rt, &req_id, run_req, &mut framed).await {
+                    let err = explain_missing_model(&rt, err).await;
                     send_error(&mut framed, &req_id, &err).await?;
                 }
             }
@@ -159,6 +161,18 @@ pub(super) async fn handle_connection(
     }
 
     Ok(())
+}
+
+/// A request that failed to reach a backend while no model is configured gets a setup hint
+/// instead of a bare transport error.
+async fn explain_missing_model(rt: &DaemonRuntime, err: CoreError) -> CoreError {
+    if !matches!(err, CoreError::Http(_) | CoreError::Inference(_)) {
+        return err;
+    }
+    match rt.config.read().await.missing_model_message() {
+        Some(msg) => CoreError::Config(msg),
+        None => err,
+    }
 }
 
 async fn send_result(
@@ -231,7 +245,7 @@ async fn handle_ask(
     )
     .await?;
 
-    let effort = default_effort(None, None, 0);
+    let effort = default_effort(None, cfg.roles.main_reasoning_effort, 0);
 
     let mut sys_prompt = cfg.prompt.system.clone().unwrap_or_else(|| {
         "You are wisp, a concise, accurate coding assistant. Answer directly without fluff."
@@ -259,7 +273,7 @@ async fn handle_ask(
         cache_prompt: true,
         reasoning_effort: Some(effort),
         preserve_thinking: false,
-        sampling: sampling_for_effort(effort, None, &cfg.sampling),
+        sampling: sampling_for_effort(effort, cfg.roles.main_max_tokens, &cfg.sampling),
         tools: Arc::new(Vec::new()),
         tools_raw_json: None,
         tool_choice: None,

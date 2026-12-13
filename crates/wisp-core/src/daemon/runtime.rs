@@ -203,7 +203,9 @@ impl DaemonRuntime {
         self.touch();
         self.resume_after_idle(cfg).await?;
         if self.pending_switches(cfg, want).await.is_empty() {
-            return Ok((self.swap_lock.read().await, Vec::new()));
+            let read = self.swap_lock.read().await;
+            self.start_main_on_demand(cfg).await?;
+            return Ok((read, Vec::new()));
         }
         let write = self.swap_lock.write().await;
         // Recheck: another client may have swapped while this one waited.
@@ -219,6 +221,26 @@ impl DaemonRuntime {
             done.push(switch);
         }
         Ok((write.downgrade(), done))
+    }
+
+    /// Start main's wisp-run server on first use when it is not preloaded (or has exited).
+    /// Uses the model a client switched main to, if any, else the config's `roles.main`.
+    async fn start_main_on_demand(&self, cfg: &WispConfig) -> Result<(), CoreError> {
+        let mut guard = self.managed_primary.lock().await;
+        if guard.as_mut().is_some_and(ManagedServer::is_running) {
+            return Ok(());
+        }
+        let switched = self.role_models.lock().await.get("main").cloned();
+        let backend = switched
+            .as_deref()
+            .and_then(|key| cfg.model_endpoints.get(key))
+            .unwrap_or(&cfg.backend);
+        if !backend.is_wisp_managed() || backend_healthy(backend).await {
+            return Ok(());
+        }
+        tracing::info!(endpoint = %backend.effective_url(), "starting main model on demand");
+        *guard = Some(start_managed_server(cfg, backend).await?);
+        Ok(())
     }
 
     async fn pending_switches(&self, cfg: &WispConfig, want: &[(&str, String)]) -> Vec<RoleSwitch> {
