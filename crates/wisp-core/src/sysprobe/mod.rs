@@ -45,7 +45,7 @@ pub fn collect_lua_sys_info() -> wisp_lua::LuaSysInfo {
     }
 }
 
-/// Probe live host capabilities tuned to `config.profile` / active mode and `fast_backend`.
+/// Probe live host capabilities tuned to the active machine mode and `fast_backend`.
 ///
 /// Static CPU topology and SIMD flags are cached once via `OnceLock`; only `/proc/meminfo`
 /// and `/proc/loadavg` are read per call on Linux.
@@ -95,7 +95,7 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
 
 #[cfg(test)]
 mod tests {
-    use wisp_proto::{BackendKind, ConcurrencyGate, MachineProfile, ModelClass, ModelProfile};
+    use wisp_proto::{BackendKind, ConcurrencyGate, ModelClass, ModelProfile};
 
     use super::topology::{
         CpuTopologySample, estimate_preferred_cores_from_samples, partition_cpu_samples,
@@ -151,16 +151,32 @@ mod tests {
     }
 
     #[test]
-    fn workstation_picks_largest_fitting_model_and_parallel_budget_in_pure_ai() {
+    fn workstation_picks_largest_fitting_model_and_parallel_budget_in_max_mode() {
         let h = host(32, 32, 48000, 1.0);
         let models = vec![
             sample_model("small:3b", 3.0, 2200),
             sample_model("coder:14b", 14.0, 9200),
         ];
-        let cfg = WispConfig {
-            profile: MachineProfile::PureAi,
+        // What `plugin/profiles.lua` registers as `max` on this host.
+        let mut cfg = WispConfig {
+            mode: Some("max".to_string()),
             ..Default::default()
         };
+        cfg.modes.insert(
+            "max".to_string(),
+            crate::config::ModeSpec {
+                os_reserved_cores: Some(0),
+                min_avail_ram_mib: Some(1024),
+                max_ram_pct: Some(80),
+                max_threads: Some(16),
+                min_ctx: Some(16384),
+                prefill_e_cores: Some(true),
+                nice_level: Some(0),
+                daemon_worker_threads: Some(2),
+                concurrency_gate: Some(ConcurrencyGate::ParallelBudgeted),
+                ..Default::default()
+            },
+        );
         let profile = compute_adaptive_profile(&h, &models, &cfg, None);
 
         assert_eq!(profile.selected_model.as_deref(), Some("coder:14b"));
@@ -185,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn partitions_six_core_smt_for_daily_driver_vs_pure_ai() {
+    fn partitions_six_core_smt_for_daily_driver_vs_max() {
         let mut samples = Vec::new();
         for core in 0..6u32 {
             samples.push(CpuTopologySample {
@@ -277,7 +293,7 @@ mod tests {
     #[test]
     fn custom_mode_spec_overrides_reserves_threads_and_ctx() {
         let mut cfg = WispConfig::from_env();
-        cfg.active_mode = Some("gaming".to_string());
+        cfg.mode = Some("gaming".to_string());
         cfg.modes.insert(
             "gaming".to_string(),
             crate::config::ModeSpec {
@@ -287,6 +303,8 @@ mod tests {
                 max_ram_pct: Some(50),
                 max_threads: Some(2),
                 max_ctx_cap: Some(2048),
+                min_ctx: None,
+                prefill_e_cores: None,
                 nice_level: Some(15),
                 daemon_worker_threads: Some(1),
                 concurrency_gate: Some(ConcurrencyGate::MutualExclusion),

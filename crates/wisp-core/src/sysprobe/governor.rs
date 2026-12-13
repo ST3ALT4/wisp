@@ -1,8 +1,7 @@
 //! Hardware- and model-adaptive execution governor computing [`AdaptiveProfile`].
 
 use wisp_proto::{
-    AdaptiveProfile, ConcurrencyGate, HostCapabilities, MachineProfile, ModelClass, ModelProfile,
-    TokenBudget,
+    AdaptiveProfile, ConcurrencyGate, HostCapabilities, ModelClass, ModelProfile, TokenBudget,
 };
 
 use crate::config::WispConfig;
@@ -54,7 +53,10 @@ pub fn compute_adaptive_profile(
     let base_threads = if !host.compute_cpu_ids.is_empty() {
         host.compute_cpu_ids.len()
     } else {
-        compute_inference_threads(host.preferred_inference_cores, config.profile)
+        compute_inference_threads(
+            host.preferred_inference_cores,
+            config.effective_os_reserved_cores(host.preferred_inference_cores),
+        )
     };
     let mode_capped_threads = mode_spec
         .max_threads
@@ -73,7 +75,7 @@ pub fn compute_adaptive_profile(
     }
 
     let (concurrency_gate, max_build_jobs) =
-        compute_concurrency_gate(host, config.profile, mode_spec.concurrency_gate);
+        compute_concurrency_gate(host, mode_spec.concurrency_gate);
     notes.push(format!(
         "concurrency_gate={concurrency_gate}, max_build_jobs={max_build_jobs} (avail_ram={} MiB, reserve={} MiB, load_1m={:.2})",
         host.available_ram_mib, reserve_mib, host.load_avg_1m
@@ -81,14 +83,15 @@ pub fn compute_adaptive_profile(
 
     let (mut token_budget, max_tools_exposed, mut base_ctx_cap) =
         budget_for_model_class(model_class);
-    if config.profile == MachineProfile::PureAi
-        && host.available_ram_mib >= 24576
-        && matches!(model_class, ModelClass::Medium | ModelClass::Large)
-    {
-        base_ctx_cap = base_ctx_cap.max(16384);
+    let mut host_ctx_cap = host_context_cap(host.available_ram_mib);
+    // A mode's `min_ctx` lifts the host ceiling, and the model-class one for medium/large models
+    // (micro/small models keep their class cap; the trained context still bounds everything).
+    if let Some(floor) = mode_spec.min_ctx {
+        host_ctx_cap = host_ctx_cap.max(floor);
+        if matches!(model_class, ModelClass::Medium | ModelClass::Large) {
+            base_ctx_cap = base_ctx_cap.max(floor);
+        }
     }
-
-    let host_ctx_cap = host_context_cap(host.available_ram_mib, config.profile);
     let mode_ctx_cap = mode_spec.max_ctx_cap.map_or(u32::MAX, |c| c.max(256));
     let trained_ctx_cap = active_model
         .and_then(|m| m.max_ctx_trained)
@@ -158,35 +161,16 @@ fn select_model<'a>(
     selected
 }
 
-fn compute_inference_threads(preferred_cores: usize, machine_profile: MachineProfile) -> usize {
-    let cores = preferred_cores.max(1);
-    let reserved = match machine_profile {
-        MachineProfile::PureAi => 0,
-        MachineProfile::DailyDriver => {
-            if cores >= 10 {
-                2
-            } else if cores >= 6 {
-                1
-            } else {
-                0
-            }
-        }
-        MachineProfile::Eco => {
-            if cores >= 6 {
-                2
-            } else if cores >= 4 {
-                1
-            } else {
-                0
-            }
-        }
-    };
-    cores.saturating_sub(reserved).clamp(1, 16)
+/// Preferred cores minus the ones the mode keeps for the OS (1..=16; the mode's `max_threads` caps it later).
+fn compute_inference_threads(preferred_cores: usize, os_reserved_cores: usize) -> usize {
+    preferred_cores
+        .max(1)
+        .saturating_sub(os_reserved_cores)
+        .clamp(1, 16)
 }
 
 fn compute_concurrency_gate(
     host: &HostCapabilities,
-    machine_profile: MachineProfile,
     mode_gate: Option<ConcurrencyGate>,
 ) -> (ConcurrencyGate, usize) {
     let overloaded = host.load_avg_1m > (host.physical_cores.max(1) as f32) * 0.85;
@@ -204,16 +188,11 @@ fn compute_concurrency_gate(
         return (gate, jobs);
     }
 
-    if machine_profile == MachineProfile::Eco
-        || host.available_ram_mib <= 8192
-        || host.physical_cores <= 4
-    {
+    // A mode without `concurrency_gate`: decide from the host alone.
+    if host.available_ram_mib <= 8192 || host.physical_cores <= 4 {
         let jobs = (host.physical_cores / 2).clamp(1, 2);
         (ConcurrencyGate::MutualExclusion, jobs)
-    } else if machine_profile == MachineProfile::DailyDriver
-        || host.available_ram_mib <= 20480
-        || host.physical_cores < 16
-    {
+    } else if host.available_ram_mib <= 20480 || host.physical_cores < 16 {
         let jobs = (host.physical_cores / 3).clamp(2, 4);
         (ConcurrencyGate::ThrottledConcurrent, jobs)
     } else {
@@ -271,8 +250,8 @@ const fn budget_for_model_class(class: ModelClass) -> (TokenBudget, usize, u32) 
     }
 }
 
-const fn host_context_cap(available_ram_mib: u64, profile: MachineProfile) -> u32 {
-    let base = if available_ram_mib <= 6144 {
+const fn host_context_cap(available_ram_mib: u64) -> u32 {
+    if available_ram_mib <= 6144 {
         2048
     } else if available_ram_mib <= 10240 {
         4096
@@ -280,23 +259,6 @@ const fn host_context_cap(available_ram_mib: u64, profile: MachineProfile) -> u3
         8192
     } else {
         32768
-    };
-    match profile {
-        MachineProfile::Eco => {
-            if base > 4096 {
-                4096
-            } else {
-                base
-            }
-        }
-        MachineProfile::DailyDriver => base,
-        MachineProfile::PureAi => {
-            if available_ram_mib > 10240 && base < 16384 {
-                16384
-            } else {
-                base
-            }
-        }
     }
 }
 
