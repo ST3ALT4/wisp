@@ -9,17 +9,17 @@ pub mod types;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use wisp_proto::{ConcurrencyGate, MachineProfile};
+use wisp_proto::ConcurrencyGate;
 
 pub use lua_init::{
-    ConfigBundleWriteReport, InitLuaBootstrapSpec, ensure_default_config_bundle,
-    ensure_default_init_lua, ensure_support_files_for_init, render_default_init_lua,
-    render_default_profiles_lua, render_default_ui_lua, render_luarc_json, render_minimal_init_lua,
+    ConfigBundleWriteReport, InitLuaBootstrapSpec, STARTER_MODES, ensure_default_config_bundle,
+    ensure_default_init_lua, ensure_support_files_for_init, refresh_luals_support,
+    render_default_init_lua, render_luarc_json, render_minimal_init_lua, write_default_plugins,
 };
 pub use parsers::{
     apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind_strict,
-    parse_child_lifeline, parse_concurrency_gate_strict, parse_cpu_list,
-    parse_machine_profile_strict, parse_reasoning_effort, parse_warmup_mode,
+    parse_child_lifeline, parse_concurrency_gate_strict, parse_cpu_list, parse_reasoning_effort,
+    parse_warmup_mode,
 };
 pub use paths::{
     ConfigSupportPaths, default_config_dir, default_llama_unix_socket, default_lua_init_path,
@@ -43,6 +43,12 @@ pub const DEFAULT_OPENAI_URL: &str = "http://127.0.0.1:8000";
 /// Fallback minimum available RAM reserve (MiB) when total RAM is unknown.
 pub const DEFAULT_MIN_AVAIL_RAM_MIB: u64 = 1536;
 
+/// Mode used when `machine` is not set.
+pub const DEFAULT_MODE: &str = "daily_driver";
+
+/// Description of [`WispConfig::fallback_mode_spec`].
+const FALLBACK_MODE_DESCRIPTION: &str = "Built-in fallback (no machine mode registered in Lua): reserves 1 physical core on >=6-core hosts, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, 1 daemon worker, throttles concurrent builds.";
+
 /// Default maximum swap usage (MiB) before triggering swap-thrashing memory pressure.
 pub const DEFAULT_MAX_SWAP_USED_MIB: u64 = 512;
 /// Default memory-stall share (PSI `some avg10`, percent) that counts as pressure.
@@ -54,11 +60,9 @@ pub const MAX_STDIN_CONTEXT_BYTES: usize = 256 * 1024;
 /// Runtime configuration layered from baseline defaults, `WISP_*` env vars, and Lua `wisp.setup`.
 #[derive(Debug, Clone)]
 pub struct WispConfig {
-    /// Active built-in workload preset (`daily_driver`, `pure_ai`, `eco`).
-    pub profile: MachineProfile,
-    /// Optional active custom mode key (`wisp.register_mode` / `WISP_PROFILE`).
-    pub active_mode: Option<String>,
-    /// Explicit machine mode definitions populated from `lua/profiles.lua` and `wisp.register_mode`.
+    /// Chosen machine mode (`machine = "<name>"` / `WISP_PROFILE`); `None` = [`DEFAULT_MODE`].
+    pub mode: Option<String>,
+    /// Machine modes registered in Lua (`wisp.register_mode`, `setup.modes`). Only these exist.
     pub modes: BTreeMap<String, ModeSpec>,
     /// Endpoint of `roles.main` (runs every agent step).
     pub backend: BackendConfig,
@@ -105,8 +109,7 @@ impl WispConfig {
     #[must_use]
     pub fn baseline() -> Self {
         Self {
-            profile: MachineProfile::DailyDriver,
-            active_mode: None,
+            mode: None,
             modes: BTreeMap::new(),
             backend: BackendConfig::primary_default(),
             models: ModelsConfig::default(),
@@ -135,25 +138,71 @@ impl WispConfig {
         cfg
     }
 
-    /// Return the canonical active mode name (`active_mode` if set, otherwise `profile` slug).
+    /// Why no request can run: nothing in `init.lua` names a model and the built-in endpoint
+    /// (wisp's own llama-server socket) has no model file to start. `None` when a model is
+    /// configured, a backend URL is set, or something already listens on that socket.
     #[must_use]
-    pub fn active_mode_name(&self) -> String {
-        self.active_mode
-            .clone()
-            .unwrap_or_else(|| self.profile.to_string())
+    pub fn missing_model_message(&self) -> Option<String> {
+        let default_host = BackendConfig::primary_default().llama.host;
+        let unconfigured = self.model_endpoints.is_empty()
+            && self.role_keys.main.is_none()
+            && self.backend.kind == wisp_proto::BackendKind::LlamaCpp
+            && !self.backend.is_wisp_managed()
+            && self.backend.llama.host == default_host
+            && !std::path::Path::new(&default_host).exists();
+        unconfigured.then(|| {
+            "no model configured: add one to ~/.config/wisp/init.lua, e.g.\n  \
+             wisp.setup({ backends = { laptop = { dirs = { \"~/models\" } } } })\n\
+             (`wisp config init` writes a starter file)"
+                .to_string()
+        })
     }
 
-    /// Return the Lua [`ModeSpec`] matching the active mode or built-in profile name, if registered.
+    /// Name of the active machine mode (`machine = "<name>"`, else [`DEFAULT_MODE`]).
+    #[must_use]
+    pub fn active_mode_name(&self) -> String {
+        self.mode
+            .clone()
+            .unwrap_or_else(|| DEFAULT_MODE.to_string())
+    }
+
+    /// The Lua [`ModeSpec`] registered under the active mode name, if any.
     #[must_use]
     pub fn active_mode_spec(&self) -> Option<&ModeSpec> {
         let key = self.active_mode_name().to_ascii_lowercase();
         self.modes.get(&key)
     }
 
-    /// Compute the canonical fallback [`ModeSpec`] for a built-in [`MachineProfile`] given live host hardware.
+    /// Check that an explicitly chosen `machine` mode is registered in Lua.
+    ///
+    /// Modes exist only when Lua defines them (`wisp.register_mode`, normally from
+    /// `~/.config/wisp/plugin/profiles.lua`). With no `machine` set and nothing registered,
+    /// wisp runs on [`Self::fallback_mode_spec`].
+    ///
+    /// # Errors
+    /// Returns [`crate::error::CoreError::Config`] naming the missing mode and the known ones.
+    pub fn validate_mode(&self) -> Result<(), crate::error::CoreError> {
+        let Some(name) = self.mode.as_deref() else {
+            return Ok(());
+        };
+        if self.modes.contains_key(&name.to_ascii_lowercase()) {
+            return Ok(());
+        }
+        let known = if self.modes.is_empty() {
+            "none".to_string()
+        } else {
+            self.modes.keys().cloned().collect::<Vec<_>>().join(", ")
+        };
+        Err(crate::error::CoreError::Config(format!(
+            "machine mode '{name}' is not defined (defined: {known}); add \
+             wisp.register_mode(\"{name}\", ...) or restore the presets with `wisp config init`"
+        )))
+    }
+
+    /// The one mode rule built into Rust, used when Lua defines no mode for the active name.
+    /// Same numbers as the `daily_driver` preset in `plugin/profiles.lua`.
     #[must_use]
-    pub fn baseline_mode_spec(
-        profile: MachineProfile,
+    pub fn fallback_mode_spec(
         preferred_cores: usize,
         physical_cores: usize,
         total_ram_mib: u64,
@@ -161,83 +210,37 @@ impl WispConfig {
     ) -> ModeSpec {
         let preferred = preferred_cores.max(1);
         let phys = physical_cores.max(1);
-        match profile {
-            MachineProfile::DailyDriver => {
-                let reserve_ram = if total_ram_mib > 0 {
-                    (total_ram_mib / 12).clamp(DEFAULT_MIN_AVAIL_RAM_MIB, 4096)
-                } else {
-                    2048
-                };
-                let gate = if available_ram_mib <= 8192 || phys <= 4 {
-                    ConcurrencyGate::MutualExclusion
-                } else {
-                    ConcurrencyGate::ThrottledConcurrent
-                };
-                ModeSpec {
-                    description: Some(profile.description().to_string()),
-                    os_reserved_cores: Some(usize::from(preferred >= 6)),
-                    min_avail_ram_mib: Some(reserve_ram),
-                    max_ram_pct: Some(65),
-                    max_threads: Some(if preferred >= 10 {
-                        preferred.saturating_sub(2).max(1)
-                    } else {
-                        16
-                    }),
-                    max_ctx_cap: None,
-                    nice_level: Some(10),
-                    daemon_worker_threads: Some(1),
-                    concurrency_gate: Some(gate),
-                }
-            }
-            MachineProfile::PureAi => {
-                let gate = if available_ram_mib <= 8192 || phys <= 4 {
-                    ConcurrencyGate::MutualExclusion
-                } else if available_ram_mib <= 20480 || phys < 16 {
-                    ConcurrencyGate::ThrottledConcurrent
-                } else {
-                    ConcurrencyGate::ParallelBudgeted
-                };
-                ModeSpec {
-                    description: Some(profile.description().to_string()),
-                    os_reserved_cores: Some(0),
-                    min_avail_ram_mib: Some(1024),
-                    max_ram_pct: Some(80),
-                    max_threads: Some(16),
-                    max_ctx_cap: None,
-                    nice_level: Some(0),
-                    daemon_worker_threads: Some(2),
-                    concurrency_gate: Some(gate),
-                }
-            }
-            MachineProfile::Eco => {
-                let os_cores = if preferred >= 6 {
-                    2
-                } else if preferred >= 4 {
-                    1
-                } else {
-                    0
-                };
-                let reserve_ram = if total_ram_mib > 0 {
-                    (total_ram_mib / 8).clamp(2048, 6144)
-                } else {
-                    3072
-                };
-                ModeSpec {
-                    description: Some(profile.description().to_string()),
-                    os_reserved_cores: Some(os_cores),
-                    min_avail_ram_mib: Some(reserve_ram),
-                    max_ram_pct: Some(55),
-                    max_threads: Some(16),
-                    max_ctx_cap: Some(4096),
-                    nice_level: Some(10),
-                    daemon_worker_threads: Some(1),
-                    concurrency_gate: Some(ConcurrencyGate::MutualExclusion),
-                }
-            }
+        let reserve_ram = if total_ram_mib > 0 {
+            (total_ram_mib / 12).clamp(DEFAULT_MIN_AVAIL_RAM_MIB, 4096)
+        } else {
+            2048
+        };
+        let gate = if available_ram_mib <= 8192 || phys <= 4 {
+            ConcurrencyGate::MutualExclusion
+        } else {
+            ConcurrencyGate::ThrottledConcurrent
+        };
+        ModeSpec {
+            description: Some(FALLBACK_MODE_DESCRIPTION.to_string()),
+            os_reserved_cores: Some(usize::from(preferred >= 6)),
+            min_avail_ram_mib: Some(reserve_ram),
+            max_ram_pct: Some(65),
+            max_threads: Some(if preferred >= 10 {
+                preferred.saturating_sub(2).max(1)
+            } else {
+                16
+            }),
+            max_ctx_cap: None,
+            min_ctx: None,
+            prefill_e_cores: None,
+            nice_level: Some(10),
+            daemon_worker_threads: Some(1),
+            concurrency_gate: Some(gate),
         }
     }
 
-    /// Resolve the complete effective [`ModeSpec`] combining Lua mode definitions, baseline preset rules, and `resources.*` overrides.
+    /// The effective [`ModeSpec`]: the registered Lua mode (or [`Self::fallback_mode_spec`] when
+    /// none is registered under the active name), then `resources.*` overrides on top.
     #[must_use]
     pub fn resolved_active_mode_spec(
         &self,
@@ -246,48 +249,14 @@ impl WispConfig {
         total_ram_mib: u64,
         available_ram_mib: u64,
     ) -> ModeSpec {
-        let mut spec = if self.active_mode.is_none() {
-            Self::baseline_mode_spec(
-                self.profile,
+        let mut spec = self.active_mode_spec().cloned().unwrap_or_else(|| {
+            Self::fallback_mode_spec(
                 preferred_cores,
                 physical_cores,
                 total_ram_mib,
                 available_ram_mib,
             )
-        } else {
-            ModeSpec::default()
-        };
-
-        if let Some(lua_spec) = self.active_mode_spec() {
-            if lua_spec.description.is_some() {
-                spec.description = lua_spec.description.clone();
-            }
-            if lua_spec.os_reserved_cores.is_some() {
-                spec.os_reserved_cores = lua_spec.os_reserved_cores;
-            }
-            if lua_spec.min_avail_ram_mib.is_some() {
-                spec.min_avail_ram_mib = lua_spec.min_avail_ram_mib;
-            }
-            if lua_spec.max_ram_pct.is_some() {
-                spec.max_ram_pct = lua_spec.max_ram_pct;
-            }
-            if lua_spec.max_threads.is_some() {
-                spec.max_threads = lua_spec.max_threads;
-            }
-            if lua_spec.max_ctx_cap.is_some() {
-                spec.max_ctx_cap = lua_spec.max_ctx_cap;
-            }
-            if lua_spec.nice_level.is_some() {
-                spec.nice_level = lua_spec.nice_level;
-            }
-            if lua_spec.daemon_worker_threads.is_some() {
-                spec.daemon_worker_threads = lua_spec.daemon_worker_threads;
-            }
-            if lua_spec.concurrency_gate.is_some() {
-                spec.concurrency_gate = lua_spec.concurrency_gate;
-            }
-        }
-
+        });
         if let Some(c) = self.resources.os_reserved_cores {
             spec.os_reserved_cores = Some(c);
         }
@@ -297,38 +266,41 @@ impl WispConfig {
         if let Some(p) = self.resources.max_ram_pct {
             spec.max_ram_pct = Some(p);
         }
+        if let Some(t) = self.resources.max_threads {
+            spec.max_threads = Some(t);
+        }
+        if let Some(c) = self.resources.max_ctx {
+            spec.max_ctx_cap = Some(c);
+        }
         spec
     }
 
-    /// Return the human-readable description for the active profile or custom mode.
+    /// Human-readable description of the active mode.
     #[must_use]
     pub fn active_profile_description(&self) -> String {
-        if let Some(desc) = self
-            .active_mode_spec()
-            .and_then(|m| m.description.as_deref())
-            .filter(|s| !s.trim().is_empty())
-        {
-            return desc.to_string();
+        match self.active_mode_spec() {
+            Some(spec) => spec
+                .description
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Machine mode registered in Lua".to_string()),
+            None => FALLBACK_MODE_DESCRIPTION.to_string(),
         }
-        if self.active_mode.is_none() {
-            return self.profile.description().to_string();
-        }
-        "Custom machine mode registered in Lua".to_string()
     }
 
     /// Compute the number of physical cores reserved strictly for the OS/desktop/editor.
     #[must_use]
     pub fn effective_os_reserved_cores(&self, preferred_cores: usize) -> usize {
-        if let Some(explicit) = self.resources.os_reserved_cores {
-            return explicit.min(preferred_cores.saturating_sub(1));
-        }
-        if let Some(mode_cores) = self.active_mode_spec().and_then(|m| m.os_reserved_cores) {
-            return mode_cores.min(preferred_cores.saturating_sub(1));
-        }
-        let base = Self::baseline_mode_spec(self.profile, preferred_cores, preferred_cores, 0, 0)
+        let cores = self
+            .resources
             .os_reserved_cores
-            .unwrap_or(0);
-        base.min(preferred_cores.saturating_sub(1))
+            .or_else(|| self.active_mode_spec().and_then(|m| m.os_reserved_cores))
+            .unwrap_or_else(|| {
+                Self::fallback_mode_spec(preferred_cores, preferred_cores, 0, 0)
+                    .os_reserved_cores
+                    .unwrap_or(0)
+            });
+        cores.min(preferred_cores.saturating_sub(1))
     }
 
     /// Memory-pressure thresholds for the live guard (step loop and daemon watchdog).
@@ -344,30 +316,23 @@ impl WispConfig {
     /// Compute the effective minimum available RAM reserve (MiB) protecting OS and page cache.
     #[must_use]
     pub fn effective_min_avail_ram_mib(&self, total_ram_mib: u64) -> u64 {
-        if let Some(explicit) = self.resources.min_avail_ram_mib {
-            return explicit;
-        }
-        if let Some(mode_ram) = self.active_mode_spec().and_then(|m| m.min_avail_ram_mib) {
-            return mode_ram;
-        }
-        Self::baseline_mode_spec(self.profile, 4, 4, total_ram_mib, total_ram_mib)
+        self.resources
             .min_avail_ram_mib
+            .or_else(|| self.active_mode_spec().and_then(|m| m.min_avail_ram_mib))
+            .or_else(|| {
+                Self::fallback_mode_spec(4, 4, total_ram_mib, total_ram_mib).min_avail_ram_mib
+            })
             .unwrap_or(DEFAULT_MIN_AVAIL_RAM_MIB)
     }
 
     /// Compute the effective max percentage (`10..=95`) of available RAM allocated to model budgets.
     #[must_use]
     pub fn effective_max_ram_pct(&self) -> u64 {
-        let raw = self
-            .resources
+        self.resources
             .max_ram_pct
             .or_else(|| self.active_mode_spec().and_then(|m| m.max_ram_pct))
-            .unwrap_or(match self.profile {
-                MachineProfile::PureAi => 80,
-                MachineProfile::DailyDriver => 65,
-                MachineProfile::Eco => 55,
-            });
-        raw.clamp(10, 95)
+            .unwrap_or(65)
+            .clamp(10, 95)
     }
 
     /// Whether any model asks for `placement = "side"` (reserves side cores in topology).
@@ -376,35 +341,31 @@ impl WispConfig {
         self.model_endpoints.values().any(|ep| ep.llama.side)
     }
 
-    /// Return Tokio daemon worker thread count matched to active mode or `profile`.
+    /// Return Tokio daemon worker thread count of the active mode (1 by default).
     #[must_use]
     pub fn daemon_worker_threads(&self) -> usize {
-        if let Some(n) = self
-            .active_mode_spec()
+        self.active_mode_spec()
             .and_then(|m| m.daemon_worker_threads)
-        {
-            return n.clamp(1, 4);
-        }
-        match self.profile {
-            MachineProfile::PureAi => 2,
-            MachineProfile::DailyDriver | MachineProfile::Eco => 1,
-        }
+            .unwrap_or(1)
+            .clamp(1, 4)
     }
 
-    /// Return the OS `nice` priority for tool/build child processes.
+    /// Return the OS `nice` priority for tool/build child processes (`None` = normal priority).
     #[must_use]
     pub fn effective_nice_level(&self) -> Option<i8> {
-        if let Some(nice) = self.active_mode_spec().and_then(|m| m.nice_level) {
-            return if nice == 0 {
-                None
-            } else {
-                Some(nice.clamp(-20, 19))
-            };
-        }
-        match self.profile {
-            MachineProfile::PureAi => None,
-            MachineProfile::DailyDriver | MachineProfile::Eco => Some(10),
-        }
+        let nice = self
+            .active_mode_spec()
+            .and_then(|m| m.nice_level)
+            .unwrap_or(10);
+        (nice != 0).then(|| nice.clamp(-20, 19))
+    }
+
+    /// Whether llama-server prefill may also use efficiency cores (active mode's `prefill_e_cores`).
+    #[must_use]
+    pub fn prefill_e_cores(&self) -> bool {
+        self.active_mode_spec()
+            .and_then(|m| m.prefill_e_cores)
+            .unwrap_or(false)
     }
 
     /// Return the configured base URL for the active primary backend.
@@ -508,6 +469,9 @@ impl WispConfig {
                 self.role_keys.main = Some(key.to_string());
             }
             "assistant" => {
+                if let Some(main_key) = self.role_keys.main.as_deref() {
+                    Self::check_assistant_server(main_key, &self.backend, key, &ep)?;
+                }
                 match self.advisor.as_mut() {
                     Some(a) => {
                         a.backend = ep;
@@ -528,6 +492,32 @@ impl WispConfig {
         Ok(())
     }
 
+    /// Refuse an assistant that would run on main's own model server.
+    ///
+    /// One llama-server runs one model, and wisp keeps main on a single KV slot: an assistant
+    /// there would overwrite main's cached prompt on every call, and the next main step would
+    /// re-read the whole conversation. Give the assistant its own `models` entry and server.
+    ///
+    /// # Errors
+    /// Returns [`crate::error::CoreError::Config`] when `assistant` (key `key`) shares main's server.
+    pub fn check_assistant_server(
+        main_key: &str,
+        main: &BackendConfig,
+        key: &str,
+        assistant: &BackendConfig,
+    ) -> Result<(), crate::error::CoreError> {
+        let same_llama_server =
+            main.kind == wisp_proto::BackendKind::LlamaCpp && assistant.same_server(main);
+        if key == main_key || same_llama_server {
+            return Err(crate::error::CoreError::Config(format!(
+                "roles.assistant = \"{key}\" runs on main's server ({}); main keeps that server's \
+                 KV cache to itself, so give the assistant a model on its own server",
+                main.effective_url()
+            )));
+        }
+        Ok(())
+    }
+
     /// Served model name of `roles.main` (`models.<key>.name`), if configured.
     #[must_use]
     pub fn main_model_override(&self) -> Option<&str> {
@@ -542,6 +532,25 @@ impl WispConfig {
 mod tests {
     use super::*;
     use wisp_proto::BackendKind;
+
+    #[test]
+    fn missing_model_hint_only_when_nothing_names_a_model() {
+        let base = WispConfig::baseline();
+        let socket_up = std::path::Path::new(&base.backend.llama.host).exists();
+        assert_eq!(base.missing_model_message().is_some(), !socket_up);
+
+        let mut file = WispConfig::baseline();
+        file.backend.llama.model = Some("/m/3b.gguf".to_string());
+        assert!(file.missing_model_message().is_none());
+
+        let mut remote = WispConfig::baseline();
+        remote.backend.llama.host = "100.64.0.12".to_string();
+        assert!(remote.missing_model_message().is_none());
+
+        let mut ollama = WispConfig::baseline();
+        ollama.backend.kind = BackendKind::Ollama;
+        assert!(ollama.missing_model_message().is_none());
+    }
 
     #[test]
     fn short_model_refs_resolve_and_roles_bind_per_run() -> Result<(), crate::error::CoreError> {
@@ -573,33 +582,41 @@ mod tests {
     }
 
     #[test]
-    fn baseline_mode_specs_and_resolved_active_mode_preserve_explicit_descriptions() {
+    fn modes_come_from_lua_with_one_rust_fallback() -> Result<(), Box<dyn std::error::Error>> {
         let mut cfg = WispConfig::default();
-        let baseline =
-            WispConfig::baseline_mode_spec(MachineProfile::DailyDriver, 6, 6, 16384, 8192);
-        assert_eq!(
-            baseline.description.as_deref(),
-            Some(MachineProfile::DailyDriver.description())
-        );
-        assert_eq!(baseline.max_ram_pct, Some(65));
-        assert!(baseline.concurrency_gate.is_some());
+        // Nothing registered, nothing chosen: the Rust fallback.
+        let fallback = cfg.resolved_active_mode_spec(6, 6, 16384, 8192);
+        assert_eq!(fallback, WispConfig::fallback_mode_spec(6, 6, 16384, 8192));
+        assert_eq!(fallback.max_ram_pct, Some(65));
+        assert!(cfg.validate_mode().is_ok());
 
-        // Custom mode override should merge on top of baseline and keep description if omitted
+        // A registered mode is used as written (no merge with the fallback).
         cfg.modes.insert(
-            "daily_driver".to_string(),
+            "max".to_string(),
             ModeSpec {
-                description: None,
-                max_ram_pct: Some(72),
+                max_ram_pct: Some(80),
                 ..Default::default()
             },
         );
+        cfg.mode = Some("max".to_string());
+        cfg.validate_mode()?;
         let resolved = cfg.resolved_active_mode_spec(6, 6, 16384, 8192);
-        assert_eq!(resolved.max_ram_pct, Some(72));
-        assert_eq!(
-            resolved.description.as_deref(),
-            Some(MachineProfile::DailyDriver.description())
+        assert_eq!(resolved.max_ram_pct, Some(80));
+        assert_eq!(resolved.concurrency_gate, None);
+        assert_eq!(cfg.effective_max_ram_pct(), 80);
+
+        // A chosen mode that Lua does not define is an error.
+        cfg.mode = Some("eco".to_string());
+        let err = cfg
+            .validate_mode()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("'eco' is not defined") && err.contains("max"),
+            "{err}"
         );
-        assert_eq!(resolved.concurrency_gate, baseline.concurrency_gate);
+        Ok(())
     }
 
     #[test]

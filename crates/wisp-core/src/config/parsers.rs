@@ -1,8 +1,6 @@
 //! Canonical configuration string parsers shared across env vars and Lua overrides.
 
-use wisp_proto::{
-    BackendKind, ChildLifelinePolicy, ConcurrencyGate, MachineProfile, ReasoningEffort, WarmupMode,
-};
+use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort, WarmupMode};
 
 use super::WispConfig;
 
@@ -18,25 +16,10 @@ pub fn parse_backend_kind_strict(raw: &str) -> Option<BackendKind> {
     }
 }
 
-/// Parse a built-in [`MachineProfile`] preset strictly.
-#[must_use]
-pub fn parse_machine_profile_strict(raw: &str) -> Option<MachineProfile> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "pure_ai" | "pure-ai" | "ai" => Some(MachineProfile::PureAi),
-        "eco" | "low_power" => Some(MachineProfile::Eco),
-        "daily_driver" | "daily-driver" | "desktop" => Some(MachineProfile::DailyDriver),
-        _ => None,
-    }
-}
-
-/// Apply either a built-in [`MachineProfile`] or a custom Lua mode name onto [`WispConfig`].
+/// Choose the machine mode by name (`machine = "<name>"` / `WISP_PROFILE`). The mode must be
+/// registered in Lua; see [`WispConfig::validate_mode`].
 pub fn apply_profile_or_mode(cfg: &mut WispConfig, raw: &str) {
-    if let Some(mp) = parse_machine_profile_strict(raw) {
-        cfg.profile = mp;
-        cfg.active_mode = None;
-    } else {
-        cfg.active_mode = Some(raw.trim().to_ascii_lowercase());
-    }
+    cfg.mode = Some(raw.trim().to_ascii_lowercase());
 }
 
 /// Parse a concurrency gate policy strictly (`mutual_exclusion`, `throttled_concurrent`, `parallel_budgeted`).

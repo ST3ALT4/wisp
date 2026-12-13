@@ -1,6 +1,6 @@
--- builtin:ui — what `wisp run` prints beyond the answer itself. Built into wisp and loaded by
--- default; turn it off with `wisp.setup({ extensions = { ui = false } })`, or replace it with
--- your own `~/.config/wisp/lua/ui.lua` (a file of the same name wins over the built-in).
+-- ~/.config/wisp/plugin/ui.lua — what `wisp run` prints beyond the answer itself.
+-- Written by `wisp config init`; it is yours to edit. Delete it for silent runs, or keep it and
+-- turn it off for a while with `wisp.setup({ plugins = { ui = false } })`.
 --
 -- The CLI keeps its own output minimal: answer tokens on stdout, tool/edit lines on stderr.
 -- Everything else (telemetry, routing, child workers, compaction) is yours to show or hide here.

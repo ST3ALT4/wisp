@@ -1,11 +1,16 @@
-//! Starter `init.lua`, `lua/profiles.lua`, `lua/ui.lua`, and LuaLS (`.luarc.json` + `lua/wisp_meta.lua`) bundle generation.
+//! Starter config bundle: `init.lua`, the default plugins (`plugin/profiles.lua`,
+//! `plugin/ui.lua`) and the LuaLS support files (`.luarc.json` + `lua/wisp_meta.lua`).
+//!
+//! `init.lua` and the plugins belong to the user: they are written once and never touched
+//! again unless `wisp config init --force` asks for it, so deleting a mode or a plugin sticks.
+//! `lua/wisp_meta.lua` is wisp-owned and rewritten whenever it differs from this build.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use wisp_lua::WISP_META_LUA;
-use wisp_proto::{BackendKind, MachineProfile};
+use wisp_proto::BackendKind;
 
 use super::paths::support_paths_for_init;
 use crate::error::CoreError;
@@ -14,19 +19,29 @@ use crate::lua_bridge::model_stem;
 /// Canonical minimal starter Lua configuration embedded from `docs/init.lua.example`.
 const DEFAULT_INIT_LUA_TEMPLATE: &str = include_str!("../../../../docs/init.lua.example");
 
-/// Explicit preset profile definitions embedded from `docs/profiles.lua.example`.
-const DEFAULT_PROFILES_LUA_TEMPLATE: &str = include_str!("../../../../docs/profiles.lua.example");
+/// Default plugins written next to `init.lua`: (path relative to the config dir, source).
+const DEFAULT_PLUGINS: [(&str, &str); 2] = [
+    (
+        "plugin/profiles.lua",
+        include_str!("templates/plugin/profiles.lua"),
+    ),
+    ("plugin/ui.lua", include_str!("templates/plugin/ui.lua")),
+];
 
-/// Default Lua-rendered CLI output extras (run footer) embedded from `docs/ui.lua.example`.
-const DEFAULT_UI_LUA_TEMPLATE: &str = include_str!("../../../../docs/ui.lua.example");
+/// Machine modes defined by the default `plugin/profiles.lua`, with a one-line summary each.
+pub const STARTER_MODES: [(&str, &str); 3] = [
+    ("daily_driver", "balanced, leaves room for your desktop"),
+    ("max", "use all cores and most RAM"),
+    ("eco", "battery saver, smaller context"),
+];
 
 /// Minimal inputs captured by the interactive first-run setup flow to generate `init.lua`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitLuaBootstrapSpec {
     /// Selected inference backend (`llama_cpp`, `ollama`, `openai`, `mock`).
     pub backend: BackendKind,
-    /// Selected machine workload preset (`daily_driver`, `pure_ai`, `eco`).
-    pub profile: MachineProfile,
+    /// Selected machine mode (one of [`STARTER_MODES`], or any mode the user registers).
+    pub mode: String,
     /// Optional local GGUF model path for managed `llama-server`.
     pub llama_model: Option<String>,
     /// Whether `wispd` starts the managed `llama-server` on startup (`models.main.preload`).
@@ -43,7 +58,7 @@ impl Default for InitLuaBootstrapSpec {
     fn default() -> Self {
         Self {
             backend: BackendKind::LlamaCpp,
-            profile: MachineProfile::DailyDriver,
+            mode: super::DEFAULT_MODE.to_string(),
             llama_model: None,
             preload: false,
             backend_url: None,
@@ -56,11 +71,11 @@ impl Default for InitLuaBootstrapSpec {
 /// Write status for each file inside the `~/.config/wisp/` starter + LuaLS bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigBundleEntry {
-    /// Logical file name (`init.lua`, `lua/profiles.lua`, `lua/wisp_meta.lua`, `.luarc.json`).
+    /// Path relative to the config dir (`init.lua`, `plugin/profiles.lua`, `.luarc.json`, ...).
     pub name: &'static str,
     /// Full filesystem path.
     pub path: PathBuf,
-    /// Action taken (`"wrote"` or `"exists"`).
+    /// Action taken (`"wrote"`, `"updated"` or `"exists"`).
     pub status: &'static str,
 }
 
@@ -77,18 +92,6 @@ pub fn render_default_init_lua() -> String {
     DEFAULT_INIT_LUA_TEMPLATE.to_string()
 }
 
-/// Render the explicit `~/.config/wisp/lua/profiles.lua` preset definitions.
-#[must_use]
-pub fn render_default_profiles_lua() -> String {
-    DEFAULT_PROFILES_LUA_TEMPLATE.to_string()
-}
-
-/// Render the default `~/.config/wisp/lua/ui.lua` output hooks (run footer via `wisp.notify`).
-#[must_use]
-pub fn render_default_ui_lua() -> String {
-    DEFAULT_UI_LUA_TEMPLATE.to_string()
-}
-
 /// Render the LuaLS workspace configuration (`.luarc.json`) for `~/.config/wisp/`.
 #[must_use]
 pub fn render_luarc_json() -> String {
@@ -102,17 +105,23 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
     let mut out = String::from(
         "-- ~/.config/wisp/init.lua — Wisp configuration entrypoint\n\
          -- Hover any field for docs (LuaLS: `.luarc.json` + `lua/wisp_meta.lua`).\n\
-         -- `wisp config show` prints what wisp resolved: machine budget, models, roles.\n\n\
-         require(\"profiles\")\n\
-         require(\"ui\") -- extra run output (footer); delete for silent runs\n\n\
+         -- `wisp config show` prints what wisp resolved: machine budget, models, roles.\n\
+         -- Anything not set here uses wisp's defaults. Plugins (every file loads): ~/.config/wisp/plugin/**/*.lua.\n\n\
          wisp.setup({\n",
     );
     let _ = writeln!(
         out,
-        "  -- What this machine is: {}",
-        spec.profile.description()
+        "  -- Machine mode, defined in plugin/profiles.lua: {}",
+        STARTER_MODES
+            .iter()
+            .find(|(name, _)| *name == spec.mode)
+            .map_or("registered in your Lua", |(_, summary)| summary)
     );
-    let _ = writeln!(out, "  machine = \"{}\",\n", spec.profile);
+    let _ = writeln!(
+        out,
+        "  machine = {{ preset = \"{}\", idle_unload_secs = 1800 }}, -- stop model servers after 30 idle min\n",
+        escape_lua_string(&spec.mode)
+    );
 
     let managed = spec.backend == BackendKind::LlamaCpp && spec.backend_url.is_none();
     let name = match spec.backend {
@@ -210,7 +219,7 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
     };
 
     out.push_str(
-        "  -- Off until set: idle unload, ignored dirs for find_files, project instruction files.\n  resources = { idle_unload_secs = 1800 },\n  tools = { find_ignore = { \".git\", \"target\", \"node_modules\" } },\n  prompt = { instruction_files = { \"AGENTS.md\" } },\n\n",
+        "  -- Off until set: ignored dirs for find_files, project instruction files.\n  tools = { find_ignore = { \".git\", \"target\", \"node_modules\" } },\n  prompt = { instruction_files = { \"AGENTS.md\" } },\n\n",
     );
     out.push_str(
         "  -- Who does what. Switch per task from Lua with `on_route` (docs/examples/router.lua).\n",
@@ -232,56 +241,52 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
     out
 }
 
-/// Create `init.lua`, `lua/profiles.lua`, `lua/wisp_meta.lua`, and `.luarc.json` when missing (or when `force` is `true`).
+/// `wisp config init`: create `init.lua` and any missing default plugin (or overwrite them
+/// all when `force` is `true`), plus the LuaLS support files.
 pub fn ensure_default_config_bundle(
     init_path: &Path,
     force: bool,
 ) -> Result<ConfigBundleWriteReport, CoreError> {
-    let support = support_paths_for_init(init_path);
-    let files = vec![
-        ConfigBundleEntry {
-            name: "init.lua",
-            path: init_path.to_path_buf(),
-            status: write_bundle_file(init_path, &render_default_init_lua(), force)?,
-        },
-        ConfigBundleEntry {
-            name: "lua/profiles.lua",
-            path: support.profiles_lua.clone(),
-            status: write_bundle_file(
-                &support.profiles_lua,
-                &render_default_profiles_lua(),
-                force,
-            )?,
-        },
-        ConfigBundleEntry {
-            name: "lua/ui.lua",
-            path: support.ui_lua.clone(),
-            status: write_bundle_file(&support.ui_lua, &render_default_ui_lua(), force)?,
-        },
-        ConfigBundleEntry {
-            name: "lua/wisp_meta.lua",
-            path: support.meta_lua.clone(),
-            status: write_bundle_file(&support.meta_lua, WISP_META_LUA, force)?,
-        },
-        ConfigBundleEntry {
-            name: ".luarc.json",
-            path: support.luarc_json.clone(),
-            status: write_bundle_file(&support.luarc_json, &render_luarc_json(), force)?,
-        },
-    ];
+    let mut files = vec![ConfigBundleEntry {
+        name: "init.lua",
+        path: init_path.to_path_buf(),
+        status: write_bundle_file(init_path, &render_default_init_lua(), force)?,
+    }];
+    files.extend(write_default_plugins(init_path, force)?);
+    files.extend(ensure_support_files_for_init(init_path, force)?);
     Ok(ConfigBundleWriteReport { files })
 }
 
-/// Create `init.lua` and companion LuaLS/`profiles.lua` support files if missing; returns `true` when `init.lua` was written.
+/// First run: create `init.lua`, the default plugins and the LuaLS support files when
+/// `init.lua` is missing. Once `init.lua` exists nothing is rewritten, so a plugin the user
+/// deleted stays deleted. Returns `true` when `init.lua` was written.
 pub fn ensure_default_init_lua(path: &Path) -> Result<bool, CoreError> {
-    let report = ensure_default_config_bundle(path, false)?;
-    Ok(report
-        .files
-        .first()
-        .is_some_and(|entry| entry.status == "wrote"))
+    if path.exists() {
+        return Ok(false);
+    }
+    ensure_default_config_bundle(path, false)?;
+    Ok(true)
 }
 
-/// Write missing LuaLS + `profiles.lua` companion files alongside a custom-rendered `init.lua`.
+/// Write the default plugins (`plugin/profiles.lua`, `plugin/ui.lua`) next to
+/// `init_path`: missing ones only, or all of them when `force` is `true`.
+pub fn write_default_plugins(
+    init_path: &Path,
+    force: bool,
+) -> Result<Vec<ConfigBundleEntry>, CoreError> {
+    let root = support_paths_for_init(init_path).root_dir;
+    DEFAULT_PLUGINS
+        .iter()
+        .map(|(name, source)| {
+            let path = root.join(name);
+            let status = write_bundle_file(&path, source, force)?;
+            Ok(ConfigBundleEntry { name, path, status })
+        })
+        .collect()
+}
+
+/// Write the LuaLS support files next to `init.lua`: `lua/wisp_meta.lua` whenever it differs
+/// from this build (it is wisp-owned), `.luarc.json` when missing or `force_support` is set.
 pub fn ensure_support_files_for_init(
     init_path: &Path,
     force_support: bool,
@@ -289,23 +294,9 @@ pub fn ensure_support_files_for_init(
     let support = support_paths_for_init(init_path);
     Ok(vec![
         ConfigBundleEntry {
-            name: "lua/profiles.lua",
-            path: support.profiles_lua.clone(),
-            status: write_bundle_file(
-                &support.profiles_lua,
-                &render_default_profiles_lua(),
-                force_support,
-            )?,
-        },
-        ConfigBundleEntry {
-            name: "lua/ui.lua",
-            path: support.ui_lua.clone(),
-            status: write_bundle_file(&support.ui_lua, &render_default_ui_lua(), force_support)?,
-        },
-        ConfigBundleEntry {
             name: "lua/wisp_meta.lua",
             path: support.meta_lua.clone(),
-            status: write_bundle_file(&support.meta_lua, WISP_META_LUA, force_support)?,
+            status: write_if_changed(&support.meta_lua, WISP_META_LUA)?,
         },
         ConfigBundleEntry {
             name: ".luarc.json",
@@ -313,6 +304,30 @@ pub fn ensure_support_files_for_init(
             status: write_bundle_file(&support.luarc_json, &render_luarc_json(), force_support)?,
         },
     ])
+}
+
+/// Keep the LuaLS type stubs of an existing config dir in step with this build, so editor
+/// completion knows every field after an upgrade. Does nothing when `init.lua` is missing.
+/// Returns `true` when a file was written.
+pub fn refresh_luals_support(init_path: &Path) -> Result<bool, CoreError> {
+    if !init_path.is_file() {
+        return Ok(false);
+    }
+    Ok(ensure_support_files_for_init(init_path, false)?
+        .iter()
+        .any(|e| e.status != "exists"))
+}
+
+/// Write `content` unless the file already holds exactly that (`"exists"`/`"wrote"`/`"updated"`).
+fn write_if_changed(path: &Path, content: &str) -> Result<&'static str, CoreError> {
+    match fs::read(path) {
+        Ok(old) if old == content.as_bytes() => Ok("exists"),
+        Ok(_) => {
+            fs::write(path, content)?;
+            Ok("updated")
+        }
+        Err(_) => write_bundle_file(path, content, true),
+    }
 }
 
 fn write_bundle_file(path: &Path, content: &str, force: bool) -> Result<&'static str, CoreError> {
@@ -355,25 +370,56 @@ mod tests {
         assert!(!ensure_default_init_lua(&lua_path)?);
 
         let content = fs::read_to_string(&lua_path)?;
-        assert!(content.contains("require(\"profiles\")"));
+        assert!(
+            !content.contains("require("),
+            "defaults and built-ins need no require"
+        );
         assert!(content.contains("machine = \"daily_driver\""));
         assert!(content.contains("backends = {"));
         assert!(content.contains("-- roles = {"));
         assert!(content.contains("-- laptop = { dirs = {"));
 
+        // The default plugins are real files the user owns: a deleted one stays deleted.
+        let exts = dir.path().join("plugin");
+        let profiles = exts.join("profiles.lua");
+        assert!(fs::read_to_string(&profiles)?.contains("wisp.register_mode(\"max\""));
+        assert!(exts.join("ui.lua").is_file());
+        fs::remove_file(&profiles)?;
+        assert!(!ensure_default_init_lua(&lua_path)?);
+        assert!(!profiles.exists());
+        // `wisp config init` restores a missing one without touching init.lua.
+        let report = ensure_default_config_bundle(&lua_path, false)?;
+        assert!(profiles.is_file());
+        let status = |name: &str| {
+            report
+                .files
+                .iter()
+                .find(|e| e.name == name)
+                .map(|e| e.status)
+        };
+        assert_eq!(status("init.lua"), Some("exists"));
+        assert_eq!(status("plugin/profiles.lua"), Some("wrote"));
+        assert_eq!(status("plugin/ui.lua"), Some("exists"));
+
         let support = support_paths_for_init(&lua_path);
-        assert!(support.profiles_lua.is_file());
-        assert!(fs::read_to_string(&support.ui_lua)?.contains("wisp.on(\"on_session_end\""));
-        assert!(content.contains("require(\"ui\")"));
         assert!(support.meta_lua.is_file());
         assert!(support.luarc_json.is_file());
-        assert!(fs::read_to_string(&support.profiles_lua)?.contains("daily_driver"));
         assert!(fs::read_to_string(&support.meta_lua)?.starts_with("---@meta wisp"));
         assert!(fs::read_to_string(&support.luarc_json)?.contains("\"LuaJIT\""));
 
+        // A stale stub (older wisp) is brought up to date; the user's init.lua is not touched.
+        fs::write(&support.meta_lua, "---@meta wisp\n-- old")?;
+        assert!(refresh_luals_support(&lua_path)?);
+        assert_eq!(fs::read_to_string(&support.meta_lua)?, WISP_META_LUA);
+        assert!(!refresh_luals_support(&lua_path)?);
+        assert_eq!(fs::read_to_string(&lua_path)?, content);
+        assert!(!refresh_luals_support(
+            &dir.path().join("missing/init.lua")
+        )?);
+
         let local = render_minimal_init_lua(&InitLuaBootstrapSpec {
             backend: BackendKind::LlamaCpp,
-            profile: MachineProfile::PureAi,
+            mode: "max".to_string(),
             llama_model: Some(r#"C:\models\qwen-"4b".gguf"#.to_string()),
             preload: false,
             backend_url: None,
@@ -381,7 +427,8 @@ mod tests {
             api_key_env: None,
         });
         // No folder we can name on this OS: falls back to an explicit `file`.
-        assert!(local.contains("machine = \"pure_ai\""));
+        assert!(local.contains("machine = { preset = \"max\", idle_unload_secs = 1800 }"));
+        assert!(!local.contains("require(") && !local.contains("resources ="));
         if !cfg!(windows) {
             assert!(local.contains("laptop = { kind = \"llama_cpp\" }"));
             assert!(local.contains(r#"file = "C:\\models\\qwen-\"4b\".gguf""#));
@@ -400,7 +447,7 @@ mod tests {
 
         let openai = render_minimal_init_lua(&InitLuaBootstrapSpec {
             backend: BackendKind::OpenAi,
-            profile: MachineProfile::Eco,
+            mode: "eco".to_string(),
             backend_url: Some("https://api.openai.com/v1".to_string()),
             model: Some("gpt-4o-mini".to_string()),
             api_key_env: Some("OPENAI_API_KEY".to_string()),

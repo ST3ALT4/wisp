@@ -30,6 +30,15 @@ pub struct SpeculativeConfig {
     pub threads: Option<usize>,
 }
 
+/// Default KV cache quantization for wisp-run servers (`-ctk`/`-ctv`; needs flash attention).
+pub const DEFAULT_KV_CACHE_TYPE: &str = "q8_0";
+/// Default logical batch size (`-b`).
+pub const DEFAULT_BATCH_SIZE: u32 = 512;
+/// Default physical ubatch size (`-ub`).
+pub const DEFAULT_UBATCH_SIZE: u32 = 256;
+/// Default minimum chunk reused from the KV cache after an edit (`--cache-reuse`).
+pub const DEFAULT_CACHE_REUSE: u32 = 256;
+
 /// Managed `llama-server` launch settings for one model (`models.<key>` in Lua).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LlamaServerConfig {
@@ -95,7 +104,9 @@ impl LlamaServerConfig {
         }
     }
 
-    /// Default configuration for the primary `Think` `llama-server`.
+    /// Default configuration for a wisp-run `llama-server`: flash attention, q8_0 KV cache,
+    /// batch 512 / ubatch 256 and `--cache-reuse 256`. Lua `models.<key>.llama` overrides each
+    /// field (`flash_attn = false`, `cache_type_k = "f16"`, `cache_reuse = 0`, ...).
     #[must_use]
     pub fn primary_default() -> Self {
         let host = if cfg!(target_os = "linux") {
@@ -114,15 +125,15 @@ impl LlamaServerConfig {
             threads: None,
             threads_batch: None,
             speculative: None,
-            cache_reuse: 0,
+            cache_reuse: DEFAULT_CACHE_REUSE,
             load_mode: None,
             poll: None,
             parallel: 1,
-            flash_attn: false,
-            cache_type_k: None,
-            cache_type_v: None,
-            batch_size: None,
-            ubatch_size: None,
+            flash_attn: true,
+            cache_type_k: Some(DEFAULT_KV_CACHE_TYPE.to_string()),
+            cache_type_v: Some(DEFAULT_KV_CACHE_TYPE.to_string()),
+            batch_size: Some(DEFAULT_BATCH_SIZE),
+            ubatch_size: Some(DEFAULT_UBATCH_SIZE),
             lazy_mode: false,
             extra_args: Vec::new(),
             auto_start: false,
@@ -457,6 +468,10 @@ pub struct ResourcePolicyConfig {
     pub min_avail_ram_mib: Option<u64>,
     /// Optional explicit percentage cap (`10..=95`) of available RAM for model budgets.
     pub max_ram_pct: Option<u64>,
+    /// Optional inference thread cap on top of the active mode (`machine.max_threads`).
+    pub max_threads: Option<usize>,
+    /// Optional context window cap on top of the active mode (`machine.max_ctx`).
+    pub max_ctx: Option<u32>,
     /// Maximum swap usage (MiB) allowed before memory pressure trimming triggers.
     pub max_swap_used_mib: u64,
     /// Memory-stall share (PSI `some avg10`, percent) that counts as pressure (`0` = PSI off).
@@ -474,6 +489,8 @@ impl Default for ResourcePolicyConfig {
             os_reserved_cores: None,
             min_avail_ram_mib: None,
             max_ram_pct: None,
+            max_threads: None,
+            max_ctx: None,
             max_swap_used_mib: DEFAULT_MAX_SWAP_USED_MIB,
             max_mem_stall_pct: DEFAULT_MAX_MEM_STALL_PCT,
             idle_unload_secs: 0,
@@ -537,7 +554,7 @@ impl Default for SandboxConfig {
     }
 }
 
-/// Custom or built-in machine mode specification (configured via Lua `lua/profiles.lua`, `wisp.register_mode`, or `wisp.setup({ modes = ... })`).
+/// Custom or built-in machine mode specification (configured via Lua `wisp.register_mode` or `wisp.setup({ modes = ... })`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModeSpec {
     /// Human-readable description of what this mode configures and protects.
@@ -552,6 +569,10 @@ pub struct ModeSpec {
     pub max_threads: Option<usize>,
     /// Maximum context window (`num_ctx`) cap for this mode.
     pub max_ctx_cap: Option<u32>,
+    /// Context window floor for this mode (raises the host/model-class ceilings, never above the model's trained context).
+    pub min_ctx: Option<u32>,
+    /// Let llama-server prefill also use efficiency cores (hybrid CPUs).
+    pub prefill_e_cores: Option<bool>,
     /// OS `nice` priority applied to tool/build child processes (`-20..=19`).
     pub nice_level: Option<i8>,
     /// Tokio daemon worker thread count (`1..=4`).
@@ -582,6 +603,8 @@ pub struct RoleConfig {
     pub max_tokens: Option<u32>,
     /// Optional sampling temperature.
     pub temperature: Option<f32>,
+    /// Send thinking back within a run (`None` = yes).
+    pub keep_thinking: Option<bool>,
 }
 
 /// Default step cap for a delegated task.
@@ -656,6 +679,13 @@ pub struct RolesConfig {
     pub lifeline: ChildLifelinePolicy,
     /// KV cache slot ID used for turns on a role's own server.
     pub child_slot: i32,
+    /// `roles.main.reasoning_effort`: default thinking level for main's turns (`None` = `low`,
+    /// `high` after repeated failed repairs).
+    pub main_reasoning_effort: Option<ReasoningEffort>,
+    /// `roles.main.max_tokens`: generation cap for main's turns (`None` = no cap).
+    pub main_max_tokens: Option<u32>,
+    /// `roles.main.keep_thinking`: send main's thinking back within a run (`None` = yes).
+    pub main_keep_thinking: Option<bool>,
     /// Custom roles by name (`main` and `advisor` live elsewhere).
     pub custom: BTreeMap<String, RoleConfig>,
 }
@@ -665,6 +695,9 @@ impl Default for RolesConfig {
         Self {
             lifeline: ChildLifelinePolicy::FreeImmediately,
             child_slot: 0,
+            main_reasoning_effort: None,
+            main_max_tokens: None,
+            main_keep_thinking: None,
             custom: BTreeMap::new(),
         }
     }

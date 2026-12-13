@@ -1,7 +1,11 @@
--- builtin:profiles — the `daily_driver`, `pure_ai` and `eco` machine presets, written in Lua.
--- wisp already applies the same rules in Rust (`machine = "<preset>"`), so this module is not
--- loaded by default. `require("profiles")` still works for older configs. To make your own
--- preset, call `wisp.register_mode("<name>", function(sys) ... end)` in init.lua or an extension.
+-- ~/.config/wisp/plugin/profiles.lua — the machine modes `wisp.setup({ machine = "<name>" })`
+-- can pick. Written by `wisp config init`; it is yours to edit.
+--
+-- Only modes registered here (or anywhere else in your Lua) exist. Delete a
+-- `wisp.register_mode` block to remove that mode; delete this file and wisp runs on one built-in
+-- fallback (the same numbers as `daily_driver`). Add your own with
+-- `wisp.register_mode("<name>", function(sys) ... end)`; `sys` is the live host (cores, RAM).
+-- `wisp config show` prints the mode wisp resolved.
 
 local function clamp(val, lo, hi)
   if val < lo then return lo end
@@ -35,7 +39,7 @@ wisp.register_mode("daily_driver", function(sys)
   }
 end)
 
-wisp.register_mode("pure_ai", function(sys)
+wisp.register_mode("max", function(sys)
   local avail_ram = sys.available_ram_mib or 0
   local phys_cores = sys.physical_cores or 1
   local gate
@@ -53,6 +57,10 @@ wisp.register_mode("pure_ai", function(sys)
     min_avail_ram_mib = 1024,
     max_ram_pct = 80,
     max_threads = 16,
+    -- Context floor on hosts with more than 10 GiB free (medium/large models; never above trained ctx).
+    min_ctx = avail_ram > 10240 and 16384 or nil,
+    -- Prefill (prompt processing) also uses efficiency cores on hybrid CPUs.
+    prefill_e_cores = true,
     nice_level = 0,
     daemon_worker_threads = 2,
     concurrency_gate = gate,
