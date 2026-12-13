@@ -5,6 +5,7 @@ members = [
     "crates/wisp-ide",
     "crates/wisp-lua",
     "crates/wisp-config",
+    "crates/wisp-store",
     "crates/wisp-core",
     "crates/wisp-cli",
 ]
@@ -47,6 +48,7 @@ uuid = { version = "1.29", features = ["v4"] }
 wisp-proto = { path = "crates/wisp-proto" }
 wisp-ide = { path = "crates/wisp-ide" }
 wisp-config = { path = "crates/wisp-config" }
+wisp-store = { path = "crates/wisp-store" }
 wisp-core = { path = "crates/wisp-core" }
 wisp-lua = { path = "crates/wisp-lua" }
 

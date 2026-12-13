@@ -11,7 +11,7 @@ pub mod ide_adapters;
 pub mod inference;
 pub mod lua_bridge;
 pub mod routing;
-pub mod store;
+pub use wisp_store as store;
 pub mod sysprobe;
 pub mod tools;
 

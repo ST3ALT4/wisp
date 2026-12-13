@@ -104,7 +104,7 @@ pub(super) async fn handle_connection(
                     Ok(sessions) => {
                         send_result(&mut framed, req_id, RpcPayload::Sessions(sessions)).await?;
                     }
-                    Err(err) => send_error(&mut framed, &req_id, &err).await?,
+                    Err(err) => send_error(&mut framed, &req_id, &CoreError::from(err)).await?,
                 }
             }
             RpcMethod::Ask(ask_req) => {

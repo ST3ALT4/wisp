@@ -1,0 +1,21 @@
+[package]
+name = "wisp-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Plain-text session store (index.tsv + logs) and edit journal for wisp"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wisp-lua.workspace = true
+wisp-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use wisp_lua::trust::sha256_hex;
 
-use crate::error::CoreError;
-use crate::store::unix_epoch_secs;
+use crate::StoreError;
+use crate::unix_epoch_secs;
 
 /// Largest previous file content kept for undo; bigger files are journaled as unrecoverable.
 const MAX_BEFORE_BYTES: usize = 8 * 1024 * 1024;
@@ -75,7 +75,7 @@ impl EditJournal {
         display: &str,
         before: Option<&[u8]>,
         after: &[u8],
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), StoreError> {
         let kept_before = before
             .filter(|b| b.len() <= MAX_BEFORE_BYTES)
             .and_then(|b| std::str::from_utf8(b).ok())
@@ -92,7 +92,7 @@ impl EditJournal {
         let _guard = self
             .lock
             .lock()
-            .map_err(|_| CoreError::Internal("journal mutex poisoned".to_string()))?;
+            .map_err(|_| StoreError::Internal("journal mutex poisoned".to_string()))?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -106,7 +106,7 @@ impl EditJournal {
 }
 
 /// Read every entry of a journal file, oldest first.
-pub fn read_journal(path: &Path) -> Result<Vec<JournalEntry>, CoreError> {
+pub fn read_journal(path: &Path) -> Result<Vec<JournalEntry>, StoreError> {
     let reader = BufReader::new(fs::File::open(path)?);
     let mut out = Vec::new();
     for line in reader.lines() {
@@ -137,7 +137,7 @@ pub fn undo_entries(
     entries: &[JournalEntry],
     force: bool,
     dry_run: bool,
-) -> Result<UndoReport, CoreError> {
+) -> Result<UndoReport, StoreError> {
     let mut report = UndoReport::default();
     // Files where an undo was refused: older writes to the same file must stay too, or the
     // chain would restore an intermediate state over the user's edits.
@@ -204,7 +204,7 @@ mod tests {
         path: &Path,
         display: &str,
         after: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), StoreError> {
         let before = fs::read(path).ok();
         journal.record(path, display, before.as_deref(), after.as_bytes())?;
         fs::write(path, after)?;

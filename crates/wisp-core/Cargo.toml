@@ -31,6 +31,7 @@ tower-service.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 wisp-config.workspace = true
+wisp-store.workspace = true
 wisp-ide.workspace = true
 wisp-lua.workspace = true
 wisp-proto.workspace = true

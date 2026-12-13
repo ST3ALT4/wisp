@@ -81,3 +81,14 @@ impl From<wisp_config::ConfigError> for CoreError {
         }
     }
 }
+
+impl From<wisp_store::StoreError> for CoreError {
+    fn from(err: wisp_store::StoreError) -> Self {
+        match err {
+            wisp_store::StoreError::Invalid(msg) => Self::Config(msg),
+            wisp_store::StoreError::Internal(msg) => Self::Internal(msg),
+            wisp_store::StoreError::Json(e) => Self::Json(e),
+            wisp_store::StoreError::Io(e) => Self::Io(e),
+        }
+    }
+}

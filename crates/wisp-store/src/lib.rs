@@ -1,5 +1,10 @@
 //! Zero-dependency append-only plain-text session index and transcript store.
 
+pub mod error;
+pub mod journal;
+
+pub use error::StoreError;
+
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -7,10 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wisp_proto::{AgentEvent, SessionSummary};
-
-use crate::error::CoreError;
-
-pub mod journal;
 
 /// Maximum characters stored in the single-line plain-text prompt preview for search.
 const MAX_PROMPT_PREVIEW_CHARS: usize = 256;
@@ -24,7 +25,7 @@ pub struct EventStore {
 
 impl EventStore {
     /// Open or initialize the plain-text session directory at `dir`.
-    pub fn open(dir: &Path) -> Result<Self, CoreError> {
+    pub fn open(dir: &Path) -> Result<Self, StoreError> {
         let root_dir = dir.to_path_buf();
         fs::create_dir_all(&root_dir)?;
         Ok(Self {
@@ -68,7 +69,7 @@ impl EventStore {
     pub fn latest_undoable_session(
         &self,
         cwd: Option<&str>,
-    ) -> Result<Option<SessionSummary>, CoreError> {
+    ) -> Result<Option<SessionSummary>, StoreError> {
         Ok(self
             .list_sessions(None, 200)?
             .into_iter()
@@ -76,7 +77,7 @@ impl EventStore {
     }
 
     /// Retire a session's journal after undoing it, so the same undo cannot run twice.
-    pub fn mark_undone(&self, session_id: &str) -> Result<(), CoreError> {
+    pub fn mark_undone(&self, session_id: &str) -> Result<(), StoreError> {
         let journal = self.edit_journal(session_id);
         let done = self
             .session_log_path(session_id)
@@ -90,11 +91,11 @@ impl EventStore {
         &self,
         summary: &SessionSummary,
         prompt_text: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<(), StoreError> {
         let _guard = self
             .write_lock
             .lock()
-            .map_err(|_| CoreError::Internal("store mutex poisoned".to_string()))?;
+            .map_err(|_| StoreError::Internal("store mutex poisoned".to_string()))?;
 
         let log_path = self.session_log_path(&summary.id);
         let file = OpenOptions::new()
@@ -134,14 +135,14 @@ impl EventStore {
     }
 
     /// Append a batch of `AgentEvent` records to `<session_id>.log` as plain text.
-    pub fn append_events(&self, session_id: &str, events: &[AgentEvent]) -> Result<(), CoreError> {
+    pub fn append_events(&self, session_id: &str, events: &[AgentEvent]) -> Result<(), StoreError> {
         if events.is_empty() {
             return Ok(());
         }
         let _guard = self
             .write_lock
             .lock()
-            .map_err(|_| CoreError::Internal("store mutex poisoned".to_string()))?;
+            .map_err(|_| StoreError::Internal("store mutex poisoned".to_string()))?;
 
         let log_path = self.session_log_path(session_id);
         let file = OpenOptions::new()
@@ -163,7 +164,7 @@ impl EventStore {
     }
 
     /// Read plain-text log lines from `<session_id>.log` in chronological order.
-    pub fn load_session_lines(&self, session_id: &str) -> Result<Vec<String>, CoreError> {
+    pub fn load_session_lines(&self, session_id: &str) -> Result<Vec<String>, StoreError> {
         let log_path = self.session_log_path(session_id);
         if !log_path.exists() {
             return Ok(Vec::new());
@@ -182,7 +183,7 @@ impl EventStore {
         &self,
         query: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<SessionSummary>, CoreError> {
+    ) -> Result<Vec<SessionSummary>, StoreError> {
         let index_path = self.root_dir.join("index.tsv");
         if !index_path.exists() {
             return Ok(Vec::new());
@@ -233,15 +234,15 @@ impl EventStore {
     }
 
     /// Save the whole chat as it stands after this session (earlier turns included).
-    pub fn save_chat(&self, session_id: &str, turns: &[ChatTurn]) -> Result<(), CoreError> {
+    pub fn save_chat(&self, session_id: &str, turns: &[ChatTurn]) -> Result<(), StoreError> {
         let _guard = self
             .write_lock
             .lock()
-            .map_err(|_| CoreError::Internal("store mutex poisoned".to_string()))?;
+            .map_err(|_| StoreError::Internal("store mutex poisoned".to_string()))?;
         let mut writer = BufWriter::new(fs::File::create(self.chat_path(session_id))?);
         for turn in turns {
             let line = serde_json::to_string(turn)
-                .map_err(|e| CoreError::Internal(format!("encode chat turn: {e}")))?;
+                .map_err(|e| StoreError::Internal(format!("encode chat turn: {e}")))?;
             writeln!(writer, "{line}")?;
         }
         writer.flush()?;
@@ -251,11 +252,11 @@ impl EventStore {
     /// Load the chat a session ended with, to continue it.
     ///
     /// # Errors
-    /// Returns [`CoreError::Config`] when the session has no saved chat.
-    pub fn load_chat(&self, session_id: &str) -> Result<Vec<ChatTurn>, CoreError> {
+    /// Returns [`StoreError::Invalid`] when the session has no saved chat.
+    pub fn load_chat(&self, session_id: &str) -> Result<Vec<ChatTurn>, StoreError> {
         let path = self.chat_path(session_id);
         if !path.exists() {
-            return Err(CoreError::Config(format!(
+            return Err(StoreError::Invalid(format!(
                 "--continue {session_id}: no saved chat for that session"
             )));
         }
@@ -267,7 +268,7 @@ impl EventStore {
             }
             turns.push(
                 serde_json::from_str(&line)
-                    .map_err(|e| CoreError::Internal(format!("decode chat turn: {e}")))?,
+                    .map_err(|e| StoreError::Internal(format!("decode chat turn: {e}")))?,
             );
         }
         Ok(turns)
@@ -595,7 +596,10 @@ mod tests {
         ];
         store.save_chat("s1", &turns)?;
         assert_eq!(store.load_chat("s1")?, turns);
-        assert!(matches!(store.load_chat("nope"), Err(CoreError::Config(_))));
+        assert!(matches!(
+            store.load_chat("nope"),
+            Err(StoreError::Invalid(_))
+        ));
         Ok(())
     }
 }
