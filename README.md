@@ -170,7 +170,12 @@ Neovim integration lives in the standalone [`wisp.nvim`](../wisp.nvim) repositor
 | [`crates/wisp-proto`](crates/wisp-proto) | Pure DTOs, UDS NDJSON RPC protocol frames, telemetry structs, and error codes |
 | [`crates/wisp-ide`](crates/wisp-ide) | Editor-agnostic `IdeBridge` trait, `SocketIdeBridge` (UDS NDJSON), `LspQuery` contract, and capability flags |
 | [`crates/wisp-lua`](crates/wisp-lua) | Out-of-process sandboxed `/usr/bin/luajit` worker, modular `lua/*.lua` loader, bitmask hooks, and SDK RPC bridge |
-| [`crates/wisp-core`](crates/wisp-core) | `sysprobe`, `AdaptiveProfile`, `hyper` HTTP/1.1 + UDS client, role registry, `ChildLifecycleManager`, 9 dev-env/file tools, verify pipeline, plain-text store, and daemon |
+| [`crates/wisp-config`](crates/wisp-config) | `WispConfig`, backend/role/mode types, parsers, XDG paths, and the embedded Lua init bundle |
+| [`crates/wisp-sysprobe`](crates/wisp-sysprobe) | CPU/RAM probing, memory-pressure guard, and the `AdaptiveProfile` governor |
+| [`crates/wisp-inference`](crates/wisp-inference) | Providers (llama-server, Ollama, OpenAI-compatible, mock), `hyper` HTTP/1.1 + UDS client, managed server and `ChildLifecycleManager` |
+| [`crates/wisp-store`](crates/wisp-store) | Plain-text session store and edit journal |
+| [`crates/wisp-tools`](crates/wisp-tools) | 9 dev-env/file tools and context packing (budget, digest, instructions, mentions) |
+| [`crates/wisp-core`](crates/wisp-core) | Agent loop, verify pipeline, role registry/routing, Lua bridge, and daemon |
 | [`crates/wisp-cli`](crates/wisp-cli) | `wisp` binary entrypoint, sync UDS client, daemon spawner, server manager, and adaptive terminal UI |
 
 Run the offline verification suite anytime (all HTTP/UDS/Lua tests use deterministic mocks and temporary directories):

@@ -24,7 +24,12 @@ Guidelines for AI coding agents working in the **wisp** (*Hardware-Adaptive (CPU
 Current crates:
 - `crates/wisp-proto`: Pure serializable DTOs, wire protocol, telemetry, and error codes (no heavy runtime/network deps).
 - `crates/wisp-ide`: Editor-agnostic `IdeBridge` trait, `LspQuery` contract, capability flags, and error types decoupling core loops from specific IDEs.
-- `crates/wisp-core`: `sysprobe`, `AdaptiveProfile` governor, inference providers (`Ollama`, `llama-server`, `MockProvider`), plain-text session store, UDS daemon, orchestrator, child lifecycle manager, and diff-first/dev-env tool & verify subsystems.
+- `crates/wisp-config`: `WispConfig` and backend/role/mode types, config parsers, env overrides, XDG paths, and the embedded Lua init bundle.
+- `crates/wisp-sysprobe`: Host CPU topology, live RAM/memory-pressure probing, and the `AdaptiveProfile` governor.
+- `crates/wisp-inference`: Inference providers (`Ollama`, `llama-server`, OpenAI-compatible, `MockProvider`), `hyper` HTTP/UDS client, managed `llama-server` and child lifecycle manager, `build_provider`.
+- `crates/wisp-store`: Plain-text session store (`index.tsv` + `<id>.log`) and the edit journal.
+- `crates/wisp-tools`: Diff-first file/shell/git/LSP tools, approvals, and context packing (budget, digest, instructions, mentions, prefix).
+- `crates/wisp-core`: Orchestration: agent loop and verify pipeline, role routing, Lua bridge, benchmarks, IDE adapters, and the UDS daemon. Re-exports the leaf crates under their old module names (`wisp_core::config`, `::inference`, ...).
 - `crates/wisp-lua`: Sandboxed LuaJIT worker, bitmask-gated lifecycle hooks, custom roles/tools/harnesses, and Host SDK bridge.
 - `crates/wisp-cli`: Single `wisp` binary entrypoint, CLI parser, daemon auto-spawner, and future `ratatui` TUI.
 
@@ -42,7 +47,7 @@ There is no fixed crate limit. Add a new crate when it gives a clear boundary: i
 - **No Panics & Safe Error Forwarding:**
   - Workspace lints deny `unsafe_code`, `clippy::unwrap_used`, `clippy::expect_used`, and `clippy::panic`.
   - Use `thiserror` for structured library errors (`CoreError`, `ProtoError`, etc.) and `anyhow` only at the `wisp-cli` binary boundary.
-  - Forward errors with `?` and `#[from]` conversions up the chain (e.g. `ProtoError` / `LuaRuntimeError` / `IdeError` → `CoreError`, see `crates/wisp-core/src/error.rs`). Add context (`.map_err`, `anyhow::Context`) rather than dropping it.
+  - Forward errors with `?` and `#[from]` conversions up the chain (e.g. `ProtoError` / `LuaRuntimeError` / `IdeError` / `ConfigError` / `InferenceError` / `StoreError` / `ToolError` → `CoreError`, see `crates/wisp-core/src/error.rs`; leaf-crate errors map onto existing `CoreError` variants so wire codes stay stable). Add context (`.map_err`, `anyhow::Context`) rather than dropping it.
   - Never silently swallow errors (`let _ =`, `.ok()`, empty `match` arms) unless it is intentional and commented.
   - Errors sent over the wire use the stable `CoreError::code()` strings. Never leak panics, raw backtraces, or secrets to clients.
   - Lua hook errors are caught and forwarded as `CoreError::Lua`. A failing extension must not crash the daemon or the agent loop.

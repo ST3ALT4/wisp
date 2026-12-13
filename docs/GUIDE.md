@@ -258,7 +258,7 @@ cargo test 2>&1 | wisp ask "Explain the failing assertion"
 ### Multi-Turn Coding Agent (`wisp run`)
 
 ```bash
-wisp run "Fix the clippy warning in crates/wisp-core/src/tools/mod.rs"
+wisp run "Fix the clippy warning in crates/wisp-tools/src/lib.rs"
 wisp run --max-steps 6 "Add unit tests for parse_config"
 wisp run --auto-approve "Format and verify error paths"
 wisp run --harness quick_ask "Summarize README.md"

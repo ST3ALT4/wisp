@@ -11,8 +11,12 @@ crates/
 ├── wisp-proto/     # Pure DTOs, UDS NDJSON frames, AgentEvent, MAX_RPC_LINE_BYTES
 ├── wisp-ide/       # Editor-agnostic IdeBridge trait, SocketIdeBridge (NDJSON UDS), LspQuery, IdeCapabilities
 ├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, modular lua/ require loader, Host SDK RPC
-├── wisp-core/      # sysprobe, AdaptiveProfile, hyper-backed LocalHttpClient, RoleRegistry, ChildLifecycleManager,
-│                   # PrefixManager/ContextBudgeter, ToolExecutor (with dev-env tools), EventStore, UDS DaemonRuntime
+├── wisp-config/    # WispConfig, backend/role/mode types, parsers, XDG paths, embedded Lua init bundle
+├── wisp-sysprobe/  # CPU/RAM probing, memory-pressure guard, AdaptiveProfile governor
+├── wisp-inference/ # Providers, hyper-backed LocalHttpClient, managed llama-server, ChildLifecycleManager
+├── wisp-store/     # Plain-text EventStore (index.tsv + <id>.log), edit journal
+├── wisp-tools/     # ToolExecutor (with dev-env tools), PrefixManager/ContextBudgeter
+├── wisp-core/      # Agent loop, verify, RoleRegistry/routing, Lua bridge, UDS DaemonRuntime
 └── wisp-cli/       # Fast `wisp` binary entrypoint, sync UDS client, terminal-width UI renderer, daemon auto-spawner
 ```
 
@@ -32,7 +36,7 @@ flowchart LR
 
 ## 2. Adaptive Hardware Governor (`sysprobe` + machine modes)
 
-At daemon startup and before each session turn, `wisp-core::sysprobe` computes an [`AdaptiveProfile`](../crates/wisp-proto/src/hardware.rs):
+At daemon startup and before each session turn, `wisp-sysprobe` computes an [`AdaptiveProfile`](../crates/wisp-proto/src/hardware.rs):
 1. **CPU Topology & OS Headroom:** Probes physical/logical core counts and L3 cache groups. The active machine mode (a `ModeSpec` registered from Lua, normally `~/.config/wisp/plugin/profiles.lua`) decides how many physical cores stay reserved for desktop responsiveness, the OS `nice` level for `wisp` + tool/build subprocesses pinned onto those cores, RAM shares, context floor/cap and the build gate. `daily_driver` and `eco` keep cores free; `max` opens all physical cores and inference headroom. The governor never branches on a mode name: it reads only the resolved spec, and Rust keeps a single fallback spec for when Lua defines no mode.
 2. **Memory & Swap Ceiling:** Reads live `/proc/meminfo` (`MemAvailable`, `SwapTotal - SwapFree`). Scales `max_num_ctx`, picks the main model that fits the RAM budget, and enforces background RAM/swap watchdog checks.
 3. **Model Footprint Inspection:** Queries `/v1/models` and `/props` (on `llama-server`) or `/api/tags` + `/api/show` (on `Ollama`), preferring tool-capable models cleanly when running `wisp run`.
@@ -41,7 +45,7 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 ## 3. Inference Transport (`hyper` `LocalHttpClient`), KV Cache & Tool Compaction
 
-- **Battle-Tested Lightweight HTTP/1.1, HTTPS & UDS:** `crates/wisp-core/src/inference/local_http.rs` wraps `hyper` (`1.x`) + `hyper-util` (`client-legacy`, `http1`, `tokio`) + `hyper-rustls` (`ring` + `webpki-roots`), keeping HTTP/2 compiled out while supporting `http://`, `https://` TLS, and `unix://` domain sockets (`UnixConnector`) with `TCP_NODELAY`, `30s` TCP keepalive, `60s` idle pool, and `5s`/`8s` timeouts. On Linux, managed `llama-server` defaults to `$XDG_RUNTIME_DIR/wisp-llama.sock`.
+- **Battle-Tested Lightweight HTTP/1.1, HTTPS & UDS:** `crates/wisp-inference/src/local_http.rs` wraps `hyper` (`1.x`) + `hyper-util` (`client-legacy`, `http1`, `tokio`) + `hyper-rustls` (`ring` + `webpki-roots`), keeping HTTP/2 compiled out while supporting `http://`, `https://` TLS, and `unix://` domain sockets (`UnixConnector`) with `TCP_NODELAY`, `30s` TCP keepalive, `60s` idle pool, and `5s`/`8s` timeouts. On Linux, managed `llama-server` defaults to `$XDG_RUNTIME_DIR/wisp-llama.sock`.
 - **Unified Providers:** `LlamaCppProvider`, `OllamaProvider`, generic `OpenAiProvider` (for vLLM, LM Studio, OpenRouter, LiteLLM, SGLang, llamafile, etc.), and `MockProvider`.
 - **Retries & Stall Detection:** a streaming completion that fails *before any data arrives* (connection refused/reset, HTTP 429, 500, 502, 503, 504, e.g. `llama-server` still loading a model) is retried up to 3 times with 0.5 s, 1 s, 2 s backoff (or the server's `Retry-After`, capped at 30 s). Once tokens stream nothing is retried, so output is never duplicated. A stream that sends nothing for 15 min before its first chunk (CPU prompt processing can be slow) or 3 min between chunks fails with a clear "stalled" error instead of hanging. Other 4xx errors fail immediately.
 - **KV Prefix Caching:** `PrefixManager` separates the immutable prefix (`system` prompt + pre-serialized `tools_raw_json` + initial user message) pinned to `id_slot = 0` from dynamic git/LSP diagnostics suffixes injected on the newest turn.
@@ -84,7 +88,7 @@ wisp's defining feature is that the harness is programmable end to end. Rust sup
 
 ## 6. Build Status & Related Guides
 
-All core workspace crates (`wisp-proto`, `wisp-ide`, `wisp-lua`, `wisp-core`, `wisp-cli`) are implemented and tested offline with deterministic mocks. External IDE adapters (such as `wisp-nvim`) live in separate repositories implementing `wisp_ide::IdeBridge`.
+All core workspace crates (`wisp-proto`, `wisp-ide`, `wisp-lua`, `wisp-config`, `wisp-sysprobe`, `wisp-inference`, `wisp-store`, `wisp-tools`, `wisp-core`, `wisp-cli`) are implemented and tested offline with deterministic mocks. External IDE adapters (such as `wisp-nvim`) live in separate repositories implementing `wisp_ide::IdeBridge`.
 
 - [User & Quick-Start README](../README.md)
 - [Complete User & Developer Guide](GUIDE.md)
