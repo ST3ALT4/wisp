@@ -68,7 +68,8 @@ pub fn build_lua_runtime_config(
 /// All-or-nothing: on error `cfg` is left unchanged.
 ///
 /// # Errors
-/// Returns [`CoreError::Config`] when `backends` / `models` / `roles` are inconsistent.
+/// Returns [`CoreError::Config`] when `backends` / `models` / `roles` are inconsistent, or when
+/// `machine` names a mode that Lua does not register.
 pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) -> Result<(), CoreError> {
     let mut next = cfg.clone();
     for (name, spec) in &state.modes {
@@ -80,6 +81,8 @@ pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) -> Result<(
             max_ram_pct: spec.max_ram_pct,
             max_threads: spec.max_threads,
             max_ctx_cap: spec.max_ctx_cap,
+            min_ctx: spec.min_ctx,
+            prefill_e_cores: spec.prefill_e_cores,
             nice_level: spec.nice_level,
             daemon_worker_threads: spec.daemon_worker_threads,
             concurrency_gate: spec
@@ -90,6 +93,7 @@ pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) -> Result<(
         next.modes.insert(key, next_mode);
     }
     apply_overrides(&mut next, &state.config, &state.roles)?;
+    next.validate_mode()?;
     *cfg = next;
     Ok(())
 }
@@ -154,7 +158,7 @@ fn apply_overrides(
     Ok(())
 }
 
-/// Lower `machine` onto the preset (`profile`), `resources`, and the active mode's caps.
+/// Lower `machine` onto the chosen mode name and `resources` overrides.
 fn apply_machine(cfg: &mut WispConfig, machine: &LuaMachine) {
     if let Some(preset) = machine.preset() {
         apply_profile_or_mode(cfg, preset);
@@ -174,15 +178,12 @@ fn apply_machine(cfg: &mut WispConfig, machine: &LuaMachine) {
             harness_cpus: None,
         },
     );
-    if m.max_threads.is_some() || m.max_ctx.is_some() {
-        let key = cfg.active_mode_name().to_ascii_lowercase();
-        let mode = cfg.modes.entry(key).or_default();
-        if m.max_threads.is_some() {
-            mode.max_threads = m.max_threads;
-        }
-        if m.max_ctx.is_some() {
-            mode.max_ctx_cap = m.max_ctx;
-        }
+    // Caps on top of the mode, kept out of `modes` so they never make an undefined mode look defined.
+    if m.max_threads.is_some() {
+        cfg.resources.max_threads = m.max_threads;
+    }
+    if m.max_ctx.is_some() {
+        cfg.resources.max_ctx = m.max_ctx;
     }
 }
 
@@ -355,13 +356,13 @@ mod tests {
     use super::*;
     use wisp_lua::runtime::LoadedLuaState;
     use wisp_lua::{LuaAgentOverrides, LuaConfigOverrides, LuaModeSpec, LuaPromptOverrides};
-    use wisp_proto::{BackendKind, MachineProfile};
+    use wisp_proto::BackendKind;
 
     #[test]
     fn apply_lua_state_maps_sections_modes_and_roles() -> Result<(), Box<dyn std::error::Error>> {
         let mut cfg = WispConfig::baseline();
         let mut config: LuaConfigOverrides = serde_json::from_value(serde_json::json!({
-            "profile": "pure_ai",
+            "profile": "max",
             "backends": { "openai": { "kind": "openai", "url": "https://api.openai.com/v1",
                                       "api_key_env": "OPENAI_API_KEY" } },
             "models": { "gpt": { "name": "gpt-4o-mini" } },
@@ -388,7 +389,7 @@ mod tests {
         let state = LoadedLuaState {
             config,
             modes: BTreeMap::from([(
-                "pure_ai".to_string(),
+                "max".to_string(),
                 LuaModeSpec {
                     description: Some("Dedicated workstation".to_string()),
                     max_ram_pct: Some(88),
@@ -400,7 +401,7 @@ mod tests {
         };
 
         apply_lua_state(&mut cfg, &state)?;
-        assert_eq!(cfg.profile, MachineProfile::PureAi);
+        assert_eq!(cfg.mode.as_deref(), Some("max"));
         assert_eq!(cfg.backend.kind, BackendKind::OpenAi);
         assert_eq!(cfg.backend.effective_url(), "https://api.openai.com/v1");
         assert_eq!(cfg.backend.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
@@ -432,7 +433,7 @@ mod tests {
         };
         assert!(apply_lua_state(&mut cfg, &state).is_err());
         assert_eq!(cfg.backend, before);
-        assert_eq!(cfg.profile, MachineProfile::DailyDriver);
+        assert_eq!(cfg.mode, None);
         Ok(())
     }
 
@@ -449,6 +450,7 @@ mod tests {
                 "backends": { "laptop": { "dirs": [dir.path().display().to_string()] } },
                 "models": { "3b": { "ctx": 4096 } }
             }))?,
+            modes: BTreeMap::from([("eco".to_string(), LuaModeSpec::default())]),
             ..Default::default()
         };
         apply_lua_state(&mut short, &state)?;
@@ -475,13 +477,40 @@ mod tests {
 
         assert_eq!(short.backend, explicit.backend);
         assert_eq!(short.role_keys.main, explicit.role_keys.main);
-        assert_eq!(short.profile, MachineProfile::Eco);
+        assert_eq!(short.mode.as_deref(), Some("eco"));
         assert_eq!(short.resources.os_reserved_cores, Some(2));
         assert_eq!(short.resources.max_ram_pct, Some(50));
         assert_eq!(
-            short.modes.get("eco").and_then(|m| m.max_ctx_cap),
-            Some(8192)
+            short
+                .resolved_active_mode_spec(8, 8, 32768, 16384)
+                .max_ctx_cap,
+            explicit
+                .resolved_active_mode_spec(8, 8, 32768, 16384)
+                .max_ctx_cap,
         );
+        // `machine.max_ctx` is a cap on top of the mode; it does not rewrite the registered mode.
+        assert_eq!(short.modes.get("eco"), Some(&ModeSpec::default()));
+        Ok(())
+    }
+
+    #[test]
+    fn machine_must_name_a_mode_registered_in_lua() -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = WispConfig::baseline();
+        let state = LoadedLuaState {
+            config: serde_json::from_value(serde_json::json!({ "machine": "max" }))?,
+            modes: BTreeMap::from([("eco".to_string(), LuaModeSpec::default())]),
+            ..Default::default()
+        };
+        let err = apply_lua_state(&mut cfg, &state)
+            .err()
+            .map(|e| e.to_string());
+        assert!(err.is_some_and(|e| e.contains("'max' is not defined")));
+        assert_eq!(cfg.mode, None);
+
+        // No machine and no modes: the Rust fallback.
+        apply_lua_state(&mut cfg, &LoadedLuaState::default())?;
+        assert_eq!(cfg.active_mode_spec(), None);
+        assert_eq!(cfg.effective_max_ram_pct(), 65);
         Ok(())
     }
 }

@@ -87,7 +87,12 @@ pub fn resolve_roles(
             "roles.main is required: the model that runs every step (have models: {have_models})"
         ))
     })?;
-    let main_key = role_model_key("main", main_raw, &[])?;
+    let main_key = role_model_key(
+        "main",
+        main_raw,
+        &["reasoning_effort", "max_tokens", "keep_thinking"],
+    )?;
+    let (main_effort, main_max_tokens, main_keep_thinking) = main_role_options(main_raw)?;
     let main = lookup(&models, "main", &main_key, &have_models)?;
 
     cfg.model_endpoints = models
@@ -129,9 +134,19 @@ pub fn resolve_roles(
         )?;
         let spec: LuaAdvisorRole = role_table("assistant", raw)?;
         let adv = lookup(&models, "assistant", &key, &have_models)?;
+        crate::config::WispConfig::check_assistant_server(
+            &main_key,
+            &main.endpoint,
+            &key,
+            &adv.endpoint,
+        )?;
         cfg.advisor = Some(advisor_from_spec(&key, adv, &spec)?);
         advisor_key = Some(key);
     }
+
+    cfg.roles.main_reasoning_effort = main_effort;
+    cfg.roles.main_max_tokens = main_max_tokens;
+    cfg.roles.main_keep_thinking = main_keep_thinking;
 
     cfg.role_keys = RoleKeys {
         main: Some(main_key.clone()),
@@ -226,6 +241,57 @@ fn role_model_key(role: &str, raw: &Value, extra_fields: &[&str]) -> Result<Stri
             "roles.{role}: expected a models key string or a table with `model`"
         ))),
     }
+}
+
+/// Options of a `roles.main` table (a bare string sets none).
+type MainRoleOptions = (Option<ReasoningEffort>, Option<u32>, Option<bool>);
+
+/// `reasoning_effort`, `max_tokens` and `keep_thinking` from a `roles.main` table.
+fn main_role_options(raw: &Value) -> Result<MainRoleOptions, CoreError> {
+    let Value::Object(map) = raw else {
+        return Ok((None, None, None));
+    };
+    let effort = match map.get("reasoning_effort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "low" | "high" => Some(parse_reasoning_effort(s)),
+            other => {
+                return Err(cfg_err(format!(
+                    "roles.main.reasoning_effort: unknown `{other}` (use \"off\", \"low\" or \"high\")"
+                )));
+            }
+        },
+        Some(_) => {
+            return Err(cfg_err(
+                "roles.main.reasoning_effort: expected \"off\", \"low\" or \"high\"".to_string(),
+            ));
+        }
+    };
+    let max_tokens = match map.get("max_tokens") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+        {
+            Some(n) => Some(n),
+            None => {
+                return Err(cfg_err(
+                    "roles.main.max_tokens: expected a positive integer".to_string(),
+                ));
+            }
+        },
+    };
+    let keep_thinking = match map.get("keep_thinking") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            return Err(cfg_err(
+                "roles.main.keep_thinking: expected true or false".to_string(),
+            ));
+        }
+    };
+    Ok((effort, max_tokens, keep_thinking))
 }
 
 /// Decode a role table (a bare string decodes as the default spec).
@@ -567,6 +633,7 @@ fn custom_role(
         reasoning_effort: spec.reasoning_effort.as_deref().map(parse_reasoning_effort),
         max_tokens: spec.max_tokens,
         temperature: spec.temperature,
+        keep_thinking: spec.keep_thinking,
     })
 }
 
@@ -710,6 +777,74 @@ mod tests {
         let fast = cfg.roles.custom.get("fast").ok_or("fast missing")?;
         assert!(fast.backend.is_none());
         assert_eq!(fast.model_key.as_deref(), Some("small"));
+        Ok(())
+    }
+
+    #[test]
+    fn lua_llama_overrides_replace_the_tuned_defaults() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = resolve(json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": {
+                "tuned": { "file": "/m/a.gguf" },
+                "plain": { "file": "/m/b.gguf", "llama": {
+                    "flash_attn": false, "cache_type_k": "f16", "cache_type_v": "f16",
+                    "batch_size": 2048, "ubatch_size": 512, "cache_reuse": 0 } }
+            },
+            "roles": { "main": "tuned" }
+        }))?;
+        let tuned = &cfg
+            .model_endpoints
+            .get("tuned")
+            .ok_or("tuned missing")?
+            .llama;
+        assert!(tuned.flash_attn);
+        assert_eq!(tuned.cache_type_k.as_deref(), Some("q8_0"));
+        assert_eq!(tuned.cache_reuse, 256);
+        let plain = &cfg
+            .model_endpoints
+            .get("plain")
+            .ok_or("plain missing")?
+            .llama;
+        assert!(!plain.flash_attn);
+        assert_eq!(plain.cache_type_k.as_deref(), Some("f16"));
+        assert_eq!(plain.cache_type_v.as_deref(), Some("f16"));
+        assert_eq!(
+            (plain.batch_size, plain.ubatch_size),
+            (Some(2048), Some(512))
+        );
+        assert_eq!(plain.cache_reuse, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn main_role_takes_reasoning_effort_and_max_tokens() -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = resolve(json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "small": { "file": "/m/3b.gguf" } },
+            "roles": { "main": { "model": "small", "reasoning_effort": "off", "max_tokens": 900 } }
+        }))?;
+        assert_eq!(cfg.role_keys.main.as_deref(), Some("small"));
+        assert_eq!(cfg.roles.main_reasoning_effort, Some(ReasoningEffort::Off));
+        assert_eq!(cfg.roles.main_max_tokens, Some(900));
+
+        let plain = resolve(json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "small": { "file": "/m/3b.gguf" } },
+            "roles": { "main": "small" }
+        }))?;
+        assert_eq!(plain.roles.main_reasoning_effort, None);
+        assert_eq!(plain.roles.main_max_tokens, None);
+
+        let base = json!({
+            "backends": { "laptop": { "kind": "llama_cpp" } },
+            "models": { "small": { "file": "/m/3b.gguf" } },
+        });
+        let mut bad = base.clone();
+        bad["roles"] = json!({ "main": { "model": "small", "reasoning_effort": "of" } });
+        assert!(resolve_err(bad)?.contains("roles.main.reasoning_effort: unknown `of`"));
+        let mut zero = base;
+        zero["roles"] = json!({ "main": { "model": "small", "max_tokens": 0 } });
+        assert!(resolve_err(zero)?.contains("roles.main.max_tokens"));
         Ok(())
     }
 
@@ -894,11 +1029,30 @@ mod tests {
         let e = resolve_err(v)?;
         assert!(e.contains("\"stuck\" is for a thinker"), "{e}");
 
-        let mut v = base;
+        let mut v = base.clone();
         v["roles"] =
             json!({ "main": "small", "assistant": { "model": "big", "works_as": "boss" } });
         let e = resolve_err(v)?;
         assert!(e.contains("works_as: unknown `boss`"), "{e}");
+
+        // Main keeps its server's KV cache: the assistant may not run there.
+        let mut v = base.clone();
+        v["roles"] = json!({ "main": "small", "assistant": "small" });
+        let e = resolve_err(v)?;
+        assert!(e.contains("runs on main's server"), "{e}");
+
+        // keep_thinking is accepted on main and on custom roles.
+        let mut v = base;
+        v["roles"] = json!({
+            "main": { "model": "small", "keep_thinking": false },
+            "fast": { "model": "big", "keep_thinking": false }
+        });
+        let cfg = resolve(v)?;
+        assert_eq!(cfg.roles.main_keep_thinking, Some(false));
+        assert_eq!(
+            cfg.roles.custom.get("fast").and_then(|r| r.keep_thinking),
+            Some(false)
+        );
         Ok(())
     }
 }
