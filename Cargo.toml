@@ -6,6 +6,7 @@ members = [
     "crates/wisp-lua",
     "crates/wisp-config",
     "crates/wisp-store",
+    "crates/wisp-sysprobe",
     "crates/wisp-core",
     "crates/wisp-cli",
 ]
@@ -49,6 +50,7 @@ wisp-proto = { path = "crates/wisp-proto" }
 wisp-ide = { path = "crates/wisp-ide" }
 wisp-config = { path = "crates/wisp-config" }
 wisp-store = { path = "crates/wisp-store" }
+wisp-sysprobe = { path = "crates/wisp-sysprobe" }
 wisp-core = { path = "crates/wisp-core" }
 wisp-lua = { path = "crates/wisp-lua" }
 

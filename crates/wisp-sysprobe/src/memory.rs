@@ -118,7 +118,7 @@ pub struct PressurePolicy {
 impl PressurePolicy {
     /// Memory-pressure thresholds for the live guard (step loop and daemon watchdog).
     #[must_use]
-    pub fn from_config(config: &crate::config::WispConfig, total_ram_mib: u64) -> Self {
+    pub fn from_config(config: &wisp_config::WispConfig, total_ram_mib: u64) -> Self {
         Self {
             floor_mib: config.effective_min_avail_ram_mib(total_ram_mib),
             swap_ceiling_mib: config.resources.max_swap_used_mib,

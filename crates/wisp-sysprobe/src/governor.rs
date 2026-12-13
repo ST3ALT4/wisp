@@ -4,7 +4,7 @@ use wisp_proto::{
     AdaptiveProfile, ConcurrencyGate, HostCapabilities, ModelClass, ModelProfile, TokenBudget,
 };
 
-use crate::config::WispConfig;
+use wisp_config::WispConfig;
 
 /// Compute a deterministic, hardware-, model-, and `profile`-adaptive execution policy.
 #[must_use]

@@ -12,7 +12,7 @@ pub mod inference;
 pub mod lua_bridge;
 pub mod routing;
 pub use wisp_store as store;
-pub mod sysprobe;
+pub use wisp_sysprobe as sysprobe;
 pub mod tools;
 
 use std::sync::Arc;

@@ -12,7 +12,7 @@ use wisp_proto::HostCapabilities;
 
 #[cfg(any(target_os = "linux", test))]
 use super::memory::parse_proc_meminfo_snapshot;
-use crate::config::{WispConfig, format_cpu_list, parse_cpu_list};
+use wisp_config::{WispConfig, format_cpu_list, parse_cpu_list};
 
 #[derive(Debug, Clone)]
 pub(super) struct StaticHostTopology {

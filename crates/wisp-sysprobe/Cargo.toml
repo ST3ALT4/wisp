@@ -1,0 +1,17 @@
+[package]
+name = "wisp-sysprobe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Host CPU/RAM/GPU probing and the AdaptiveProfile governor for wisp"
+
+[lints]
+workspace = true
+
+[dependencies]
+sysinfo.workspace = true
+wisp-config.workspace = true
+wisp-lua.workspace = true
+wisp-proto.workspace = true

@@ -6,7 +6,7 @@ mod topology;
 
 use wisp_proto::HostCapabilities;
 
-use crate::config::WispConfig;
+use wisp_config::WispConfig;
 
 pub use governor::compute_adaptive_profile;
 pub use memory::{
@@ -164,7 +164,7 @@ mod tests {
         };
         cfg.modes.insert(
             "max".to_string(),
-            crate::config::ModeSpec {
+            wisp_config::ModeSpec {
                 os_reserved_cores: Some(0),
                 min_avail_ram_mib: Some(1024),
                 max_ram_pct: Some(80),
@@ -296,7 +296,7 @@ mod tests {
         cfg.mode = Some("gaming".to_string());
         cfg.modes.insert(
             "gaming".to_string(),
-            crate::config::ModeSpec {
+            wisp_config::ModeSpec {
                 description: Some("Gaming mode".to_string()),
                 os_reserved_cores: Some(4),
                 min_avail_ram_mib: Some(6144),
