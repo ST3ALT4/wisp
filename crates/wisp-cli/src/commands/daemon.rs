@@ -35,6 +35,13 @@ pub(crate) fn cmd_daemon_start(
             socket: config.socket_path.display().to_string(),
         });
     }
+    // Editor completion follows upgrades: rewrite `lua/wisp_meta.lua` if this build changed it.
+    let init_path = config
+        .sandbox
+        .init_path
+        .clone()
+        .unwrap_or_else(wisp_core::config::default_lua_init_path);
+    let _ = wisp_core::config::refresh_luals_support(&init_path);
     apply_user_lua_setup_for_cli(&mut config)?;
     maybe_reexec_pinned_daemon(&config)?;
     init_daemon_tracing();

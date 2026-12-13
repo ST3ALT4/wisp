@@ -6,10 +6,11 @@ use std::io::{self, IsTerminal};
 use anyhow::Result;
 use wisp_core::config::{
     ModeSpec, WispConfig, default_lua_init_path, default_trust_path, ensure_default_config_bundle,
-    ensure_support_files_for_init, support_paths_for_init,
+    ensure_support_files_for_init, refresh_luals_support, support_paths_for_init,
+    write_default_plugins,
 };
 use wisp_core::sysprobe::{probe_host_for_config, probe_memory_snapshot};
-use wisp_proto::{ChildLifelinePolicy, MachineProfile};
+use wisp_proto::ChildLifelinePolicy;
 
 use crate::cli::ConfigAction;
 use crate::client::apply_user_lua_setup_for_cli;
@@ -32,8 +33,7 @@ pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOut
         ConfigAction::Path => out.emit(&ConfigPathsReport {
             init_lua: init_path.display().to_string(),
             lua_dir: support.lua_dir.display().to_string(),
-            profiles_lua: support.profiles_lua.display().to_string(),
-            ui_lua: support.ui_lua.display().to_string(),
+            plugin_dir: support.plugin_dir.display().to_string(),
             meta_lua: support.meta_lua.display().to_string(),
             luarc_json: support.luarc_json.display().to_string(),
             trust: default_trust_path().display().to_string(),
@@ -48,7 +48,13 @@ pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOut
                 && (!init_path.exists() || force)
             {
                 if run_interactive_bootstrap(&out.ui, config, &init_path)?.is_some() {
-                    let entries = ensure_support_files_for_init(&init_path, force)?;
+                    // The wizard writes missing plugins; `--force` also resets existing ones.
+                    let mut entries = if force {
+                        write_default_plugins(&init_path, true)?
+                    } else {
+                        Vec::new()
+                    };
+                    entries.extend(ensure_support_files_for_init(&init_path, force)?);
                     for entry in entries {
                         eprintln!(
                             "  {} {} ({})",
@@ -75,6 +81,8 @@ pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOut
             out.emit(&ConfigInitReport { files })
         }
         ConfigAction::Show => {
+            // Keep editor completion in step with this build (no-op when current).
+            let _ = refresh_luals_support(&init_path);
             let mut effective = config.clone();
             apply_user_lua_setup_for_cli(&mut effective)?;
             let report = build_config_show_report(&effective, &init_path);
@@ -96,25 +104,12 @@ pub(crate) fn build_config_show_report(
         mem.available_mib,
     );
 
-    let mut modes = BTreeMap::new();
-    for builtin in [
-        MachineProfile::DailyDriver,
-        MachineProfile::PureAi,
-        MachineProfile::Eco,
-    ] {
-        let key = builtin.to_string();
-        let spec = WispConfig::baseline_mode_spec(
-            builtin,
-            host.preferred_inference_cores,
-            host.physical_cores,
-            host.total_ram_mib,
-            mem.available_mib,
-        );
-        modes.insert(key, mode_view_from_spec(&spec));
-    }
-    for (name, spec) in &cfg.modes {
-        modes.insert(name.clone(), mode_view_from_spec(spec));
-    }
+    // Only the modes Lua registered exist (normally `plugin/profiles.lua`).
+    let modes: BTreeMap<_, _> = cfg
+        .modes
+        .iter()
+        .map(|(name, spec)| (name.clone(), mode_view_from_spec(spec)))
+        .collect();
 
     let main = ConfigRoleView {
         model: cfg.role_keys.main.clone(),

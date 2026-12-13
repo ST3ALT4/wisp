@@ -139,8 +139,7 @@ impl Renderable for DaemonDetachedReport {
 pub(crate) struct ConfigPathsReport {
     pub(crate) init_lua: String,
     pub(crate) lua_dir: String,
-    pub(crate) profiles_lua: String,
-    pub(crate) ui_lua: String,
+    pub(crate) plugin_dir: String,
     pub(crate) meta_lua: String,
     pub(crate) luarc_json: String,
     pub(crate) trust: String,
@@ -153,8 +152,7 @@ impl Renderable for ConfigPathsReport {
         let rows = [
             ("init.lua", self.init_lua.clone()),
             ("lua_dir", self.lua_dir.clone()),
-            ("profiles.lua", self.profiles_lua.clone()),
-            ("ui.lua", self.ui_lua.clone()),
+            ("plugin", self.plugin_dir.clone()),
             ("wisp_meta.lua", self.meta_lua.clone()),
             (".luarc.json", self.luarc_json.clone()),
             ("trust", self.trust.clone()),

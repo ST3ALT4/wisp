@@ -370,8 +370,7 @@ mod tests {
             serde_json::to_value(ConfigPathsReport {
                 init_lua: "a".to_string(),
                 lua_dir: "b".to_string(),
-                profiles_lua: "c".to_string(),
-                ui_lua: "u".to_string(),
+                plugin_dir: "c".to_string(),
                 meta_lua: "d".to_string(),
                 luarc_json: "e".to_string(),
                 trust: "f".to_string(),

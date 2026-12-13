@@ -15,9 +15,7 @@ use std::io::{self, IsTerminal};
 
 use anyhow::Result;
 use clap::CommandFactory;
-use wisp_core::config::{
-    WispConfig, default_lua_init_path, ensure_default_config_bundle, ensure_support_files_for_init,
-};
+use wisp_core::config::{WispConfig, default_lua_init_path, ensure_support_files_for_init};
 
 use crate::cli::{Cli, Commands, DaemonAction};
 use crate::client::apply_user_lua_setup_for_cli;
@@ -132,12 +130,11 @@ fn ensure_first_run_init_lua(config: &WispConfig, out: &CliOutput) -> Result<()>
     if init_path.exists() {
         return Ok(());
     }
-    if is_interactive_tty(out) {
-        if run_interactive_bootstrap(&out.ui, config, &init_path)?.is_some() {
-            let _ = ensure_support_files_for_init(&init_path, false);
-        }
-    } else {
-        let _ = ensure_default_config_bundle(&init_path, false);
+    // Without a terminal there is nobody to ask: run on the built-in defaults instead of
+    // writing a file the user never saw. `wisp config init` writes one on request.
+    if is_interactive_tty(out) && run_interactive_bootstrap(&out.ui, config, &init_path)?.is_some()
+    {
+        let _ = ensure_support_files_for_init(&init_path, false);
     }
     Ok(())
 }

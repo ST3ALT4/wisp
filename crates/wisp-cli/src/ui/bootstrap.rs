@@ -6,10 +6,11 @@ use std::path::Path;
 
 use anyhow::Result;
 use wisp_core::config::{
-    InitLuaBootstrapSpec, WispConfig, normalize_http_url, render_minimal_init_lua,
+    DEFAULT_MODE, InitLuaBootstrapSpec, STARTER_MODES, WispConfig, normalize_http_url,
+    render_minimal_init_lua, write_default_plugins,
 };
 use wisp_core::sysprobe::probe_host_for_config;
-use wisp_proto::{BackendKind, HostCapabilities, MachineProfile};
+use wisp_proto::{BackendKind, HostCapabilities};
 
 use super::layout::{KvRow, push_kv_block, section_banner};
 use super::{UiContext, style_bold, style_muted, style_ok, style_warn};
@@ -102,28 +103,28 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         _ => BackendChoice::Mock,
     };
 
-    let Some(profile_idx) = prompt_choice(
+    let mode_labels: Vec<String> = STARTER_MODES
+        .iter()
+        .map(|(name, summary)| format!("{name}: {summary}"))
+        .collect();
+    let mode_labels: Vec<&str> = mode_labels.iter().map(String::as_str).collect();
+    let Some(mode_idx) = prompt_choice(
         ui,
         reader,
         writer,
-        "2/3 Profile (editable in lua/profiles.lua)",
-        &[
-            "daily_driver: balanced, leaves room for your desktop",
-            "pure_ai: use all cores and most RAM",
-            "eco: battery saver, smaller context",
-        ],
+        "2/3 Machine (change later with `machine = ...` in init.lua)",
+        &mode_labels,
         0,
     )?
     else {
         return Ok(None);
     };
-    let profile = match profile_idx {
-        1 => MachineProfile::PureAi,
-        2 => MachineProfile::Eco,
-        _ => MachineProfile::DailyDriver,
-    };
+    let mode = STARTER_MODES
+        .get(mode_idx)
+        .map_or(DEFAULT_MODE, |(name, _)| name)
+        .to_string();
 
-    let Some(spec) = collect_target_spec(ui, backend_choice, profile, reader, writer)? else {
+    let Some(spec) = collect_target_spec(ui, backend_choice, mode, reader, writer)? else {
         return Ok(None);
     };
 
@@ -150,6 +151,16 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
                 ui.style(false, style_ok(), g.dot),
                 init_path.display()
             )?;
+            for entry in write_default_plugins(init_path, false)? {
+                if entry.status == "wrote" {
+                    writeln!(
+                        writer,
+                        "  {} wrote {}",
+                        ui.style(false, style_ok(), g.dot),
+                        entry.path.display()
+                    )?;
+                }
+            }
             writer.flush()?;
             Ok(Some(spec))
         }
@@ -168,7 +179,7 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
 fn collect_target_spec<R: BufRead, W: Write>(
     ui: &UiContext,
     backend_choice: BackendChoice,
-    profile: MachineProfile,
+    mode: String,
     reader: &mut R,
     writer: &mut W,
 ) -> Result<Option<InitLuaBootstrapSpec>> {
@@ -179,7 +190,7 @@ fn collect_target_spec<R: BufRead, W: Write>(
             BackendChoice::OpenAi => BackendKind::OpenAi,
             BackendChoice::Mock => BackendKind::Mock,
         },
-        profile,
+        mode,
         ..Default::default()
     };
 
@@ -432,8 +443,10 @@ mod tests {
             run_bootstrap_wizard_with_io(&ui, &sample_host(), &init_path, &mut input, &mut out)?;
         assert!(res.is_some());
         let written = fs::read_to_string(&init_path)?;
-        assert!(written.contains("require(\"profiles\")"));
-        assert!(written.contains("machine = \"daily_driver\""));
+        assert!(!written.contains("require("));
+        assert!(
+            written.contains("machine = { preset = \"daily_driver\", idle_unload_secs = 1800 }")
+        );
         assert!(written.contains("kind = \"llama_cpp\""));
         Ok(())
     }
@@ -453,7 +466,7 @@ mod tests {
             run_bootstrap_wizard_with_io(&ui, &sample_host(), &init_path, &mut input, &mut out)?
                 .ok_or("expected written spec")?;
         assert_eq!(spec.backend, BackendKind::OpenAi);
-        assert_eq!(spec.profile, MachineProfile::PureAi);
+        assert_eq!(spec.mode, "max");
         assert_eq!(
             spec.backend_url.as_deref(),
             Some("https://api.openai.com/v1")
