@@ -1,7 +1,9 @@
 //! Compact, diff-first tool registry and CPU-isolated tool execution.
 
 pub mod approval;
+pub mod context;
 pub mod edit;
+pub mod error;
 mod fs;
 mod git;
 mod lsp;
@@ -16,12 +18,12 @@ use wisp_proto::{AdaptiveProfile, ConcurrencyGate};
 pub use schemas::{tool_schemas, tool_schemas_filtered};
 pub use shell::run_bounded_shell;
 
-use crate::config::WispConfig;
 use crate::context::budget::{
     DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, truncate_tool_output,
 };
-use crate::error::CoreError;
-use crate::inference::ToolCall;
+pub use error::ToolError;
+use wisp_config::WispConfig;
+use wisp_inference::ToolCall;
 
 /// Result of executing one tool call.
 #[derive(Debug, Clone)]
@@ -132,7 +134,7 @@ pub struct ToolExecutor {
     read_only: bool,
     approver: Option<approval::SharedApprover>,
     approval_hook: Option<approval::ApprovalHook>,
-    journal: Option<crate::store::journal::EditJournal>,
+    journal: Option<wisp_store::journal::EditJournal>,
     max_output_bytes: usize,
 }
 
@@ -154,7 +156,7 @@ impl ToolExecutor {
 
     /// Record every file write in `journal` so `wisp undo` can revert the session.
     #[must_use]
-    pub fn with_journal(mut self, journal: Option<crate::store::journal::EditJournal>) -> Self {
+    pub fn with_journal(mut self, journal: Option<wisp_store::journal::EditJournal>) -> Self {
         self.journal = journal;
         self
     }
@@ -283,7 +285,7 @@ impl ToolExecutor {
     /// Resolve a model-supplied path against the workspace, refusing anything that escapes it
     /// (absolute paths elsewhere, `..`, or symlinks pointing out) unless
     /// `tools.allow_outside_workspace` is set.
-    pub(super) fn resolve_workspace_path(&self, raw: &str) -> Result<PathBuf, CoreError> {
+    pub(crate) fn resolve_workspace_path(&self, raw: &str) -> Result<PathBuf, ToolError> {
         let p = Path::new(raw);
         let joined = if p.is_absolute() {
             p.to_path_buf()
@@ -298,7 +300,7 @@ impl ToolExecutor {
         if resolved.starts_with(&root) {
             Ok(resolved)
         } else {
-            Err(CoreError::Config(format!(
+            Err(ToolError::Config(format!(
                 "path `{raw}` is outside the workspace {} (set tools.allow_outside_workspace = true to permit)",
                 root.display()
             )))
@@ -330,7 +332,7 @@ impl ToolExecutor {
             "lsp_query" => self.exec_lsp_query(&call.arguments, ide).await,
             "git_status" => self.exec_git_status(&call.arguments).await,
             "git_diff" => self.exec_git_diff(&call.arguments).await,
-            other => Err(CoreError::Inference(format!("unknown tool '{other}'"))),
+            other => Err(ToolError::Failed(format!("unknown tool '{other}'"))),
         };
 
         match result {
@@ -374,7 +376,7 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 
 /// Canonicalize the deepest existing ancestor of `path` (following symlinks) and re-append
 /// the not-yet-existing remainder, so new files can be checked before they are created.
-fn resolve_through_existing(path: &Path) -> Result<PathBuf, CoreError> {
+fn resolve_through_existing(path: &Path) -> Result<PathBuf, ToolError> {
     let mut existing = path;
     let mut rest = Vec::new();
     loop {

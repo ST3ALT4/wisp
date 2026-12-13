@@ -1351,6 +1351,7 @@ dependencies = [
  "wisp-proto",
  "wisp-store",
  "wisp-sysprobe",
+ "wisp-tools",
 ]
 
 [[package]]
@@ -1432,6 +1433,27 @@ dependencies = [
  "wisp-config",
  "wisp-lua",
  "wisp-proto",
+]
+
+[[package]]
+name = "wisp-tools"
+version = "0.1.3"
+dependencies = [
+ "async-trait",
+ "dirs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "wisp-config",
+ "wisp-ide",
+ "wisp-inference",
+ "wisp-lua",
+ "wisp-proto",
+ "wisp-store",
+ "wisp-sysprobe",
 ]
 
 [[package]]

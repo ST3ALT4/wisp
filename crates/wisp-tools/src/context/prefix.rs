@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::value::RawValue;
 
-use crate::inference::{ChatMessage, ToolCall, pre_serialize_tools};
+use wisp_inference::{ChatMessage, ToolCall, pre_serialize_tools};
 
 /// Compact, static system instructions pinned at `messages[0]` for Slot 0 KV cache reuse.
 pub const DEFAULT_AGENT_SYSTEM_PROMPT: &str = "\

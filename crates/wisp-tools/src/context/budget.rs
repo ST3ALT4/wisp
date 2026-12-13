@@ -1,6 +1,6 @@
 //! Context token budgeting, rolling history compaction, and head+tail tool-output truncation.
 
-use crate::inference::ChatMessage;
+use wisp_inference::ChatMessage;
 
 /// Default head lines preserved when truncating verbose tool outputs.
 pub const DEFAULT_HEAD_LINES: usize = 25;
@@ -561,8 +561,8 @@ mod tests {
         assert_eq!(msgs.last().map(|m| m.content.as_str()), Some("ans 3"));
     }
 
-    fn call(id: &str) -> crate::inference::ToolCall {
-        crate::inference::ToolCall {
+    fn call(id: &str) -> wisp_inference::ToolCall {
+        wisp_inference::ToolCall {
             id: id.to_string(),
             name: "read_file".to_string(),
             arguments: "{}".to_string(),

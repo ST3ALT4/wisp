@@ -1,0 +1,30 @@
+[package]
+name = "wisp-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Diff-first file, shell, git and LSP tools plus context packing (budget, digest, instructions, mentions) for wisp"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wisp-config.workspace = true
+wisp-ide.workspace = true
+wisp-inference.workspace = true
+wisp-lua.workspace = true
+wisp-proto.workspace = true
+wisp-store.workspace = true
+wisp-sysprobe.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

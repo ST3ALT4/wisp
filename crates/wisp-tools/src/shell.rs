@@ -10,8 +10,8 @@ use wisp_ide::IdeBridge;
 use wisp_proto::ConcurrencyGate;
 
 use super::{ToolExecutionOutcome, ToolExecutor};
-use crate::error::CoreError;
-use crate::sysprobe::build_pinned_command_with_nice;
+use crate::ToolError;
+use wisp_sysprobe::build_pinned_command_with_nice;
 
 /// Remove every secret-looking variable in `names` from `cmd`, except those in `keep`.
 fn scrub_secret_env(
@@ -91,7 +91,7 @@ impl ToolExecutor {
         &self,
         args_json: &str,
         ide: Option<&mut (dyn IdeBridge + 'static)>,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let args: RunCommandArgs = serde_json::from_str(args_json)?;
         let command = args.command.trim();
         let refuse = |why: String| ToolExecutionOutcome {
@@ -151,7 +151,7 @@ impl ToolExecutor {
                     )
                     .await
             } else {
-                return Err(CoreError::Config(
+                return Err(ToolError::Config(
                     "run_command requires auto_approve=true or IDE approval".to_string(),
                 ));
             };
@@ -207,7 +207,7 @@ pub async fn run_bounded_shell(
     build_jobs: usize,
     timeout_secs: u64,
     keep_env: &[String],
-) -> Result<(i32, String), CoreError> {
+) -> Result<(i32, String), ToolError> {
     let jobs = build_jobs.max(1);
     let mut std_cmd =
         build_pinned_command_with_nice(std::ffi::OsStr::new("sh"), harness_cpus, nice_level);
@@ -250,7 +250,7 @@ pub async fn run_bounded_shell(
                     .stderr(Stdio::null())
                     .status();
             }
-            return Err(CoreError::Inference(format!(
+            return Err(ToolError::Failed(format!(
                 "command timed out after {secs}s and was killed"
             )));
         }

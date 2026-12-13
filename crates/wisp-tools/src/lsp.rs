@@ -4,7 +4,7 @@ use serde::Deserialize;
 use wisp_ide::{IdeBridge, LspQuery, LspQueryKind};
 
 use super::{ToolExecutionOutcome, ToolExecutor};
-use crate::error::CoreError;
+use crate::ToolError;
 
 #[derive(Debug, Deserialize)]
 struct LspQueryArgs {
@@ -20,7 +20,7 @@ impl ToolExecutor {
         &self,
         args_json: &str,
         ide: Option<&mut (dyn IdeBridge + 'static)>,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let args: LspQueryArgs = serde_json::from_str(args_json)?;
         let action = match args.action.trim().to_ascii_lowercase().as_str() {
             "diagnostics" => LspQueryKind::Diagnostics,
@@ -29,7 +29,7 @@ impl ToolExecutor {
             "hover" => LspQueryKind::Hover,
             "symbols" => LspQueryKind::Symbols,
             other => {
-                return Err(CoreError::Inference(format!(
+                return Err(ToolError::Failed(format!(
                     "unknown lsp_query action '{other}'"
                 )));
             }

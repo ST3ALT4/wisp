@@ -12,8 +12,8 @@ use wisp_proto::DiffHunk;
 
 use super::edit::{SearchReplaceBlock, apply_search_replace_text, write_file_atomic};
 use super::{ToolExecutionOutcome, ToolExecutor};
-use crate::error::CoreError;
-use crate::sysprobe::build_pinned_command_with_nice;
+use crate::ToolError;
+use wisp_sysprobe::build_pinned_command_with_nice;
 
 /// Default maximum lines returned by `read_file` in a single call.
 const MAX_READ_LINES: usize = 120;
@@ -62,7 +62,7 @@ impl ToolExecutor {
     pub(super) fn exec_read_file(
         &self,
         args_json: &str,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let args: ReadFileArgs = serde_json::from_str(args_json)?;
         let path = self.resolve_workspace_path(&args.path)?;
         let raw = fs::read_to_string(&path)?;
@@ -164,7 +164,7 @@ impl ToolExecutor {
     pub(super) async fn exec_grep(
         &self,
         args_json: &str,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let args: GrepArgs = serde_json::from_str(args_json)?;
         let target = args
             .path
@@ -211,7 +211,7 @@ impl ToolExecutor {
         &self,
         args_json: &str,
         ide: Option<&mut (dyn IdeBridge + 'static)>,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let args: EditFileArgs = serde_json::from_str(args_json)?;
         let path = self.resolve_workspace_path(&args.path)?;
         let original = fs::read_to_string(&path)?;
@@ -225,7 +225,7 @@ impl ToolExecutor {
         &self,
         args_json: &str,
         ide: Option<&mut (dyn IdeBridge + 'static)>,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let args: WriteFileArgs = serde_json::from_str(args_json)?;
         let path = self.resolve_workspace_path(&args.path)?;
         let old_lines = if path.is_file() {
@@ -261,7 +261,7 @@ impl ToolExecutor {
         hunks: &[DiffHunk],
         tool_name: &str,
         ide: Option<&mut (dyn IdeBridge + 'static)>,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let hunk_count = hunks.len();
         if self.read_only {
             return Ok(ToolExecutionOutcome {
@@ -423,7 +423,7 @@ impl ToolExecutor {
     pub(super) fn exec_find_files(
         &self,
         args_json: &str,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let args: FindFilesArgs = if args_json.trim().is_empty() {
             FindFilesArgs {
                 path: None,
@@ -513,7 +513,7 @@ fn shorten_grep_line(line: &str) -> String {
     }
 }
 
-fn simple_walk_grep(root: &Path, pattern: &str, max_matches: usize) -> Result<String, CoreError> {
+fn simple_walk_grep(root: &Path, pattern: &str, max_matches: usize) -> Result<String, ToolError> {
     let mut hits = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -670,9 +670,9 @@ mod grep_tests {
             ConcurrencyGate::MutualExclusion,
             false,
             None,
-            crate::tools::ToolPolicy {
+            crate::ToolPolicy {
                 find_ignore: vec!["target".to_string()],
-                ..crate::tools::ToolPolicy::default()
+                ..crate::ToolPolicy::default()
             },
         );
         let Some(out) = exec.run_search("grep", "fo+bar", dir.path()).await else {

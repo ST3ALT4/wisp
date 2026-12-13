@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::inference::{ChatMessage, ToolCall};
+use wisp_inference::{ChatMessage, ToolCall};
 
 const EDITED: &str = "Files edited (re-read before editing again):";
 const READ: &str = "Files read:";

@@ -108,3 +108,15 @@ impl From<wisp_inference::InferenceError> for CoreError {
         }
     }
 }
+
+impl From<wisp_tools::ToolError> for CoreError {
+    fn from(err: wisp_tools::ToolError) -> Self {
+        use wisp_tools::ToolError as E;
+        match err {
+            E::Config(msg) => Self::Config(msg),
+            E::Failed(msg) => Self::Inference(msg),
+            E::Json(e) => Self::Json(e),
+            E::Io(e) => Self::Io(e),
+        }
+    }
+}

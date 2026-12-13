@@ -8,8 +8,8 @@ use tokio::time::timeout;
 
 use super::shell::run_bounded_shell;
 use super::{ToolExecutionOutcome, ToolExecutor};
-use crate::error::CoreError;
-use crate::sysprobe::build_pinned_command_with_nice;
+use crate::ToolError;
+use wisp_sysprobe::build_pinned_command_with_nice;
 
 #[derive(Debug, Deserialize)]
 struct GitStatusArgs {
@@ -26,7 +26,7 @@ impl ToolExecutor {
     pub(super) async fn exec_git_status(
         &self,
         args_json: &str,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let args: GitStatusArgs = if args_json.trim().is_empty() {
             GitStatusArgs { short: Some(true) }
         } else {
@@ -58,7 +58,7 @@ impl ToolExecutor {
     pub(super) async fn exec_git_diff(
         &self,
         args_json: &str,
-    ) -> Result<ToolExecutionOutcome, CoreError> {
+    ) -> Result<ToolExecutionOutcome, ToolError> {
         let args: GitDiffArgs = if args_json.trim().is_empty() {
             GitDiffArgs {
                 path: None,
@@ -91,7 +91,7 @@ impl ToolExecutor {
         cmd.kill_on_drop(true);
         let out = timeout(Duration::from_secs(10), cmd.output())
             .await
-            .map_err(|_| CoreError::Inference("git_diff timed out".to_string()))??;
+            .map_err(|_| ToolError::Failed("git_diff timed out".to_string()))??;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         let output = if stdout.trim().is_empty() && stderr.trim().is_empty() {

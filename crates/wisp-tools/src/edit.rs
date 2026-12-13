@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use wisp_proto::DiffHunk;
 
-use crate::error::CoreError;
+use crate::ToolError;
 
 /// Single targeted `SEARCH` / `REPLACE` edit block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,9 +22,9 @@ pub fn apply_search_replace_text(
     original: &str,
     blocks: &[SearchReplaceBlock],
     file_path: &str,
-) -> Result<(String, Vec<DiffHunk>), CoreError> {
+) -> Result<(String, Vec<DiffHunk>), ToolError> {
     if blocks.is_empty() {
-        return Err(CoreError::Inference(
+        return Err(ToolError::Failed(
             "edit_file requires at least one SEARCH/REPLACE block".to_string(),
         ));
     }
@@ -34,7 +34,7 @@ pub fn apply_search_replace_text(
 
     for (idx, block) in blocks.iter().enumerate() {
         if block.search.is_empty() {
-            return Err(CoreError::Inference(format!(
+            return Err(ToolError::Failed(format!(
                 "block #{idx}: search text cannot be empty"
             )));
         }
@@ -89,7 +89,7 @@ pub fn apply_search_replace_text(
 }
 
 /// Atomically write `contents` to `path` via a sibling temporary file, returning prior bytes for rollback.
-pub fn write_file_atomic(path: &Path, contents: &str) -> Result<Option<Vec<u8>>, CoreError> {
+pub fn write_file_atomic(path: &Path, contents: &str) -> Result<Option<Vec<u8>>, ToolError> {
     let backup = if path.exists() {
         Some(fs::read(path)?)
     } else {
@@ -116,11 +116,11 @@ fn find_unique_span(
     haystack: &str,
     needle: &str,
     block_idx: usize,
-) -> Result<(usize, usize), CoreError> {
+) -> Result<(usize, usize), ToolError> {
     let mut exact_hits = haystack.match_indices(needle);
     if let Some((first_start, _)) = exact_hits.next() {
         if exact_hits.next().is_some() {
-            return Err(CoreError::Inference(format!(
+            return Err(ToolError::Failed(format!(
                 "block #{block_idx}: SEARCH matched multiple locations; include 2-3 more surrounding lines"
             )));
         }
@@ -130,14 +130,14 @@ fn find_unique_span(
     // Fallback: line-trimmed fuzzy match (handles slight indentation drift).
     let needle_lines: Vec<&str> = needle.lines().map(str::trim).collect();
     if needle_lines.is_empty() {
-        return Err(CoreError::Inference(format!(
+        return Err(ToolError::Failed(format!(
             "block #{block_idx}: SEARCH text not found"
         )));
     }
 
     let line_spans = compute_line_spans(haystack);
     if needle_lines.len() > line_spans.len() {
-        return Err(CoreError::Inference(format!(
+        return Err(ToolError::Failed(format!(
             "block #{block_idx}: SEARCH has more lines than target file"
         )));
     }
@@ -157,11 +157,11 @@ fn find_unique_span(
     }
 
     match fuzzy_matches.len() {
-        0 => Err(CoreError::Inference(format!(
+        0 => Err(ToolError::Failed(format!(
             "block #{block_idx}: SEARCH block not found in file"
         ))),
         1 => Ok(fuzzy_matches[0]),
-        n => Err(CoreError::Inference(format!(
+        n => Err(ToolError::Failed(format!(
             "block #{block_idx}: fuzzy SEARCH matched {n} locations; add more anchor lines"
         ))),
     }

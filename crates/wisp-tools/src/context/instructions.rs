@@ -14,7 +14,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub use crate::config::paths::DEFAULT_INSTRUCTIONS_MAX_BYTES;
+pub use wisp_config::paths::DEFAULT_INSTRUCTIONS_MAX_BYTES;
 /// Never read more than this from a single instruction file.
 const MAX_FILE_READ_BYTES: u64 = 256 * 1024;
 /// Rough bytes per token used to scale the budget to the context window.
@@ -180,12 +180,12 @@ pub fn load_project_instructions(search: &InstructionSearch<'_>) -> ProjectInstr
 /// config dir, and a budget scaled to the model's context window.
 #[must_use]
 pub fn load_session_instructions(
-    config: &crate::config::WispConfig,
+    config: &wisp_config::WispConfig,
     cwd: &str,
     max_num_ctx: u32,
 ) -> ProjectInstructions {
     let names = config.prompt.instruction_file_names();
-    let global_dir = crate::config::default_config_dir();
+    let global_dir = wisp_config::default_config_dir();
     load_project_instructions(&InstructionSearch {
         cwd: Path::new(cwd),
         file_names: &names,
