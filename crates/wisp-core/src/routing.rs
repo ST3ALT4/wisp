@@ -67,6 +67,8 @@ pub struct ResolvedRole {
     pub keep_on_error: bool,
     /// Endpoint wisp starts on demand for this role (its own wisp-managed server), if any.
     pub on_demand: Option<BackendConfig>,
+    /// Send this role's thinking back within a run (`preserve_thinking`).
+    pub keep_thinking: bool,
     /// Served by main's server (same provider as `main`).
     pub on_main_server: bool,
     /// Permit taken around each request; `None` for remote or API servers.
@@ -86,6 +88,8 @@ pub struct TurnAssignment {
     pub num_thread: usize,
     /// KV cache slot.
     pub id_slot: Option<i32>,
+    /// Send thinking back with later steps (`preserve_thinking`); `false` keeps it out of history.
+    pub keep_thinking: bool,
     /// Reasoning effort.
     pub effort: ReasoningEffort,
     /// Sampling parameters paired with `effort`.
@@ -124,13 +128,14 @@ impl RoleRegistry {
             model: main_model.clone(),
             threads: profile.inference_threads.max(1),
             id_slot: config.models.primary_slot,
-            reasoning_effort: None,
-            max_tokens: None,
+            reasoning_effort: config.roles.main_reasoning_effort,
+            max_tokens: config.roles.main_max_tokens,
             temperature: None,
             system_prompt: None,
             lifeline: config.roles.lifeline,
             keep_on_error: false,
             on_demand: None,
+            keep_thinking: config.roles.main_keep_thinking.unwrap_or(true),
             on_main_server: true,
             gate: Some(Arc::clone(&gates.main)),
         };
@@ -200,6 +205,7 @@ impl RoleRegistry {
                     lifeline: spec.lifeline.unwrap_or(config.roles.lifeline),
                     keep_on_error: spec.keep_on_error,
                     on_demand,
+                    keep_thinking: spec.keep_thinking.unwrap_or(true),
                     on_main_server: own.is_none(),
                     gate,
                 },
@@ -255,6 +261,7 @@ impl RoleRegistry {
             model: role.model.clone(),
             num_thread: role.threads,
             id_slot: Some(role.id_slot),
+            keep_thinking: role.keep_thinking,
             effort,
             sampling,
             reason: format!("role {} (effort {effort})", role.name),

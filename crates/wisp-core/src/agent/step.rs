@@ -155,6 +155,25 @@ where
     {
         summary = text.to_string();
         source = "lua".to_string();
+    } else if allow_llm
+        && let Some(role) = sess.compaction_summarizer.as_deref()
+        && sess.roles.get(role).is_some_and(|r| r.on_main_server)
+    {
+        // A different prompt on main's single slot would evict main's KV cache, and the
+        // next step would re-read the whole conversation: keep the digest instead.
+        if !sess.summarizer_skip_noticed {
+            sess.summarizer_skip_noticed = true;
+            let ev = AgentEvent::Notice {
+                session_id: session_id.to_string(),
+                text: format!(
+                    "compaction_summarizer role `{role}` runs on main's server, where it would evict \
+                     main's KV cache; kept the deterministic digest. Point the role at a model on \
+                     its own server to get notes"
+                ),
+            };
+            emit(ev.clone())?;
+            sess.log_events.push(ev);
+        }
     } else if allow_llm && let Some(role) = sess.compaction_summarizer.clone() {
         let messages = summarizer_messages(&digest_text, &recent_agent_text);
         match run_summarizer(sess, &role, messages, emit).await? {
@@ -390,7 +409,7 @@ where
         id_slot: assignment.id_slot,
         cache_prompt: true,
         reasoning_effort: Some(assignment.effort),
-        preserve_thinking: true,
+        preserve_thinking: assignment.keep_thinking,
         sampling: assignment.sampling,
         tools: sess.prefix.tools_arc(),
         tools_raw_json: sess.prefix.tools_raw_json(),

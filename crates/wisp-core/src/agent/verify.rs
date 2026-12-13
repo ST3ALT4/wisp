@@ -14,9 +14,7 @@ use wisp_proto::{
 
 use crate::config::WispConfig;
 use crate::config::parsers::{parse_child_lifeline, parse_reasoning_effort};
-use crate::context::budget::{
-    DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, truncate_tool_output,
-};
+use crate::context::budget::{DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES, truncate_tool_output};
 use crate::context::prefix::DynamicSuffixContext;
 use crate::error::CoreError;
 use crate::inference::ToolCall;
@@ -54,6 +52,8 @@ pub(super) struct VerifyContext<'a> {
     pub ide: &'a Arc<Mutex<Option<DynIdeBridge>>>,
     pub lua_worker: Option<&'a Arc<LuaWorker>>,
     pub sdk: &'a dyn HostSdkHandler,
+    /// Byte cap for verify output and diagnostics (scaled to the context window).
+    pub max_output_bytes: usize,
 }
 
 /// Outcome of post-edit verification attached to the next tool turn.
@@ -261,7 +261,7 @@ where
                     &out,
                     DEFAULT_HEAD_LINES,
                     DEFAULT_TAIL_LINES,
-                    DEFAULT_MAX_TOOL_BYTES,
+                    ctx.max_output_bytes,
                 );
                 verify_failures.push(format!(
                     "verify `{verify_cmd}` failed (exit {code}):\n{bounded_out}"
@@ -331,7 +331,7 @@ where
             &combined,
             DEFAULT_HEAD_LINES,
             DEFAULT_TAIL_LINES,
-            DEFAULT_MAX_TOOL_BYTES,
+            ctx.max_output_bytes,
         );
         sfx.diagnostics = Some(bounded);
     }

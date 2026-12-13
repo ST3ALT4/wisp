@@ -52,6 +52,10 @@ pub(super) struct PreparedSession {
     pub(super) compaction_timeout: std::time::Duration,
     /// Acts on memory pressure once per episode instead of on every step.
     pub(super) mem_latch: crate::sysprobe::PressureLatch,
+    /// Diagnostics last written into history, so an identical set is not repeated.
+    pub(super) last_diagnostics: Option<String>,
+    /// The "summarizer shares main's server" notice was already shown this session.
+    pub(super) summarizer_skip_noticed: bool,
 }
 
 pub(super) struct PrepareSessionParams<'a> {
@@ -181,7 +185,10 @@ where
             .map(|w| crate::tools::approval::ApprovalHook(Arc::clone(w))),
     )
     .with_journal(edit_journal)
-    .with_read_only(req.read_only);
+    .with_read_only(req.read_only)
+    .with_max_output_bytes(crate::context::budget::tool_output_cap_for(
+        profile.max_num_ctx,
+    ));
 
     let (sdk_tx, mut sdk_rx) = mpsc::channel::<AgentEvent>(64);
     let sdk_bridge = Arc::new(CoreSdkBridge {
@@ -268,8 +275,11 @@ where
     }
 
     let prefix = PrefixManager::new(system_prompt, tools, config.models.primary_slot);
+    // The tool schemas go out with every request, so they count against the window too.
+    let schema_chars = prefix.tools_raw_json().map_or(0, |raw| raw.get().len());
     let budgeter =
-        ContextBudgeter::new(profile.max_num_ctx, config.agent.compaction_trigger_tokens);
+        ContextBudgeter::new(profile.max_num_ctx, config.agent.compaction_trigger_tokens)
+            .with_fixed_overhead(schema_chars);
 
     let raw_prompt = match req.stdin_context.as_deref() {
         Some(ctx) if !ctx.trim().is_empty() => {
@@ -333,5 +343,7 @@ where
         compaction_summarizer: config.agent.compaction_summarizer.clone(),
         compaction_timeout: std::time::Duration::from_secs(config.agent.compaction_timeout_secs),
         mem_latch: crate::sysprobe::PressureLatch::default(),
+        last_diagnostics: suffix.diagnostics,
+        summarizer_skip_noticed: false,
     })
 }

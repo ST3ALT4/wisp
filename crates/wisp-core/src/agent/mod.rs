@@ -274,25 +274,60 @@ where
         )
         .await?;
 
-        let (role, mut collected) = execute_routed_turn(
-            TurnExecutionInput {
-                session_id,
-                step,
-                repair_attempt,
-                req,
-                config,
-                lua_worker: lua_worker.as_ref(),
-                child_mgr: &child_mgr,
-                last_role: &mut last_role,
-            },
-            &mut sess,
-            &mut emit,
-        )
-        .await?;
+        // A server whose context is smaller than the session budget rejects the prompt; shrink
+        // to its real size, compact, and retry once instead of losing the turn.
+        let mut overflow_retried = false;
+        let (role, mut collected) = loop {
+            let res = execute_routed_turn(
+                TurnExecutionInput {
+                    session_id,
+                    step,
+                    repair_attempt,
+                    req,
+                    config,
+                    lua_worker: lua_worker.as_ref(),
+                    child_mgr: &child_mgr,
+                    last_role: &mut last_role,
+                },
+                &mut sess,
+                &mut emit,
+            )
+            .await;
+            match res {
+                Err(e) if !overflow_retried => {
+                    let Some(n_ctx) = crate::context::budget::parse_ctx_overflow(&e.to_string())
+                    else {
+                        return Err(e);
+                    };
+                    overflow_retried = true;
+                    let notice = AgentEvent::Notice {
+                        session_id: session_id.to_string(),
+                        text: format!(
+                            "prompt exceeded the server context ({n_ctx} tokens); compacted and retrying"
+                        ),
+                    };
+                    emit(notice.clone())?;
+                    sess.log_events.push(notice);
+                    sess.budgeter.clamp_max_ctx(n_ctx);
+                    compact_history(
+                        session_id,
+                        lua_worker.as_ref(),
+                        &mut sess,
+                        2,
+                        true,
+                        false,
+                        &mut emit,
+                    )
+                    .await?;
+                    sess.budgeter.fit_to_window(&mut sess.messages);
+                }
+                other => break other?,
+            }
+        };
 
         if let Some(ref st) = collected.stats {
             sess.budgeter
-                .record_backend_usage(st.prompt_tokens, &sess.messages);
+                .record_backend_usage(st.total_prompt_tokens(), &sess.messages);
             final_stats = Some(st.clone());
         }
         // Lua may rewrite the reply, e.g. turn tool calls written as plain text into real ones.
@@ -318,7 +353,11 @@ where
             });
         }
 
-        let reasoning_opt = (!collected.reasoning.is_empty()).then_some(collected.reasoning);
+        // A role with `keep_thinking = false` never puts its thinking into history, so later
+        // steps neither pay for it nor lose the KV prefix to a strip.
+        let keep_thinking = sess.roles.get(&role).is_none_or(|r| r.keep_thinking);
+        let reasoning_opt =
+            (keep_thinking && !collected.reasoning.is_empty()).then_some(collected.reasoning);
         if collected.tool_calls.is_empty() {
             PrefixManager::push_assistant_turn(
                 &mut sess.messages,
@@ -1697,6 +1736,101 @@ wisp.setup({
     }
 
     #[tokio::test]
+    async fn compaction_summarizer_on_mains_server_is_skipped_to_keep_the_kv_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if !lua_on_path() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.setup({
+  backends = { here = { kind = "mock", url = "http://127.0.0.1:1" } },
+  models = { coder = { backend = "here", name = "coder" } },
+  roles = { main = "coder", fast = "coder" },
+  agent = { compaction_summarizer = "fast", compaction_trigger_tokens = 1 },
+})
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        let (events, _) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
+        assert!(compacted_by(&events).iter().all(|s| s == "digest"));
+        let notices = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("evict")))
+            .count();
+        assert_eq!(notices, 1, "notice once per session");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keep_thinking_false_keeps_reasoning_out_of_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("a.txt"), "hello\n")?;
+        let provider = Arc::new(MockProvider::scripted(
+            vec![],
+            vec![
+                MockTurn {
+                    reasoning_chunks: vec!["long private thoughts".to_string()],
+                    tool_calls: vec![ToolCall {
+                        id: "c1".to_string(),
+                        name: "read_file".to_string(),
+                        arguments: r#"{"path":"a.txt"}"#.to_string(),
+                    }],
+                    ..MockTurn::default()
+                },
+                MockTurn {
+                    chunks: vec!["done".to_string()],
+                    ..MockTurn::default()
+                },
+            ],
+        ));
+        let mut cfg = WispConfig::default();
+        cfg.roles.main_keep_thinking = Some(false);
+        let req = RunRequest {
+            prompt: "read a.txt".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 4,
+            ..RunRequest::default()
+        };
+        run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-think",
+                req: &req,
+                config: &cfg,
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: provider.clone(),
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                advisor_provider: None,
+                lua_worker: None,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |_| Ok(()),
+        )
+        .await?;
+        let reqs = provider.recorded_requests()?;
+        assert_eq!(reqs.len(), 2);
+        assert!(!reqs[0].preserve_thinking);
+        assert!(
+            reqs[1]
+                .messages
+                .iter()
+                .all(|m| m.reasoning_content.is_none())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn compaction_summarizer_failure_or_timeout_falls_back_to_the_digest()
     -> Result<(), Box<dyn std::error::Error>> {
         // Unknown role: the infer call fails at once.
@@ -2029,6 +2163,81 @@ end)
     }
 
     #[tokio::test]
+    async fn identical_verify_failures_are_not_repeated_in_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("lib.rs"), "pub fn x() -> i32 { 1 }\n")?;
+        let mut cfg = WispConfig::default();
+        cfg.verify.auto_verify = true;
+        cfg.verify.command = Some("echo 'error: same failure'; exit 1".to_string());
+        let edit = |id: &str, from: &str, to: &str| MockTurn {
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "edit_file".to_string(),
+                arguments: format!(
+                    r#"{{"path":"lib.rs","blocks":[{{"search":"{{ {from} }}","replace":"{{ {to} }}"}}]}}"#
+                ),
+            }],
+            ..MockTurn::default()
+        };
+        let provider = Arc::new(MockProvider::scripted(
+            vec![],
+            vec![
+                edit("c1", "1", "2"),
+                edit("c2", "2", "3"),
+                MockTurn {
+                    chunks: vec!["gave up".to_string()],
+                    ..MockTurn::default()
+                },
+            ],
+        ));
+        let req = RunRequest {
+            prompt: "update lib.rs".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 3,
+            ..RunRequest::default()
+        };
+        run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-diag-dedupe",
+                req: &req,
+                config: &cfg,
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: provider.clone(),
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                advisor_provider: None,
+                lua_worker: None,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |_| Ok(()),
+        )
+        .await?;
+        let reqs = provider.recorded_requests()?;
+        assert_eq!(reqs.len(), 3);
+        let tools: Vec<&str> = reqs[2]
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(tools.len(), 2);
+        assert!(tools[0].contains("error: same failure"), "{}", tools[0]);
+        assert!(!tools[1].contains("error: same failure"), "{}", tools[1]);
+        assert!(
+            tools[1].contains("unchanged since the last check"),
+            "{}",
+            tools[1]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn plan_mode_hides_write_tools() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let provider = Arc::new(MockProvider::sample(vec!["plan".to_string()]));
@@ -2074,6 +2283,117 @@ end)
                 "{hidden} offered in plan mode"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn context_overflow_shrinks_to_the_server_window_and_retries_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let cfg = WispConfig::default();
+        let model = ModelProfile {
+            name: "coder".to_string(),
+            backend: BackendKind::Mock,
+            param_billions: 4.0,
+            quantization: None,
+            size_mib: 3200,
+            max_ctx_trained: Some(32768),
+            class: ModelClass::Small,
+            supports_tools: true,
+        };
+        let overflow = r#"backend returned HTTP 400: {"error":{"code":400,"message":"request (4695 tokens) exceeds the available context size (4096 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":4695,"n_ctx":4096}}"#;
+        let provider = Arc::new(MockProvider::scripted(
+            vec![model],
+            vec![
+                MockTurn {
+                    error: Some(overflow.to_string()),
+                    ..MockTurn::default()
+                },
+                MockTurn {
+                    chunks: vec!["ok".to_string()],
+                    ..MockTurn::default()
+                },
+                MockTurn {
+                    error: Some(overflow.to_string()),
+                    ..MockTurn::default()
+                },
+                MockTurn {
+                    error: Some(overflow.to_string()),
+                    ..MockTurn::default()
+                },
+            ],
+        ));
+        async fn run(
+            dir: &std::path::Path,
+            cfg: &WispConfig,
+            provider: Arc<MockProvider>,
+            session_id: &str,
+            events: &mut Vec<AgentEvent>,
+        ) -> Result<(), CoreError> {
+            let req = RunRequest {
+                prompt: "hi".to_string(),
+                cwd: dir.display().to_string(),
+                max_steps: 1,
+                ..RunRequest::default()
+            };
+            run_agent_loop(
+                AgentLoopContext {
+                    session_id,
+                    req: &req,
+                    config: cfg,
+                    profile: &sample_profile(),
+                    harness_cpus: &[],
+                    main_provider: provider,
+                    main_model: "coder".to_string(),
+                    gates: InferenceGates::default(),
+                    advisor_provider: None,
+                    lua_worker: None,
+                    child_manager: None,
+                    prior_chat: Vec::new(),
+                    approver: None,
+                    edit_journal: None,
+                },
+                |ev| {
+                    events.push(ev);
+                    Ok(())
+                },
+            )
+            .await
+            .map(|_| ())
+        }
+
+        // One overflow: the turn retries on the server's window and completes.
+        let mut events = Vec::new();
+        run(
+            dir.path(),
+            &cfg,
+            provider.clone(),
+            "sess-overflow",
+            &mut events,
+        )
+        .await?;
+        let reqs = provider.recorded_requests()?;
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].num_ctx, 4096, "retry uses the server's n_ctx");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Notice { text, .. } if text.contains("4096 tokens")
+        )));
+
+        // Overflowing again after the retry is an error, not a loop.
+        let mut events = Vec::new();
+        assert!(
+            run(
+                dir.path(),
+                &cfg,
+                provider.clone(),
+                "sess-overflow-2",
+                &mut events
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(provider.recorded_requests()?.len(), 4);
         Ok(())
     }
 

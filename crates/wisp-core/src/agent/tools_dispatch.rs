@@ -17,9 +17,7 @@ use super::verify::{
 };
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
-use crate::context::budget::{
-    DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, truncate_tool_output,
-};
+use crate::context::budget::{DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES, truncate_tool_output};
 use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, ToolCall, collect_stream_events};
@@ -157,7 +155,7 @@ where
                         &out,
                         DEFAULT_HEAD_LINES,
                         DEFAULT_TAIL_LINES,
-                        DEFAULT_MAX_TOOL_BYTES,
+                        sess.budgeter.tool_output_cap(),
                     );
                     (out, truncated, format!("lua tool {} ok", active_call.name))
                 }
@@ -255,6 +253,7 @@ where
                 ide: input.ide,
                 lua_worker: input.lua_worker,
                 sdk: sess.sdk_bridge.as_ref(),
+                max_output_bytes: sess.budgeter.tool_output_cap(),
             },
             &mut SdkDrain {
                 rx: &mut sess.sdk_rx,
@@ -280,8 +279,18 @@ where
             *repair_attempt = 0;
             sess.verify_fail_streak = 0;
         }
-        if let Some(sfx) = verify_out.suffix.as_ref() {
-            PrefixManager::append_suffix_to_last(&mut sess.messages, sfx);
+        match verify_out.suffix {
+            Some(mut sfx) => {
+                // History is append-only (KV cache), so earlier blocks stay; don't add a
+                // second copy of the same diagnostics, just say nothing changed.
+                if sfx.diagnostics.is_some() && sfx.diagnostics == sess.last_diagnostics {
+                    sfx.diagnostics = Some(UNCHANGED_DIAGNOSTICS.to_string());
+                } else {
+                    sess.last_diagnostics.clone_from(&sfx.diagnostics);
+                }
+                PrefixManager::append_suffix_to_last(&mut sess.messages, &sfx);
+            }
+            None => sess.last_diagnostics = None,
         }
     }
 
@@ -308,6 +317,9 @@ where
 
 /// Child id of an assistant server started per call (`roles.assistant.after`).
 const ASSISTANT_CHILD_ID: &str = "role:assistant";
+
+/// Stands in for a diagnostics block identical to the one already in history.
+const UNCHANGED_DIAGNOSTICS: &str = "unchanged since the last check (see above)";
 
 /// Start the assistant's own server for this call when `after` asks for on-demand loading.
 /// Returns the lifeline to apply afterwards (`None` = it stays loaded as usual).
