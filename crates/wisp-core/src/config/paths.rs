@@ -3,6 +3,9 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+/// Default cap on instruction bytes injected into the system prompt.
+pub const DEFAULT_INSTRUCTIONS_MAX_BYTES: usize = 32 * 1024;
+
 /// Default user configuration directory (`~/.config/wisp`).
 #[must_use]
 pub fn default_config_dir() -> PathBuf {
@@ -118,4 +121,29 @@ pub(super) fn default_sessions_dir() -> PathBuf {
         .unwrap_or_else(env::temp_dir)
         .join("wisp")
         .join("sessions")
+}
+
+/// Model name for a GGUF file, or `None` for files that are not a loadable model on their own
+/// (vision projectors, and split shards after the first).
+pub fn model_stem(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
+    if stem.starts_with("mmproj") {
+        return None;
+    }
+    // Split GGUFs: `name-00001-of-00003`. Keep the first shard, named without the suffix.
+    if let Some(idx) = stem.rfind("-of-") {
+        let (head, tail) = stem.split_at(idx);
+        let total = &tail[4..];
+        if let Some(dash) = head.rfind('-') {
+            let part = &head[dash + 1..];
+            let is_shard = !part.is_empty()
+                && !total.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && total.bytes().all(|b| b.is_ascii_digit());
+            if is_shard {
+                return (part.trim_start_matches('0') == "1").then(|| head[..dash].to_string());
+            }
+        }
+    }
+    Some(stem)
 }

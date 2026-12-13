@@ -14,8 +14,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Default cap on instruction bytes injected into the system prompt.
-pub const DEFAULT_INSTRUCTIONS_MAX_BYTES: usize = 32 * 1024;
+pub use crate::config::paths::DEFAULT_INSTRUCTIONS_MAX_BYTES;
 /// Never read more than this from a single instruction file.
 const MAX_FILE_READ_BYTES: u64 = 256 * 1024;
 /// Rough bytes per token used to scale the budget to the context window.

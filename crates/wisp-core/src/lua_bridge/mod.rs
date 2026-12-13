@@ -11,4 +11,3 @@ pub use harness::{
     CustomHarnessOutput, CustomHarnessRequest, drain_sdk_events, run_custom_lua_harness,
 };
 pub use sdk::CoreSdkBridge;
-pub(crate) use simple::model_stem;

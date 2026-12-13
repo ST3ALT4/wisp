@@ -32,7 +32,7 @@ where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
     let mem = probe_memory_snapshot();
-    let policy = config.pressure_policy(mem.total_mib);
+    let policy = crate::sysprobe::PressurePolicy::from_config(config, mem.total_mib);
     let psi = probe_memory_psi();
     let level = classify_pressure(&mem, psi, &policy);
 

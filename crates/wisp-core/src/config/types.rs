@@ -802,7 +802,7 @@ impl PromptConfig {
     #[must_use]
     pub fn instructions_byte_cap(&self) -> usize {
         self.instructions_max_bytes
-            .unwrap_or(crate::context::instructions::DEFAULT_INSTRUCTIONS_MAX_BYTES)
+            .unwrap_or(crate::config::paths::DEFAULT_INSTRUCTIONS_MAX_BYTES)
     }
 
     /// Format `prompt` with configured `user_prefix` and `user_suffix`.

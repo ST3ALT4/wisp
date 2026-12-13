@@ -115,6 +115,18 @@ pub struct PressurePolicy {
     pub stall_pct: u8,
 }
 
+impl PressurePolicy {
+    /// Memory-pressure thresholds for the live guard (step loop and daemon watchdog).
+    #[must_use]
+    pub fn from_config(config: &crate::config::WispConfig, total_ram_mib: u64) -> Self {
+        Self {
+            floor_mib: config.effective_min_avail_ram_mib(total_ram_mib),
+            swap_ceiling_mib: config.resources.max_swap_used_mib,
+            stall_pct: config.resources.max_mem_stall_pct,
+        }
+    }
+}
+
 /// Classify current memory pressure. Occupied swap alone never raises pressure.
 #[must_use]
 pub fn classify_pressure(

@@ -154,7 +154,7 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                     rt_watch.unload_if_idle().await;
                     let mem = probe_memory_snapshot();
                     let cfg = rt_watch.config.read().await;
-                    let policy = cfg.pressure_policy(mem.total_mib);
+                    let policy = crate::sysprobe::PressurePolicy::from_config(&cfg, mem.total_mib);
                     let slot = cfg.models.primary_slot;
                     drop(cfg);
                     let level = classify_pressure(&mem, probe_memory_psi(), &policy);

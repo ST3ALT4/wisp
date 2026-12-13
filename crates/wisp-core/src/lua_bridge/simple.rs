@@ -20,6 +20,7 @@ use wisp_lua::{LuaBackendSpec, LuaConfigOverrides, LuaRoleSpec};
 use wisp_proto::BackendKind;
 
 use crate::config::parsers::parse_backend_kind_strict;
+use crate::config::paths::model_stem;
 use crate::error::CoreError;
 
 /// Fields that make a `models` entry a full declaration rather than tuning for a found model.
@@ -326,31 +327,6 @@ fn collect_ggufs(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
-}
-
-/// Model name for a GGUF file, or `None` for files that are not a loadable model on their own
-/// (vision projectors, and split shards after the first).
-pub(crate) fn model_stem(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
-    if stem.starts_with("mmproj") {
-        return None;
-    }
-    // Split GGUFs: `name-00001-of-00003`. Keep the first shard, named without the suffix.
-    if let Some(idx) = stem.rfind("-of-") {
-        let (head, tail) = stem.split_at(idx);
-        let total = &tail[4..];
-        if let Some(dash) = head.rfind('-') {
-            let part = &head[dash + 1..];
-            let is_shard = !part.is_empty()
-                && !total.is_empty()
-                && part.bytes().all(|b| b.is_ascii_digit())
-                && total.bytes().all(|b| b.is_ascii_digit());
-            if is_shard {
-                return (part.trim_start_matches('0') == "1").then(|| head[..dash].to_string());
-            }
-        }
-    }
-    Some(stem)
 }
 
 fn expand_home(path: &str) -> PathBuf {

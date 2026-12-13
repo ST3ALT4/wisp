@@ -303,16 +303,6 @@ impl WispConfig {
         cores.min(preferred_cores.saturating_sub(1))
     }
 
-    /// Memory-pressure thresholds for the live guard (step loop and daemon watchdog).
-    #[must_use]
-    pub fn pressure_policy(&self, total_ram_mib: u64) -> crate::sysprobe::PressurePolicy {
-        crate::sysprobe::PressurePolicy {
-            floor_mib: self.effective_min_avail_ram_mib(total_ram_mib),
-            swap_ceiling_mib: self.resources.max_swap_used_mib,
-            stall_pct: self.resources.max_mem_stall_pct,
-        }
-    }
-
     /// Compute the effective minimum available RAM reserve (MiB) protecting OS and page cache.
     #[must_use]
     pub fn effective_min_avail_ram_mib(&self, total_ram_mib: u64) -> u64 {

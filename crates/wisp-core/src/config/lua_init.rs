@@ -13,8 +13,8 @@ use wisp_lua::WISP_META_LUA;
 use wisp_proto::BackendKind;
 
 use super::paths::support_paths_for_init;
+use crate::config::paths::model_stem;
 use crate::error::CoreError;
-use crate::lua_bridge::model_stem;
 
 /// Canonical minimal starter Lua configuration embedded from `docs/init.lua.example`.
 const DEFAULT_INIT_LUA_TEMPLATE: &str = include_str!("../../../../docs/init.lua.example");
