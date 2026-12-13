@@ -133,9 +133,18 @@ pub struct ToolExecutor {
     approver: Option<approval::SharedApprover>,
     approval_hook: Option<approval::ApprovalHook>,
     journal: Option<crate::store::journal::EditJournal>,
+    max_output_bytes: usize,
 }
 
 impl ToolExecutor {
+    /// Cap one tool result at `bytes` (head + tail kept); see
+    /// [`crate::context::budget::tool_output_cap_for`] for the window-scaled value.
+    #[must_use]
+    pub const fn with_max_output_bytes(mut self, bytes: usize) -> Self {
+        self.max_output_bytes = bytes;
+        self
+    }
+
     /// Plan mode: refuse edits and every command that is not in `tools.allow_commands`.
     #[must_use]
     pub const fn with_read_only(mut self, read_only: bool) -> Self {
@@ -259,6 +268,7 @@ impl ToolExecutor {
             approver: None,
             approval_hook: None,
             journal: None,
+            max_output_bytes: DEFAULT_MAX_TOOL_BYTES,
         }
     }
 
@@ -329,7 +339,7 @@ impl ToolExecutor {
                     &outcome.output,
                     DEFAULT_HEAD_LINES,
                     DEFAULT_TAIL_LINES,
-                    DEFAULT_MAX_TOOL_BYTES,
+                    self.max_output_bytes,
                 );
                 outcome.output = sliced;
                 // Keep a tool's own truncation flag (e.g. read_file stopping early).
@@ -431,6 +441,83 @@ mod tests {
         assert!(found.output.starts_with("a.rs\nb.rs\n"), "{}", found.output);
         assert!(found.output.contains("showing 2 of 3"));
         assert!(found.truncated);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_file_needs_a_range_for_long_files_and_never_invites_paging()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let long: String = (1..=200).map(|n| format!("line{n}\n")).collect();
+        fs::write(dir.path().join("long.rs"), &long)?;
+        fs::write(dir.path().join("short.rs"), "a\nb\nc\n")?;
+        let exec = ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            ConcurrencyGate::MutualExclusion,
+            true,
+        );
+
+        let blind = exec
+            .execute(&call("read_file", r#"{"path":"long.rs"}"#), None)
+            .await;
+        assert!(blind.output.contains("200 lines"), "{}", blind.output);
+        assert!(blind.output.contains("grep_search"));
+        assert!(!blind.output.contains("line1"), "no lines without a range");
+
+        let short = exec
+            .execute(&call("read_file", r#"{"path":"short.rs"}"#), None)
+            .await;
+        assert_eq!(short.output, "1|a\n2|b\n3|c\n");
+
+        let ranged = exec
+            .execute(
+                &call(
+                    "read_file",
+                    r#"{"path":"long.rs","start_line":149,"end_line":150}"#,
+                ),
+                None,
+            )
+            .await;
+        assert!(ranged.output.starts_with("149|line149\n150|line150\n"));
+        assert!(ranged.output.contains("of 200"));
+        assert!(!ranged.output.contains("start_line="), "{}", ranged.output);
+
+        let open_ended = exec
+            .execute(
+                &call("read_file", r#"{"path":"long.rs","start_line":10}"#),
+                None,
+            )
+            .await;
+        assert!(open_ended.output.contains("69|line69\n"));
+        assert!(!open_ended.output.contains("70|"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grep_output_is_relative_and_width_capped() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        fs::create_dir(dir.path().join("src"))?;
+        let wide = format!("needle {}\n", "x".repeat(1000));
+        fs::write(dir.path().join("src/lib.rs"), &wide)?;
+        let exec = ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            ConcurrencyGate::MutualExclusion,
+            true,
+        );
+        let grep = exec
+            .execute(&call("grep_search", r#"{"pattern":"needle"}"#), None)
+            .await;
+        assert!(grep.output.starts_with("src/lib.rs:1:"), "{}", grep.output);
+        assert!(
+            !grep.output.contains(&dir.path().display().to_string()),
+            "{}",
+            grep.output
+        );
+        assert!(grep.output.len() < 300, "{}", grep.output.len());
         Ok(())
     }
 

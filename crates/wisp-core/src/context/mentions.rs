@@ -1,4 +1,4 @@
-//! `@path:L-R` mentions in prompts: `@src/lib.rs:42`, `@src/lib.rs:12-30`. A bare `@path` is ignored.
+//! `@path:L-R` mentions in prompts: `@src/lib.rs:42`, `@src/lib.rs:12-30`. A bare `@path` gets only a size header.
 //!
 //! Each mention of an existing file (inside `cwd`) is appended as a fenced snippet, so a range sent
 //! from the editor (`:WispSend`) reaches the model verbatim. Unknown paths stay plain text.
@@ -119,9 +119,15 @@ pub fn expand_mentions(prompt: &str, cwd: &Path) -> String {
 }
 
 fn render_snippet(m: &Mention, text: &str) -> Option<String> {
-    // A bare `@path` would attach the whole file; only explicit line ranges are expanded.
-    m.start?;
     let lines: Vec<&str> = text.lines().collect();
+    // A bare `@path` gets a one-line size header, not the file: the model reads what it needs.
+    if m.start.is_none() {
+        return Some(format!(
+            "@{}: {} lines (grep_search it or read_file a range)",
+            m.path,
+            lines.len()
+        ));
+    }
     let first = m.start.unwrap_or(1);
     if first > lines.len().max(1) {
         return None;
@@ -197,8 +203,8 @@ mod tests {
         assert_eq!(expand_mentions("no mentions", dir.path()), "no mentions");
         let whole = expand_mentions("@a.rs", dir.path());
         assert_eq!(
-            whole, "@a.rs",
-            "a bare mention must not attach the whole file"
+            whole, "@a.rs\n\n@a.rs: 10 lines (grep_search it or read_file a range)",
+            "a bare mention attaches only a size header, never the file"
         );
         Ok(())
     }

@@ -17,8 +17,10 @@ use crate::sysprobe::build_pinned_command_with_nice;
 
 /// Default maximum lines returned by `read_file` in a single call.
 const MAX_READ_LINES: usize = 120;
-/// Lines returned when `end_line` is omitted, so an unscoped read stays small.
+/// Lines returned when only `start_line` is given, so an open-ended read stays small.
 const DEFAULT_READ_LINES: usize = 60;
+/// Widest line kept in `grep_search` output; longer (minified/generated) lines are cut.
+const MAX_GREP_LINE_CHARS: usize = 200;
 
 /// Default maximum matches returned by `grep_search`.
 const DEFAULT_MAX_GREP_MATCHES: usize = 40;
@@ -65,10 +67,31 @@ impl ToolExecutor {
         let path = self.resolve_workspace_path(&args.path)?;
         let raw = fs::read_to_string(&path)?;
         let lines: Vec<&str> = raw.lines().collect();
+        let unranged = args.start_line.is_none() && args.end_line.is_none();
+        // A long file read with no range would hand over lines nobody asked for and invite
+        // paging; a short note pointing at grep_search costs a fraction of the tokens.
+        if unranged && lines.len() > MAX_READ_LINES {
+            return Ok(ToolExecutionOutcome {
+                output: format!(
+                    "[{}: {} lines, too long to read whole. grep_search for what you need, then read_file with start_line/end_line.]",
+                    args.path,
+                    lines.len()
+                ),
+                truncated: true,
+                summary: format!("read {} (needs a range, {} lines)", args.path, lines.len()),
+                edit_info: None,
+            });
+        }
         let start = args.start_line.unwrap_or(1).max(1);
+        // No range at all means a short file here: read it whole.
+        let default_len = if unranged {
+            MAX_READ_LINES
+        } else {
+            DEFAULT_READ_LINES
+        };
         let end = args
             .end_line
-            .unwrap_or(start + DEFAULT_READ_LINES - 1)
+            .unwrap_or(start + default_len - 1)
             .min(start + MAX_READ_LINES - 1)
             .min(lines.len().max(1));
 
@@ -83,14 +106,13 @@ impl ToolExecutor {
 
         let mut out = String::new();
         for idx in start..=end {
-            out.push_str(&format!("{idx:>4} | {}\n", lines[idx - 1]));
+            out.push_str(&format!("{idx}|{}\n", lines[idx - 1]));
         }
         if end < lines.len() {
-            // Tell the model the file goes on, and where to continue.
+            // Say the file goes on, but steer to grep_search rather than paging.
             out.push_str(&format!(
-                "[showing lines {start}-{end} of {}; read again with start_line={}]\n",
-                lines.len(),
-                end + 1
+                "[lines {start}-{end} of {}; grep_search to locate code, then read only that range]\n",
+                lines.len()
             ));
         }
         Ok(ToolExecutionOutcome {
@@ -102,7 +124,7 @@ impl ToolExecutor {
     }
 
     /// Run `rg` or `grep -E` for `pattern` under `target`; `None` when the tool is missing,
-    /// times out or rejects the pattern (exit 2 without output), so the caller can fall back.
+    /// times out or fails (any exit other than 0/1 without output), so the caller can fall back.
     async fn run_search(&self, tool: &str, pattern: &str, target: &Path) -> Option<String> {
         let mut cmd = build_pinned_command_with_nice(
             std::ffi::OsStr::new(tool),
@@ -129,7 +151,10 @@ impl ToolExecutor {
         let mut async_cmd = tokio::process::Command::from(cmd);
         async_cmd.kill_on_drop(true);
         match timeout(Duration::from_secs(10), async_cmd.output()).await {
-            Ok(Ok(out)) if !(out.status.code() == Some(2) && out.stdout.is_empty()) => {
+            // Exit 0 = matches, 1 = none. Anything else (2 = bad pattern, 126/127 = the tool
+            // is missing behind a `nice`/`taskset` wrapper, signals) with no output is a
+            // failure, so the caller falls back instead of reporting "no matches".
+            Ok(Ok(out)) if matches!(out.status.code(), Some(0 | 1)) || !out.stdout.is_empty() => {
                 Some(String::from_utf8_lossy(&out.stdout).into_owned())
             }
             _ => None,
@@ -162,9 +187,16 @@ impl ToolExecutor {
             },
         };
 
-        let mut lines: Vec<&str> = output.lines().take(max_matches).collect();
+        // Paths relative to the workspace and capped line width: every hit otherwise repeats
+        // the absolute cwd, and one minified line can fill a small context window.
+        let cwd_prefix = format!("{}/", self.cwd.display());
+        let mut lines: Vec<String> = output
+            .lines()
+            .take(max_matches)
+            .map(|l| shorten_grep_line(l.strip_prefix(&cwd_prefix).unwrap_or(l)))
+            .collect();
         if lines.is_empty() {
-            lines.push("[no matches]");
+            lines.push("[no matches]".to_string());
         }
         let joined = lines.join("\n");
         Ok(ToolExecutionOutcome {
@@ -470,6 +502,14 @@ impl ToolExecutor {
             summary: format!("find_files ({count} files)"),
             edit_info: None,
         })
+    }
+}
+
+/// Cut a grep hit to `MAX_GREP_LINE_CHARS` characters, marking the cut.
+fn shorten_grep_line(line: &str) -> String {
+    match line.char_indices().nth(MAX_GREP_LINE_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_string(),
     }
 }
 

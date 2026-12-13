@@ -17,6 +17,18 @@ pub const DEFAULT_CHARS_PER_TOKEN: f64 = 3.6;
 /// Smallest size a message is shrunk to by `ContextBudgeter::fit_to_window`.
 const MIN_SHRUNK_BYTES: usize = 512;
 
+/// Floor of [`tool_output_cap_for`]: enough for a useful error or a short file range.
+const MIN_TOOL_BYTES: usize = 2 * 1024;
+
+/// Byte cap for one tool result in a `max_num_ctx` window: about `1/8` of the window,
+/// clamped to `2 KiB..=8 KiB`, so a single result cannot eat half of a small window.
+#[must_use]
+pub fn tool_output_cap_for(max_num_ctx: u32) -> usize {
+    let eighth_tokens = f64::from(max_num_ctx) / 8.0;
+    let bytes = (eighth_tokens * DEFAULT_CHARS_PER_TOKEN) as usize;
+    bytes.clamp(MIN_TOOL_BYTES, DEFAULT_MAX_TOOL_BYTES)
+}
+
 /// Slice verbose tool output in a single pass without trial allocations, preserving `head_lines` + `tail_lines`.
 #[must_use]
 pub fn truncate_tool_output(
@@ -146,6 +158,8 @@ pub struct ContextBudgeter {
     compaction_trigger: u32,
     chars_per_token: f64,
     last_reported_prompt_tokens: u32,
+    /// Characters sent with every request outside `messages` (the tool schemas).
+    fixed_overhead_chars: usize,
 }
 
 impl ContextBudgeter {
@@ -161,26 +175,42 @@ impl ContextBudgeter {
             compaction_trigger,
             chars_per_token: DEFAULT_CHARS_PER_TOKEN,
             last_reported_prompt_tokens: 0,
+            fixed_overhead_chars: 0,
         }
     }
 
-    /// Update token calibration using exact counts reported by the backend.
+    /// Count `chars` sent with every request besides the messages (the serialized tool
+    /// schemas), so estimates and calibration cover the whole prompt.
+    #[must_use]
+    pub const fn with_fixed_overhead(mut self, chars: usize) -> Self {
+        self.fixed_overhead_chars = chars;
+        self
+    }
+
+    /// Update token calibration using the whole prompt size reported by the backend
+    /// (evaluated plus cached tokens; see `InferenceStats::total_prompt_tokens`).
     pub fn record_backend_usage(&mut self, prompt_tokens: u32, messages: &[ChatMessage]) {
         if prompt_tokens == 0 {
             return;
         }
         self.last_reported_prompt_tokens = prompt_tokens;
-        let total_chars: usize = messages.iter().map(message_char_len).sum();
+        let total_chars = messages
+            .iter()
+            .map(message_char_len)
+            .sum::<usize>()
+            .saturating_add(self.fixed_overhead_chars);
         if total_chars > 200 {
             let ratio = (total_chars as f64) / f64::from(prompt_tokens);
             self.chars_per_token = ratio.clamp(2.2, 5.5);
         }
     }
 
-    /// Estimate total tokens across `messages` using calibrated characters-per-token ratio.
+    /// Estimate total prompt tokens (`messages` plus the fixed overhead) using the
+    /// calibrated characters-per-token ratio.
     #[must_use]
     pub fn estimate_tokens(&self, messages: &[ChatMessage]) -> u32 {
-        estimate_tokens_at(messages, self.chars_per_token)
+        let fixed = ((self.fixed_overhead_chars as f64) / self.chars_per_token).ceil() as u32;
+        estimate_tokens_at(messages, self.chars_per_token).saturating_add(fixed)
     }
 
     /// Return `true` when estimated context crosses the compaction threshold.
@@ -190,12 +220,14 @@ impl ContextBudgeter {
     }
 
     /// Shrink the largest non-system messages (head + tail kept) until the estimate fits
-    /// `5/8` of the context window, leaving room for tool schemas and the reply.
+    /// `7/8` of the context window (never below the compaction trigger), leaving room for
+    /// the reply.
     ///
-    /// Fixed per-item caps (`@file` snippets, tool output) ignore the window size, so a small
-    /// window can still be overrun by one large item. Returns how many messages were shrunk.
+    /// A last resort for one oversized item: it must not fire while compaction still could,
+    /// since cutting a message drops content the model may need and invalidates the KV cache
+    /// from that message on. Returns how many messages were shrunk.
     pub fn fit_to_window(&self, messages: &mut [ChatMessage]) -> usize {
-        let target = ((u64::from(self.max_num_ctx) * 5) / 8) as u32;
+        let target = self.fit_target();
         let mut shrunk = 0;
         for _ in 0..16 {
             let est = self.estimate_tokens(messages);
@@ -231,6 +263,20 @@ impl ContextBudgeter {
         shrunk
     }
 
+    /// Estimate ceiling enforced by [`Self::fit_to_window`]: `7/8` of the window, or the
+    /// compaction trigger when that is higher.
+    fn fit_target(&self) -> u32 {
+        let seven_eighths = ((u64::from(self.max_num_ctx) * 7) / 8) as u32;
+        seven_eighths.max(self.compaction_trigger)
+    }
+
+    /// Hard per-item byte cap for one tool result or diagnostics block: about `1/8` of
+    /// the window, between `2 KiB` and [`DEFAULT_MAX_TOOL_BYTES`].
+    #[must_use]
+    pub fn tool_output_cap(&self) -> usize {
+        tool_output_cap_for(self.max_num_ctx)
+    }
+
     /// Current active context window limit.
     #[must_use]
     pub const fn max_num_ctx(&self) -> u32 {
@@ -244,6 +290,24 @@ impl ContextBudgeter {
             .compaction_trigger
             .min(((u64::from(self.max_num_ctx) * 3) / 4) as u32);
     }
+}
+
+/// The server's real context size from a llama-server "prompt exceeds context" error
+/// (`exceed_context_size_error` … `"n_ctx":4096`), so the session can shrink to it and retry.
+#[must_use]
+pub fn parse_ctx_overflow(msg: &str) -> Option<u32> {
+    if !msg.contains("exceed_context_size_error")
+        && !msg.contains("exceeds the available context size")
+    {
+        return None;
+    }
+    let rest = &msg[msg.find("\"n_ctx\"")? + "\"n_ctx\"".len()..];
+    let digits: String = rest
+        .trim_start_matches([':', ' '])
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok().filter(|n| *n > 0)
 }
 
 /// Estimate tokens across `messages` at `chars_per_token`, plus a small per-message overhead.
@@ -394,6 +458,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_llama_server_ctx_overflow() {
+        let msg = r#"inference error: backend returned HTTP 400: {"error":{"code":400,"message":"request (4695 tokens) exceeds the available context size (4096 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":4695,"n_ctx":4096}}"#;
+        assert_eq!(parse_ctx_overflow(msg), Some(4096));
+        assert_eq!(
+            parse_ctx_overflow(r#"backend returned HTTP 400: {"n_ctx":4096}"#),
+            None,
+            "only an overflow error counts"
+        );
+        assert_eq!(parse_ctx_overflow("exceed_context_size_error"), None);
+    }
+
+    #[test]
     fn truncates_long_tool_output_with_head_tail_and_omission_count() {
         let lines: Vec<String> = (1..=200).map(|i| format!("log line {i}")).collect();
         let raw = lines.join("\n");
@@ -418,12 +494,53 @@ mod tests {
         let b = ContextBudgeter::new(4096, None);
         assert!(b.estimate_tokens(&msgs) > 4096);
         assert_eq!(b.fit_to_window(&mut msgs), 1);
-        assert!(b.estimate_tokens(&msgs) <= 4096 * 5 / 8);
+        assert!(b.estimate_tokens(&msgs) <= 4096 * 7 / 8);
         assert_eq!(msgs[0].content, "SYS");
         assert!(msgs[1].content.starts_with("explain this"));
         assert!(msgs[1].content.contains("omitted"));
         let mut small = vec![ChatMessage::user("hi")];
         assert_eq!(b.fit_to_window(&mut small), 0);
+    }
+
+    #[test]
+    fn fit_to_window_never_cuts_below_the_compaction_trigger() {
+        // ~2800 estimated tokens in a 4096 window: under the 3/4 trigger, so compaction
+        // would not run and nothing may be cut either.
+        let body: String = "x".repeat(10_000);
+        let mut msgs = vec![
+            ChatMessage::system("SYS"),
+            ChatMessage::user("task"),
+            ChatMessage::tool("a", body.clone()),
+        ];
+        let b = ContextBudgeter::new(4096, None);
+        let est = b.estimate_tokens(&msgs);
+        assert!(est > 4096 * 5 / 8 && est < 4096 * 3 / 4, "est = {est}");
+        assert!(!b.should_compact(&msgs));
+        assert_eq!(b.fit_to_window(&mut msgs), 0);
+        assert_eq!(msgs[2].content, body);
+    }
+
+    #[test]
+    fn calibration_and_estimates_include_fixed_overhead() {
+        let msgs = vec![
+            ChatMessage::system("S"),
+            ChatMessage::user("x".repeat(3600)),
+        ];
+        let plain = ContextBudgeter::new(8192, None);
+        let with = ContextBudgeter::new(8192, None).with_fixed_overhead(3600);
+        let extra = with.estimate_tokens(&msgs) - plain.estimate_tokens(&msgs);
+        assert!((1000..=1001).contains(&extra), "extra = {extra}");
+        // 7200 chars over 2000 reported tokens = 3.6 chars/token, not 1.8 (clamped).
+        let mut cal = ContextBudgeter::new(8192, None).with_fixed_overhead(3600);
+        cal.record_backend_usage(2000, &msgs);
+        assert!((cal.chars_per_token - 3.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn tool_output_cap_scales_with_the_window() {
+        assert_eq!(tool_output_cap_for(2048), MIN_TOOL_BYTES);
+        assert_eq!(tool_output_cap_for(8192), 3686);
+        assert_eq!(tool_output_cap_for(65_536), DEFAULT_MAX_TOOL_BYTES);
     }
 
     #[test]
