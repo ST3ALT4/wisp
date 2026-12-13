@@ -21,8 +21,8 @@ pub use ide::{
     IdeCapabilities,
 };
 pub use policy::{
-    BackendKind, ChildLifelinePolicy, ConcurrencyGate, MachineProfile, ModelClass, ReasoningEffort,
-    SamplingParams, WarmupMode, WorksAs,
+    BackendKind, ChildLifelinePolicy, ConcurrencyGate, ModelClass, ReasoningEffort, SamplingParams,
+    WarmupMode, WorksAs,
 };
 pub use rpc::{
     AgentEvent, ApprovalDecision, AskRequest, ChildStatus, DaemonStatus, DoctorReport, RpcMethod,

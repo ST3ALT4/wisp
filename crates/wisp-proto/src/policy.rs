@@ -174,47 +174,6 @@ impl fmt::Display for WarmupMode {
     }
 }
 
-/// Overall machine workload preset governing OS vs inference core and RAM reserves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MachineProfile {
-    /// Balanced desktop/laptop preset: reserves dedicated OS/Neovim/LSP cores and safe RAM headroom.
-    #[default]
-    DailyDriver,
-    /// Dedicated AI inference host: uses all physical cores and lowers OS RAM reserve to minimum.
-    PureAi,
-    /// Low-power / heavy-multitasking preset: leaves extra OS cores and tighter context bounds.
-    Eco,
-}
-
-impl MachineProfile {
-    /// Explicit human-readable explanation of what this preset configures.
-    #[must_use]
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::DailyDriver => {
-                "Balanced workstation/laptop default: reserves 1 physical core (+SMT) on >=6-core hosts for OS/editor/LSP, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, uses 1 daemon worker, and throttles concurrent builds."
-            }
-            Self::PureAi => {
-                "Dedicated inference host: allocates all preferred physical cores (0 OS reserved), keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, boosts context >=16384 on >10 GiB RAM hosts, runs tools at normal priority (nice 0), and uses 2 daemon workers."
-            }
-            Self::Eco => {
-                "Battery & cool-and-quiet mode: reserves up to 2 physical cores (>=6c) or 1 core (>=4c), keeps >=2048-6144 MiB RAM free, caps model RAM at 55% and context at 4096 tokens, runs tools at nice 10, and forces mutual exclusion between builds and inference."
-            }
-        }
-    }
-}
-
-impl fmt::Display for MachineProfile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DailyDriver => f.write_str("daily_driver"),
-            Self::PureAi => f.write_str("pure_ai"),
-            Self::Eco => f.write_str("eco"),
-        }
-    }
-}
-
 /// Resource lifetime policy applied after a managed role server finishes a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

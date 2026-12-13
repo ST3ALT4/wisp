@@ -165,4 +165,14 @@ impl InferenceStats {
         }
         (f64::from(self.prompt_tokens) * 1000.0) / (self.prompt_eval_ms as f64)
     }
+
+    /// Whole prompt size: evaluated tokens plus tokens served from the KV prefix cache.
+    ///
+    /// llama-server's `prompt_n` counts only the evaluated part, so on a warm cache
+    /// `prompt_tokens` alone is far below what the prompt really occupies in the window.
+    #[must_use]
+    pub fn total_prompt_tokens(&self) -> u32 {
+        self.prompt_tokens
+            .saturating_add(self.cache_hit_tokens.unwrap_or(0))
+    }
 }
