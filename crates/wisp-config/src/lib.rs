@@ -1,6 +1,7 @@
 //! Runtime configuration, unified backend specs, explicit profile resolution, and XDG path helpers for `wisp`.
 
 mod env;
+pub mod error;
 mod lua_init;
 pub mod parsers;
 pub mod paths;
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 
 use wisp_proto::ConcurrencyGate;
 
+pub use error::ConfigError;
 pub use lua_init::{
     ConfigBundleWriteReport, InitLuaBootstrapSpec, STARTER_MODES, ensure_default_config_bundle,
     ensure_default_init_lua, ensure_support_files_for_init, refresh_luals_support,
@@ -180,8 +182,8 @@ impl WispConfig {
     /// wisp runs on [`Self::fallback_mode_spec`].
     ///
     /// # Errors
-    /// Returns [`crate::error::CoreError::Config`] naming the missing mode and the known ones.
-    pub fn validate_mode(&self) -> Result<(), crate::error::CoreError> {
+    /// Returns [`ConfigError::Invalid`] naming the missing mode and the known ones.
+    pub fn validate_mode(&self) -> Result<(), ConfigError> {
         let Some(name) = self.mode.as_deref() else {
             return Ok(());
         };
@@ -193,7 +195,7 @@ impl WispConfig {
         } else {
             self.modes.keys().cloned().collect::<Vec<_>>().join(", ")
         };
-        Err(crate::error::CoreError::Config(format!(
+        Err(ConfigError::Invalid(format!(
             "machine mode '{name}' is not defined (defined: {known}); add \
              wisp.register_mode(\"{name}\", ...) or restore the presets with `wisp config init`"
         )))
@@ -368,8 +370,8 @@ impl WispConfig {
     /// model name; any other string is passed through as a served model name.
     ///
     /// # Errors
-    /// Returns [`crate::error::CoreError::Config`] when the key names a model on a different server.
-    pub fn resolve_model_arg(&self, raw: &str) -> Result<Option<String>, crate::error::CoreError> {
+    /// Returns [`ConfigError::Invalid`] when the key names a model on a different server.
+    pub fn resolve_model_arg(&self, raw: &str) -> Result<Option<String>, ConfigError> {
         let raw = raw.trim();
         let Some(ep) = self.model_endpoints.get(raw) else {
             return Ok(Some(raw.to_string()).filter(|s| !s.is_empty()));
@@ -382,7 +384,7 @@ impl WispConfig {
         if is_main || same_server {
             return Ok(ep.model.clone());
         }
-        Err(crate::error::CoreError::Config(format!(
+        Err(ConfigError::Invalid(format!(
             "--model {raw}: models.{raw} runs on its own server; set roles.main = \"{raw}\" to use it"
         )))
     }
@@ -391,8 +393,8 @@ impl WispConfig {
     /// contains it (case-insensitive), e.g. `27b` for `qwen3.5-27b-q4_k_m`.
     ///
     /// # Errors
-    /// Returns [`crate::error::CoreError::Config`] when nothing or more than one key matches.
-    pub fn find_model_key(&self, raw: &str) -> Result<String, crate::error::CoreError> {
+    /// Returns [`ConfigError::Invalid`] when nothing or more than one key matches.
+    pub fn find_model_key(&self, raw: &str) -> Result<String, ConfigError> {
         let raw = raw.trim();
         if self.model_endpoints.contains_key(raw) {
             return Ok(raw.to_string());
@@ -412,11 +414,11 @@ impl WispConfig {
         };
         match hits.as_slice() {
             [one] => Ok((*one).clone()),
-            [] => Err(crate::error::CoreError::Config(format!(
+            [] => Err(ConfigError::Invalid(format!(
                 "unknown model `{raw}` (have: {})",
                 have()
             ))),
-            many => Err(crate::error::CoreError::Config(format!(
+            many => Err(ConfigError::Invalid(format!(
                 "model `{raw}` is ambiguous: {}",
                 many.iter()
                     .map(|k| k.as_str())
@@ -439,17 +441,13 @@ impl WispConfig {
     /// loaded its server). An assistant that `init.lua` does not define gets the defaults.
     ///
     /// # Errors
-    /// Returns [`crate::error::CoreError::Config`] for an unknown key or role.
-    pub fn bind_role_model(
-        &mut self,
-        role: &str,
-        key: &str,
-    ) -> Result<(), crate::error::CoreError> {
+    /// Returns [`ConfigError::Invalid`] for an unknown key or role.
+    pub fn bind_role_model(&mut self, role: &str, key: &str) -> Result<(), ConfigError> {
         let ep = self
             .model_endpoints
             .get(key)
             .cloned()
-            .ok_or_else(|| crate::error::CoreError::Config(format!("unknown model `{key}`")))?;
+            .ok_or_else(|| ConfigError::Invalid(format!("unknown model `{key}`")))?;
         match role {
             "main" => {
                 self.models.main = ep.model.clone();
@@ -474,7 +472,7 @@ impl WispConfig {
                 self.role_keys.advisor = Some(key.to_string());
             }
             other => {
-                return Err(crate::error::CoreError::Config(format!(
+                return Err(ConfigError::Invalid(format!(
                     "role `{other}` cannot be switched per run (use main or assistant; other roles switch from on_route)"
                 )));
             }
@@ -489,17 +487,17 @@ impl WispConfig {
     /// re-read the whole conversation. Give the assistant its own `models` entry and server.
     ///
     /// # Errors
-    /// Returns [`crate::error::CoreError::Config`] when `assistant` (key `key`) shares main's server.
+    /// Returns [`ConfigError::Invalid`] when `assistant` (key `key`) shares main's server.
     pub fn check_assistant_server(
         main_key: &str,
         main: &BackendConfig,
         key: &str,
         assistant: &BackendConfig,
-    ) -> Result<(), crate::error::CoreError> {
+    ) -> Result<(), ConfigError> {
         let same_llama_server =
             main.kind == wisp_proto::BackendKind::LlamaCpp && assistant.same_server(main);
         if key == main_key || same_llama_server {
-            return Err(crate::error::CoreError::Config(format!(
+            return Err(ConfigError::Invalid(format!(
                 "roles.assistant = \"{key}\" runs on main's server ({}); main keeps that server's \
                  KV cache to itself, so give the assistant a model on its own server",
                 main.effective_url()
@@ -543,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn short_model_refs_resolve_and_roles_bind_per_run() -> Result<(), crate::error::CoreError> {
+    fn short_model_refs_resolve_and_roles_bind_per_run() -> Result<(), ConfigError> {
         let mut cfg = WispConfig::default();
         for key in ["qwen3.5-27b-q4", "qwen3.5-35b-a3b-q4", "qwen3.5-9b-q4"] {
             let mut ep = BackendConfig::primary_default();

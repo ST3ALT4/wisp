@@ -3,7 +3,7 @@
 pub mod agent;
 pub mod bench;
 pub mod child_manager;
-pub mod config;
+pub use wisp_config as config;
 pub mod context;
 pub mod daemon;
 pub mod error;

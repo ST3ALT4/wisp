@@ -1,0 +1,21 @@
+[package]
+name = "wisp-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Runtime configuration types, Lua init bundle, parsers and XDG paths for wisp"
+
+[lints]
+workspace = true
+
+[dependencies]
+dirs.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wisp-lua.workspace = true
+wisp-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

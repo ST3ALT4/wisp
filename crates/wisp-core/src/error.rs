@@ -72,3 +72,12 @@ impl CoreError {
         }
     }
 }
+
+impl From<wisp_config::ConfigError> for CoreError {
+    fn from(err: wisp_config::ConfigError) -> Self {
+        match err {
+            wisp_config::ConfigError::Invalid(msg) => Self::Config(msg),
+            wisp_config::ConfigError::Io(e) => Self::Io(e),
+        }
+    }
+}

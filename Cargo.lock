@@ -1316,6 +1316,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wisp-config"
+version = "0.1.3"
+dependencies = [
+ "dirs",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "wisp-lua",
+ "wisp-proto",
+]
+
+[[package]]
 name = "wisp-core"
 version = "0.1.3"
 dependencies = [
@@ -1339,6 +1351,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "uuid",
+ "wisp-config",
  "wisp-ide",
  "wisp-lua",
  "wisp-proto",

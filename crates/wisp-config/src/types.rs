@@ -11,7 +11,7 @@ use super::paths::default_llama_unix_socket;
 use super::{
     DEFAULT_MAX_MEM_STALL_PCT, DEFAULT_MAX_SWAP_USED_MIB, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_URL,
 };
-use crate::error::CoreError;
+use crate::ConfigError;
 
 /// Speculative decoding flags for a managed `llama-server` (`models.<key>.speculative`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -358,7 +358,7 @@ impl BackendConfig {
     }
 
     /// Resolve final HTTP headers including optional `Authorization: Bearer ...` from `api_key` or `api_key_env`.
-    pub fn resolved_headers(&self) -> Result<BTreeMap<String, String>, CoreError> {
+    pub fn resolved_headers(&self) -> Result<BTreeMap<String, String>, ConfigError> {
         let mut headers = self.headers.clone();
         let has_auth = headers
             .keys()
@@ -378,13 +378,13 @@ impl BackendConfig {
                 .filter(|s| !s.is_empty())
             {
                 let val = std::env::var(env_name).map_err(|_| {
-                    CoreError::Config(format!(
+                    ConfigError::Invalid(format!(
                         "backend api_key_env '{env_name}' is not set in environment"
                     ))
                 })?;
                 let trimmed = val.trim().to_string();
                 if trimmed.is_empty() {
-                    return Err(CoreError::Config(format!(
+                    return Err(ConfigError::Invalid(format!(
                         "backend api_key_env '{env_name}' is empty"
                     )));
                 }
@@ -802,7 +802,7 @@ impl PromptConfig {
     #[must_use]
     pub fn instructions_byte_cap(&self) -> usize {
         self.instructions_max_bytes
-            .unwrap_or(crate::config::paths::DEFAULT_INSTRUCTIONS_MAX_BYTES)
+            .unwrap_or(crate::paths::DEFAULT_INSTRUCTIONS_MAX_BYTES)
     }
 
     /// Format `prompt` with configured `user_prefix` and `user_suffix`.

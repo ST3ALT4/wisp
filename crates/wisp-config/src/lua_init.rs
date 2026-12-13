@@ -13,11 +13,11 @@ use wisp_lua::WISP_META_LUA;
 use wisp_proto::BackendKind;
 
 use super::paths::support_paths_for_init;
-use crate::config::paths::model_stem;
-use crate::error::CoreError;
+use crate::ConfigError;
+use crate::paths::model_stem;
 
 /// Canonical minimal starter Lua configuration embedded from `docs/init.lua.example`.
-const DEFAULT_INIT_LUA_TEMPLATE: &str = include_str!("../../../../docs/init.lua.example");
+const DEFAULT_INIT_LUA_TEMPLATE: &str = include_str!("../../../docs/init.lua.example");
 
 /// Default plugins written next to `init.lua`: (path relative to the config dir, source).
 const DEFAULT_PLUGINS: [(&str, &str); 2] = [
@@ -246,7 +246,7 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
 pub fn ensure_default_config_bundle(
     init_path: &Path,
     force: bool,
-) -> Result<ConfigBundleWriteReport, CoreError> {
+) -> Result<ConfigBundleWriteReport, ConfigError> {
     let mut files = vec![ConfigBundleEntry {
         name: "init.lua",
         path: init_path.to_path_buf(),
@@ -260,7 +260,7 @@ pub fn ensure_default_config_bundle(
 /// First run: create `init.lua`, the default plugins and the LuaLS support files when
 /// `init.lua` is missing. Once `init.lua` exists nothing is rewritten, so a plugin the user
 /// deleted stays deleted. Returns `true` when `init.lua` was written.
-pub fn ensure_default_init_lua(path: &Path) -> Result<bool, CoreError> {
+pub fn ensure_default_init_lua(path: &Path) -> Result<bool, ConfigError> {
     if path.exists() {
         return Ok(false);
     }
@@ -273,7 +273,7 @@ pub fn ensure_default_init_lua(path: &Path) -> Result<bool, CoreError> {
 pub fn write_default_plugins(
     init_path: &Path,
     force: bool,
-) -> Result<Vec<ConfigBundleEntry>, CoreError> {
+) -> Result<Vec<ConfigBundleEntry>, ConfigError> {
     let root = support_paths_for_init(init_path).root_dir;
     DEFAULT_PLUGINS
         .iter()
@@ -290,7 +290,7 @@ pub fn write_default_plugins(
 pub fn ensure_support_files_for_init(
     init_path: &Path,
     force_support: bool,
-) -> Result<Vec<ConfigBundleEntry>, CoreError> {
+) -> Result<Vec<ConfigBundleEntry>, ConfigError> {
     let support = support_paths_for_init(init_path);
     Ok(vec![
         ConfigBundleEntry {
@@ -309,7 +309,7 @@ pub fn ensure_support_files_for_init(
 /// Keep the LuaLS type stubs of an existing config dir in step with this build, so editor
 /// completion knows every field after an upgrade. Does nothing when `init.lua` is missing.
 /// Returns `true` when a file was written.
-pub fn refresh_luals_support(init_path: &Path) -> Result<bool, CoreError> {
+pub fn refresh_luals_support(init_path: &Path) -> Result<bool, ConfigError> {
     if !init_path.is_file() {
         return Ok(false);
     }
@@ -319,7 +319,7 @@ pub fn refresh_luals_support(init_path: &Path) -> Result<bool, CoreError> {
 }
 
 /// Write `content` unless the file already holds exactly that (`"exists"`/`"wrote"`/`"updated"`).
-fn write_if_changed(path: &Path, content: &str) -> Result<&'static str, CoreError> {
+fn write_if_changed(path: &Path, content: &str) -> Result<&'static str, ConfigError> {
     match fs::read(path) {
         Ok(old) if old == content.as_bytes() => Ok("exists"),
         Ok(_) => {
@@ -330,7 +330,7 @@ fn write_if_changed(path: &Path, content: &str) -> Result<&'static str, CoreErro
     }
 }
 
-fn write_bundle_file(path: &Path, content: &str, force: bool) -> Result<&'static str, CoreError> {
+fn write_bundle_file(path: &Path, content: &str, force: bool) -> Result<&'static str, ConfigError> {
     if path.exists() && !force {
         return Ok("exists");
     }
