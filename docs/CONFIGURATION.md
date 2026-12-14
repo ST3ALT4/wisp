@@ -240,7 +240,7 @@ These still work, so existing configs keep running:
 
 `machine` cannot be combined with `profile` or `resources`.
 
-Removed: `roles.advisor` and `wisp.on("on_advice", …)` now fail with a "renamed" error; use `roles.assistant` (`works_as = "thinker"`) and `wisp.on("on_assistant", …)`. Main is only offered `ask_assistant` / `delegate`.
+Renamed: the `pure_ai` machine mode is now `max` (run `wisp config init` to get `plugin/profiles.lua` if your config predates it). Removed: `roles.advisor` and `wisp.on("on_advice", …)` now fail with a "renamed" error; use `roles.assistant` (`works_as = "thinker"`) and `wisp.on("on_assistant", …)`. Main is only offered `ask_assistant` / `delegate`.
 
 ### Supported Backends & Transports
 - **`llama_cpp`**: Local or remote `llama-server`. Without `url`, wisp manages one hardware-pinned `llama-server` per model (`wisp server cmd|start|stop|bench [MODEL]`).

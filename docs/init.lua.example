@@ -28,8 +28,12 @@ wisp.setup({
   --    threads / threads_batch / ctx come from your CPU, RAM and machine. wisp-run servers get
   --    flash attention, a q8_0 KV cache, batch 512 / ubatch 256 and --cache-reuse 256 unless
   --    you change them under `llama` (e.g. `flash_attn = false`, `cache_reuse = 0`).
+  --    `wisp server bench` measures threads and speculative decoding here and prints what to set.
+  --    A speculative draft model goes to a GPU llama-server lists if it fits (an iGPU on a
+  --    Vulkan build counts), else the CPU; main always stays on the CPU.
   -- models = {
   --   ["coder-3b"] = { ctx = 16384, threads = 6 },
+  --   ["coder-7b"] = { speculative = { draft = "~/models/coder-0.5b.gguf" } },  -- gpu = "off" keeps the draft on the CPU
   --   ["tower/qwen2.5-coder-14b"] = { ctx = 32768 },
   -- },
 
@@ -38,6 +42,8 @@ wisp.setup({
   --    switch roles per task from a plugin with `on_route` (docs/examples/router.lua).
   -- roles = {
   --   main      = { model = "coder-3b", reasoning_effort = "low" },
+  --   -- A second model main can call: a "thinker" it asks for advice (`ask_assistant`, and after
+  --   -- repeated failed fixes), or a "worker" it hands tasks to (`delegate`, when = { "ask" }).
   --   assistant = { model = "coder-14b", works_as = "thinker", when = { "ask", "stuck" }, after = "unload" },
   --   fast      = { model = "0.5b", reasoning_effort = "off", after = "keep_warm", keep_warm_secs = 120 },
   -- },
