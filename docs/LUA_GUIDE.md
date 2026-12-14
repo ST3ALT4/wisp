@@ -1,6 +1,6 @@
 # Lua Configuration & Extensibility Guide
 
-`wisp` uses a sandboxed out-of-process **LuaJIT** worker (`wisp-lua`) for configuration, custom workload profiles, lifecycle hooks, custom tools, and custom agent harnesses.
+`wisp` runs a sandboxed **LuaJIT** runtime in-process (`wisp-lua`, via `mlua` on its own thread; no `luajit` install needed) for configuration, custom workload profiles, lifecycle hooks, custom tools, and custom agent harnesses.
 
 > **Sandbox:** config, hooks, tools and harnesses run without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile` or `os.execute` (`os.time`, `os.clock`, `os.date`, `os.difftime` and `os.getenv` remain). `require` still loads your `lua/*.lua` modules. Reach files, shells and models through the capability-gated `wisp.*` SDK instead. `print` goes to stderr. The network is reachable only through `wisp.http.get`, and only when `sandbox.capabilities` lists `"net"` (it is not granted by default). Workspace `.wisp/` scripts run from the exact bytes that passed the `wisp trust` check; a `.lua` file added there later is never loaded.
 

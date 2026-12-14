@@ -13,7 +13,7 @@ This guide walks you through installing `wisp`, connecting `llama-server` (over 
   - [Ollama](https://ollama.com/), or
   - Any custom OpenAI-compatible HTTP/UDS server launched via `backend.exec`
 - **Lua Runtime:**
-  - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for Lua configuration (`init.lua`, `lua/*.lua`), hooks, custom modes, custom tools, and custom harnesses
+  - Nothing extra for Lua: LuaJIT is built into `wisp` (in-process via `mlua`) for configuration (`init.lua`, `lua/*.lua`), hooks, custom modes, custom tools, and custom harnesses
   - [`wisp.nvim`](../../wisp.nvim) for Neovim (`>= 0.12.7`): editor half of the CLI (native diff review, LSP, statusline, `:WispSend`, inline completion)
 
 ### Build & Install

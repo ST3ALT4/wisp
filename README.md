@@ -28,7 +28,7 @@
   - [Ollama](https://ollama.com/), or
   - Any OpenAI-compatible server launched via `backend.exec` in Lua
 - **Optional:**
-  - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for modular Lua configuration, custom `sysinfo` modes, hooks, tools, and harnesses
+  - Nothing extra for Lua: LuaJIT is built into `wisp` (in-process via `mlua`) for modular Lua configuration, custom `sysinfo` modes, hooks, tools, and harnesses
   - `lua-language-server` (`lua_ls`) for IDE autocompletion and type checking via generated `.luarc.json` and `lua/wisp_meta.lua`
   - [`wisp.nvim`](../wisp.nvim) for Neovim (`>= 0.12.7`) docked sidebar, floating diff review, and zero-duplicate `vim.lsp` bridge over `--ide-socket`
 
@@ -169,7 +169,7 @@ Neovim integration lives in the standalone [`wisp.nvim`](../wisp.nvim) repositor
 | :--- | :--- |
 | [`crates/wisp-proto`](crates/wisp-proto) | Pure DTOs, UDS NDJSON RPC protocol frames, telemetry structs, and error codes |
 | [`crates/wisp-ide`](crates/wisp-ide) | Editor-agnostic `IdeBridge` trait, `SocketIdeBridge` (UDS NDJSON), `LspQuery` contract, and capability flags |
-| [`crates/wisp-lua`](crates/wisp-lua) | Out-of-process sandboxed `/usr/bin/luajit` worker, modular `lua/*.lua` loader, bitmask hooks, and SDK RPC bridge |
+| [`crates/wisp-lua`](crates/wisp-lua) | Sandboxed in-process LuaJIT runtime (`mlua`, own thread), modular `lua/*.lua` loader, bitmask hooks, and Host SDK bridge |
 | [`crates/wisp-config`](crates/wisp-config) | `WispConfig`, backend/role/mode types, parsers, XDG paths, and the embedded Lua init bundle |
 | [`crates/wisp-sysprobe`](crates/wisp-sysprobe) | CPU/RAM probing, memory-pressure guard, and the `AdaptiveProfile` governor |
 | [`crates/wisp-inference`](crates/wisp-inference) | Providers (llama-server, Ollama, OpenAI-compatible, mock), `hyper` HTTP/1.1 + UDS client, managed server and `ChildLifecycleManager` |

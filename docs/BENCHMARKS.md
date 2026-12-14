@@ -115,3 +115,16 @@ Run with only this model resident (daemon stopped), using `wisp server bench` fo
 - **Chosen settings:** `threads = 5` (decode) and `threads_batch = 8` (prefill). The server runs under `taskset -c 0-4`, so `-tb 8` oversubscribes those 5 CPUs. The end-to-end run below still improved, but the gain is smaller than the 25% `llama-bench` shows.
 - **End to end through `wisp` (3 runs):** cold 978-token prompt TTFT 27.2 s, about 36 tok/s prefill (up from 30.7 s and 32 tok/s with the earlier settings). Warm-prefix TTFT is 296-313 ms. Decode is 6.1-6.3 tok/s. A cold 38-token prompt took 2.6 s, slower than the earlier 1.6 s; this is likely noise from a first request after loading.
 - **Not measured:** a HumanEval/SWE-bench style pass@1 (not run). Reasoning tokens are included in decode counts, so these tok/s figures are decode speed, not answer length.
+
+### Lua runtime: `luajit` child process vs in-process `mlua` (2026-12-14, i7-10710U, release build)
+
+Harness overhead only (no inference). Same `on_route` hook (`return { role = "main", step = ev.step }`) called 5000 times after 200 warm-up calls through `LuaWorker::call_hook`; three runs each, built from the commit before the switch and after it.
+
+| | First load (start + `init.lua`) | One hook call |
+| :--- | :--- | :--- |
+| `luajit` child over NDJSON pipes | 1.51-1.56 ms | 28.4-30.8 µs |
+| in-process `mlua` thread | 0.81-0.85 ms | 10.5-11.6 µs |
+
+- About 2.6x less per hook call: no JSON text and no pipe round trip; values go straight between `serde_json::Value` and Lua tables.
+- `wisp config show` (which evaluates `init.lua` in the CLI) did not change measurably: 3.3-5.7 ms per run either way, within noise. Starting `luajit` was never the expensive part of start-up.
+- `luajit` is no longer needed at runtime; the LuaJIT VM is built into the binary (about 0.8 MB larger release binary).

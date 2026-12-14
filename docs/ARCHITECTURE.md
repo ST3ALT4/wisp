@@ -1,6 +1,6 @@
 # `wisp` Architecture & Implementation Design
 
-> **Core Thesis:** Local CPU agent harnesses fail when they hardcode model names, over-subscribe memory bandwidth/OS RAM, blow the KV cache on tool outputs, or block fast CLI calls on Tokio runtime initialization. `wisp` keeps core execution loops in Rust, adapts live to host hardware + the Lua-defined machine mode, delegates optional extensibility to sandboxed out-of-process LuaJIT, and decouples IDE control behind `wisp-ide`.
+> **Core Thesis:** Local CPU agent harnesses fail when they hardcode model names, over-subscribe memory bandwidth/OS RAM, blow the KV cache on tool outputs, or block fast CLI calls on Tokio runtime initialization. `wisp` keeps core execution loops in Rust, adapts live to host hardware + the Lua-defined machine mode, delegates optional extensibility to a sandboxed in-process LuaJIT runtime (`mlua`), and decouples IDE control behind `wisp-ide`.
 
 ---
 
@@ -10,7 +10,7 @@
 crates/
 ├── wisp-proto/     # Pure DTOs, UDS NDJSON frames, AgentEvent, MAX_RPC_LINE_BYTES
 ├── wisp-ide/       # Editor-agnostic IdeBridge trait, SocketIdeBridge (NDJSON UDS), LspQuery, IdeCapabilities
-├── wisp-lua/       # Out-of-process sandboxed LuaJIT worker, bitmask hooks, modular lua/ require loader, Host SDK RPC
+├── wisp-lua/       # Sandboxed in-process LuaJIT (mlua) runtime thread, bitmask hooks, modular lua/ require loader, Host SDK bridge
 ├── wisp-config/    # WispConfig, backend/role/mode types, parsers, XDG paths, embedded Lua init bundle
 ├── wisp-sysprobe/  # CPU/RAM probing, memory-pressure guard, AdaptiveProfile governor
 ├── wisp-inference/ # Providers, hyper-backed LocalHttpClient, managed llama-server, ChildLifecycleManager
@@ -26,7 +26,7 @@ crates/
 flowchart LR
     User["Terminal / External IDE"] -->|"Sync NDJSON UDS"| Daemon["wispd DaemonRuntime (wisp-core)"]
     Daemon -->|"SocketIdeBridge (wisp-ide)"| ExtIDE["External IDE (wisp.nvim / IDE LSP + Diff Review)"]
-    Daemon -->|"Bitmask Hooks / SDK Stdio"| Lua["Sandboxed /usr/bin/luajit (wisp-lua)"]
+    Daemon -->|"Bitmask Hooks / SDK channels"| Lua["Sandboxed LuaJIT thread (wisp-lua, mlua)"]
     Daemon -->|"UDS / HTTP/1.1 / HTTPS (hyper)"| Primary["llama-server / Ollama / OpenAI-compatible"]
     Daemon -->|"ChildLifecycleManager"| Sidecar["On-demand Role Server (role:name)"]
     Daemon -->|"Append-only Logs"| Store["Plain-Text Store (index.tsv + *.log)"]
@@ -77,7 +77,7 @@ wisp's defining feature is that the harness is programmable end to end. Rust sup
 
 ## 5. Sandbox, IPC & Session Storage Invariants
 
-- **LuaJIT Sandboxing:** Runs `/usr/bin/luajit` (falling back to `lua`) out-of-process with a `16 MiB` (`16384 KiB`) memory limit (`max_memory_kib`), user scripts run in a separate environment without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile`, `getfenv`/`setfenv` or `os.execute` (only `os.time/clock/date/difftime/getenv`), with `require` and `load` re-implemented to stay inside that environment and reject bytecode; workspace `.wisp/*.lua` and `.wisp/lua/**` files must all be trusted and the worker runs the exact bytes that were hashed (files added or swapped after the check are never loaded), outbound HTTP only via `wisp.http.get` behind the opt-in `net` capability, instruction-count hook aborting runaway scripts (`max_instructions = 250000`), and O(1) bitmask hook gating.
+- **LuaJIT Sandboxing:** Runs LuaJIT in-process on a dedicated `wisp-lua` thread (`mlua`, vendored; the `Lua` state never leaves that thread, values cross as `serde_json::Value` <-> Lua tables, SDK calls go back to the async side over a bounded channel) with a `16 MiB` (`16384 KiB`) memory limit (`max_memory_kib`), user scripts run in a separate environment without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile`, `getfenv`/`setfenv` or `os.execute` (only `os.time/clock/date/difftime/getenv`), with `require` and `load` re-implemented to stay inside that environment and reject bytecode; workspace `.wisp/*.lua` and `.wisp/lua/**` files must all be trusted and the worker runs the exact bytes that were hashed (files added or swapped after the check are never loaded), outbound HTTP only via `wisp.http.get` behind the opt-in `net` capability, instruction-count hook (mlua `set_hook`; the `debug` library is never loaded) aborting runaway scripts (`max_instructions = 250000`), and O(1) bitmask hook gating.
 - **Bounded Framing & Responsive CLI Rendering:** The CLI client uses synchronous `StdUnixStream` + capped `BufReader` (`MAX_RPC_LINE_BYTES`) and formats output via `crates/wisp-cli/src/ui/` + `output.rs` (`terminal_size` + `unicode-width` + `anstyle`, respecting `COLUMNS`, `NO_COLOR`, `--color`, universal `--json`, and raw `stdout` token streaming); the daemon uses `LinesCodec::new_with_max_length(MAX_RPC_LINE_BYTES)` and bounded `tokio::sync::mpsc` / `Semaphore` channels.
 - **Minimal CLI, Lua-Rendered Extras:** Human CLI views stay short (`--json` keeps every field). Telemetry footers, routing, and child notes are printed by Lua hooks through `wisp.notify` → `AgentEvent::Notice` (stderr), starting from the default `plugin/ui.lua`.
 - **Plain-Text Transcripts:** Sessions persist under `$XDG_DATA_HOME/wisp/sessions/` in human-inspectable `index.tsv` and `<session_id>.log` files, guarded against path traversal.

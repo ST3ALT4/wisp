@@ -30,7 +30,7 @@ Current crates:
 - `crates/wisp-store`: Plain-text session store (`index.tsv` + `<id>.log`) and the edit journal.
 - `crates/wisp-tools`: Diff-first file/shell/git/LSP tools, approvals, and context packing (budget, digest, instructions, mentions, prefix).
 - `crates/wisp-core`: Orchestration: agent loop and verify pipeline, role routing, Lua bridge, benchmarks, IDE adapters, and the UDS daemon. Re-exports the leaf crates under their old module names (`wisp_core::config`, `::inference`, ...).
-- `crates/wisp-lua`: Sandboxed LuaJIT worker, bitmask-gated lifecycle hooks, custom roles/tools/harnesses, and Host SDK bridge.
+- `crates/wisp-lua`: Sandboxed in-process LuaJIT runtime (`mlua`, on its own thread), bitmask-gated lifecycle hooks, custom roles/tools/harnesses, and Host SDK bridge.
 - `crates/wisp-cli`: Single `wisp` binary entrypoint, CLI parser, daemon auto-spawner, and future `ratatui` TUI.
 
 There is no fixed crate limit. Add a new crate when it gives a clear boundary: its own set of dependencies, an optional feature (e.g. a GPU backend), faster builds, or reuse. When adding one:
