@@ -130,6 +130,7 @@
 ---@field min? integer Min drafted tokens per step (`--spec-draft-n-min`).
 ---@field p_min? number Min draft probability (`--spec-draft-p-min`).
 ---@field threads? integer Draft model threads (`-td`).
+---@field gpu? string Where the draft runs: `"auto"` (default: a detected GPU it fits on, else the CPU), `"off"` (CPU), or a device id from `llama-server --list-devices` (e.g. `"Vulkan0"`). Main always stays on the CPU (`-ngl 0`).
 
 ---@class WispModelSpec
 ---@field backend? string Name of a `backends` entry (optional when only one backend exists).

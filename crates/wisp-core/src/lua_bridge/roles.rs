@@ -473,6 +473,7 @@ fn resolve_model(
             min: sp.min,
             p_min: sp.p_min,
             threads: sp.threads,
+            gpu: non_empty(sp.gpu.as_deref()),
         });
     }
     if let Some(ref placement) = spec.placement {

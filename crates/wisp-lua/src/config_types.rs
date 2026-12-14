@@ -169,6 +169,9 @@ pub struct LuaSpeculativeSpec {
     pub p_min: Option<f32>,
     /// Draft model thread count (`-td`).
     pub threads: Option<usize>,
+    /// Where the draft model runs: `"auto"` (default: a detected GPU it fits on, else the CPU),
+    /// `"off"` (always the CPU), or a device id from `llama-server --list-devices` (`"Vulkan0"`).
+    pub gpu: Option<String>,
 }
 
 /// What to load (`wisp.setup({ models = { <key> = ... } })`).

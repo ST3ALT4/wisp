@@ -28,6 +28,9 @@ pub struct SpeculativeConfig {
     pub p_min: Option<f32>,
     /// Draft model threads (`-td`).
     pub threads: Option<usize>,
+    /// Draft placement: `None`/`"auto"` = a detected GPU it fits on (else CPU), `"off"` = CPU,
+    /// or a device id from `llama-server --list-devices`.
+    pub gpu: Option<String>,
 }
 
 /// Default KV cache quantization for wisp-run servers (`-ctk`/`-ctv`; needs flash attention).
