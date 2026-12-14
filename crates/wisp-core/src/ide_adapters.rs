@@ -126,7 +126,9 @@ pub fn pick_ide_lockfile<'a>(
 #[must_use]
 pub fn ide_event_summary(ev: &AgentEvent) -> Option<Value> {
     match ev {
-        AgentEvent::ToolCallObserved { name, .. } if name != "ask_advisor" => {
+        AgentEvent::ToolCallObserved { name, .. }
+            if !matches!(name.as_str(), "ask_assistant" | "delegate") =>
+        {
             Some(json!({ "type": "tool", "name": name }))
         }
         AgentEvent::EditProposed { file, applied, .. } => {

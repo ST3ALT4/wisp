@@ -1,23 +1,21 @@
-//! Advisor role: the main (small, fast) model consults a bigger model when it asks or gets stuck.
+//! Assistant role: a second model next to main, as a thinker (main asks it for advice) or a
+//! worker (main hands it a task). Both kinds share one call path, driven by [`AssistantTask`].
 //!
-//! Prefill of a big model on CPU is the expensive part of a consultation, so the advisor
-//! conversation is append-only: each consultation adds one user message (the transcript since
-//! the previous consultation plus the question) and is sent with `cache_prompt` on a fixed slot,
-//! letting `llama-server` reuse the KV cache for everything sent before.
+//! Prefill of a big model on CPU is the expensive part of a thinker call, so the thinker
+//! conversation is append-only: each call adds one user message (the transcript since the
+//! previous call plus the question) and is sent with `cache_prompt` on a fixed slot, letting
+//! `llama-server` reuse the KV cache for everything sent before.
 
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use wisp_proto::{ChildLifelinePolicy, InferenceStats, SamplingParams, WorksAs};
 
-use crate::config::{AdvisorConfig, BackendConfig};
+use super::step::reclaim_history;
+use crate::config::{AssistantConfig, BackendConfig};
 use crate::context::budget::{DEFAULT_CHARS_PER_TOKEN, truncate_tool_output};
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
-
-/// Name of the tool exposed to the main model when `roles.advisor.on` includes `"ask"`.
-/// Older name of [`ASK_ASSISTANT_TOOL`], still accepted from models.
-pub(super) const ASK_ADVISOR_TOOL: &str = "ask_advisor";
 
 /// Tool a thinker assistant gives main: ask for advice.
 pub(super) const ASK_ASSISTANT_TOOL: &str = "ask_assistant";
@@ -30,59 +28,120 @@ You are a worker model. The main model handed you one task. Do exactly that task
 then stop calling tools and reply with a short report: what you changed (files), what you checked, \
 and anything left undone. Do not ask questions back.";
 
-const ADVISOR_SYSTEM_PROMPT: &str = "\
+const THINKER_SYSTEM_PROMPT: &str = "\
 You are a senior engineer advising a smaller coding model that is working on a task with tools. \
 You see its transcript. Reply with concrete next steps only: what to inspect or change (files, \
 functions, lines), what to verify, and what it got wrong, if anything. At most 12 short lines. \
 Do not write whole files and do not call tools.";
 
-/// Why the advisor is consulted.
+/// Why a thinker is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AdviceTrigger {
-    /// The main model called `ask_advisor`.
+    /// The main model called `ask_assistant`.
     Ask,
     /// Repeated verification failures.
     Stuck,
 }
 
-impl AdviceTrigger {
-    pub(super) const fn as_str(self) -> &'static str {
+/// What main wants from the assistant.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum AssistantTask<'a> {
+    /// Thinker: answer a question (main called `ask_assistant`, or verification is stuck).
+    Advise {
+        /// What main needs help with.
+        question: &'a str,
+        /// Why the thinker is asked.
+        trigger: AdviceTrigger,
+    },
+    /// Worker: do a task with main's tools, then report back.
+    Delegate {
+        /// What to do.
+        task: &'a str,
+        /// Files the task is about.
+        files: &'a [String],
+    },
+}
+
+impl AssistantTask<'_> {
+    /// The kind of assistant that can do this task.
+    pub(super) const fn works_as(&self) -> WorksAs {
         match self {
-            Self::Ask => "ask",
-            Self::Stuck => "stuck",
+            Self::Advise { .. } => WorksAs::Thinker,
+            Self::Delegate { .. } => WorksAs::Worker,
+        }
+    }
+
+    /// Event/hook trigger label: `ask`, `stuck`, or `delegate`.
+    pub(super) const fn trigger(&self) -> &'static str {
+        match self {
+            Self::Advise {
+                trigger: AdviceTrigger::Ask,
+                ..
+            } => "ask",
+            Self::Advise {
+                trigger: AdviceTrigger::Stuck,
+                ..
+            } => "stuck",
+            Self::Delegate { .. } => "delegate",
+        }
+    }
+
+    /// The question or task text (recorded in `AssistantDone`).
+    pub(super) const fn text(&self) -> &str {
+        match self {
+            Self::Advise { question, .. } => question,
+            Self::Delegate { task, .. } => task,
         }
     }
 }
 
-/// Result of one consultation.
-pub(super) struct AdviceOutcome {
-    /// Advice text handed to the main model.
+/// What came back from one assistant call.
+pub(super) struct AssistantOutcome {
+    /// Text handed to main: the advice, the worker's report, or why nothing ran.
     pub(super) text: String,
-    /// Advisor inference stats, when a call was made and reported them.
+    /// Files a worker edited (main verifies them as if it had edited them).
+    pub(super) edited_files: Vec<String>,
+    /// Assistant inference stats, when a call was made and reported them.
     pub(super) stats: Option<InferenceStats>,
-    /// `false` when the call budget was already spent and no request was made.
-    pub(super) consulted: bool,
+    /// `false` when nothing ran (budget spent, or the task does not fit `works_as`).
+    pub(super) ran: bool,
 }
 
-/// Per-session advisor state.
-pub(super) struct Advisor {
-    cfg: AdvisorConfig,
+impl AssistantOutcome {
+    /// A call that did not run; `text` tells main why.
+    pub(super) fn skipped(text: String) -> Self {
+        Self {
+            text,
+            edited_files: Vec::new(),
+            stats: None,
+            ran: false,
+        }
+    }
+}
+
+/// Per-session assistant state.
+pub(super) struct Assistant {
+    cfg: AssistantConfig,
     provider: Arc<dyn InferenceProvider>,
     model: String,
     id_slot: Option<i32>,
     num_thread: usize,
+    /// Local-core permit for this model's server (`None` = remote, nothing to wait for).
+    gate: Option<Arc<Semaphore>>,
     history: Vec<ChatMessage>,
     calls: u32,
     seen: usize,
 }
 
-impl Advisor {
-    /// Build advisor state. `shares_main_server` avoids pinning a slot the main loop uses.
+impl Assistant {
+    /// Build assistant state. `shares_main_server` avoids pinning a slot the main loop uses;
+    /// `gate` is the permit of the cores its server runs on (see `routing::gate_for`).
     pub(super) fn new(
-        cfg: AdvisorConfig,
+        cfg: AssistantConfig,
         provider: Arc<dyn InferenceProvider>,
         shares_main_server: bool,
         num_thread: usize,
+        gate: Option<Arc<Semaphore>>,
     ) -> Self {
         let model = cfg
             .backend
@@ -95,19 +154,20 @@ impl Advisor {
             model,
             id_slot: (!shares_main_server).then_some(0),
             num_thread: num_thread.max(1),
+            gate,
             history: Vec::new(),
             calls: 0,
             seen: 0,
         }
     }
 
-    /// Advisor model identifier.
+    /// Assistant model identifier.
     pub(super) fn model(&self) -> &str {
         &self.model
     }
 
-    /// The `after` policy and endpoint when wisp starts this advisor's server per
-    /// consultation (a wisp-managed model on its own server with `after` set).
+    /// The `after` policy and endpoint when wisp starts this assistant's server per call
+    /// (a wisp-managed model on its own server with `after` set).
     pub(super) fn on_demand(&self) -> Option<(ChildLifelinePolicy, &BackendConfig)> {
         let b = &self.cfg.backend;
         let managed = b.llama.model.is_some() && b.url.is_none();
@@ -128,23 +188,22 @@ impl Advisor {
         Arc::clone(&self.provider)
     }
 
-    /// Use `provider` for the next consultations (e.g. one bound to a just-started server).
+    /// Use `provider` for the next calls (e.g. one bound to a just-started server).
     pub(super) fn set_provider(&mut self, provider: Arc<dyn InferenceProvider>) {
         self.provider = provider;
     }
 
-    /// Whether the `ask_advisor` tool is exposed.
+    /// Whether main gets the assistant tool (`ask_assistant` or `delegate`).
     pub(super) const fn on_ask(&self) -> bool {
         self.cfg.on_ask
     }
 
-    /// Whether repeated verification failures trigger a consultation (thinkers only).
-    /// A thinker that has consultations left (Lua `on_verify_fail` can still force a consult).
-    pub(super) fn can_consult(&self) -> bool {
+    /// A thinker with calls left (Lua `on_verify_fail` can still force a stuck call).
+    pub(super) fn can_advise(&self) -> bool {
         self.cfg.works_as == WorksAs::Thinker && self.calls < self.cfg.max_calls
     }
 
-    /// `roles.assistant.on` includes `"stuck"` (the built-in trigger).
+    /// `roles.assistant.when` includes `"stuck"` (the built-in trigger).
     pub(super) const fn consults_on_stuck(&self) -> bool {
         self.cfg.on_stuck
     }
@@ -159,37 +218,58 @@ impl Advisor {
         self.cfg.max_steps
     }
 
-    /// Count one delegated task; `false` once the per-run budget (`max_calls`) is used.
-    pub(super) fn take_task(&mut self) -> bool {
+    /// Count one call against `max_calls`; once the per-run budget is used, `Err` holds the
+    /// text to hand main instead.
+    pub(super) fn take_call(&mut self) -> Result<(), String> {
         if self.calls >= self.cfg.max_calls {
-            return false;
+            return Err(format!(
+                "assistant budget used ({0}/{0} calls this run); continue on your own.",
+                self.cfg.max_calls
+            ));
         }
         self.calls += 1;
-        true
+        Ok(())
     }
 
-    /// One worker turn on the assistant's model with main's tools (minus the assistant tools).
-    pub(super) fn worker_request(
+    /// Wait for the cores this assistant's server runs on (no wait for a remote server).
+    pub(super) async fn acquire(
+        gate: Option<&Semaphore>,
+    ) -> Result<Option<SemaphorePermit<'_>>, CoreError> {
+        match gate {
+            Some(g) => g
+                .acquire()
+                .await
+                .map(Some)
+                .map_err(|_| CoreError::Internal("inference semaphore closed".to_string())),
+            None => Ok(None),
+        }
+    }
+
+    /// The local-core permit (see [`Assistant::acquire`]).
+    pub(super) fn gate(&self) -> Option<Arc<Semaphore>> {
+        self.gate.clone()
+    }
+
+    /// One request on the assistant's model; thinker and worker differ only in the arguments.
+    fn request(
         &self,
-        messages: &[ChatMessage],
+        messages: Arc<Vec<ChatMessage>>,
         tools: Arc<Vec<serde_json::Value>>,
         num_ctx: u32,
+        sampling: SamplingParams,
+        preserve_thinking: bool,
     ) -> ChatRequest {
         ChatRequest {
             model: self.model.clone(),
-            messages: Arc::new(messages.to_vec()),
+            messages,
             num_ctx,
             num_thread: self.num_thread,
             keep_alive: None,
             id_slot: self.id_slot,
             cache_prompt: true,
             reasoning_effort: Some(self.cfg.reasoning),
-            preserve_thinking: true,
-            sampling: SamplingParams {
-                temperature: 0.2,
-                top_p: 0.9,
-                ..SamplingParams::default()
-            },
+            preserve_thinking,
+            sampling,
             tools,
             tools_raw_json: None,
             tool_choice: None,
@@ -200,16 +280,33 @@ impl Advisor {
         }
     }
 
+    /// One worker turn with main's tools (minus the assistant tools). The context size is the
+    /// worker server's own `ctx` when set, else main's.
+    pub(super) fn worker_request(
+        &self,
+        messages: Arc<Vec<ChatMessage>>,
+        tools: Arc<Vec<serde_json::Value>>,
+        main_num_ctx: u32,
+    ) -> ChatRequest {
+        let num_ctx = self.cfg.backend.llama.ctx_size.unwrap_or(main_num_ctx);
+        let sampling = SamplingParams {
+            temperature: 0.2,
+            top_p: 0.9,
+            ..SamplingParams::default()
+        };
+        self.request(messages, tools, num_ctx, sampling, true)
+    }
+
     /// System prompt for a worker: main's (tool rules, project) plus the worker brief.
     pub(super) fn worker_system_prompt(main_system: &str) -> String {
         format!("{main_system}\n\n{WORKER_SYSTEM_PROMPT}")
     }
 
-    /// Append the next consultation turn (append-only so the advisor KV prefix stays valid).
-    fn push_consultation(&mut self, transcript: &[ChatMessage], question: &str) {
+    /// Append the next thinker turn (append-only so the thinker's KV prefix stays valid).
+    fn push_question(&mut self, transcript: &[ChatMessage], question: &str) {
         if self.history.is_empty() {
             self.history
-                .push(ChatMessage::system(ADVISOR_SYSTEM_PROMPT));
+                .push(ChatMessage::system(THINKER_SYSTEM_PROMPT));
         }
         let start = self.seen.min(transcript.len());
         // Same chars-per-token assumption as the main context budget.
@@ -231,75 +328,59 @@ impl Advisor {
         self.history.push(ChatMessage::user(content));
     }
 
-    /// Ask the advisor. Serialized with main-model turns through `inference_semaphore`.
-    pub(super) async fn consult(
+    /// Ask the thinker. The caller has already counted the call ([`Assistant::take_call`]).
+    pub(super) async fn advise(
         &mut self,
         question: &str,
         transcript: &[ChatMessage],
-        inference_semaphore: &Semaphore,
-    ) -> Result<AdviceOutcome, CoreError> {
-        if self.calls >= self.cfg.max_calls {
-            return Ok(AdviceOutcome {
-                text: format!(
-                    "assistant budget used ({0}/{0} calls); continue on your own.",
-                    self.cfg.max_calls
-                ),
-                stats: None,
-                consulted: false,
-            });
-        }
-        self.calls += 1;
-        self.push_consultation(transcript, question);
-
-        let req = ChatRequest {
-            model: self.model.clone(),
-            messages: Arc::new(self.history.clone()),
-            num_ctx: self.cfg.context_tokens.saturating_mul(4).clamp(8192, 32768),
-            num_thread: self.num_thread,
-            keep_alive: None,
-            id_slot: self.id_slot,
-            cache_prompt: true,
-            reasoning_effort: Some(self.cfg.reasoning),
-            preserve_thinking: false,
-            sampling: SamplingParams {
-                temperature: 0.3,
-                top_p: 0.9,
-                max_tokens: Some(self.cfg.max_tokens),
-                ..SamplingParams::default()
-            },
-            tools: Arc::new(Vec::new()),
-            tools_raw_json: None,
-            tool_choice: None,
-            response_format: None,
-            grammar: None,
-            stop: Vec::new(),
-            chat_template_kwargs: std::collections::BTreeMap::new(),
+    ) -> Result<(String, Option<InferenceStats>), CoreError> {
+        self.push_question(transcript, question);
+        let sampling = SamplingParams {
+            temperature: 0.3,
+            top_p: 0.9,
+            max_tokens: Some(self.cfg.max_tokens),
+            ..SamplingParams::default()
         };
+        // Lend the history to the request; it comes back once the stream is done.
+        let history = Arc::new(std::mem::take(&mut self.history));
+        let num_ctx = self.cfg.context_tokens.saturating_mul(4).clamp(8192, 32768);
+        let req = self.request(
+            Arc::clone(&history),
+            Arc::new(Vec::new()),
+            num_ctx,
+            sampling,
+            false,
+        );
 
-        let permit = inference_semaphore
-            .acquire()
-            .await
-            .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?;
-        let rx = self.provider.stream_chat(req).await?;
-        let collected = collect_stream_events(rx, |_| Ok::<(), CoreError>(())).await?;
-        drop(permit);
+        let gate = self.gate.clone();
+        let permit = Self::acquire(gate.as_deref()).await;
+        let collected = match permit {
+            Ok(permit) => {
+                let res = match self.provider.stream_chat(req).await {
+                    Ok(rx) => collect_stream_events(rx, |_| Ok::<(), CoreError>(())).await,
+                    Err(e) => Err(e.into()),
+                };
+                drop(permit);
+                res
+            }
+            Err(e) => Err(e),
+        };
+        self.history = reclaim_history(history);
+        let collected = collected?;
 
         let text = collected.text.trim().to_string();
         self.history
             .push(ChatMessage::assistant(text.clone(), None, Vec::new()));
-        Ok(AdviceOutcome {
-            text: if text.is_empty() {
-                "(the assistant returned no advice)".to_string()
-            } else {
-                text
-            },
-            stats: collected.stats,
-            consulted: true,
-        })
+        let text = if text.is_empty() {
+            "(the assistant returned no advice)".to_string()
+        } else {
+            text
+        };
+        Ok((text, collected.stats))
     }
 }
 
-/// Render chat messages as plain text for the advisor, keeping the newest part within `budget_chars`.
+/// Render chat messages as plain text for the thinker, keeping the newest part within `budget_chars`.
 fn render_transcript(msgs: &[ChatMessage], budget_chars: usize) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(msgs.len());
     for m in msgs {
@@ -413,8 +494,8 @@ mod tests {
     use crate::inference::MockProvider;
     use wisp_proto::{ReasoningEffort, WorksAs};
 
-    fn cfg(max_calls: u32) -> AdvisorConfig {
-        AdvisorConfig {
+    fn cfg(max_calls: u32) -> AssistantConfig {
+        AssistantConfig {
             model_key: "big".to_string(),
             backend: BackendConfig::primary_default(),
             on_ask: true,
@@ -437,35 +518,78 @@ mod tests {
             "check foo.rs".to_string(),
             "run cargo test".to_string(),
         ]));
-        let mut adv = Advisor::new(cfg(2), provider, false, 4);
-        let sem = Semaphore::new(1);
+        let gate = Arc::new(Semaphore::new(1));
+        let mut adv = Assistant::new(cfg(2), provider, false, 4, Some(gate));
         let mut transcript = vec![
             ChatMessage::system("main system"),
             ChatMessage::user("fix the bug"),
         ];
 
-        let first = adv.consult("where is it?", &transcript, &sem).await?;
-        assert!(first.consulted);
-        assert!(!first.text.is_empty());
+        adv.take_call()?;
+        let (first, _) = adv.advise("where is it?", &transcript).await?;
+        assert!(!first.is_empty());
         let after_first = adv.history.clone();
         assert_eq!(after_first.len(), 3);
         assert!(after_first[1].content.contains("[user] fix the bug"));
         assert!(!after_first[1].content.contains("main system"));
 
         transcript.push(ChatMessage::assistant("I edited foo.rs", None, Vec::new()));
-        let second = adv.consult("still failing", &transcript, &sem).await?;
-        assert!(second.consulted);
+        adv.take_call()?;
+        adv.advise("still failing", &transcript).await?;
         // The second request starts with exactly the messages of the first exchange.
         assert_eq!(&adv.history[..3], after_first.as_slice());
         assert!(adv.history[3].content.contains("since your last advice"));
         assert!(adv.history[3].content.contains("I edited foo.rs"));
         assert!(!adv.history[3].content.contains("fix the bug"));
 
-        let third = adv.consult("again?", &transcript, &sem).await?;
-        assert!(!third.consulted);
-        assert!(third.text.contains("budget used"));
-        assert!(!adv.can_consult());
+        let spent = adv.take_call().err().ok_or("budget should be spent")?;
+        assert!(spent.contains("budget used"));
+        assert!(!adv.can_advise());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn advice_waits_on_its_own_gate_only() -> Result<(), Box<dyn std::error::Error>> {
+        let provider = Arc::new(MockProvider::sample(vec!["a".to_string(), "b".to_string()]));
+        let gate = Arc::new(Semaphore::new(1));
+        let mut adv = Assistant::new(cfg(4), provider, false, 4, Some(Arc::clone(&gate)));
+        let transcript = vec![ChatMessage::user("fix the bug")];
+
+        // Its cores are busy: the call waits.
+        let held = gate.acquire().await?;
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            adv.advise("where?", &transcript),
+        )
+        .await;
+        assert!(waited.is_err(), "advice must wait for its gate");
+        drop(held);
+        adv.advise("where?", &transcript).await?;
+
+        // A remote assistant (no gate) never waits on local cores.
+        let provider = Arc::new(MockProvider::sample(vec!["c".to_string()]));
+        let mut remote = Assistant::new(cfg(4), provider, false, 4, None);
+        let _busy = gate.acquire().await?;
+        remote.advise("where?", &transcript).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn worker_requests_use_the_worker_server_context() {
+        let provider = Arc::new(MockProvider::sample(Vec::new()));
+        let mut c = cfg(1);
+        c.works_as = WorksAs::Worker;
+        let msgs = Arc::new(vec![ChatMessage::user("do it")]);
+        let tools = Arc::new(Vec::new());
+
+        let main_ctx = Assistant::new(c.clone(), provider.clone(), false, 2, None);
+        let req = main_ctx.worker_request(Arc::clone(&msgs), Arc::clone(&tools), 16384);
+        assert_eq!(req.num_ctx, 16384, "no own ctx: main's");
+
+        c.backend.llama.ctx_size = Some(4096);
+        let own_ctx = Assistant::new(c, provider, false, 2, None);
+        let req = own_ctx.worker_request(msgs, tools, 16384);
+        assert_eq!(req.num_ctx, 4096);
     }
 
     #[test]

@@ -59,7 +59,7 @@ pub(super) struct VerifyContext<'a> {
 /// Outcome of post-edit verification attached to the next tool turn.
 pub(super) struct VerifyOutcome {
     pub has_lsp_diagnostics: bool,
-    /// Verification found diagnostics or failures (input to the advisor "stuck" trigger).
+    /// Verification found diagnostics or failures (input to the assistant "stuck" trigger).
     pub failed: bool,
     pub suffix: Option<DynamicSuffixContext>,
     /// `on_verify_fail` override of the "stuck" consult: `Some(true)` forces one, `Some(false)`

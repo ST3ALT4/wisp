@@ -380,7 +380,7 @@ fn carried_task(middle: &[ChatMessage]) -> Option<&str> {
     })
 }
 
-/// A user-written prompt, as opposed to an injected advisor note or a compaction summary.
+/// A user-written prompt, as opposed to an injected assistant note or a compaction summary.
 fn is_plain_prompt(m: &ChatMessage) -> bool {
     m.role == "user"
         && !m.content.starts_with(HISTORY_HEADER)

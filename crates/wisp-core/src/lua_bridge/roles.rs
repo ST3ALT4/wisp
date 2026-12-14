@@ -1,7 +1,7 @@
 //! Lowers the three-layer Lua config (`backends` → `models` → `roles`) onto [`WispConfig`].
 //!
 //! Every `models` entry is resolved into a [`BackendConfig`] endpoint. `roles.main` becomes
-//! `cfg.backend` and `roles.advisor` becomes `cfg.advisor`. Any other `roles` key (or
+//! `cfg.backend` and `roles.assistant` becomes `cfg.assistant`. Any other `roles` key (or
 //! `wisp.register_role`) is a custom role that keeps its own model's endpoint, so Lua can route
 //! a turn to any model on any backend.
 
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use wisp_lua::{
-    LlamaOverrides, LuaAdvisorRole, LuaBackendSpec, LuaConfigOverrides, LuaModelSpec, LuaRoleSpec,
+    LlamaOverrides, LuaAssistantRole, LuaBackendSpec, LuaConfigOverrides, LuaModelSpec, LuaRoleSpec,
 };
 use wisp_proto::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WarmupMode, WorksAs};
 
@@ -18,7 +18,7 @@ use crate::config::parsers::{
 };
 use crate::config::paths::default_llama_unix_socket;
 use crate::config::{
-    AdvisorConfig, BackendConfig, BackendExecConfig, DEFAULT_WORKER_STEPS, LlamaServerConfig,
+    AssistantConfig, BackendConfig, BackendExecConfig, DEFAULT_WORKER_STEPS, LlamaServerConfig,
     RoleConfig, RoleKeys, SpeculativeConfig, WispConfig,
 };
 use crate::error::CoreError;
@@ -35,7 +35,7 @@ const OLD_MODELS_KEYS: &[&str] = &[
 ];
 
 /// Built-in role names that `wisp.register_role` cannot redefine.
-const RESERVED_ROLES: &[&str] = &["main", "assistant", "advisor"];
+const RESERVED_ROLES: &[&str] = &["main", "assistant"];
 
 /// Resolved model plus the bits of its spec that roles need.
 struct ResolvedModel {
@@ -107,14 +107,9 @@ pub fn resolve_roles(
         cfg.models.warmup = WarmupMode::Off;
     }
 
-    cfg.advisor = None;
-    let mut advisor_key = None;
-    // `desugar` has already renamed the older `roles.advisor` to `roles.assistant`.
-    if let Some(raw) = over
-        .roles
-        .get("assistant")
-        .or_else(|| over.roles.get("advisor"))
-    {
+    cfg.assistant = None;
+    let mut assistant_key = None;
+    if let Some(raw) = over.roles.get("assistant") {
         let key = role_model_key(
             "assistant",
             raw,
@@ -132,7 +127,7 @@ pub fn resolve_roles(
                 "context_tokens",
             ],
         )?;
-        let spec: LuaAdvisorRole = role_table("assistant", raw)?;
+        let spec: LuaAssistantRole = role_table("assistant", raw)?;
         let adv = lookup(&models, "assistant", &key, &have_models)?;
         crate::config::WispConfig::check_assistant_server(
             &main_key,
@@ -140,8 +135,8 @@ pub fn resolve_roles(
             &key,
             &adv.endpoint,
         )?;
-        cfg.advisor = Some(advisor_from_spec(&key, adv, &spec)?);
-        advisor_key = Some(key);
+        cfg.assistant = Some(assistant_from_spec(&key, adv, &spec)?);
+        assistant_key = Some(key);
     }
 
     cfg.roles.main_reasoning_effort = main_effort;
@@ -150,7 +145,7 @@ pub fn resolve_roles(
 
     cfg.role_keys = RoleKeys {
         main: Some(main_key.clone()),
-        advisor: advisor_key,
+        assistant: assistant_key,
     };
 
     // Custom roles: setup `roles.<name>` tables plus `wisp.register_role`.
@@ -560,11 +555,11 @@ fn expand_home(path: &str) -> String {
     p.to_string()
 }
 
-fn advisor_from_spec(
+fn assistant_from_spec(
     key: &str,
     model: &ResolvedModel,
-    spec: &LuaAdvisorRole,
-) -> Result<AdvisorConfig, CoreError> {
+    spec: &LuaAssistantRole,
+) -> Result<AssistantConfig, CoreError> {
     let works_as = match spec.works_as.as_deref() {
         None => WorksAs::Thinker,
         Some(raw) => WorksAs::parse(raw).ok_or_else(|| {
@@ -597,7 +592,7 @@ fn advisor_from_spec(
             }
         }
     }
-    Ok(AdvisorConfig {
+    Ok(AssistantConfig {
         model_key: key.to_string(),
         backend: model.endpoint.clone(),
         on_ask,
@@ -716,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn string_and_table_roles_resolve_main_custom_and_advisor()
+    fn string_and_table_roles_resolve_main_custom_and_assistant()
     -> Result<(), Box<dyn std::error::Error>> {
         let cfg = resolve(json!({
             "backends": {
@@ -732,7 +727,7 @@ mod tests {
             "roles": {
                 "main": "small",
                 "fast": { "model": "tiny", "lifeline": "idle_ttl", "idle_ttl_secs": 30 },
-                "advisor": { "model": "big", "on": ["stuck"], "max_calls": 2 }
+                "assistant": { "model": "big", "on": ["stuck"], "max_calls": 2 }
             }
         }))?;
         assert_eq!(cfg.backend.llama.model.as_deref(), Some("/m/3b.gguf"));
@@ -756,7 +751,7 @@ mod tests {
             fast.lifeline,
             Some(wisp_proto::ChildLifelinePolicy::IdleTtl { secs: 30 })
         );
-        let adv = cfg.advisor.as_ref().ok_or("advisor missing")?;
+        let adv = cfg.assistant.as_ref().ok_or("assistant missing")?;
         assert_eq!(adv.model_key, "big");
         assert_eq!(adv.backend.model.as_deref(), Some("qwen-14b"));
         assert_eq!(adv.backend.effective_url(), "http://100.64.0.12:8080");
@@ -881,7 +876,7 @@ mod tests {
         );
 
         let mut v = base.clone();
-        v["roles"] = json!({ "advisor": "big" });
+        v["roles"] = json!({ "assistant": "big" });
         assert!(resolve_err(v)?.contains("roles.main is required"));
 
         let e = resolve_err(json!({
@@ -936,7 +931,7 @@ mod tests {
         assert_eq!(ep.effective_url(), "http://100.64.0.12:8000/v1");
 
         let mut cfg = WispConfig::baseline();
-        let registered = BTreeMap::from([("advisor".to_string(), LuaRoleSpec::default())]);
+        let registered = BTreeMap::from([("assistant".to_string(), LuaRoleSpec::default())]);
         let err = resolve_roles(&mut cfg, &overrides(v)?, &registered)
             .err()
             .ok_or("expected error")?;
@@ -963,7 +958,7 @@ mod tests {
         assert_eq!(keep("b"), Some(true));
         assert_eq!(keep("c"), Some(false));
         assert!(
-            cfg.advisor
+            cfg.assistant
                 .as_ref()
                 .ok_or("assistant missing")?
                 .keep_on_error
@@ -988,7 +983,7 @@ mod tests {
             "gone": { "model": "big", "after": "unload" },
             "stay": { "model": "big", "after": "keep" },
             "implied": { "model": "big", "keep_warm_secs": 45 },
-            "advisor": { "model": "big", "when": ["ask"] }
+            "assistant": { "model": "big", "when": ["ask"] }
         });
         let cfg = resolve(v)?;
         let life = |n: &str| cfg.roles.custom.get(n).and_then(|r| r.lifeline);
@@ -1002,7 +997,7 @@ mod tests {
             life("implied"),
             Some(ChildLifelinePolicy::IdleTtl { secs: 45 })
         );
-        let adv = cfg.advisor.as_ref().ok_or("advisor missing")?;
+        let adv = cfg.assistant.as_ref().ok_or("assistant missing")?;
         assert!(adv.on_ask && !adv.on_stuck);
 
         let mut v = base.clone();
@@ -1011,7 +1006,8 @@ mod tests {
         assert!(e.contains("roles.x.after: unknown `sleep`"), "{e}");
 
         let mut v = base.clone();
-        v["roles"] = json!({ "main": "small", "advisor": { "model": "big", "when": ["always"] } });
+        v["roles"] =
+            json!({ "main": "small", "assistant": { "model": "big", "when": ["always"] } });
         let e = resolve_err(v)?;
         assert!(e.contains("roles.assistant.when: unknown `always`"), "{e}");
 
@@ -1019,7 +1015,7 @@ mod tests {
         let mut v = base.clone();
         v["roles"] = json!({ "main": "small", "assistant": { "model": "big", "works_as": "worker", "when": ["ask"], "max_steps": 5 } });
         let cfg = resolve(v)?;
-        let a = cfg.advisor.ok_or("assistant missing")?;
+        let a = cfg.assistant.ok_or("assistant missing")?;
         assert_eq!(a.works_as, wisp_proto::WorksAs::Worker);
         assert!(a.on_ask && !a.on_stuck);
         assert_eq!(a.max_steps, 5);

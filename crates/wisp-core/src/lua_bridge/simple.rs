@@ -56,14 +56,10 @@ pub(crate) fn desugar(
 
     let mut out = over.clone();
     let mut registered = registered.clone();
-    // `advisor` is the older name of `assistant`.
-    if let Some(adv) = out.roles.remove("advisor") {
-        if out.roles.contains_key("assistant") {
-            return Err(cfg_err(
-                "set roles.assistant or the older roles.advisor, not both".to_string(),
-            ));
-        }
-        out.roles.insert("assistant".to_string(), adv);
+    if out.roles.contains_key("advisor") {
+        return Err(cfg_err(
+            "roles.advisor was renamed to roles.assistant (works_as = \"thinker\")".to_string(),
+        ));
     }
     let found = scan_backend_dirs(&over.backends)?;
 
@@ -377,6 +373,13 @@ mod tests {
     }
 
     #[test]
+    fn roles_advisor_is_refused_with_its_new_name() -> TestResult {
+        let err = run_err(json!({ "roles": { "main": "small", "advisor": "big" } }))?;
+        assert!(err.contains("renamed to roles.assistant"), "{err}");
+        Ok(())
+    }
+
+    #[test]
     fn one_model_in_a_folder_becomes_main() -> TestResult {
         let dir = folder(&["Qwen2.5-Coder-3B-Q4_K_M.gguf", "notes.txt"])?;
         let out = run(dirs_cfg(&dir))?;
@@ -413,7 +416,7 @@ mod tests {
         v["roles"] = json!({
             "main": "3b",
             "fast": { "model": "3b", "after": "keep_warm" },
-            "advisor": { "model": "14b", "when": ["stuck"] },
+            "assistant": { "model": "14b", "when": ["stuck"] },
             "tiny": "laptop/0.5b"
         });
         let out = run(v)?;
@@ -460,7 +463,7 @@ mod tests {
                 "tower": { "kind": "llama_cpp", "url": "http://100.64.0.12:8080" }
             },
             "models": { "tower/qwen-14b": { "ctx": 32768 } },
-            "roles": { "main": "ollama/qwen2.5-coder:7b", "advisor": { "model": "tower/qwen-14b" } }
+            "roles": { "main": "ollama/qwen2.5-coder:7b", "assistant": { "model": "tower/qwen-14b" } }
         }))?;
         assert_eq!(out.roles["main"], "ollama/qwen2.5-coder:7b");
         let m = &out.models["ollama/qwen2.5-coder:7b"];

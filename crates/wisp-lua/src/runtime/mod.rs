@@ -677,6 +677,51 @@ wisp.register_tool({
     }
 
     #[tokio::test]
+    async fn on_assistant_hook_fires_and_old_name_is_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if find_lua_binary().is_none() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"wisp.on("on_assistant", function(ev) return { advice = ev.advice .. "!" } end)"#,
+        )?;
+        let worker = LuaWorker::new(LuaRuntimeConfig {
+            user_init_path: Some(init_lua.clone()),
+            capabilities: default_worker_capabilities(),
+            ..LuaRuntimeConfig::default()
+        });
+        worker.load_configured_scripts().await?;
+        assert!(worker.has_hook(HookEvent::OnAssistant));
+        let out = worker
+            .call_hook(
+                HookEvent::OnAssistant,
+                serde_json::json!({ "advice": "check foo.rs" }),
+                &MockSdk,
+            )
+            .await?
+            .ok_or("on_assistant hook did not run")?;
+        assert_eq!(out["advice"], "check foo.rs!");
+
+        fs::write(
+            &init_lua,
+            r#"wisp.on("on_advice", function(ev) return ev end)"#,
+        )?;
+        let err = worker
+            .load_configured_scripts()
+            .await
+            .err()
+            .ok_or("on_advice should be refused")?;
+        assert!(
+            err.to_string().contains("renamed to \"on_assistant\""),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn workspace_files_run_only_from_verified_bytes() -> Result<(), Box<dyn std::error::Error>>
     {
         if find_lua_binary().is_none() {

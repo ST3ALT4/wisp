@@ -22,7 +22,7 @@
 ---| "keep_warm" # Keep it loaded for `keep_warm_secs` (default 30) so a quick follow-up is instant, then unload.
 ---| "keep" # Keep it loaded until `wisp status --release role:<name>` or RAM pressure.
 
----@alias WispAdvisorWhen
+---@alias WispAssistantWhen
 ---| "ask" # Main gets a tool and decides itself when to use it: `ask_assistant` (thinker) or `delegate` (worker).
 ---| "stuck" # Thinker only: called automatically after repeated failed fixes (verification keeps failing).
 
@@ -76,7 +76,6 @@
 ---| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `"allow"`, `"deny"`, a boolean, or `{ action, reason }`; `nil` asks the user as usual. SDK calls are unavailable here.
 ---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary = "..." }` to replace the deterministic digest.
 ---| "on_assistant" # After a thinker assistant answers: `{ works_as, trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.
----| "on_advice" # Older name for "on_assistant".
 ---| "on_response" # After each model turn, before its tools run: `{ text, tool_calls, native_tool_calls, role, step }`; return `{ tool_calls?, text?, text_mode?, result_template? }` (see docs/examples/text_tools.lua).
 
 ---@class WispBackendPaths
@@ -146,17 +145,17 @@
 ---@field placement? "main"|"side" CPU cores for a managed model: `"main"` (default) shares the inference cores; `"side"` gets a reserved core so it can run next to main.
 
 ---A second model next to main: a thinker main asks, or a worker main hands tasks to.
----@class WispAdvisorRole
+---@class WispAssistantRole
 ---@field model WispModelRef The assistant's model (bigger for a thinker, smaller and faster for a worker).
 ---@field works_as? WispWorksAs `"thinker"` (default) or `"worker"`.
----@field when? WispAdvisorWhen[] When it is called. Required, no default: `"ask"` and/or `"stuck"` (`"stuck"` is thinker-only). Older name: `on`.
+---@field when? WispAssistantWhen[] When it is called. Required, no default: `"ask"` and/or `"stuck"` (`"stuck"` is thinker-only). Older name: `on`.
 ---@field max_steps? integer Worker only: step cap for one delegated task (default `8`).
 ---@field after? WispAfter What happens to its server after each consultation. Unset: loaded when the daemon starts and kept loaded.
 ---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`).
 ---@field on_error? "unload"|"keep" What happens to its server when a consultation or task fails (default `"unload"`; `"keep"` follows `after`).
 ---@field max_calls? integer Calls (advice or tasks) per run (default `3`).
 ---@field max_tokens? integer Advice length cap (default `512`).
----@field reasoning? WispReasoningEffort Advisor reasoning effort (default `"high"`).
+---@field reasoning? WispReasoningEffort Assistant reasoning effort (default `"high"`).
 ---@field context_tokens? integer Transcript budget sent per consultation (default `4096`).
 
 ---@class WispRoleSpec
@@ -181,8 +180,7 @@
 
 ---@class WispRoles
 ---@field main? WispModelRef|WispMainRole The model that runs every agent step (optional when exactly one model exists). Use the table form to set its thinking level and generation cap.|{model: WispModelRef} The model that runs every agent step (optional when exactly one model exists).
----@field assistant? WispModelRef|WispAdvisorRole Optional second model: a thinker main asks, or a worker main delegates to. Must run on its own server, not main's. Switch it per run with `wisp run --role assistant=<model>` (or `:Wisp model assistant` in Neovim).
----@field advisor? WispModelRef|WispAdvisorRole Older name for `assistant` (a thinker).
+---@field assistant? WispModelRef|WispAssistantRole Optional second model: a thinker main asks, or a worker main delegates to. Must run on its own server, not main's. Switch it per run with `wisp run --role assistant=<model>` (or `:Wisp model assistant` in Neovim).
 ---@field [string] WispModelRef|WispRoleSpec Custom roles (e.g. `fast`, `reviewer`); pick them with `on_route` or `wisp.infer{ role = ... }`.
 
 ---What this machine is and how much of it wisp may use. Every field overrides the chosen mode.
@@ -433,7 +431,7 @@
 ---@field on fun(event: WispHookEvent, fn: fun(payload: table): table?) Register a lifecycle hook callback.
 ---@field register_tool fun(spec: WispToolSpec) Register a custom Lua tool exposed to the agent.
 ---@field register_harness fun(name: string, spec: WispHarnessSpec) Register a custom execution harness (`wisp run --harness`).
----@field register_role fun(name: string, spec: WispRoleSpec) Register a custom role (same as `roles.<name>` in `wisp.setup`; `main`/`assistant`/`advisor` are reserved).
+---@field register_role fun(name: string, spec: WispRoleSpec) Register a custom role (same as `roles.<name>` in `wisp.setup`; `main`/`assistant` are reserved).
 ---@field register_mode fun(name: string, spec_or_fn: WispModeSpec|WispModeFactory) Register a machine mode (only registered modes can be chosen with `machine = "<name>"`).
 ---@field infer fun(opts: WispInferOpts): WispInferResult Execute a streaming inference turn via the Host SDK.
 ---@field tool fun(name: string, args?: table): { output: string, truncated: boolean, summary: string } Invoke a built-in Rust tool.

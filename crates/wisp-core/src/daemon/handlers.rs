@@ -345,7 +345,7 @@ async fn handle_run(
     let role_overrides = std::mem::take(&mut run_req.roles);
     let roles = setup_roles(rt, &mut cfg, &role_overrides, &mut run_req.model_override).await?;
     if let Some(works_as) = run_req.assistant_works_as {
-        let assistant = cfg.advisor.as_mut().ok_or_else(|| {
+        let assistant = cfg.assistant.as_mut().ok_or_else(|| {
             CoreError::Config(
                 "--assistant: no assistant; set roles.assistant in init.lua or pick one with --role assistant=<model>"
                     .to_string(),
@@ -407,7 +407,7 @@ async fn handle_run(
             approvals.clone(),
         )))
     });
-    let advisor_provider = match cfg.advisor.as_ref() {
+    let assistant_provider = match cfg.assistant.as_ref() {
         Some(a) if cfg.role_keys.main.as_deref() == Some(a.model_key.as_str()) => {
             Some(Arc::clone(&primary_provider))
         }
@@ -424,7 +424,7 @@ async fn handle_run(
             harness_cpus: &harness_cpus,
             main_provider: primary_provider,
             main_model,
-            advisor_provider,
+            assistant_provider,
             gates: rt.gates.clone(),
             lua_worker: Some(lua_worker),
             child_manager: Some(Arc::clone(&rt.child_manager)),
@@ -714,7 +714,7 @@ async fn setup_roles<'a>(
     } else {
         if let Some(other) = roles
             .keys()
-            .find(|r| !matches!(r.as_str(), "main" | "assistant" | "advisor"))
+            .find(|r| !matches!(r.as_str(), "main" | "assistant"))
         {
             return Err(CoreError::Config(format!(
                 "role `{other}` cannot be switched per run (use main or assistant; other roles switch from on_route)"
@@ -734,7 +734,7 @@ async fn setup_roles<'a>(
         if let Some(key) = main {
             want.push(("main", key));
         }
-        let assistant = match roles.get("assistant").or_else(|| roles.get("advisor")) {
+        let assistant = match roles.get("assistant") {
             Some(r) => Some(cfg.find_model_key(r)?),
             None => cfg.role_model_key("assistant").map(str::to_string),
         };

@@ -56,7 +56,7 @@ pub struct DaemonRuntime {
     pub(super) gates: InferenceGates,
     pub(super) active_model: Mutex<Option<String>>,
     managed_primary: Mutex<Option<ManagedServer>>,
-    managed_advisor: Mutex<Option<ManagedServer>>,
+    managed_assistant: Mutex<Option<ManagedServer>>,
     /// Preloaded servers of models used by custom roles, by `models` key.
     managed_roles: Mutex<HashMap<String, Mutex<Option<ManagedServer>>>>,
     /// `models` key loaded for `main` / `assistant` when a client switched it (absent = config).
@@ -99,7 +99,7 @@ impl DaemonRuntime {
             gates: InferenceGates::default(),
             active_model: Mutex::new(None),
             managed_primary: Mutex::new(None),
-            managed_advisor: Mutex::new(None),
+            managed_assistant: Mutex::new(None),
             managed_roles: Mutex::new(HashMap::new()),
             role_models: Mutex::new(HashMap::new()),
             swap_lock: RwLock::new(()),
@@ -164,11 +164,11 @@ impl DaemonRuntime {
         let backend_launch_changed = prev.backend.llama != next.backend.llama
             || prev.backend.exec != next.backend.exec
             || prev
-                .advisor
+                .assistant
                 .as_ref()
                 .map(|a| (&a.backend.llama, &a.backend.exec))
                 != next
-                    .advisor
+                    .assistant
                     .as_ref()
                     .map(|a| (&a.backend.llama, &a.backend.exec))
             || prev.model_endpoints != next.model_endpoints;
@@ -270,7 +270,7 @@ impl DaemonRuntime {
         let slot = if switch.role == "main" {
             &self.managed_primary
         } else {
-            &self.managed_advisor
+            &self.managed_assistant
         };
         let from = switch.from.as_str();
         let still_used = cfg
@@ -320,7 +320,7 @@ impl DaemonRuntime {
             .collect();
         for slot in roles
             .iter()
-            .chain([&self.managed_primary, &self.managed_advisor])
+            .chain([&self.managed_primary, &self.managed_assistant])
         {
             let mut guard = slot.lock().await;
             if let Some(existing) = guard.take() {
@@ -371,10 +371,10 @@ impl DaemonRuntime {
         }
         tracing::info!("loading model servers after idle unload");
         let switched = self.role_models.lock().await.clone();
-        let advisor_wanted = cfg.advisor.as_ref().is_some_and(|a| a.after.is_none());
+        let assistant_wanted = cfg.assistant.as_ref().is_some_and(|a| a.after.is_none());
         for (role, slot) in [
             ("main", &self.managed_primary),
-            ("assistant", &self.managed_advisor),
+            ("assistant", &self.managed_assistant),
         ] {
             if let Some(key) = switched.get(role) {
                 let ep = cfg
@@ -386,7 +386,7 @@ impl DaemonRuntime {
                 }
             } else if role == "main" {
                 Self::ensure_server_started(cfg, &cfg.backend, slot).await;
-            } else if let (true, Some(adv)) = (advisor_wanted, cfg.advisor.as_ref()) {
+            } else if let (true, Some(adv)) = (assistant_wanted, cfg.assistant.as_ref()) {
                 Self::ensure_server_started(cfg, &adv.backend, slot).await;
             }
         }
@@ -557,18 +557,18 @@ impl DaemonRuntime {
     }
 
     /// Spawn managed model servers whose `preload` / `exec.auto_start` is set and that are not
-    /// already reachable: `roles.main`, a local `roles.advisor` without `after`, and the models
+    /// already reachable: `roles.main`, a local `roles.assistant` without `after`, and the models
     /// of custom roles (e.g. a side model another machine uses). Models no role uses never start.
     pub async fn ensure_primary_backend_started(&self) {
         let cfg = self.config.read().await.clone();
         Self::ensure_server_started(&cfg, &cfg.backend, &self.managed_primary).await;
-        let advisor_key = cfg.advisor.as_ref().map(|a| a.model_key.as_str());
-        if let Some(adv) = cfg.advisor.as_ref()
-            && cfg.role_keys.main.as_deref() != advisor_key
-            // With `after` set, the advisor's server starts per consultation instead.
+        let assistant_key = cfg.assistant.as_ref().map(|a| a.model_key.as_str());
+        if let Some(adv) = cfg.assistant.as_ref()
+            && cfg.role_keys.main.as_deref() != assistant_key
+            // With `after` set, the assistant's server starts per consultation instead.
             && adv.after.is_none()
         {
-            Self::ensure_server_started(&cfg, &adv.backend, &self.managed_advisor).await;
+            Self::ensure_server_started(&cfg, &adv.backend, &self.managed_assistant).await;
         }
 
         let mut started = std::collections::BTreeSet::new();
@@ -578,7 +578,7 @@ impl DaemonRuntime {
             else {
                 continue; // shares main's server
             };
-            if Some(key) == advisor_key || !started.insert(key.to_string()) {
+            if Some(key) == assistant_key || !started.insert(key.to_string()) {
                 continue;
             }
             let slot = slots.entry(key.to_string()).or_default();

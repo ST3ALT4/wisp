@@ -169,7 +169,7 @@ pub enum AgentEvent {
     Delegated {
         /// Unique session ID.
         session_id: String,
-        /// Role name (`main`, `advisor`, or a custom role).
+        /// Role name (`main`, `assistant`, or a custom role).
         role: String,
         /// Selected model identifier.
         model: String,
@@ -313,7 +313,6 @@ pub enum AgentEvent {
         stats: InferenceStats,
     },
     /// The assistant started: main asked a thinker for advice, or handed a worker a task.
-    #[serde(alias = "advisor_started")]
     AssistantStarted {
         /// Unique session ID.
         session_id: String,
@@ -327,7 +326,6 @@ pub enum AgentEvent {
         model: String,
     },
     /// The assistant finished: a thinker's advice or a worker's report.
-    #[serde(alias = "advisor_consulted")]
     AssistantDone {
         /// Unique session ID.
         session_id: String,

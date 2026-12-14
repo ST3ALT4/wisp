@@ -474,7 +474,7 @@ where
 }
 
 /// Take the history back from a finished request; copies only if a provider task still holds it.
-fn reclaim_history(history: Arc<Vec<ChatMessage>>) -> Vec<ChatMessage> {
+pub(super) fn reclaim_history(history: Arc<Vec<ChatMessage>>) -> Vec<ChatMessage> {
     Arc::try_unwrap(history).unwrap_or_else(|shared| (*shared).clone())
 }
 

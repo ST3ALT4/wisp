@@ -610,15 +610,15 @@ pub struct RoleConfig {
 /// Default step cap for a delegated task.
 pub const DEFAULT_WORKER_STEPS: u32 = 8;
 
-/// Assistant role (`roles.assistant`, older name `roles.advisor`): a second model next to main,
+/// Assistant role (`roles.assistant`): a second model next to main,
 /// as a thinker (main asks it) or a worker (main hands it tasks).
 #[derive(Debug, Clone, PartialEq)]
-pub struct AdvisorConfig {
-    /// `models` key of the advisor.
+pub struct AssistantConfig {
+    /// `models` key of the assistant.
     pub model_key: String,
-    /// Resolved endpoint of the advisor model.
+    /// Resolved endpoint of the assistant model.
     pub backend: BackendConfig,
-    /// Expose the `ask_advisor` tool to the main model.
+    /// Expose the `ask_assistant` tool to the main model.
     pub on_ask: bool,
     /// Consult automatically after repeated verify failures.
     pub on_stuck: bool,
@@ -626,11 +626,11 @@ pub struct AdvisorConfig {
     pub max_calls: u32,
     /// Advice length cap in tokens.
     pub max_tokens: u32,
-    /// Advisor reasoning effort.
+    /// Assistant reasoning effort.
     pub reasoning: ReasoningEffort,
     /// Transcript token budget per consultation.
     pub context_tokens: u32,
-    /// What happens to a wisp-managed advisor server after each consultation. `None` keeps
+    /// What happens to a wisp-managed assistant server after each consultation. `None` keeps
     /// it loaded from daemon start (the default); otherwise it starts on demand.
     pub after: Option<ChildLifelinePolicy>,
     /// Keep the server per `after` even after a failed consultation (default: free it).
@@ -641,7 +641,7 @@ pub struct AdvisorConfig {
     pub max_steps: u32,
 }
 
-impl AdvisorConfig {
+impl AssistantConfig {
     /// An assistant on `backend` with the documented defaults (`when = { "ask", "stuck" }`,
     /// 3 calls, 512 tokens, high reasoning, 4096 context tokens, kept loaded).
     #[must_use]
@@ -668,8 +668,8 @@ impl AdvisorConfig {
 pub struct RoleKeys {
     /// Key of `roles.main`.
     pub main: Option<String>,
-    /// Key of `roles.advisor`.
-    pub advisor: Option<String>,
+    /// Key of `roles.assistant`.
+    pub assistant: Option<String>,
 }
 
 /// Custom roles and their on-demand server defaults, derived from `roles`.
@@ -686,7 +686,7 @@ pub struct RolesConfig {
     pub main_max_tokens: Option<u32>,
     /// `roles.main.keep_thinking`: send main's thinking back within a run (`None` = yes).
     pub main_keep_thinking: Option<bool>,
-    /// Custom roles by name (`main` and `advisor` live elsewhere).
+    /// Custom roles by name (`main` and `assistant` live elsewhere).
     pub custom: BTreeMap<String, RoleConfig>,
 }
 

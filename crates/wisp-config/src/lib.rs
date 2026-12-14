@@ -28,10 +28,11 @@ pub use paths::{
     default_trust_path, support_paths_for_init,
 };
 pub use types::{
-    AdvisorConfig, AgentPolicyConfig, BackendCapabilitiesConfig, BackendConfig, BackendExecConfig,
-    BackendPathsConfig, DEFAULT_WORKER_STEPS, IdeConfig, LlamaServerConfig, ModeSpec, ModelsConfig,
-    PromptConfig, ResourcePolicyConfig, RoleConfig, RoleKeys, RolesConfig, SamplingOverride,
-    SamplingProfilesConfig, SandboxConfig, SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
+    AgentPolicyConfig, AssistantConfig, BackendCapabilitiesConfig, BackendConfig,
+    BackendExecConfig, BackendPathsConfig, DEFAULT_WORKER_STEPS, IdeConfig, LlamaServerConfig,
+    ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig, RoleConfig, RoleKeys, RolesConfig,
+    SamplingOverride, SamplingProfilesConfig, SandboxConfig, SpeculativeConfig, ToolPolicyConfig,
+    VerifyConfig,
 };
 
 use self::paths::{default_sessions_dir, default_socket_path};
@@ -78,10 +79,10 @@ pub struct WispConfig {
     pub roles: RolesConfig,
     /// Every `models` entry resolved to an endpoint, by key.
     pub model_endpoints: BTreeMap<String, BackendConfig>,
-    /// `models` keys bound to `roles.main` / `roles.advisor`.
+    /// `models` keys bound to `roles.main` / `roles.assistant`.
     pub role_keys: RoleKeys,
-    /// Optional advisor role.
-    pub advisor: Option<AdvisorConfig>,
+    /// Optional assistant role.
+    pub assistant: Option<AssistantConfig>,
     /// Built-in tool filter and timeout policy.
     pub tools: ToolPolicyConfig,
     /// Post-edit verification pipeline settings.
@@ -120,7 +121,7 @@ impl WispConfig {
             roles: RolesConfig::default(),
             model_endpoints: BTreeMap::new(),
             role_keys: RoleKeys::default(),
-            advisor: None,
+            assistant: None,
             tools: ToolPolicyConfig::default(),
             verify: VerifyConfig::default(),
             ide: IdeConfig::default(),
@@ -433,7 +434,7 @@ impl WispConfig {
     pub fn role_model_key(&self, role: &str) -> Option<&str> {
         match role {
             "main" => self.role_keys.main.as_deref(),
-            _ => self.advisor.as_ref().map(|a| a.model_key.as_str()),
+            _ => self.assistant.as_ref().map(|a| a.model_key.as_str()),
         }
     }
 
@@ -460,16 +461,16 @@ impl WispConfig {
                 if let Some(main_key) = self.role_keys.main.as_deref() {
                     Self::check_assistant_server(main_key, &self.backend, key, &ep)?;
                 }
-                match self.advisor.as_mut() {
+                match self.assistant.as_mut() {
                     Some(a) => {
                         a.backend = ep;
                         a.model_key = key.to_string();
                         // The daemon keeps the switched model loaded; no per-call start/stop.
                         a.after = None;
                     }
-                    None => self.advisor = Some(AdvisorConfig::with_defaults(key, ep)),
+                    None => self.assistant = Some(AssistantConfig::with_defaults(key, ep)),
                 }
-                self.role_keys.advisor = Some(key.to_string());
+                self.role_keys.assistant = Some(key.to_string());
             }
             other => {
                 return Err(ConfigError::Invalid(format!(
@@ -562,7 +563,7 @@ mod tests {
             Some("http://127.0.0.1/qwen3.5-27b-q4")
         );
 
-        assert!(cfg.advisor.is_none());
+        assert!(cfg.assistant.is_none());
         cfg.bind_role_model("assistant", "qwen3.5-9b-q4")?;
         assert_eq!(cfg.role_model_key("assistant"), Some("qwen3.5-9b-q4"));
         assert!(cfg.bind_role_model("fast", "qwen3.5-9b-q4").is_err());

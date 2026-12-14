@@ -264,9 +264,8 @@ pub(crate) struct ConfigRoleView {
 #[derive(Debug, Serialize)]
 pub(crate) struct ConfigRolesView {
     pub(crate) main: ConfigRoleView,
-    /// `roles.assistant` (older name `advisor`).
-    #[serde(rename = "assistant")]
-    pub(crate) advisor: Option<ConfigRoleView>,
+    /// `roles.assistant`.
+    pub(crate) assistant: Option<ConfigRoleView>,
     /// Lua-defined roles (`roles.<name>`), by name.
     pub(crate) custom: std::collections::BTreeMap<String, ConfigRoleView>,
 }

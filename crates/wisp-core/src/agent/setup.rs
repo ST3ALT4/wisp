@@ -12,7 +12,7 @@ use wisp_proto::{
     AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorSnapshot, HostCapabilities, RunRequest,
 };
 
-use super::advisor::{Advisor, assistant_tool_schema};
+use super::assistant::{Assistant, assistant_tool_schema};
 use super::verify::{SdkDrain, build_suffix, call_hook_draining};
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
@@ -24,7 +24,7 @@ use crate::context::prefix::{DEFAULT_AGENT_SYSTEM_PROMPT, PrefixManager};
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, InferenceProvider};
 use crate::lua_bridge::CoreSdkBridge;
-use crate::routing::RoleRegistry;
+use crate::routing::{InferenceGates, RoleRegistry, gate_for, threads_for};
 use crate::store::ChatTurn;
 use crate::tools::{ToolExecutor, build_tool_executor, tool_schemas_filtered};
 
@@ -42,7 +42,7 @@ pub(super) struct PreparedSession {
     /// `RunRequest.child_lifeline`: overrides every role's lifeline for this run.
     pub(super) lifeline_override: Option<ChildLifelinePolicy>,
     pub(super) max_steps: u32,
-    pub(super) advisor: Option<Advisor>,
+    pub(super) assistant: Option<Assistant>,
     pub(super) verify_fail_streak: u32,
     pub(super) initial_language_id: Option<String>,
     pub(super) log_events: Vec<AgentEvent>,
@@ -66,7 +66,9 @@ pub(super) struct PrepareSessionParams<'a> {
     pub(super) profile: &'a AdaptiveProfile,
     pub(super) harness_cpus: &'a [usize],
     pub(super) roles: Arc<RoleRegistry>,
-    pub(super) advisor_provider: Option<Arc<dyn InferenceProvider>>,
+    pub(super) assistant_provider: Option<Arc<dyn InferenceProvider>>,
+    /// Daemon-wide core permits; the assistant waits on the one its server runs on.
+    pub(super) gates: &'a InferenceGates,
     pub(super) lua_worker: Option<&'a Arc<LuaWorker>>,
     pub(super) ide: Arc<Mutex<Option<DynIdeBridge>>>,
     pub(super) child_manager: Arc<ChildLifecycleManager>,
@@ -94,7 +96,8 @@ where
         profile,
         harness_cpus,
         roles,
-        advisor_provider,
+        assistant_provider,
+        gates,
         lua_worker,
         ide,
         child_manager,
@@ -104,14 +107,24 @@ where
         edit_journal,
     } = params;
 
-    let advisor = match (config.advisor.as_ref(), advisor_provider) {
+    let assistant = match (config.assistant.as_ref(), assistant_provider) {
         (Some(acfg), Some(provider)) => {
             let shares_main = config.role_keys.main.as_deref() == Some(acfg.model_key.as_str());
-            Some(Advisor::new(
+            // On main's server it waits on main's cores; otherwise on wherever its own runs.
+            let (threads, gate) = if shares_main {
+                (profile.inference_threads, Some(Arc::clone(&gates.main)))
+            } else {
+                (
+                    threads_for(&acfg.backend, profile),
+                    gate_for(&acfg.backend, gates),
+                )
+            };
+            Some(Assistant::new(
                 acfg.clone(),
                 provider,
                 shares_main,
-                profile.inference_threads,
+                threads,
+                gate,
             ))
         }
         _ => None,
@@ -136,11 +149,11 @@ where
             _ => true,
         });
     }
-    if advisor.as_ref().is_some_and(Advisor::on_ask) {
+    if assistant.as_ref().is_some_and(Assistant::on_ask) {
         tools.push(assistant_tool_schema(
-            advisor
+            assistant
                 .as_ref()
-                .map_or(wisp_proto::WorksAs::Thinker, Advisor::works_as),
+                .map_or(wisp_proto::WorksAs::Thinker, Assistant::works_as),
         ));
     }
     let mut lua_tool_names = BTreeSet::new();
@@ -336,7 +349,7 @@ where
         sdk_rx,
         lifeline_override: req.child_lifeline,
         max_steps,
-        advisor,
+        assistant,
         verify_fail_streak: 0,
         initial_language_id,
         log_events,

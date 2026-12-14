@@ -268,17 +268,17 @@ pub struct LuaRoleSpec {
     pub keep_thinking: Option<bool>,
 }
 
-/// Bigger model consulted by `roles.main` (`roles.advisor`).
+/// Bigger model consulted by `roles.main` (`roles.assistant`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LuaAdvisorRole {
+pub struct LuaAssistantRole {
     /// Key of the `models` entry.
     pub model: Option<String>,
     /// When to call it: `"ask"` (main gets an `ask_assistant` / `delegate` tool) and/or `"stuck"` (after
     /// repeated failed fixes). Default both. Older spelling: `on`.
     #[serde(default, alias = "on", deserialize_with = "deserialize_opt_lua_list")]
     pub when: Option<Vec<String>>,
-    /// What happens to the advisor's model after each consultation: `"unload"`, `"keep_warm"`,
+    /// What happens to the assistant's model after each call: `"unload"`, `"keep_warm"`,
     /// or `"keep"`. Unset: loaded when the daemon starts and kept.
     pub after: Option<String>,
     /// Seconds to stay loaded when `after = "keep_warm"` (default 30).
@@ -290,7 +290,7 @@ pub struct LuaAdvisorRole {
     pub max_calls: Option<u32>,
     /// Advice length cap in tokens (default 512).
     pub max_tokens: Option<u32>,
-    /// Advisor reasoning effort (`"off"`, `"low"`, `"high"`; default `"high"`).
+    /// Assistant reasoning effort (`"off"`, `"low"`, `"high"`; default `"high"`).
     pub reasoning: Option<String>,
     /// Transcript token budget sent per consultation (default 4096).
     pub context_tokens: Option<u32>,
@@ -602,7 +602,7 @@ pub struct LuaConfigOverrides {
     /// What to load, by key. Kept raw so the mapper can give precise errors.
     #[serde(default)]
     pub models: BTreeMap<String, serde_json::Value>,
-    /// Who does what: `main` (required), `advisor`, and any custom roles.
+    /// Who does what: `main` (required), `assistant`, and any custom roles.
     /// Values are a model key string or a table; kept raw for precise errors.
     #[serde(default)]
     pub roles: BTreeMap<String, serde_json::Value>,
@@ -731,7 +731,7 @@ mod tests {
             },
             "roles": {
                 "main": "small",
-                "advisor": { "model": "big", "on": ["ask"] }
+                "assistant": { "model": "big", "on": ["ask"] }
             },
             "resources": { "harness_cpus": {} },
             "tools": { "max_tools": 4, "disabled": {}, "find_ignore": [".git", "target"] },

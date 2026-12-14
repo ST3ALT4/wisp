@@ -254,7 +254,7 @@ fn parse_role_model(raw: &str) -> Result<(String, String), String> {
         .split_once('=')
         .ok_or_else(|| format!("expected ROLE=MODEL (e.g. main=27b), got `{raw}`"))?;
     let role = role.trim().to_ascii_lowercase();
-    if !matches!(role.as_str(), "main" | "assistant" | "advisor") {
+    if !matches!(role.as_str(), "main" | "assistant") {
         return Err(format!(
             "role `{role}` cannot be switched (use main or assistant)"
         ));
