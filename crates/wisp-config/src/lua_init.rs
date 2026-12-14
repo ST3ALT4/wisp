@@ -232,7 +232,7 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
                 escape_lua_string(&r)
             );
             out.push_str(
-                "    -- assistant = { model = \"<another model>\", works_as = \"thinker\", after = \"unload\" },  -- or \"worker\"\n  },\n",
+                "    -- assistant = { model = \"<another model>\", works_as = \"thinker\", when = { \"ask\", \"stuck\" }, after = \"unload\" },\n    --   (works_as = \"worker\": main hands it tasks; use when = { \"ask\" })\n  },\n",
             );
         }
         None => out.push_str("  -- roles = { main = \"main\" },\n"),
