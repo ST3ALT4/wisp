@@ -13,10 +13,14 @@ use serde_json::Value;
 use crate::config::{LlamaServerConfig, SpeculativeConfig, WispConfig};
 use crate::error::CoreError;
 use crate::inference::llamacpp::{
-    ServerPlacement, build_llama_server_argv, cpu_mask_hex, resolve_placement,
+    ServerPlacement, build_llama_server_argv, choose_draft_device, cpu_mask_hex, probe_devices,
+    resolve_placement,
 };
 use crate::inference::local_http::LocalHttpClient;
 use crate::sysprobe::probe_host_for_config;
+
+/// Bench label suffix for a draft model offloaded to a detected GPU (`draft-simple@gpu`).
+pub const GPU_SUFFIX: &str = "@gpu";
 
 /// Speculation types tried when no draft model is configured (they need no extra RAM).
 const NGRAM_SPECS: &[&str] = &["none", "ngram-simple", "ngram-mod", "ngram-cache"];
@@ -119,6 +123,8 @@ pub struct BenchReport {
     pub best_threads_batch: Option<usize>,
     /// Suggested speculative type (`None` = keep it off).
     pub best_spec: Option<String>,
+    /// GPU the draft model was also tried on (`None` = no draft, or no device it fits on).
+    pub draft_device: Option<String>,
     /// Ready-to-paste Lua fields for `models.<key>`.
     pub snippet: String,
 }
@@ -228,12 +234,16 @@ pub fn pick_winners(
 }
 
 /// Render the Lua fields to paste into `models.<key>`.
+///
+/// `spec` may be `draft-simple@gpu` (the draft offloaded to `gpu`). When a GPU was tried (`gpu`
+/// set) and the CPU draft won, the snippet says `gpu = "off"` so wisp keeps it on the CPU.
 #[must_use]
 pub fn render_snippet(
     threads: Option<usize>,
     threads_batch: Option<usize>,
     spec: Option<&str>,
     draft: Option<&str>,
+    gpu: Option<&str>,
 ) -> String {
     let mut fields = Vec::new();
     if let Some(t) = threads {
@@ -242,11 +252,25 @@ pub fn render_snippet(
     if let Some(tb) = threads_batch {
         fields.push(format!("threads_batch = {tb}"));
     }
-    match (spec, draft) {
-        (Some(s), Some(d)) if s.starts_with("draft") => fields.push(format!(
-            "speculative = {{ type = \"{s}\", draft = \"{}\" }}",
-            d.replace('\\', "\\\\").replace('"', "\\\"")
-        )),
+    let (kind, on_gpu) = match spec {
+        Some(s) => match s.strip_suffix(GPU_SUFFIX) {
+            Some(k) => (Some(k), true),
+            None => (Some(s), false),
+        },
+        None => (None, false),
+    };
+    match (kind, draft) {
+        (Some(s), Some(d)) if s.starts_with("draft") => {
+            let gpu_field = match (on_gpu, gpu) {
+                (true, Some(dev)) => format!(", gpu = \"{dev}\""),
+                (false, Some(_)) => ", gpu = \"off\"".to_string(),
+                _ => String::new(),
+            };
+            fields.push(format!(
+                "speculative = {{ type = \"{s}\", draft = \"{}\"{gpu_field} }}",
+                d.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
+        }
         (Some(s), _) => fields.push(format!("speculative = {{ type = \"{s}\" }}")),
         (None, _) => {}
     }
@@ -326,26 +350,52 @@ pub async fn run_bench(
         });
     }
 
-    // 2. Speculation A/B.
+    // 2. Speculation A/B (a draft model on the CPU, and on a detected GPU it fits on).
     let draft = llama.speculative.as_ref().and_then(|s| s.draft.clone());
+    let draft_device = match draft.as_deref() {
+        Some(path) => {
+            let bin = llama.bin.clone();
+            let devices = tokio::task::spawn_blocking(move || probe_devices(&bin))
+                .await
+                .map_err(|e| CoreError::Internal(format!("GPU device probe failed: {e}")))?;
+            let draft_mib = std::fs::metadata(path).map_or(0, |m| m.len() / (1024 * 1024));
+            choose_draft_device(None, &devices, draft_mib)?
+        }
+        None => None,
+    };
+    let gpu_label = format!("draft-simple{GPU_SUFFIX}");
     let mut specs: Vec<&str> = NGRAM_SPECS.to_vec();
     if draft.is_some() {
         specs.push("draft-simple");
+        if draft_device.is_some() {
+            specs.push(&gpu_label);
+        }
     }
     let mut spec = Vec::new();
     for s in specs {
-        progress(&format!("llama-server --spec-type {s}"));
+        let on_gpu = s.ends_with(GPU_SUFFIX);
+        let kind = s.trim_end_matches(GPU_SUFFIX);
+        match (on_gpu, draft_device.as_deref()) {
+            (true, Some(dev)) => {
+                progress(&format!("llama-server --spec-type {kind} (draft on {dev})"))
+            }
+            _ => progress(&format!("llama-server --spec-type {kind}")),
+        }
         let mut cfg = llama.clone();
         cfg.speculative = Some(SpeculativeConfig {
-            kind: Some(s.to_string()),
-            draft: if s.starts_with("draft") {
+            kind: Some(kind.to_string()),
+            draft: if kind.starts_with("draft") {
                 draft.clone()
             } else {
                 None
             },
             ..llama.speculative.clone().unwrap_or_default()
         });
-        let mut res = match run_spec_trial(&cfg, &placement, &key, opts).await {
+        let trial_place = ServerPlacement {
+            draft_device: if on_gpu { draft_device.clone() } else { None },
+            ..placement.clone()
+        };
+        let mut res = match run_spec_trial(&cfg, &trial_place, &key, opts).await {
             Ok(r) => r,
             Err(e) => SpecResult {
                 spec: String::new(),
@@ -366,6 +416,7 @@ pub async fn run_bench(
         best_threads_batch,
         best_spec.as_deref(),
         draft.as_deref(),
+        draft_device.as_deref(),
     );
     Ok(BenchReport {
         model_key: key,
@@ -375,6 +426,7 @@ pub async fn run_bench(
         best_threads,
         best_threads_batch,
         best_spec,
+        draft_device,
         snippet,
     })
 }
@@ -598,12 +650,34 @@ not json"#;
         assert_eq!(s, None);
 
         assert_eq!(
-            render_snippet(Some(5), Some(14), Some("ngram-mod"), None),
+            render_snippet(Some(5), Some(14), Some("ngram-mod"), None, None),
             r#"threads = 5, threads_batch = 14, speculative = { type = "ngram-mod" }"#
         );
         assert_eq!(
-            render_snippet(Some(6), None, Some("draft-simple"), Some("/m/d.gguf")),
+            render_snippet(Some(6), None, Some("draft-simple"), Some("/m/d.gguf"), None),
             r#"threads = 6, speculative = { type = "draft-simple", draft = "/m/d.gguf" }"#
+        );
+        // The draft on the GPU won: say which device.
+        assert_eq!(
+            render_snippet(
+                Some(6),
+                None,
+                Some("draft-simple@gpu"),
+                Some("/m/d.gguf"),
+                Some("Vulkan0")
+            ),
+            r#"threads = 6, speculative = { type = "draft-simple", draft = "/m/d.gguf", gpu = "Vulkan0" }"#
+        );
+        // A GPU was tried but the CPU draft won: keep it off the GPU.
+        assert_eq!(
+            render_snippet(
+                Some(6),
+                None,
+                Some("draft-simple"),
+                Some("/m/d.gguf"),
+                Some("Vulkan0")
+            ),
+            r#"threads = 6, speculative = { type = "draft-simple", draft = "/m/d.gguf", gpu = "off" }"#
         );
     }
 }
