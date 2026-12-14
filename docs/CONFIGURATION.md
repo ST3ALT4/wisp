@@ -125,7 +125,7 @@ Optional. An entry with only tuning fields (no `file`, `name` or `backend`) tune
 | Field | Meaning |
 | :--- | :--- |
 | `ctx`, `threads`, `threads_batch` | `-c`, `-t` (decode), `-tb` (prefill). Defaults come from the machine and CPU topology. |
-| `speculative` | `{ type, draft, max, min, p_min, threads }`. `type`: `ngram-mod`, `ngram-simple`, `ngram-cache` (no extra RAM) or `draft-simple` (needs `draft`). |
+| `speculative` | `{ type, draft, max, min, p_min, threads, gpu }`. `type`: `ngram-mod`, `ngram-simple`, `ngram-cache` (no extra RAM) or `draft-simple` (needs `draft`). `gpu` places the draft model: `"auto"` (default; the first device `llama-server --list-devices` reports with room for it, e.g. an integrated GPU on a Vulkan build, else the CPU), `"off"` (CPU), or a device id (`"Vulkan0"`). Main always stays on the pinned CPU cores (`-ngl 0`). If the server fails to start with the draft on a GPU, wisp retries once with it on the CPU. `wisp server bench` tries both and prints the winner. |
 | `preload` | Start with the daemon. Default: no. No model loads at boot unless Lua sets `preload = true` on it; otherwise it starts on demand when first used. |
 | `placement` | `"main"` (default) or `"side"`: a side model gets a reserved core so it can run next to main |
 | `supports_tools` | Model handles tool calls (default `true`) |
