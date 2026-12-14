@@ -23,7 +23,7 @@ use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, pre_serializ
 use crate::lua_bridge::{apply_lua_state, build_lua_runtime_config};
 use crate::routing::InferenceGates;
 use crate::store::EventStore;
-use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config, resolve_harness_cpus};
+use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config};
 use crate::tools::tool_schemas;
 
 /// Maximum concurrent client socket connections accepted by `wispd`.
@@ -81,9 +81,7 @@ impl DaemonRuntime {
         store: EventStore,
         socket_path: PathBuf,
     ) -> Self {
-        let host = probe_host_for_config(&config);
-        let harness_cpus = resolve_harness_cpus(&host, &config);
-        let lua_cfg = build_lua_runtime_config(&config, None, &harness_cpus, true);
+        let lua_cfg = build_lua_runtime_config(&config, None, true);
         let lua_worker = Arc::new(LuaWorker::new(lua_cfg));
         Self {
             config: RwLock::new(config),
@@ -418,7 +416,6 @@ impl DaemonRuntime {
         &self,
         cwd: &Path,
         cfg: &mut WispConfig,
-        harness_cpus: &[usize],
     ) -> Result<Arc<LuaWorker>, CoreError> {
         let ws_init = cwd.join(".wisp").join("init.lua");
         if !ws_init.is_file() {
@@ -444,7 +441,7 @@ impl DaemonRuntime {
             }
         }
 
-        let lua_cfg = build_lua_runtime_config(cfg, Some(cwd), harness_cpus, true);
+        let lua_cfg = build_lua_runtime_config(cfg, Some(cwd), true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
         let state = worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))

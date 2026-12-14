@@ -340,7 +340,7 @@ async fn handle_run(
     let host = probe_host_for_config(&cfg);
     let harness_cpus = resolve_harness_cpus(&host, &cfg);
     let lua_worker = rt
-        .resolve_lua_worker_for_cwd(Path::new(&run_req.cwd), &mut cfg, &harness_cpus)
+        .resolve_lua_worker_for_cwd(Path::new(&run_req.cwd), &mut cfg)
         .await?;
     let role_overrides = std::mem::take(&mut run_req.roles);
     let roles = setup_roles(rt, &mut cfg, &role_overrides, &mut run_req.model_override).await?;

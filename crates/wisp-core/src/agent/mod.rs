@@ -896,7 +896,7 @@ mod tests {
             cfg.verify.lsp_diagnostics = false;
             cfg.verify.command = Some("false".to_string());
             cfg.sandbox.init_path = Some(init_lua);
-            let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+            let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, true);
             let worker = Arc::new(LuaWorker::new(lua_cfg));
             worker.load_configured_scripts().await?;
             let req = RunRequest {
@@ -1075,7 +1075,7 @@ wisp.register_harness("lua_editor", {
 
         let mut cfg = WispConfig::default();
         cfg.sandbox.init_path = Some(init_lua);
-        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
         let _ = worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
@@ -1164,7 +1164,7 @@ wisp.register_harness("lua_editor", {
         let mut cfg = WispConfig::default();
         cfg.sandbox.init_path = Some(init_lua);
         cfg.verify.auto_verify = false;
-        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
         let state = worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
@@ -1294,7 +1294,7 @@ wisp.register_harness("writer", {
         cfg.sandbox.init_path = Some(init_lua);
 
         for allow in [false, true] {
-            let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+            let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, true);
             let worker = Arc::new(LuaWorker::new(lua_cfg));
             let _ = worker
                 .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
@@ -1384,7 +1384,7 @@ end)
 
         let mut cfg = WispConfig::default();
         cfg.sandbox.init_path = Some(init_lua);
-        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
         let state = worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
@@ -1454,7 +1454,7 @@ end)
         init_lua: std::path::PathBuf,
     ) -> Result<Arc<LuaWorker>, Box<dyn std::error::Error>> {
         cfg.sandbox.init_path = Some(init_lua);
-        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(cfg, None, &[], true);
+        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(cfg, None, true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
         let state = worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
@@ -2101,7 +2101,7 @@ end)
 
         let mut cfg = WispConfig::default();
         cfg.sandbox.init_path = Some(init_lua);
-        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], true);
+        let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
         let state = worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))

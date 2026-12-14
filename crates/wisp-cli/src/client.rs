@@ -41,7 +41,7 @@ pub(crate) fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtim
 /// A broken or unloadable config is reported once on stderr (defaults stay in effect)
 /// instead of being silently ignored.
 pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
-    let lua_cfg = build_lua_runtime_config(config, None, &[], false);
+    let lua_cfg = build_lua_runtime_config(config, None, false);
     let worker = LuaWorker::new(lua_cfg);
     let applied = worker
         .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))

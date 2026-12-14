@@ -16,12 +16,11 @@ use crate::error::CoreError;
 use crate::lua_bridge::roles::resolve_roles;
 use crate::lua_bridge::simple::desugar;
 
-/// Build a [`LuaRuntimeConfig`] from [`WispConfig`], optional `cwd`, and pinned harness CPUs.
+/// Build a [`LuaRuntimeConfig`] from [`WispConfig`] and an optional `cwd`.
 #[must_use]
 pub fn build_lua_runtime_config(
     config: &WispConfig,
     cwd: Option<&Path>,
-    harness_cpus: &[usize],
     allow_all_tools: bool,
 ) -> LuaRuntimeConfig {
     let user_init_path = config.sandbox.init_path.clone().or_else(|| {
@@ -59,7 +58,6 @@ pub fn build_lua_runtime_config(
         max_instructions_per_hook: config.sandbox.max_instructions_per_hook,
         max_memory_kib: config.sandbox.max_memory_kib,
         capabilities,
-        harness_cpus: harness_cpus.to_vec(),
     }
 }
 

@@ -28,8 +28,6 @@ pub struct LuaRuntimeConfig {
     pub max_memory_kib: usize,
     /// Granted sandbox permissions.
     pub capabilities: CapabilitySet,
-    /// Logical CPU IDs assigned to pin the LuaJIT worker (`harness_cpu_ids`).
-    pub harness_cpus: Vec<usize>,
 }
 
 impl Default for LuaRuntimeConfig {
@@ -41,7 +39,6 @@ impl Default for LuaRuntimeConfig {
             max_instructions_per_hook: DEFAULT_MAX_INSTRUCTIONS_PER_HOOK,
             max_memory_kib: DEFAULT_MAX_MEMORY_KIB,
             capabilities: crate::runtime::default_worker_capabilities(),
-            harness_cpus: Vec::new(),
         }
     }
 }
