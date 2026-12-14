@@ -164,24 +164,13 @@ impl RoleRegistry {
                             p
                         }
                     };
-                    let threads = if ep.llama.side {
-                        profile.side_threads
-                    } else {
-                        ep.llama.threads.unwrap_or(profile.inference_threads)
-                    };
                     let on_demand = ep.is_wisp_managed().then(|| ep.clone());
-                    // A server wisp runs here competes for local cores; remote ones do not.
-                    let gate = match (ep.is_wisp_managed(), ep.llama.side) {
-                        (true, true) => Some(Arc::clone(&gates.side)),
-                        (true, false) => Some(Arc::clone(&gates.main)),
-                        (false, _) => None,
-                    };
                     (
                         provider,
-                        threads.max(1),
+                        threads_for(ep, profile),
                         config.roles.child_slot,
                         on_demand,
-                        gate,
+                        gate_for(ep, gates),
                     )
                 }
             };
@@ -276,6 +265,26 @@ impl RoleRegistry {
     }
 }
 
+/// Permit a model on its own endpoint waits for: a server wisp runs here competes for local
+/// cores (side or main), a remote one does not.
+pub(crate) fn gate_for(ep: &BackendConfig, gates: &InferenceGates) -> Option<Arc<Semaphore>> {
+    match (ep.is_wisp_managed(), ep.llama.side) {
+        (true, true) => Some(Arc::clone(&gates.side)),
+        (true, false) => Some(Arc::clone(&gates.main)),
+        (false, _) => None,
+    }
+}
+
+/// CPU threads hint for a model on its own endpoint (side placement gets the side cores).
+pub(crate) fn threads_for(ep: &BackendConfig, profile: &AdaptiveProfile) -> usize {
+    let threads = if ep.llama.side {
+        profile.side_threads
+    } else {
+        ep.llama.threads.unwrap_or(profile.inference_threads)
+    };
+    threads.max(1)
+}
+
 /// Default reasoning effort: explicit override, then the role's setting, then `high` once
 /// verification has failed twice, otherwise `low`. Lua `on_route` can override any of it.
 #[must_use]
@@ -327,6 +336,37 @@ mod tests {
         assert_eq!(default_effort(None, Some(Off), 5), Off);
         assert_eq!(default_effort(None, None, 2), High);
         assert_eq!(default_effort(None, None, 0), Low);
+    }
+
+    #[test]
+    fn own_endpoints_wait_on_the_cores_they_run_on() -> Result<(), Box<dyn std::error::Error>> {
+        let gates = InferenceGates::default();
+        let mut ep = BackendConfig::primary_default();
+        ep.url = None;
+        ep.llama.model = Some("/m/a.gguf".to_string());
+        assert!(ep.is_wisp_managed());
+
+        ep.llama.side = true;
+        let side = gate_for(&ep, &gates).ok_or("side gate")?;
+        assert!(Arc::ptr_eq(&side, &gates.side));
+        assert_eq!(threads_for(&ep, &profile()), 2);
+
+        ep.llama.side = false;
+        ep.llama.threads = Some(4);
+        let main = gate_for(&ep, &gates).ok_or("main gate")?;
+        assert!(Arc::ptr_eq(&main, &gates.main));
+        assert_eq!(threads_for(&ep, &profile()), 4);
+
+        // A server wisp does not run (another machine, an OpenAI-compatible API) needs no permit.
+        let mut remote = BackendConfig::primary_default();
+        remote.kind = BackendKind::OpenAi;
+        remote.url = Some("http://100.64.0.12:8000/v1".to_string());
+        assert!(!remote.is_wisp_managed());
+        assert!(
+            gate_for(&remote, &gates).is_none(),
+            "remote servers use no local cores"
+        );
+        Ok(())
     }
 
     #[test]
