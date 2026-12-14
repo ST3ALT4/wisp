@@ -236,11 +236,11 @@ These still work, so existing configs keep running:
 | `modes = { eco = { max_ctx_cap = … } }` | `machine = { preset = "eco", max_ctx = … }` |
 | `lifeline = "free_immediately" / "idle_ttl" / "wait_for_user"` | `after = "unload" / "keep_warm" / "keep"` |
 | `idle_ttl_secs` | `keep_warm_secs` |
-| `roles.advisor = { … }` | `roles.assistant = { … }` (a thinker) |
-| advisor `on = { … }` | `when = { … }` |
-| `wisp.on("on_advice", …)` | `wisp.on("on_assistant", …)` |
+| assistant `on = { … }` | `when = { … }` |
 
 `machine` cannot be combined with `profile` or `resources`.
+
+Removed: `roles.advisor` and `wisp.on("on_advice", …)` now fail with a "renamed" error; use `roles.assistant` (`works_as = "thinker"`) and `wisp.on("on_assistant", …)`. Main is only offered `ask_assistant` / `delegate`.
 
 ### Supported Backends & Transports
 - **`llama_cpp`**: Local or remote `llama-server`. Without `url`, wisp manages one hardware-pinned `llama-server` per model (`wisp server cmd|start|stop|bench [MODEL]`).

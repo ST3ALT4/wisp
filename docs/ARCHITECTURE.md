@@ -57,7 +57,7 @@ At daemon startup and before each session turn, `wisp-sysprobe` computes an [`Ad
 
 wisp's defining feature is that the harness is programmable end to end. Rust supplies the mechanisms (providers, KV slots, CPU placement, on-demand servers, lifelines, compaction, the tool loop); Lua decides how to use them.
 
-- **Roles (`routing.rs` `RoleRegistry`):** `main`, `advisor` and every custom role resolve to a provider built from *their own* model's backend. Roles on main's server share main's provider and inference semaphore; other servers get their own cached provider. There is no built-in "fast" tier: `fast` is just a custom role.
+- **Roles (`routing.rs` `RoleRegistry`):** `main`, `assistant` and every custom role resolve to a provider built from *their own* model's backend. Roles on main's server share main's provider and inference semaphore; other servers get their own cached provider and wait on the permit of the cores they run on (`routing::gate_for`: main, side, or none for a remote server). The assistant uses the same rule. There is no built-in "fast" tier: `fast` is just a custom role.
 - **Default route:** every turn runs on `main`. Reasoning effort is the explicit override, else the role's `reasoning_effort`, else `high` after two failed repairs, else `low`.
 - **`on_route`:** sees `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, ... }` and may return `{ role, model, reasoning_effort, sampling, lifeline }`. Keyword routing or model triage are a few lines of Lua; see [`examples/router.lua`](examples/router.lua).
 - **`on_verify_fail`:** the thinker assistant is consulted after two failed verifications in a row (`roles.assistant.on` with `"stuck"`); returning `{ consult = true|false, question? }` forces or skips that.

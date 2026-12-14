@@ -1,6 +1,6 @@
 # `wisp` CLI Reference
 
-The CLI is deliberately small. Each command prints a short human view; `--json` prints every field. Anything beyond that, such as telemetry footers, routing notes, or child-model chatter, is rendered by your Lua config (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)). Behaviour such as roles, the advisor, reasoning effort, and child lifelines is set in `init.lua`, not with flags.
+The CLI is deliberately small. Each command prints a short human view; `--json` prints every field. Anything beyond that, such as telemetry footers, routing notes, or child-model chatter, is rendered by your Lua config (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)). Behaviour such as roles, the assistant, reasoning effort, and child lifelines is set in `init.lua`, not with flags.
 
 ```
 wisp ask       Ask a one-shot question (pipe context in on stdin)
@@ -66,7 +66,7 @@ wisp run --auto-approve --max-steps 6 "Add unit tests for parse_config"
 wisp run --harness quick_ask "Summarize README.md"
 ```
 
-Models, roles (`main`, `advisor`, custom roles), routing and reasoning are configured in `init.lua`.
+Models, roles (`main`, `assistant`, custom roles), routing and reasoning are configured in `init.lua`.
 
 ---
 
