@@ -242,8 +242,41 @@ mod tests {
             backend_error: None,
             models,
             profile,
+            kv_prefix: Some(wisp_proto::KvPrefixStatus {
+                state: wisp_proto::KvPrefixState::Warm,
+                age_secs: 840,
+                tokens: 1212,
+                eta_secs: None,
+                last_cold: Some("memory pressure".to_string()),
+            }),
         };
         (cfg, report)
+    }
+
+    #[test]
+    fn kv_prefix_line_says_warm_warming_or_why_cold() {
+        use wisp_proto::{KvPrefixState, KvPrefixStatus};
+        let ui = UiContext::with_dims(100, false, true);
+        let mut kv = KvPrefixStatus {
+            state: KvPrefixState::Warm,
+            age_secs: 840,
+            tokens: 1212,
+            eta_secs: None,
+            last_cold: Some("not warmed yet".to_string()),
+        };
+        assert_eq!(ui.kv_prefix_text(&kv), "warm · 1,212 tok · 14m");
+        kv.last_cold = Some("memory pressure".to_string());
+        assert_eq!(
+            ui.kv_prefix_text(&kv),
+            "warm · 1,212 tok · 14m · last cold: memory pressure"
+        );
+        kv.state = KvPrefixState::Warming;
+        kv.eta_secs = Some(12);
+        assert_eq!(ui.kv_prefix_text(&kv), "warming · ~12s left");
+        kv.state = KvPrefixState::Cold;
+        assert_eq!(ui.kv_prefix_text(&kv), "cold (memory pressure)");
+        let (cfg, report) = sample_doctor();
+        assert!(ui.render_doctor(&cfg, &report).contains("kv prefix"));
     }
 
     #[test]
@@ -288,6 +321,7 @@ mod tests {
                 uptime_secs: 42,
                 host: report.host.clone(),
                 profile: report.profile.clone(),
+                kv_prefix: None,
             }),
         };
         let reload = ReloadReport {

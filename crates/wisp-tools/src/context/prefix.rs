@@ -113,6 +113,19 @@ impl PrefixManager {
         self.primary_slot
     }
 
+    /// Hash of the bytes this prefix sends (system prompt + tool schemas), stable within a process.
+    ///
+    /// Two prefixes with the same fingerprint share their KV cache; the daemon uses it to tell
+    /// whether main's slot already holds the prefix a session is about to send.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.system_prompt.hash(&mut h);
+        self.tools_raw_json.as_ref().map(|r| r.get()).hash(&mut h);
+        h.finish()
+    }
+
     /// Build the initial turn messages without mutating the static prefix.
     #[must_use]
     pub fn build_initial_messages(

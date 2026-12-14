@@ -2,6 +2,7 @@
 
 mod assistant;
 mod setup;
+pub(crate) use setup::{PrefixInputs, assistant_tool_for, build_main_prefix, prefix_key};
 mod step;
 mod tools_dispatch;
 mod verify;
@@ -76,6 +77,9 @@ pub struct AgentRunResult {
     pub log_events: Vec<AgentEvent>,
     /// The chat after this run (earlier turns, this prompt, and the answer), to save and continue.
     pub chat: Vec<ChatTurn>,
+    /// Key of the prefix this run left in main's KV slot (`None` when no step ran on main's
+    /// server). See `setup::prefix_key`.
+    pub main_prefix: Option<u64>,
 }
 
 /// Execute either a custom Lua harness (`--harness`) or the built-in CPU-first Rust agent loop.
@@ -208,6 +212,7 @@ where
             final_stats: out.final_stats,
             log_events: out.log_events,
             chat: chat_after(prior_chat, &req.prompt, None),
+            main_prefix: None,
         });
     }
 
@@ -260,6 +265,7 @@ where
     let mut last_role: Option<String> = None;
     let mut steps_taken = 0u32;
     let mut finished = false;
+    let mut main_used = false;
 
     for step in 1..=sess.max_steps {
         steps_taken = step;
@@ -324,6 +330,7 @@ where
                 other => break other?,
             }
         };
+        main_used |= sess.roles.get(&role).is_some_and(|r| r.on_main_server);
 
         if let Some(ref st) = collected.stats {
             sess.budgeter
@@ -473,6 +480,8 @@ where
         final_stats,
         log_events: sess.log_events,
         chat,
+        main_prefix: main_used
+            .then(|| setup::prefix_key(&sess.prefix, &sess.roles.main().model, config)),
     })
 }
 

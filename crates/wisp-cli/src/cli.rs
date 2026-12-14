@@ -97,6 +97,20 @@ pub(crate) enum Commands {
         #[arg(long)]
         no_daemon: bool,
     },
+    /// Prefill main's prompt cache for this directory so the first reply starts fast.
+    ///
+    /// Returns at once; the warm-up runs in the daemon. A message sent meanwhile waits for it.
+    Warm {
+        /// Only report whether the cache is warm.
+        #[arg(long)]
+        status: bool,
+        /// Warm the tool list of plan mode.
+        #[arg(long)]
+        plan: bool,
+        /// The role overrides your runs use: `main=<model>` (repeatable). Never switches models.
+        #[arg(long = "role", value_name = "ROLE=MODEL", value_parser = parse_role_model)]
+        roles: Vec<(String, String)>,
+    },
     /// Create, show, or locate the config.
     Config {
         #[command(subcommand)]

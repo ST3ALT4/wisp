@@ -152,6 +152,8 @@ Roles, routing, role-server lifelines and reasoning effort live in `init.lua`, n
 ```bash
 wisp status                       # daemon up? which child models are loaded?
 wisp status --release             # unload child models now
+wisp warm                         # prefill main's prompt cache for this dir (first reply starts fast)
+wisp warm --status                # cold / warming / warm, and why it was last cold
 wisp daemon reload                # re-read init.lua + lua/*.lua
 wisp daemon stop
 wisp sessions --limit 10          # recent sessions

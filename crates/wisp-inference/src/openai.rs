@@ -159,16 +159,16 @@ impl InferenceProvider for OpenAiProvider {
         ))
     }
 
-    async fn warmup(&self, req: ChatRequest) -> Result<(), InferenceError> {
+    async fn warmup(&self, req: ChatRequest) -> Result<Option<u32>, InferenceError> {
         let body_bytes = {
             let payload = build_openai_payload(&req, &self.opts.capabilities, false, Some(1));
             serde_json::to_vec(&payload)?
         };
-        let _ = self
+        let reply = self
             .client
-            .post_json_bytes(&self.opts.chat_path, &body_bytes, Duration::from_secs(30))
+            .post_json_bytes(&self.opts.chat_path, &body_bytes, crate::WARMUP_TIMEOUT)
             .await?;
-        Ok(())
+        Ok(crate::reply_prompt_tokens(&reply))
     }
 }
 

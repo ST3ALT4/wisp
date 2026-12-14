@@ -25,6 +25,7 @@ pub use policy::{
     WarmupMode, WorksAs,
 };
 pub use rpc::{
-    AgentEvent, ApprovalDecision, AskRequest, ChildStatus, DaemonStatus, DoctorReport, RpcMethod,
-    RpcPayload, RpcRequest, RpcResponse, RunRequest, SessionSummary,
+    AgentEvent, ApprovalDecision, AskRequest, ChildStatus, DaemonStatus, DoctorReport,
+    KvPrefixState, KvPrefixStatus, RpcMethod, RpcPayload, RpcRequest, RpcResponse, RunRequest,
+    SessionSummary, WarmRequest,
 };

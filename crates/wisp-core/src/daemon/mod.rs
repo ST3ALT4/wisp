@@ -5,6 +5,7 @@ mod handlers;
 mod ipc;
 mod runtime;
 mod server;
+mod warm;
 
 pub use ipc::{
     call_unix_stream, call_unix_stream_replying, call_unix_stream_sync,
@@ -275,6 +276,93 @@ mod tests {
         assert_eq!(latest.map(|s| s.id), Some(session.clone()));
         store.mark_undone(&session)?;
         assert!(store.latest_undoable_session(None)?.is_none());
+        Ok(())
+    }
+
+    /// A warm-up prefills exactly the prefix the next run sends, and is skipped once the slot
+    /// holds it, until something evicts the slot.
+    #[tokio::test]
+    async fn warm_up_sends_the_runs_prefix_and_only_when_cold()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wisp_proto::{KvPrefixState, RunRequest, WarmRequest};
+
+        let dir = TempDir::new()?;
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws)?;
+        fs::write(ws.join("AGENTS.md"), "Always run the tests.\n")?;
+        let mut cfg = WispConfig {
+            socket_path: dir.path().join("wisp.sock"),
+            db_path: dir.path().join("sessions"),
+            ..Default::default()
+        };
+        cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
+        cfg.prompt.instruction_files = Some(vec!["AGENTS.md".to_string()]);
+        cfg.verify.auto_verify = false;
+        let provider = Arc::new(MockProvider::sample(vec!["ok".to_string()]));
+        let store = EventStore::open(&cfg.db_path)?;
+        let sock = cfg.socket_path.clone();
+        let runtime = Arc::new(DaemonRuntime::new(cfg, provider.clone(), store, sock));
+        let cwd = ws.display().to_string();
+        let target = WarmRequest {
+            cwd: cwd.clone(),
+            start: true,
+            ..WarmRequest::default()
+        };
+
+        assert_eq!(runtime.warm.status().state, KvPrefixState::Cold);
+        warm::ensure_warm(&runtime, &target).await?;
+        assert_eq!(runtime.warm.status().state, KvPrefixState::Warm);
+        let warmups = provider.recorded_warmups()?;
+        assert_eq!(warmups.len(), 1);
+        assert_eq!(warmups[0].sampling.max_tokens, Some(1));
+        // Already warm: no second prefill.
+        warm::ensure_warm(&runtime, &target).await?;
+        assert_eq!(provider.recorded_warmups()?.len(), 1);
+
+        let (client, server) = UnixStream::pair()?;
+        tokio::spawn(serve_single_stream(server, Arc::clone(&runtime)));
+        let req = RpcRequest::new(
+            "r",
+            RpcMethod::Run(RunRequest {
+                prompt: "hello".to_string(),
+                cwd: cwd.clone(),
+                max_steps: 1,
+                ..RunRequest::default()
+            }),
+        );
+        call_unix_stream(client, &req, |_| Ok(())).await?;
+        let runs = provider.recorded_requests()?;
+        let first = runs.first().ok_or("the run sent no request")?;
+        let raw = |r: &crate::inference::ChatRequest| {
+            r.tools_raw_json.as_ref().map(|t| t.get().to_string())
+        };
+        assert_eq!(first.messages[0].content, warmups[0].messages[0].content);
+        assert!(first.messages[0].content.contains("Always run the tests."));
+        assert_eq!(raw(first), raw(&warmups[0]));
+        assert_eq!(first.id_slot, warmups[0].id_slot);
+        assert_eq!(runtime.warm.status().state, KvPrefixState::Warm);
+
+        // The run left the same prefix: still nothing to do.
+        warm::ensure_warm(&runtime, &target).await?;
+        assert_eq!(provider.recorded_warmups()?.len(), 1);
+
+        // Evicted: warm again, and say why it was cold.
+        runtime.warm.lost("memory pressure");
+        let status = runtime.warm.status();
+        assert_eq!(status.state, KvPrefixState::Cold);
+        assert_eq!(status.last_cold.as_deref(), Some("memory pressure"));
+        warm::ensure_warm(&runtime, &target).await?;
+        assert_eq!(provider.recorded_warmups()?.len(), 2);
+
+        // Plan mode has another tool list, so another prefix.
+        let plan = WarmRequest {
+            read_only: true,
+            ..target.clone()
+        };
+        warm::ensure_warm(&runtime, &plan).await?;
+        let warmups = provider.recorded_warmups()?;
+        assert_eq!(warmups.len(), 3);
+        assert_ne!(raw(&warmups[2]), raw(&warmups[1]));
         Ok(())
     }
 

@@ -196,6 +196,9 @@ pub(crate) fn cmd_chat(config: &WispConfig, args: ChatArgs, out: &CliOutput) -> 
         ..ChatState::default()
     };
     eprintln!("wisp chat · /help for commands · Ctrl-D to quit");
+    if !args.no_daemon {
+        warm_quietly(config, &state);
+    }
 
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -221,9 +224,23 @@ pub(crate) fn cmd_chat(config: &WispConfig, args: ChatArgs, out: &CliOutput) -> 
                     }
                 }
             }
+            if !args.no_daemon {
+                // A fresh chat, plan mode or another model: make sure that prefix is cached.
+                warm_quietly(config, &state);
+            }
             continue;
         }
         run_turn(config, &args, &mut state, message, &interrupt, out);
+    }
+}
+
+/// Warm main's prompt cache for this chat in the background, so the next reply starts fast.
+///
+/// Best effort: on failure the next reply just prefills the prompt itself, so the error is not
+/// shown in the chat.
+fn warm_quietly(config: &WispConfig, state: &ChatState) {
+    if let Err(e) = super::warm::request_warm(config, true, state.read_only, state.roles.clone()) {
+        tracing::debug!(error = %e, "warm-up request failed");
     }
 }
 

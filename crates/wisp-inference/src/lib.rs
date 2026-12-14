@@ -265,9 +265,13 @@ pub trait InferenceProvider: Send + Sync {
         req: ChatRequest,
     ) -> Result<mpsc::Receiver<Result<StreamEvent, InferenceError>>, InferenceError>;
 
-    /// Run a non-streaming or 1-token warm-up request to fault mmap'd pages and KV prefix.
-    async fn warmup(&self, _req: ChatRequest) -> Result<(), InferenceError> {
-        Ok(())
+    /// Run a 1-token, non-streaming warm-up that prefills the KV prefix (and faults in mmap'd
+    /// pages). Returns the prompt's token count when the backend reports it.
+    ///
+    /// The request may take as long as a full prefill: implementations must not cut it short,
+    /// since a dropped connection makes the server discard the half-filled slot.
+    async fn warmup(&self, _req: ChatRequest) -> Result<Option<u32>, InferenceError> {
+        Ok(None)
     }
 
     /// Best-effort hint to erase a specific KV slot (e.g., Slot 0 under memory pressure).
@@ -279,6 +283,18 @@ pub trait InferenceProvider: Send + Sync {
     async fn unload_model(&self, _model: &str) -> Result<(), InferenceError> {
         Ok(())
     }
+}
+
+/// Longest a warm-up request may run: a cold prefill of a long prefix on a slow CPU, with room
+/// to spare. Cutting it shorter would make the server drop the half-filled slot.
+pub const WARMUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// Prompt tokens of a non-streaming OpenAI-style reply (`usage.prompt_tokens`), if present.
+#[must_use]
+pub fn reply_prompt_tokens(body: &[u8]) -> Option<u32> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let n = v.get("usage")?.get("prompt_tokens")?.as_u64()?;
+    u32::try_from(n).ok()
 }
 
 /// Parse parameter strings like `"4B"`, `"1.5B"`, `"500M"` into billions of parameters.
@@ -397,6 +413,7 @@ pub struct MockProvider {
     fallback_chunks: Vec<String>,
     scripted_turns: Arc<Mutex<VecDeque<MockTurn>>>,
     requests: Arc<Mutex<Vec<ChatRequest>>>,
+    warmups: Arc<Mutex<Vec<ChatRequest>>>,
 }
 
 impl MockProvider {
@@ -408,6 +425,7 @@ impl MockProvider {
             fallback_chunks: chunks,
             scripted_turns: Arc::new(Mutex::new(VecDeque::new())),
             requests: Arc::new(Mutex::new(Vec::new())),
+            warmups: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -419,6 +437,7 @@ impl MockProvider {
             fallback_chunks: Vec::new(),
             scripted_turns: Arc::new(Mutex::new(turns.into())),
             requests: Arc::new(Mutex::new(Vec::new())),
+            warmups: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -458,6 +477,15 @@ impl MockProvider {
             .map_err(|_| InferenceError::Internal("mock request mutex poisoned".to_string()))?;
         Ok(guard.clone())
     }
+
+    /// Inspect recorded warm-up requests.
+    pub fn recorded_warmups(&self) -> Result<Vec<ChatRequest>, InferenceError> {
+        let guard = self
+            .warmups
+            .lock()
+            .map_err(|_| InferenceError::Internal("mock warm-up mutex poisoned".to_string()))?;
+        Ok(guard.clone())
+    }
 }
 
 #[async_trait]
@@ -472,6 +500,14 @@ impl InferenceProvider for MockProvider {
 
     async fn discover_models(&self) -> Result<Vec<ModelProfile>, InferenceError> {
         Ok(self.models.clone())
+    }
+
+    async fn warmup(&self, req: ChatRequest) -> Result<Option<u32>, InferenceError> {
+        self.warmups
+            .lock()
+            .map_err(|_| InferenceError::Internal("mock warm-up mutex poisoned".to_string()))?
+            .push(req);
+        Ok(None)
     }
 
     async fn stream_chat(

@@ -10,7 +10,7 @@ use tokio_util::codec::{Framed, LinesCodec};
 use uuid::Uuid;
 use wisp_proto::{
     AgentEvent, AskRequest, MAX_RPC_LINE_BYTES, ModelProfile, PROTOCOL_VERSION, RpcMethod,
-    RpcPayload, RpcRequest, RpcResponse, RunRequest, SessionSummary,
+    RpcPayload, RpcRequest, RpcResponse, RunRequest, SessionSummary, WarmRequest,
 };
 
 use super::approval::{PendingApprovals, RpcApprover};
@@ -157,6 +157,16 @@ pub(super) async fn handle_connection(
                 let err = CoreError::Config("no run is waiting for this approval".to_string());
                 send_error(&mut framed, &req_id, &err).await?;
             }
+            RpcMethod::Warm(warm_req) => {
+                if warm_req.start {
+                    let decided = super::warm::spawn_warm(&rt, warm_req);
+                    // Report the state after the warm-up claimed the slot (`warming`); a
+                    // model server still starting must not hold up the reply for long.
+                    let _ = tokio::time::timeout(WARM_REPLY_WAIT, decided).await;
+                }
+                let status = rt.warm.status();
+                send_result(&mut framed, req_id, RpcPayload::KvPrefix(status)).await?;
+            }
         }
     }
 
@@ -165,6 +175,9 @@ pub(super) async fn handle_connection(
 
 /// A request that failed to reach a backend while no model is configured gets a setup hint
 /// instead of a bare transport error.
+/// Longest a `Warm` reply waits for its warm-up to start, so it can report `warming`.
+const WARM_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn explain_missing_model(rt: &DaemonRuntime, err: CoreError) -> CoreError {
     if !matches!(err, CoreError::Http(_) | CoreError::Inference(_)) {
         return err;
@@ -199,6 +212,8 @@ async fn handle_ask(
         .acquire()
         .await
         .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?;
+    // An ask sends its own prompt on main's slot, replacing the session prefix there.
+    rt.warm.lost("replaced by an ask");
 
     let host = probe_host_for_config(&cfg);
     let models = roles.models.clone();
@@ -393,6 +408,25 @@ async fn handle_run(
         &mut log_events,
     )
     .await?;
+    // The run queues behind a warm-up on main's gate and then reuses what it prefilled.
+    if let Some(eta) = rt.warm.warming_eta() {
+        let text = match eta {
+            Some(secs) if secs > 0 => format!("finishing warm-up… ~{secs} s"),
+            _ => "finishing warm-up…".to_string(),
+        };
+        let ev = AgentEvent::Notice {
+            session_id: session_id.clone(),
+            text,
+        };
+        send_event(framed, req_id, &ev).await?;
+        log_events.push(ev);
+    }
+    rt.warm.set_target(WarmRequest {
+        cwd: run_req.cwd.clone(),
+        read_only: run_req.read_only,
+        roles: role_overrides.clone(),
+        start: true,
+    });
 
     let (tx, rx) = tokio::sync::mpsc::channel::<AgentEvent>(RPC_EVENT_CAPACITY);
     let primary_provider = Arc::clone(&roles.main_provider);
@@ -467,6 +501,14 @@ async fn handle_run(
     };
     end_run_leases(rt, &session_id, false).await;
     log_events.extend(run_res.log_events);
+    if let Some(key) = run_res.main_prefix {
+        let stats = run_res.final_stats.as_ref();
+        let cached = stats.map_or(0, |s| {
+            s.total_prompt_tokens().saturating_add(s.decode_tokens)
+        });
+        let prefill = stats.map(|s| (s.prompt_tokens, s.prefill_tok_per_sec()));
+        rt.warm.turn_done(key, cached, prefill);
+    }
     // Every run saves its chat, so any session can be continued with `--continue <id>`.
     if let Err(e) = rt.store.save_chat(&session_id, &run_res.chat) {
         tracing::warn!(error = %e, session = %session_id, "could not save chat");
@@ -683,27 +725,72 @@ fn derive_title(prompt: &str) -> String {
 }
 
 /// What a run needs after its roles are settled.
-struct RoleSetup<'a> {
+pub(super) struct RoleSetup<'a> {
     /// Held for the whole run, so no other client swaps a server out from under it.
     _swap: tokio::sync::RwLockReadGuard<'a, ()>,
     /// Roles whose model was swapped for this run.
-    switches: Vec<RoleSwitch>,
+    pub(super) switches: Vec<RoleSwitch>,
     /// Provider for `main` (the daemon's own, or one for the switched-in model).
-    main_provider: Arc<dyn InferenceProvider>,
+    pub(super) main_provider: Arc<dyn InferenceProvider>,
     /// Models `main`'s server reports.
-    models: Vec<ModelProfile>,
+    pub(super) models: Vec<ModelProfile>,
 }
 
 /// Settle which model fills `main` and `assistant` for this run and bind `cfg` to them.
 ///
 /// `roles` (and a `--model` that names a `models` key) pick the models; a role not named runs
 /// on the config's choice. When that differs from what is loaded, the daemon swaps servers.
-async fn setup_roles<'a>(
+pub(super) async fn setup_roles<'a>(
     rt: &'a DaemonRuntime,
     cfg: &mut WispConfig,
     roles: &BTreeMap<String, String>,
     model_override: &mut Option<String>,
 ) -> Result<RoleSetup<'a>, CoreError> {
+    let want = wanted_role_models(cfg, roles, model_override)?;
+    let (swap, switches) = rt.ensure_role_models(cfg, &want).await?;
+    let config_main = cfg.role_keys.main.clone();
+    for (role, key) in &want {
+        if cfg.role_model_key(role) != Some(key.as_str()) {
+            cfg.bind_role_model(role, key)?;
+        }
+    }
+    if let Some(raw) = model_override.take() {
+        *model_override = cfg.resolve_model_arg(&raw)?;
+    }
+    let (main_provider, models) = if cfg.role_keys.main == config_main {
+        (
+            rt.primary_provider().await,
+            rt.discover_models_cached(false).await?,
+        )
+    } else {
+        let provider = crate::build_provider_for_backend(&cfg.backend)?;
+        let models = provider.discover_models().await?;
+        (provider, models)
+    };
+    Ok(RoleSetup {
+        _swap: swap,
+        switches,
+        main_provider,
+        models,
+    })
+}
+
+/// Whether running with these `roles` overrides would swap a model server first.
+pub(super) async fn role_switch_pending(
+    rt: &DaemonRuntime,
+    cfg: &WispConfig,
+    roles: &BTreeMap<String, String>,
+) -> Result<bool, CoreError> {
+    let want = wanted_role_models(cfg, roles, &mut None)?;
+    Ok(!rt.pending_switches(cfg, &want).await.is_empty())
+}
+
+/// The `models` key each switchable role (`main`, `assistant`) should run on for this request.
+fn wanted_role_models(
+    cfg: &WispConfig,
+    roles: &BTreeMap<String, String>,
+    model_override: &mut Option<String>,
+) -> Result<Vec<(&'static str, String)>, CoreError> {
     let mut want: Vec<(&'static str, String)> = Vec::new();
     if cfg.model_endpoints.is_empty() {
         if !roles.is_empty() {
@@ -742,33 +829,7 @@ async fn setup_roles<'a>(
             want.push(("assistant", key));
         }
     }
-
-    let (swap, switches) = rt.ensure_role_models(cfg, &want).await?;
-    let config_main = cfg.role_keys.main.clone();
-    for (role, key) in &want {
-        if cfg.role_model_key(role) != Some(key.as_str()) {
-            cfg.bind_role_model(role, key)?;
-        }
-    }
-    if let Some(raw) = model_override.take() {
-        *model_override = cfg.resolve_model_arg(&raw)?;
-    }
-    let (main_provider, models) = if cfg.role_keys.main == config_main {
-        (
-            rt.primary_provider().await,
-            rt.discover_models_cached(false).await?,
-        )
-    } else {
-        let provider = crate::build_provider_for_backend(&cfg.backend)?;
-        let models = provider.discover_models().await?;
-        (provider, models)
-    };
-    Ok(RoleSetup {
-        _swap: swap,
-        switches,
-        main_provider,
-        models,
-    })
+    Ok(want)
 }
 
 /// Tell the client (and the session log) which roles changed model.

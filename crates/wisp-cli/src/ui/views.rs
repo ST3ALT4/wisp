@@ -1,7 +1,7 @@
 //! Unified human-readable view renderers across all `wisp` CLI commands.
 
 use wisp_core::config::WispConfig;
-use wisp_proto::{DoctorReport, SessionSummary};
+use wisp_proto::{DoctorReport, KvPrefixState, KvPrefixStatus, SessionSummary};
 
 use super::layout::{
     KvRow, TableCell, TableCol, TableRowSpec, format_u64, push_kv_block, render_table_or_cards,
@@ -96,6 +96,11 @@ impl UiContext {
             ));
         }
         rows.push(KvRow::plain("model", models));
+        if let Some(kv) = report.kv_prefix.as_ref() {
+            let plain = self.kv_prefix_text(kv);
+            let styled = self.style(false, kv_prefix_style(kv.state), &plain);
+            rows.push(KvRow::styled("kv prefix", plain, styled));
+        }
 
         let mut lines = Vec::new();
         push_kv_block(self, &mut lines, &rows);
@@ -453,6 +458,43 @@ fn format_backend_summary(b: &ConfigBackendView, bullet: &str) -> String {
         out.push_str(&format!(" {bullet} auth {}", b.auth));
     }
     out
+}
+
+impl UiContext {
+    /// One line for main's KV prefix: `warm · 1,212 tok · 14m`, `warming · ~12s left`, `cold (why)`.
+    #[must_use]
+    pub fn kv_prefix_text(&self, kv: &KvPrefixStatus) -> String {
+        let b = self.glyphs().bullet;
+        match kv.state {
+            KvPrefixState::Warm => {
+                let mut s = String::from("warm");
+                if kv.tokens > 0 {
+                    s.push_str(&format!(" {b} {} tok", format_u64(u64::from(kv.tokens))));
+                }
+                s.push_str(&format!(" {b} {}", format_uptime(kv.age_secs)));
+                if let Some(why) = kv.last_cold.as_deref().filter(|w| *w != "not warmed yet") {
+                    s.push_str(&format!(" {b} last cold: {why}"));
+                }
+                s
+            }
+            KvPrefixState::Warming => match kv.eta_secs {
+                Some(eta) if eta > 0 => format!("warming {b} ~{eta}s left"),
+                _ => format!("warming {b} {}", format_uptime(kv.age_secs)),
+            },
+            KvPrefixState::Cold => match kv.last_cold.as_deref() {
+                Some(why) => format!("cold ({why})"),
+                None => "cold".to_string(),
+            },
+        }
+    }
+}
+
+fn kv_prefix_style(state: KvPrefixState) -> anstyle::Style {
+    match state {
+        KvPrefixState::Warm => style_ok(),
+        KvPrefixState::Warming => style_warn(),
+        KvPrefixState::Cold => style_muted(),
+    }
 }
 
 fn format_uptime(secs: u64) -> String {

@@ -10,6 +10,7 @@ pub(crate) mod sessions;
 pub(crate) mod status;
 pub(crate) mod trust;
 pub(crate) mod undo;
+pub(crate) mod warm;
 
 use std::io::{self, IsTerminal};
 
@@ -84,6 +85,11 @@ pub(crate) fn dispatch(cli: Cli, mut config: WispConfig, out: &CliOutput) -> Res
         ),
         Commands::Status { release } => status::cmd_status(&config, release, out),
         Commands::Doctor { no_daemon } => doctor::cmd_doctor(&config, no_daemon, out),
+        Commands::Warm {
+            status,
+            plan,
+            roles,
+        } => warm::cmd_warm(&config, status, plan, roles, out),
         Commands::Config { action } => config::cmd_config(&config, action, out),
         Commands::Sessions { action, list } => sessions::cmd_sessions(&config, action, list, out),
         Commands::Server { action } => {

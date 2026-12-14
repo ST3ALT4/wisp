@@ -10,6 +10,7 @@ use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{
     AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorSnapshot, HostCapabilities, RunRequest,
+    WorksAs,
 };
 
 use super::assistant::{Assistant, assistant_tool_schema};
@@ -18,7 +19,7 @@ use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
 use crate::context::budget::ContextBudgeter;
 use crate::context::instructions::{
-    append_to_system_prompt, instructions_event, load_session_instructions,
+    ProjectInstructions, append_to_system_prompt, instructions_event, load_session_instructions,
 };
 use crate::context::prefix::{DEFAULT_AGENT_SYSTEM_PROMPT, PrefixManager};
 use crate::error::CoreError;
@@ -135,52 +136,22 @@ where
     let nice_level = config.effective_nice_level();
     let mut suffix = build_suffix(&req.cwd, initial_snap, config.ide.max_diagnostics);
 
-    let mut tools = tool_schemas_filtered(
-        profile.max_tools_exposed,
-        config.tools.enabled.as_deref(),
-        &config.tools.disabled,
-    );
-    if req.read_only {
-        // Plan mode: don't offer tools that would only be refused.
-        let keep_shell = !config.tools.allow_commands.is_empty();
-        tools.retain(|t| match t["function"]["name"].as_str() {
-            Some("edit_file" | "write_file") => false,
-            Some("run_command") => keep_shell,
-            _ => true,
-        });
-    }
-    if assistant.as_ref().is_some_and(Assistant::on_ask) {
-        tools.push(assistant_tool_schema(
-            assistant
-                .as_ref()
-                .map_or(wisp_proto::WorksAs::Thinker, Assistant::works_as),
-        ));
-    }
-    let mut lua_tool_names = BTreeSet::new();
-    if let Some(worker) = lua_worker {
-        let state = worker.loaded_state().await;
-        for lt in state.tools {
-            // Lua tools obey the same `tools.enabled` / `tools.disabled` lists as built-ins.
-            let allowed = config
-                .tools
-                .enabled
-                .as_ref()
-                .is_none_or(|list| list.contains(&lt.name))
-                && !config.tools.disabled.contains(&lt.name);
-            if !allowed {
-                continue;
-            }
-            lua_tool_names.insert(lt.name.clone());
-            tools.push(serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": lt.name,
-                    "description": lt.description,
-                    "parameters": lt.parameters,
-                }
-            }));
-        }
-    }
+    let MainPrefix {
+        prefix,
+        lua_tool_names,
+        instructions,
+    } = build_main_prefix(&PrefixInputs {
+        config,
+        profile,
+        cwd: &req.cwd,
+        read_only: req.read_only,
+        assistant_tool: assistant
+            .as_ref()
+            .filter(|a| a.on_ask())
+            .map(Assistant::works_as),
+        lua_worker,
+    })
+    .await;
 
     let auto_approve = req.auto_approve || config.agent.auto_approve;
     let executor = build_tool_executor(
@@ -266,28 +237,12 @@ where
         suffix.diagnostics = Some(extra.to_string());
     }
 
-    let mut system_prompt = config
-        .prompt
-        .system
-        .clone()
-        .unwrap_or_else(|| DEFAULT_AGENT_SYSTEM_PROMPT.to_string());
-    if let Some(append) = config.prompt.append.as_deref()
-        && !append.trim().is_empty()
-    {
-        system_prompt.push('\n');
-        system_prompt.push_str(append.trim());
-    }
-    // Project instructions live in the static system prompt, so they stay in the KV prefix
-    // for the whole session instead of being re-sent with every turn.
-    let instructions = load_session_instructions(config, &req.cwd, profile.max_num_ctx);
-    append_to_system_prompt(&mut system_prompt, &instructions);
     if !instructions.sources.is_empty() {
         let ev = instructions_event(session_id, &instructions);
         emit(ev.clone())?;
         log_events.push(ev);
     }
 
-    let prefix = PrefixManager::new(system_prompt, tools, config.models.primary_slot);
     // The tool schemas go out with every request, so they count against the window too.
     let schema_chars = prefix.tools_raw_json().map_or(0, |raw| raw.get().len());
     let budgeter =
@@ -359,4 +314,128 @@ where
         last_diagnostics: suffix.diagnostics,
         summarizer_skip_noticed: false,
     })
+}
+
+/// Everything that decides main's KV prefix for a session: what ends up in the system prompt
+/// or the tool schemas. Runs and warm-ups both build their prefix from it, so a warm-up
+/// prefills exactly the bytes the next run sends.
+pub(crate) struct PrefixInputs<'a> {
+    pub(crate) config: &'a WispConfig,
+    pub(crate) profile: &'a AdaptiveProfile,
+    /// Session working directory (selects project instructions).
+    pub(crate) cwd: &'a str,
+    /// Plan mode: no edit tools, and `run_command` only with an allow-list.
+    pub(crate) read_only: bool,
+    /// How the assistant tool offered to main works (`None` = no assistant tool).
+    pub(crate) assistant_tool: Option<WorksAs>,
+    /// Workspace Lua runtime whose custom tools are offered.
+    pub(crate) lua_worker: Option<&'a Arc<LuaWorker>>,
+}
+
+/// Main's static prefix and what went into it.
+pub(crate) struct MainPrefix {
+    pub(crate) prefix: PrefixManager,
+    /// Custom Lua tools included in the schemas.
+    pub(crate) lua_tool_names: BTreeSet<String>,
+    /// Project instructions appended to the system prompt.
+    pub(crate) instructions: ProjectInstructions,
+}
+
+/// The assistant tool main is offered under `config` alone (no per-run overrides).
+pub(crate) fn assistant_tool_for(config: &WispConfig) -> Option<WorksAs> {
+    config
+        .assistant
+        .as_ref()
+        .filter(|a| a.on_ask)
+        .map(|a| a.works_as)
+}
+
+/// Build main's system prompt and tool schemas for a session.
+pub(crate) async fn build_main_prefix(inp: &PrefixInputs<'_>) -> MainPrefix {
+    let PrefixInputs {
+        config,
+        profile,
+        cwd,
+        read_only,
+        assistant_tool,
+        lua_worker,
+    } = *inp;
+    let mut tools = tool_schemas_filtered(
+        profile.max_tools_exposed,
+        config.tools.enabled.as_deref(),
+        &config.tools.disabled,
+    );
+    if read_only {
+        // Plan mode: don't offer tools that would only be refused.
+        let keep_shell = !config.tools.allow_commands.is_empty();
+        tools.retain(|t| match t["function"]["name"].as_str() {
+            Some("edit_file" | "write_file") => false,
+            Some("run_command") => keep_shell,
+            _ => true,
+        });
+    }
+    if let Some(works_as) = assistant_tool {
+        tools.push(assistant_tool_schema(works_as));
+    }
+    let mut lua_tool_names = BTreeSet::new();
+    if let Some(worker) = lua_worker {
+        let state = worker.loaded_state().await;
+        for lt in state.tools {
+            // Lua tools obey the same `tools.enabled` / `tools.disabled` lists as built-ins.
+            let allowed = config
+                .tools
+                .enabled
+                .as_ref()
+                .is_none_or(|list| list.contains(&lt.name))
+                && !config.tools.disabled.contains(&lt.name);
+            if !allowed {
+                continue;
+            }
+            lua_tool_names.insert(lt.name.clone());
+            tools.push(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": lt.name,
+                    "description": lt.description,
+                    "parameters": lt.parameters,
+                }
+            }));
+        }
+    }
+
+    let mut system_prompt = config
+        .prompt
+        .system
+        .clone()
+        .unwrap_or_else(|| DEFAULT_AGENT_SYSTEM_PROMPT.to_string());
+    if let Some(append) = config.prompt.append.as_deref()
+        && !append.trim().is_empty()
+    {
+        system_prompt.push('\n');
+        system_prompt.push_str(append.trim());
+    }
+    // Project instructions live in the static system prompt, so they stay in the KV prefix
+    // for the whole session instead of being re-sent with every turn.
+    let instructions = load_session_instructions(config, cwd, profile.max_num_ctx);
+    append_to_system_prompt(&mut system_prompt, &instructions);
+
+    MainPrefix {
+        prefix: PrefixManager::new(system_prompt, tools, config.models.primary_slot),
+        lua_tool_names,
+        instructions,
+    }
+}
+
+/// Identity of the KV prefix a request to `model` with `prefix` leaves in the slot: the
+/// prefix bytes plus what else changes their tokens (model and chat-template arguments).
+pub(crate) fn prefix_key(prefix: &PrefixManager, model: &str, config: &WispConfig) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prefix.fingerprint().hash(&mut h);
+    model.hash(&mut h);
+    for (k, v) in &config.prompt.chat_template_kwargs {
+        k.hash(&mut h);
+        v.to_string().hash(&mut h);
+    }
+    h.finish()
 }

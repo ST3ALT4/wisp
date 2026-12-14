@@ -83,10 +83,19 @@ pub async fn serve_until_shutdown(
     runtime.ensure_primary_backend_started().await;
 
     if runtime.config.read().await.models.warmup != WarmupMode::Off {
-        let rt_warm = Arc::clone(&runtime);
-        tokio::spawn(async move {
-            rt_warm.run_startup_warmup().await;
-        });
+        // Best guess until a client opens a session and warms its own cwd.
+        let cwd = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        // Nobody waits for the outcome here.
+        drop(super::warm::spawn_warm(
+            &runtime,
+            wisp_proto::WarmRequest {
+                cwd,
+                start: true,
+                ..Default::default()
+            },
+        ));
     }
 
     spawn_memory_watchdog(Arc::clone(&runtime), shutdown_rx.clone());
@@ -143,6 +152,8 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         let mut latch = PressureLatch::default();
+        // Main's slot was erased for memory; re-warm it once the pressure is gone.
+        let mut rewarm_after_pressure = false;
         loop {
             tokio::select! {
                 _ = watch_shutdown.changed() => {
@@ -158,6 +169,12 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                     let slot = cfg.models.primary_slot;
                     drop(cfg);
                     let level = classify_pressure(&mem, probe_memory_psi(), &policy);
+                    if level == PressureLevel::None
+                        && std::mem::take(&mut rewarm_after_pressure)
+                        && let Some(target) = rt_watch.warm.target()
+                    {
+                        drop(super::warm::spawn_warm(&rt_watch, target));
+                    }
 
                     for (cid, model, reason) in rt_watch
                         .child_manager
@@ -171,12 +188,23 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                         && let Ok(_permit) = rt_watch.gates.main.try_acquire()
                     {
                         let provider = rt_watch.primary_provider().await;
-                        let _ = provider.erase_slot(slot).await;
-                        tracing::warn!(
-                            avail_mib = mem.available_mib,
-                            swap_used_mib = mem.swap_used_mib,
-                            "critical memory/swap pressure: erased primary KV slot"
-                        );
+                        match provider.erase_slot(slot).await {
+                            Ok(()) => {
+                                rt_watch.warm.lost("memory pressure");
+                                rewarm_after_pressure = true;
+                                tracing::warn!(
+                                    avail_mib = mem.available_mib,
+                                    swap_used_mib = mem.swap_used_mib,
+                                    "critical memory/swap pressure: erased primary KV slot"
+                                );
+                            }
+                            // llama-server refuses slot actions without `--slot-save-path`.
+                            Err(err) => tracing::warn!(
+                                avail_mib = mem.available_mib,
+                                error = %err,
+                                "critical memory/swap pressure: could not erase primary KV slot"
+                            ),
+                        }
                     }
                 }
             }

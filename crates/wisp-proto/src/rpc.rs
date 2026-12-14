@@ -122,6 +122,36 @@ pub struct DoctorReport {
     pub models: Vec<ModelProfile>,
     /// Computed hardware- and model-adaptive profile.
     pub profile: AdaptiveProfile,
+    /// What main's KV slot holds, as far as the daemon knows.
+    #[serde(default)]
+    pub kv_prefix: Option<KvPrefixStatus>,
+}
+
+/// Whether main's KV slot holds the session prefix (system prompt + tool schemas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvPrefixState {
+    /// Not filled yet, or something evicted it: the next turn prefills the whole prefix.
+    Cold,
+    /// A warm-up request is prefilling the prefix now.
+    Warming,
+    /// The prefix is cached: the next turn only evaluates its new tokens.
+    Warm,
+}
+
+/// Warmth of main's KV prefix, reported by `Warm`, `Ping` and `Doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvPrefixStatus {
+    /// Current state.
+    pub state: KvPrefixState,
+    /// Seconds spent in the current state.
+    pub age_secs: u64,
+    /// Tokens cached in the slot when warm (`0` when unknown).
+    pub tokens: u32,
+    /// Estimated seconds until a running warm-up finishes, when a prefill rate is known.
+    pub eta_secs: Option<u64>,
+    /// Why the slot was last cold (`not warmed yet`, `memory pressure`, `idle unload`, ...).
+    pub last_cold: Option<String>,
 }
 
 /// Daemon status snapshot returned by `wisp status`.
@@ -141,6 +171,9 @@ pub struct DaemonStatus {
     pub host: HostCapabilities,
     /// Active adaptive profile.
     pub profile: AdaptiveProfile,
+    /// What main's KV slot holds, as far as the daemon knows.
+    #[serde(default)]
+    pub kv_prefix: Option<KvPrefixStatus>,
 }
 
 /// Structured event emitted into the session stream and persisted for deterministic replay.
@@ -427,6 +460,26 @@ pub enum RpcMethod {
         /// The user's decision.
         decision: ApprovalDecision,
     },
+    /// Report main's KV prefix state; with `start`, prefill it for a session in `cwd` if cold.
+    ///
+    /// Replies at once. The warm-up runs in the background, and a run sent meanwhile waits for it.
+    Warm(WarmRequest),
+}
+
+/// Parameters of [`RpcMethod::Warm`]: the inputs that shape a run's prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WarmRequest {
+    /// Working directory of the session (selects project instructions and workspace Lua).
+    pub cwd: String,
+    /// Plan mode: warm the tool list a read-only run offers.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Role → model overrides the client sends with its runs. A warm-up never switches models.
+    #[serde(default)]
+    pub roles: std::collections::BTreeMap<String, String>,
+    /// Start a warm-up when cold (`false` only reports the state).
+    #[serde(default)]
+    pub start: bool,
 }
 
 /// A user's answer to an approval request.
@@ -504,6 +557,8 @@ pub enum RpcPayload {
     Children(Vec<ChildStatus>),
     /// Result of `Shutdown`; the daemon stops after sending it.
     ShuttingDown,
+    /// Result of `Warm`.
+    KvPrefix(KvPrefixStatus),
 }
 
 /// Daemon-to-client NDJSON response envelope.

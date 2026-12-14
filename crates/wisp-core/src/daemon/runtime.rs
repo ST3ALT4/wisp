@@ -8,23 +8,18 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use wisp_lua::runtime::LuaWorker;
-use wisp_proto::{
-    BackendKind, DaemonStatus, DoctorReport, ModelProfile, PROTOCOL_VERSION, ReasoningEffort,
-    SamplingParams, WarmupMode,
-};
+use wisp_proto::{BackendKind, DaemonStatus, DoctorReport, ModelProfile, PROTOCOL_VERSION};
 
 use crate::build_provider;
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
-use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
+use crate::inference::InferenceProvider;
 use crate::inference::llamacpp::{ManagedServer, backend_healthy, start_managed_server};
-use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, pre_serialize_tools};
 use crate::lua_bridge::{apply_lua_state, build_lua_runtime_config};
 use crate::routing::InferenceGates;
 use crate::store::EventStore;
 use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config};
-use crate::tools::tool_schemas;
 
 /// Maximum concurrent client socket connections accepted by `wispd`.
 pub(super) const MAX_CONCURRENT_CONNECTIONS: usize = 32;
@@ -68,6 +63,8 @@ pub struct DaemonRuntime {
     last_activity_ms: std::sync::atomic::AtomicU64,
     /// Managed servers were stopped for being idle; the next request starts them again.
     idle_unloaded: std::sync::atomic::AtomicBool,
+    /// What main's KV slot holds (warm-up and eviction tracking).
+    pub(super) warm: super::warm::WarmTracker,
     /// Signalled by the `Shutdown` RPC to stop `serve_until_shutdown`.
     pub(super) shutdown_signal: tokio::sync::Notify,
 }
@@ -104,6 +101,7 @@ impl DaemonRuntime {
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             idle_unloaded: std::sync::atomic::AtomicBool::new(false),
             shutdown_signal: tokio::sync::Notify::new(),
+            warm: super::warm::WarmTracker::default(),
         }
     }
 
@@ -121,6 +119,7 @@ impl DaemonRuntime {
         if prev.backend != next.backend {
             let fresh = build_provider(next)?;
             *self.provider.write().await = fresh;
+            self.warm.lost("main backend changed");
         }
         Ok(())
     }
@@ -180,6 +179,7 @@ impl DaemonRuntime {
         }
         if backend_launch_changed {
             self.stop_managed_primary().await;
+            self.warm.lost("config reload restarted the servers");
             self.ensure_primary_backend_started().await;
         }
         Ok((hooks, tools, harnesses))
@@ -241,7 +241,11 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    async fn pending_switches(&self, cfg: &WispConfig, want: &[(&str, String)]) -> Vec<RoleSwitch> {
+    pub(super) async fn pending_switches(
+        &self,
+        cfg: &WispConfig,
+        want: &[(&str, String)],
+    ) -> Vec<RoleSwitch> {
         let current = self.role_models.lock().await;
         want.iter()
             .filter_map(|(role, key)| {
@@ -355,6 +359,7 @@ impl DaemonRuntime {
         self.child_manager.release_child(None, "idle_unload").await;
         self.stop_managed_servers().await;
         self.idle_unloaded.store(true, Ordering::Release);
+        self.warm.lost("idle unload");
     }
 
     /// Start the servers again after an idle unload, honouring models a client switched to.
@@ -472,6 +477,7 @@ impl DaemonRuntime {
             backend_error,
             models,
             profile,
+            kv_prefix: Some(self.warm.status()),
         }
     }
 
@@ -489,67 +495,7 @@ impl DaemonRuntime {
             uptime_secs: self.started_at.elapsed().as_secs(),
             host,
             profile,
-        }
-    }
-
-    /// Run startup warm-up asynchronously so SSD-mmap'd pages and Slot 0 KV prefix are hot.
-    pub async fn run_startup_warmup(&self) {
-        let cfg = self.config.read().await.clone();
-        if cfg.models.warmup == WarmupMode::Off {
-            return;
-        }
-        let Ok(models) = self.discover_models_cached(true).await else {
-            return;
-        };
-        let host = probe_host_for_config(&cfg);
-        let profile = compute_adaptive_profile(&host, &models, &cfg, None);
-        let Some(model) = profile.selected_model.clone() else {
-            return;
-        };
-
-        let (messages, tools_vec) = match cfg.models.warmup {
-            WarmupMode::Prefix => (
-                vec![
-                    ChatMessage::system(DEFAULT_AGENT_SYSTEM_PROMPT),
-                    ChatMessage::user("ready"),
-                ],
-                tool_schemas(profile.max_tools_exposed),
-            ),
-            WarmupMode::Ping => (vec![ChatMessage::user("hi")], Vec::new()),
-            WarmupMode::Off => return,
-        };
-        let tools_raw_json = pre_serialize_tools(&tools_vec);
-
-        let Ok(_permit) = self.gates.main.acquire().await else {
-            return;
-        };
-        let req = ChatRequest {
-            model,
-            messages: Arc::from(messages),
-            num_ctx: profile.max_num_ctx,
-            num_thread: profile.inference_threads,
-            keep_alive: None,
-            id_slot: Some(cfg.models.primary_slot),
-            cache_prompt: true,
-            reasoning_effort: Some(ReasoningEffort::Off),
-            preserve_thinking: false,
-            sampling: SamplingParams {
-                max_tokens: Some(1),
-                ..SamplingParams::default()
-            },
-            tools: Arc::new(tools_vec),
-            tools_raw_json,
-            tool_choice: None,
-            response_format: None,
-            grammar: None,
-            stop: cfg.prompt.stop.clone(),
-            chat_template_kwargs: cfg.prompt.chat_template_kwargs.clone(),
-        };
-        let provider = self.primary_provider().await;
-        if let Err(err) = provider.warmup(req).await {
-            tracing::debug!(error = %err, "background warm-up skipped or failed");
-        } else {
-            tracing::info!(mode = %cfg.models.warmup, slot = cfg.models.primary_slot, "background warm-up completed");
+            kv_prefix: Some(self.warm.status()),
         }
     }
 
