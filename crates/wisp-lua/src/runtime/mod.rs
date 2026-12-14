@@ -1,7 +1,8 @@
-//! Pure safe Rust `/usr/bin/luajit` NDJSON worker and bidirectional Host SDK bridge.
+//! In-process LuaJIT runtime (`mlua`, see `engine.rs`) and bidirectional Host SDK bridge.
 
+mod convert;
+mod engine;
 mod paths;
-mod process;
 mod state;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,13 +12,10 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+use self::engine::{LuaEngine, required_capability_for_sdk};
 use self::paths::{collect_script_mtimes, resolve_script_paths};
-use self::process::{
-    WorkerProcess, read_bounded_line, required_capability_for_sdk, spawn_lua_worker,
-};
 use self::state::{compute_hook_mask, parse_loaded_state};
 use crate::{
     Capability, CapabilitySet, HarnessDescriptor, HookEvent, LuaConfigOverrides, LuaModeSpec,
@@ -67,7 +65,7 @@ impl HostSdkHandler for NoopSdkHandler {
     }
 }
 
-/// Pure safe Rust manager for a `taskset`-pinned `luajit` worker process.
+/// Handle to the in-process Lua runtime: hook bitmask, quotas, and the lazily started engine.
 pub struct LuaWorker {
     runtime_cfg: LuaRuntimeConfig,
     hook_mask: AtomicU32,
@@ -75,7 +73,7 @@ pub struct LuaWorker {
     max_instructions: AtomicU32,
     /// Heap quota (KiB) sent with each `load`, chosen like `max_instructions`.
     max_memory_kib: AtomicUsize,
-    inner: Mutex<Option<WorkerProcess>>,
+    inner: Mutex<Option<LuaEngine>>,
     loaded: Mutex<LoadedLuaState>,
     loaded_mtimes: Mutex<Vec<(PathBuf, Option<SystemTime>)>>,
 }
@@ -326,93 +324,52 @@ impl LuaWorker {
 
     async fn exec_with_guard(
         &self,
-        mut guard: tokio::sync::MutexGuard<'_, Option<WorkerProcess>>,
+        mut guard: tokio::sync::MutexGuard<'_, Option<LuaEngine>>,
         req: Value,
         sdk: &dyn HostSdkHandler,
     ) -> Result<Value, LuaRuntimeError> {
         if guard.is_none() {
-            *guard = Some(spawn_lua_worker(&self.runtime_cfg)?);
+            *guard = Some(LuaEngine::start().await?);
         }
-        let proc = guard
-            .as_mut()
-            .ok_or_else(|| LuaRuntimeError::Runtime("missing Lua worker process".to_string()))?;
-
-        let line = serde_json::to_string(&req)
-            .map_err(|e| LuaRuntimeError::Runtime(format!("JSON encode error: {e}")))?;
-        if let Err(e) = write_ndjson_line(&mut proc.stdin, &line).await {
-            *guard = None;
-            return Err(e);
-        }
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| LuaRuntimeError::Runtime("missing Lua runtime".to_string()))?;
+        let (mut sdk_rx, mut done_rx) = match engine.submit(req) {
+            Ok(channels) => channels,
+            Err(e) => {
+                // The thread is gone: start a fresh one next time.
+                *guard = None;
+                return Err(e);
+            }
+        };
 
         loop {
-            let reply_line = match read_bounded_line(&mut proc.stdout).await {
-                Ok(l) => l,
-                Err(err) => {
-                    *guard = None;
-                    return Err(err);
+            tokio::select! {
+                Some(call) = sdk_rx.recv() => {
+                    let res = match required_capability_for_sdk(&call.method, &call.params) {
+                        Some(cap) if !self.runtime_cfg.capabilities.allows(cap) => {
+                            Err(LuaRuntimeError::PermissionDenied(cap))
+                        }
+                        _ => sdk.handle_sdk_call(&call.method, call.params).await,
+                    };
+                    // The Lua thread only stops waiting if it died; `done` reports that.
+                    let _ = call.reply.send(res.map_err(|e| e.to_string()));
                 }
-            };
-            let msg: Value = serde_json::from_str(&reply_line).map_err(|e| {
-                LuaRuntimeError::Runtime(format!("invalid JSON from Lua worker: {e}"))
-            })?;
-
-            if msg.get("sdk_rpc").is_some() {
-                let method = msg
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let params = msg.get("params").cloned().unwrap_or(Value::Null);
-
-                let cap_check = required_capability_for_sdk(&method, &params);
-                let sdk_res = match cap_check {
-                    Some(cap) if !self.runtime_cfg.capabilities.allows(cap) => {
-                        Err(LuaRuntimeError::PermissionDenied(cap))
-                    }
-                    _ => sdk.handle_sdk_call(&method, params).await,
-                };
-
-                let reply = match sdk_res {
-                    Ok(val) => serde_json::json!({ "ok": true, "result": val }),
-                    Err(err) => serde_json::json!({ "ok": false, "error": err.to_string() }),
-                };
-                let reply_str = serde_json::to_string(&reply)
-                    .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
-                write_ndjson_line(&mut proc.stdin, &reply_str).await?;
-                continue;
-            }
-
-            if msg.get("done").and_then(Value::as_bool) == Some(true) {
-                if msg.get("ok").and_then(Value::as_bool) == Some(true) {
-                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                done = &mut done_rx => {
+                    return match done {
+                        Ok(Ok(v)) => Ok(v),
+                        Ok(Err(msg)) => Err(LuaRuntimeError::Runtime(msg)),
+                        Err(_) => {
+                            *guard = None;
+                            Err(LuaRuntimeError::Runtime(
+                                "Lua runtime exited unexpectedly".to_string(),
+                            ))
+                        }
+                    };
                 }
-                let err_msg = msg
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown Lua runtime error");
-                return Err(LuaRuntimeError::Runtime(err_msg.to_string()));
             }
         }
     }
-}
-
-async fn write_ndjson_line(
-    stdin: &mut tokio::process::ChildStdin,
-    line: &str,
-) -> Result<(), LuaRuntimeError> {
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
-    Ok(())
 }
 
 /// Build default capability set allowing safe read, IDE/Neovim RPC, and local inference.
@@ -427,7 +384,6 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::process::find_lua_binary;
     use super::*;
 
     struct MockSdk;
@@ -465,10 +421,6 @@ mod tests {
     #[tokio::test]
     async fn lua_worker_loads_hooks_tools_and_runs_custom_harness()
     -> Result<(), Box<dyn std::error::Error>> {
-        if find_lua_binary().is_none() {
-            return Ok(());
-        }
-
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(
@@ -614,9 +566,6 @@ wisp.register_harness("mini_custom", {
 
     #[tokio::test]
     async fn user_scripts_cannot_reach_os_io_or_debug() -> Result<(), Box<dyn std::error::Error>> {
-        if find_lua_binary().is_none() {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(
@@ -679,9 +628,6 @@ wisp.register_tool({
     #[tokio::test]
     async fn on_assistant_hook_fires_and_old_name_is_refused()
     -> Result<(), Box<dyn std::error::Error>> {
-        if find_lua_binary().is_none() {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(
@@ -721,12 +667,71 @@ wisp.register_tool({
         Ok(())
     }
 
+    /// SDK handler that holds every call until `release` is notified.
+    struct GatedSdk {
+        entered: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl HostSdkHandler for GatedSdk {
+        async fn handle_sdk_call(
+            &self,
+            _method: &str,
+            _params: Value,
+        ) -> Result<Value, LuaRuntimeError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(serde_json::json!(4096))
+        }
+    }
+
+    #[tokio::test]
+    async fn sdk_calls_round_trip_and_try_hook_skips_a_busy_runtime()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"wisp.on("on_route", function() return { ram = wisp.sys.ram_mib() } end)"#,
+        )?;
+        let worker = std::sync::Arc::new(LuaWorker::new(LuaRuntimeConfig {
+            user_init_path: Some(init_lua),
+            capabilities: default_worker_capabilities(),
+            ..LuaRuntimeConfig::default()
+        }));
+        worker.load_configured_scripts().await?;
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let sdk = GatedSdk {
+            entered: std::sync::Arc::clone(&entered),
+            release: std::sync::Arc::clone(&release),
+        };
+        let busy = {
+            let worker = std::sync::Arc::clone(&worker);
+            tokio::spawn(async move {
+                worker
+                    .call_hook(HookEvent::OnRoute, serde_json::json!({}), &sdk)
+                    .await
+            })
+        };
+        // The hook is now blocked inside its SDK call: a non-blocking hook gets skipped.
+        entered.notified().await;
+        let skipped = worker
+            .try_call_hook(HookEvent::OnRoute, serde_json::json!({}), &MockSdk)
+            .await?;
+        assert!(skipped.is_none());
+
+        release.notify_one();
+        let out = busy.await??.ok_or("hook not handled")?;
+        assert_eq!(out["ram"], 4096);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn workspace_files_run_only_from_verified_bytes() -> Result<(), Box<dyn std::error::Error>>
     {
-        if find_lua_binary().is_none() {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let ws = dir.path().join(".wisp");
         fs::create_dir_all(&ws)?;
@@ -771,9 +776,6 @@ wisp.register_tool({
     #[tokio::test]
     async fn plugins_load_recursively_and_switch_by_name() -> Result<(), Box<dyn std::error::Error>>
     {
-        if find_lua_binary().is_none() {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let init = dir.path().join("init.lua");
         let worker = |init: &Path| {
@@ -830,9 +832,6 @@ wisp.register_tool({
 
     #[tokio::test]
     async fn workspace_plugins_need_trust() -> Result<(), Box<dyn std::error::Error>> {
-        if find_lua_binary().is_none() {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let ws = dir.path().join(".wisp");
         fs::create_dir_all(ws.join("plugin"))?;
@@ -866,10 +865,6 @@ wisp.register_tool({
 
     #[tokio::test]
     async fn modular_lua_require_deep_merge_and_reload() -> Result<(), Box<dyn std::error::Error>> {
-        if find_lua_binary().is_none() {
-            return Ok(());
-        }
-
         let dir = TempDir::new()?;
         let lua_dir = dir.path().join("lua");
         fs::create_dir_all(&lua_dir)?;
@@ -1002,9 +997,6 @@ return {
         dir: &TempDir,
         script: &str,
     ) -> Result<Option<(LuaWorker, LoadedLuaState)>, Box<dyn std::error::Error>> {
-        if find_lua_binary().is_none() {
-            return Ok(None);
-        }
         let init_lua = dir.path().join("init.lua");
         fs::write(&init_lua, script)?;
         let worker = LuaWorker::new(LuaRuntimeConfig {

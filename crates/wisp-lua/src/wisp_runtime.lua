@@ -1,199 +1,5 @@
 ---@diagnostic disable: duplicate-set-field, inject-field
--- wisp_runtime.lua: lightweight NDJSON worker & Host SDK for wisp-lua (LuaJIT / Lua 5.1+)
-local json = {}
-
-local function escape_str(s)
-  local map = { ['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b', ['\f'] = '\\f', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
-  return '"' .. s:gsub('[\\"%c]', function(c)
-    return map[c] or string.format('\\u%04x', string.byte(c))
-  end) .. '"'
-end
-
-local function is_array(t)
-  local count = 0
-  local max_idx = 0
-  for k, _ in pairs(t) do
-    if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
-      return false, 0
-    end
-    if k > max_idx then max_idx = k end
-    count = count + 1
-  end
-  if count == 0 then return false, 0 end
-  return max_idx == count, count
-end
-
-function json.encode(val)
-  local tv = type(val)
-  if val == nil then return "null" end
-  if tv == "boolean" then return val and "true" or "false" end
-  if tv == "number" then
-    if val ~= val or val == math.huge or val == -math.huge then return "null" end
-    return tostring(val)
-  end
-  if tv == "string" then return escape_str(val) end
-  if tv == "table" then
-    local mt = getmetatable(val)
-    if mt and mt.__is_array then
-      local parts = {}
-      for i = 1, #val do parts[i] = json.encode(val[i]) end
-      return "[" .. table.concat(parts, ",") .. "]"
-    end
-    local arr, n = is_array(val)
-    if arr then
-      local parts = {}
-      for i = 1, n do parts[i] = json.encode(val[i]) end
-      return "[" .. table.concat(parts, ",") .. "]"
-    else
-      local parts = {}
-      for k, v in pairs(val) do
-        if type(k) == "string" or type(k) == "number" then
-          parts[#parts + 1] = escape_str(tostring(k)) .. ":" .. json.encode(v)
-        end
-      end
-      return "{" .. table.concat(parts, ",") .. "}"
-    end
-  end
-  return "null"
-end
-
--- UTF-8 bytes for a code point (a lone surrogate becomes U+FFFD).
-local function utf8_char(code)
-  if code >= 0xD800 and code <= 0xDFFF then code = 0xFFFD end
-  if code < 0x80 then return string.char(code) end
-  if code < 0x800 then
-    return string.char(0xC0 + math.floor(code / 0x40), 0x80 + code % 0x40)
-  end
-  if code < 0x10000 then
-    return string.char(0xE0 + math.floor(code / 0x1000), 0x80 + math.floor(code / 0x40) % 0x40,
-      0x80 + code % 0x40)
-  end
-  return string.char(0xF0 + math.floor(code / 0x40000), 0x80 + math.floor(code / 0x1000) % 0x40,
-    0x80 + math.floor(code / 0x40) % 0x40, 0x80 + code % 0x40)
-end
-
-do
-  local pos, str, len
-  local function skip_ws()
-    while pos <= len do
-      local b = str:byte(pos)
-      if b == 32 or b == 9 or b == 10 or b == 13 then pos = pos + 1 else break end
-    end
-  end
-
-  local parse_val
-
-  local function parse_str()
-    pos = pos + 1
-    local out = {}
-    while pos <= len do
-      local hit = str:find('["\\]', pos)
-      if not hit then error("unterminated JSON string") end
-      if hit > pos then
-        out[#out + 1] = str:sub(pos, hit - 1)
-      end
-      local c = str:sub(hit, hit)
-      if c == '"' then
-        pos = hit + 1
-        return table.concat(out)
-      end
-      -- Backslash escape
-      local esc_pos = hit + 1
-      if esc_pos > len then error("unterminated JSON escape") end
-      local esc = str:sub(esc_pos, esc_pos)
-      if esc == '"' then out[#out + 1] = '"'
-      elseif esc == '\\' then out[#out + 1] = '\\'
-      elseif esc == '/' then out[#out + 1] = '/'
-      elseif esc == 'b' then out[#out + 1] = '\b'
-      elseif esc == 'f' then out[#out + 1] = '\f'
-      elseif esc == 'n' then out[#out + 1] = '\n'
-      elseif esc == 'r' then out[#out + 1] = '\r'
-      elseif esc == 't' then out[#out + 1] = '\t'
-      elseif esc == 'u' then
-        local code = tonumber(str:sub(esc_pos + 1, esc_pos + 4), 16)
-        if not code then error("invalid \\u escape at " .. esc_pos) end
-        esc_pos = esc_pos + 4
-        -- A high surrogate followed by a low one encodes a code point above U+FFFF.
-        if code >= 0xD800 and code <= 0xDBFF and str:sub(esc_pos + 1, esc_pos + 2) == "\\u" then
-          local low = tonumber(str:sub(esc_pos + 3, esc_pos + 6), 16)
-          if low and low >= 0xDC00 and low <= 0xDFFF then
-            code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
-            esc_pos = esc_pos + 6
-          end
-        end
-        out[#out + 1] = utf8_char(code)
-      else
-        out[#out + 1] = esc
-      end
-      pos = esc_pos + 1
-    end
-    error("unterminated JSON string")
-  end
-
-  local function parse_num()
-    local s, e = str:find("^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
-    if not s then error("invalid number at " .. pos) end
-    local num = tonumber(str:sub(s, e))
-    pos = e + 1
-    return num
-  end
-
-  local function parse_arr()
-    pos = pos + 1
-    local out = setmetatable({}, { __is_array = true })
-    skip_ws()
-    if str:sub(pos, pos) == ']' then pos = pos + 1; return out end
-    while true do
-      out[#out + 1] = parse_val()
-      skip_ws()
-      local ch = str:sub(pos, pos)
-      if ch == ']' then pos = pos + 1; return out end
-      if ch ~= ',' then error("expected ',' or ']' at " .. pos) end
-      pos = pos + 1
-    end
-  end
-
-  local function parse_obj()
-    pos = pos + 1
-    local out = {}
-    skip_ws()
-    if str:sub(pos, pos) == '}' then pos = pos + 1; return out end
-    while true do
-      skip_ws()
-      if str:sub(pos, pos) ~= '"' then error("expected object key at " .. pos) end
-      local k = parse_str()
-      skip_ws()
-      if str:sub(pos, pos) ~= ':' then error("expected ':' at " .. pos) end
-      pos = pos + 1
-      out[k] = parse_val()
-      skip_ws()
-      local ch = str:sub(pos, pos)
-      if ch == '}' then pos = pos + 1; return out end
-      if ch ~= ',' then error("expected ',' or '}' at " .. pos) end
-      pos = pos + 1
-    end
-  end
-
-  parse_val = function()
-    skip_ws()
-    local ch = str:sub(pos, pos)
-    if ch == '"' then return parse_str()
-    elseif ch == '{' then return parse_obj()
-    elseif ch == '[' then return parse_arr()
-    elseif ch == 't' and str:sub(pos, pos + 3) == 'true' then pos = pos + 4; return true
-    elseif ch == 'f' and str:sub(pos, pos + 4) == 'false' then pos = pos + 5; return false
-    elseif ch == 'n' and str:sub(pos, pos + 3) == 'null' then pos = pos + 4; return nil
-    else return parse_num() end
-  end
-
-  function json.decode(raw)
-    str = raw
-    len = #raw
-    pos = 1
-    return parse_val()
-  end
-end
-
+-- wisp_runtime.lua: Host SDK, sandbox and request handler for the in-process LuaJIT runtime (mlua).
 -- Host SDK & registry state
 local base_package_path = package.path
 local base_loaded = {}
@@ -210,7 +16,6 @@ local state = {
   modes = {},
   sys_info = {},
   in_load = false,
-  next_rpc_id = 1,
   -- Quotas come only from the host's `load` request; scripts cannot change them.
   max_instructions = 0,
   max_memory_kib = 0,
@@ -219,35 +24,40 @@ local state = {
   locked_dirs = {},
 }
 
-local function send_msg(tbl)
-  io.stdout:write(json.encode(tbl) .. "\n")
-  io.stdout:flush()
+-- Native host functions from Rust (engine.rs). Kept in a local and removed from `_G`, so
+-- sandboxed scripts can never reach them directly.
+local host = __wisp_host
+__wisp_host = nil
+
+-- A table whose keys are exactly 1..n (n >= 1).
+local function is_array(t)
+  local count = 0
+  local max_idx = 0
+  for k, _ in pairs(t) do
+    if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+      return false, 0
+    end
+    if k > max_idx then max_idx = k end
+    count = count + 1
+  end
+  if count == 0 then return false, 0 end
+  return max_idx == count, count
 end
 
+-- `wisp.json`: encode/decode with Rust's serde_json (same table rules as hook payloads).
+local json = { encode = host.json_encode, decode = host.json_decode }
+
 local function host_rpc(method, params)
-  local id = state.next_rpc_id
-  state.next_rpc_id = id + 1
-  send_msg({ sdk_rpc = id, method = method, params = params or {} })
-  local line = io.stdin:read("*l")
-  if not line then
-    error("host closed Lua worker pipe during SDK call: " .. method)
-  end
-  local reply = json.decode(line)
-  if not reply or not reply.ok then
-    error(reply and reply.error or ("SDK call failed: " .. method))
-  end
-  return reply.result
+  return host.rpc(method, params or {})
 end
 
 local function run_with_quota(use_quota, fn, ...)
   if use_quota and state.max_instructions > 0 then
-    debug.sethook(function()
-      error("Lua instruction quota exceeded")
-    end, "", state.max_instructions)
+    host.set_quota(state.max_instructions)
   end
   local ok, res = pcall(fn, ...)
   if use_quota then
-    debug.sethook()
+    host.clear_quota()
   end
   if state.max_memory_kib > 0 and collectgarbage("count") > state.max_memory_kib then
     collectgarbage("collect")
@@ -722,21 +532,12 @@ local function handle_request(req)
   end
 end
 
--- Main NDJSON worker loop
-while true do
-  local line = io.stdin:read("*l")
-  if not line then break end
-  if line ~= "" then
-    local ok_dec, req = pcall(json.decode, line)
-    if not ok_dec then
-      send_msg({ done = true, ok = false, error = "invalid JSON request: " .. tostring(req) })
-    else
-      local ok_run, res = pcall(handle_request, req)
-      if ok_run then
-        send_msg({ done = true, ok = true, result = res })
-      else
-        send_msg({ done = true, ok = false, error = tostring(res) })
-      end
-    end
+-- Entry point for the host (engine.rs): run one request, never raise.
+-- Returns `true, result` or `false, message`.
+function __wisp_handle(req)
+  local ok, res = pcall(handle_request, req)
+  if ok then
+    return true, res
   end
+  return false, tostring(res)
 end
