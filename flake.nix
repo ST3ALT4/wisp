@@ -39,7 +39,6 @@
 
           nativeCheckInputs = [
             pkgs.git
-            pkgs.luajit
           ];
 
           postInstall = ''
@@ -47,7 +46,6 @@
               --prefix PATH : "${
                 pkgs.lib.makeBinPath (
                   [
-                    pkgs.luajit
                     pkgs.llama-cpp
                   ]
                   ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.util-linux ]
@@ -116,7 +114,6 @@
               pkgs.rustfmt
               pkgs.rust-analyzer
               pkgs.pkg-config
-              pkgs.luajit
               pkgs.llama-cpp
               pkgs.nixfmt
             ];
