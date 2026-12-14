@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::process::Child;
 use wisp_proto::BackendKind;
 
+use super::devices::{draft_device_for, needs_device_probe, probe_devices};
 use crate::InferenceError;
 use crate::local_http::LocalHttpClient;
 use wisp_config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list};
@@ -20,6 +21,8 @@ pub struct LlamaLaunchSpec {
     pub args: Vec<String>,
     /// Target HTTP, HTTPS, or Unix domain socket endpoint URL.
     pub endpoint: String,
+    /// Device the speculative draft model is offloaded to (`None` = CPU or no draft).
+    pub draft_device: Option<String>,
 }
 
 /// Which managed server to launch.
@@ -56,9 +59,28 @@ pub fn resolve_backend_launch_spec(
 }
 
 /// Launch spec for one model endpoint (`exec.cmd`, or a pinned `llama-server` for `file = ...`).
+/// A draft model goes to a detected GPU it fits on (see [`draft_device_for`]); this may run
+/// `llama-server --list-devices` once per binary.
 pub fn launch_spec_for(
     config: &WispConfig,
     backend_cfg: &BackendConfig,
+) -> Result<LlamaLaunchSpec, InferenceError> {
+    launch_spec_with(config, backend_cfg, DraftOn::Detected)
+}
+
+/// Where [`launch_spec_with`] puts a speculative draft model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftOn {
+    /// A detected GPU when `speculative.gpu` allows it and the draft fits, else the CPU.
+    Detected,
+    /// The CPU (fallback after a GPU draft failed to start).
+    Cpu,
+}
+
+fn launch_spec_with(
+    config: &WispConfig,
+    backend_cfg: &BackendConfig,
+    draft_on: DraftOn,
 ) -> Result<LlamaLaunchSpec, InferenceError> {
     if backend_cfg.exec.cmd.is_none()
         && backend_cfg.llama.model.is_none()
@@ -74,6 +96,7 @@ pub fn launch_spec_for(
             program: cmd.to_string(),
             args: backend_cfg.exec.args.clone(),
             endpoint: backend_cfg.effective_url(),
+            draft_device: None,
         });
     }
 
@@ -84,7 +107,10 @@ pub fn launch_spec_for(
         )));
     }
 
-    let placement = resolve_placement(config, &backend_cfg.llama);
+    let mut placement = resolve_placement(config, &backend_cfg.llama);
+    if draft_on == DraftOn::Detected {
+        placement.draft_device = draft_device_for(&backend_cfg.llama)?;
+    }
     let server_cfg = backend_cfg.llama.clone();
 
     let endpoint = backend_cfg
@@ -96,6 +122,7 @@ pub fn launch_spec_for(
         program,
         args,
         endpoint,
+        draft_device: placement.draft_device,
     })
 }
 
@@ -147,10 +174,36 @@ pub async fn start_managed_server(
     config: &WispConfig,
     backend: &BackendConfig,
 ) -> Result<ManagedServer, InferenceError> {
+    // Ask the binary for its GPUs off the async threads; `launch_spec_for` then hits the cache.
+    if backend.exec.cmd.is_none() && needs_device_probe(&backend.llama) {
+        let bin = backend.llama.bin.clone();
+        tokio::task::spawn_blocking(move || probe_devices(&bin))
+            .await
+            .map_err(|e| InferenceError::Backend(format!("GPU device probe failed: {e}")))?;
+    }
     let spec = launch_spec_for(config, backend)?;
     if let Some(warning) = parallel_slot_warning(config, backend) {
         tracing::warn!("{warning}");
     }
+    match spawn_until_healthy(backend, &spec).await {
+        Err(e) if spec.draft_device.is_some() => {
+            // Degrade instead of failing: the same server with the draft on the CPU.
+            tracing::warn!(
+                "llama-server with the draft model on {} did not start ({e}); retrying with the draft on the CPU",
+                spec.draft_device.as_deref().unwrap_or_default()
+            );
+            let cpu = launch_spec_with(config, backend, DraftOn::Cpu)?;
+            spawn_until_healthy(backend, &cpu).await
+        }
+        res => res,
+    }
+}
+
+/// Spawn `spec` and wait until `backend` answers its health check.
+async fn spawn_until_healthy(
+    backend: &BackendConfig,
+    spec: &LlamaLaunchSpec,
+) -> Result<ManagedServer, InferenceError> {
     remove_dead_socket(backend).await;
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -264,6 +317,7 @@ pub fn resolve_placement(config: &WispConfig, server_cfg: &LlamaServerConfig) ->
             threads: server_cfg.threads.unwrap_or(profile.side_threads).max(1),
             threads_batch: server_cfg.threads_batch,
             ctx: server_cfg.ctx_size.unwrap_or(2048),
+            draft_device: None,
         }
     } else {
         // Decode is bandwidth-bound and waits on the slowest thread: P-cores only.
@@ -289,6 +343,7 @@ pub fn resolve_placement(config: &WispConfig, server_cfg: &LlamaServerConfig) ->
                 .max(1),
             threads_batch,
             ctx: server_cfg.ctx_size.unwrap_or(profile.max_num_ctx),
+            draft_device: None,
         }
     }
 }
@@ -319,6 +374,9 @@ pub struct ServerPlacement {
     pub threads_batch: Option<usize>,
     /// Context size (`-c`).
     pub ctx: u32,
+    /// Device for the speculative draft model (`-devd`; `None` = the CPU). Main always stays
+    /// on the CPU (`-ngl 0`).
+    pub draft_device: Option<String>,
 }
 
 /// Hex CPU mask (`0x...`) for `llama-server -C` / `-Cb`.
@@ -384,6 +442,9 @@ pub fn build_llama_server_argv(
         push("-Cb", cpu_mask_hex(&place.batch_cpus));
     }
     push("-c", ctx_size.to_string());
+    // Main stays on the pinned CPU cores: never let a GPU build's `-ngl auto` default move
+    // it. (`extra_args` come last, so a user can still override this.)
+    push("-ngl", "0".to_string());
     push("-np", cfg.parallel.max(1).to_string());
     if cfg.flash_attn {
         push("-fa", "on".to_string());
@@ -437,6 +498,13 @@ pub fn build_llama_server_argv(
         if let Some(draft) = sp.draft.as_deref() {
             push("-md", draft.to_string());
             push("-td", sp.threads.unwrap_or(threads).max(1).to_string());
+            match place.draft_device.as_deref() {
+                Some(dev) => {
+                    push("-devd", dev.to_string());
+                    push("-ngld", "all".to_string());
+                }
+                None => push("-ngld", "0".to_string()),
+            }
         }
         let (max_flag, min_flag) = if uses_draft {
             ("--spec-draft-n-max", "--spec-draft-n-min")
@@ -559,6 +627,7 @@ mod tests {
             threads: 4,
             threads_batch: Some(12),
             ctx: 8192,
+            draft_device: None,
         }
     }
 
@@ -666,6 +735,70 @@ mod tests {
             ..Default::default()
         });
         assert!(build_llama_server_argv(&cfg, &hybrid_placement()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn main_stays_on_cpu_and_only_the_draft_is_offloaded() -> Result<(), InferenceError> {
+        // No draft: main is pinned to the CPU, nothing about a draft device.
+        let (_, args) = build_llama_server_argv(&base_cfg(), &hybrid_placement())?;
+        assert_eq!(flag(&args, "-ngl"), Some("0"));
+        assert!(flag(&args, "-ngld").is_none());
+        assert!(flag(&args, "-devd").is_none());
+
+        let mut cfg = base_cfg();
+        cfg.speculative = Some(SpeculativeConfig {
+            draft: Some("/m/0.5b.gguf".to_string()),
+            ..Default::default()
+        });
+        // Draft on the CPU (no device chosen).
+        let (_, args) = build_llama_server_argv(&cfg, &hybrid_placement())?;
+        assert_eq!(flag(&args, "-ngl"), Some("0"));
+        assert_eq!(flag(&args, "-ngld"), Some("0"));
+        assert!(flag(&args, "-devd").is_none());
+
+        // Draft on a detected device.
+        let on_gpu = ServerPlacement {
+            draft_device: Some("Vulkan0".to_string()),
+            ..hybrid_placement()
+        };
+        let (_, args) = build_llama_server_argv(&cfg, &on_gpu)?;
+        assert_eq!(flag(&args, "-ngl"), Some("0"));
+        assert_eq!(flag(&args, "-devd"), Some("Vulkan0"));
+        assert_eq!(flag(&args, "-ngld"), Some("all"));
+        Ok(())
+    }
+
+    #[test]
+    fn launch_spec_keeps_the_draft_on_cpu_when_gpu_is_off() -> Result<(), InferenceError> {
+        let mut backend = BackendConfig::primary_default();
+        backend.kind = BackendKind::LlamaCpp;
+        backend.llama = base_cfg();
+        // A binary that does not exist: the probe must not even be needed with `gpu = "off"`.
+        backend.llama.bin = "/nonexistent/llama-server".to_string();
+        backend.llama.speculative = Some(SpeculativeConfig {
+            draft: Some("/m/0.5b.gguf".to_string()),
+            gpu: Some("off".to_string()),
+            ..Default::default()
+        });
+        let spec = launch_spec_for(&WispConfig::default(), &backend)?;
+        assert!(spec.draft_device.is_none());
+        assert_eq!(flag(&spec.args, "-ngld"), Some("0"));
+
+        // Auto with a binary that lists nothing: CPU as well. An explicit device it does not
+        // list is a config error.
+        if let Some(sp) = backend.llama.speculative.as_mut() {
+            sp.gpu = None;
+        }
+        assert!(
+            launch_spec_for(&WispConfig::default(), &backend)?
+                .draft_device
+                .is_none()
+        );
+        if let Some(sp) = backend.llama.speculative.as_mut() {
+            sp.gpu = Some("Vulkan0".to_string());
+        }
+        assert!(launch_spec_for(&WispConfig::default(), &backend).is_err());
         Ok(())
     }
 }

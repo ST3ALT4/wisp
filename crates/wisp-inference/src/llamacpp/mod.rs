@@ -1,5 +1,6 @@
 //! `llama.cpp` HTTP/UDS server (`llama-server`) streaming, KV slot management, and model discovery adapter.
 
+mod devices;
 mod server;
 mod wire;
 
@@ -10,6 +11,10 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
+pub use devices::{
+    GpuDevice, choose_draft_device, draft_device_for, needs_device_probe, parse_list_devices,
+    probe_devices,
+};
 pub use server::{
     LlamaLaunchSpec, ManagedServer, SPEC_TYPES, ServerPlacement, ServerTarget, backend_healthy,
     build_llama_server_argv, cpu_mask_hex, format_launch_command, launch_spec_for,
@@ -344,6 +349,7 @@ mod tests {
             threads,
             threads_batch: None,
             ctx,
+            draft_device: None,
         };
         let (prog, args) = build_llama_server_argv(&cfg, &place(vec![0, 1, 2, 3, 4], 5, 12288))?;
         let rendered = format_launch_command(&prog, &args);
