@@ -21,7 +21,7 @@ The daemon (`wispd`) starts automatically on the first `ask`, `run`, or `doctor`
 ## Global Options
 
 - `--json`: print JSON instead of the human view. Streaming commands (`ask`, `run`) emit one `AgentEvent` per line.
-- `--color <auto|always|never>`: control colors (`auto` honors `NO_COLOR`).
+- Colors are automatic: on for interactive terminals, off for pipes/files, `--json`, `TERM=dumb`, or `NO_COLOR`.
 - `-h, --help` / `-V, --version`.
 
 **Streams:** during `ask` and `run`, stdout carries only the answer, so it is safe to pipe. Tool and edit lines, plus anything your Lua prints with `wisp.notify`, go to stderr.

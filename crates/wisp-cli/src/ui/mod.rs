@@ -8,24 +8,12 @@ mod stream;
 mod views;
 
 use anstyle::{AnsiColor, Effects, Style};
-use clap::ValueEnum;
 
 pub(crate) use self::bootstrap::run_interactive_bootstrap;
 use self::layout::{detect_terminal_width, detect_unicode_support, resolve_stdout_stderr_color};
 
 #[cfg(test)]
 pub(crate) use self::layout::{display_width, truncate_display};
-
-/// Color output mode controlled by `--color` and `NO_COLOR`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum CliColorMode {
-    /// Color on terminals unless `NO_COLOR` is set.
-    Auto,
-    /// Always color.
-    Always,
-    /// Never color.
-    Never,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Glyphs {
@@ -68,11 +56,12 @@ pub(crate) struct UiContext {
 }
 
 impl UiContext {
-    /// Probe terminal columns (`COLUMNS` -> `terminal_size` -> `80`), UTF-8 support, and TTY colors.
+    /// Probe terminal columns (`COLUMNS` -> `terminal_size` -> `80`), UTF-8 support, and TTY colors
+    /// (never colored for `--json`, pipes, `TERM=dumb`, or `NO_COLOR`).
     #[must_use]
-    pub fn detect(color_mode: CliColorMode) -> Self {
+    pub fn detect(as_json: bool) -> Self {
         let width = detect_terminal_width();
-        let (stdout_color, stderr_color) = resolve_stdout_stderr_color(color_mode);
+        let (stdout_color, stderr_color) = resolve_stdout_stderr_color(as_json);
         let unicode = detect_unicode_support();
         Self {
             width,

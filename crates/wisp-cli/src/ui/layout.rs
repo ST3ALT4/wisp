@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{CliColorMode, UiContext, style_bold, style_muted, style_ok, style_title, style_warn};
+use super::{UiContext, style_bold, style_muted, style_ok, style_title, style_warn};
 use crate::output::StatusTone;
 
 /// Terminal column threshold switching from stacked cards (`< 72`) to aligned tables (`>= 72`).
@@ -26,12 +26,10 @@ pub(super) fn detect_terminal_width() -> usize {
     80
 }
 
-pub(super) fn resolve_color(mode: CliColorMode, is_tty: bool) -> bool {
-    match mode {
-        CliColorMode::Always => true,
-        CliColorMode::Never => false,
-        CliColorMode::Auto => is_tty && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
-    }
+/// Whether the environment permits color at all: `NO_COLOR` unset/empty and `TERM` not `dumb`.
+fn color_env_allows() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+        && !matches!(std::env::var("TERM").as_deref(), Ok("dumb"))
 }
 
 pub(super) fn detect_unicode_support() -> bool {
@@ -45,11 +43,13 @@ pub(super) fn detect_unicode_support() -> bool {
     lower != "c" && lower != "posix"
 }
 
-pub(super) fn resolve_stdout_stderr_color(mode: CliColorMode) -> (bool, bool) {
-    (
-        resolve_color(mode, io::stdout().is_terminal()),
-        resolve_color(mode, io::stderr().is_terminal()),
-    )
+/// Color is chosen from context, not a flag: on for each interactive terminal stream, off for
+/// pipes/files, `--json`, `TERM=dumb`, and `NO_COLOR` (<https://no-color.org>).
+pub(super) fn resolve_stdout_stderr_color(as_json: bool) -> (bool, bool) {
+    if as_json || !color_env_allows() {
+        return (false, false);
+    }
+    (io::stdout().is_terminal(), io::stderr().is_terminal())
 }
 
 pub(crate) fn display_width(s: &str) -> usize {

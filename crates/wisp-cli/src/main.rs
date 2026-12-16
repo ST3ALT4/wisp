@@ -12,19 +12,14 @@ use wisp_core::config::WispConfig;
 
 use cli::Cli;
 use output::CliOutput;
-use ui::{CliColorMode, UiContext};
+use ui::UiContext;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = WispConfig::from_env();
-    let color_mode = if cli.json {
-        CliColorMode::Never
-    } else {
-        cli.color
-    };
     let out = CliOutput {
         as_json: cli.json,
-        ui: UiContext::detect(color_mode),
+        ui: UiContext::detect(cli.json),
     };
 
     commands::dispatch(cli, config, &out)

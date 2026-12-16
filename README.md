@@ -10,7 +10,7 @@
 | :--- | :--- |
 | **[Complete User & Developer Guide](docs/GUIDE.md)** | End-to-end setup, local UDS `llama-server`, `backend.exec`, modular Lua, custom `sysinfo` modes, prompt/sampling tuning, and Neovim usage |
 | **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine modes, `llama-server` / `Ollama`, remote Tailscale setup, `backends` → `models` → `roles`, the assistant (thinker or worker), switching models per run, and `WISP_*` env vars |
-| **[CLI Reference](docs/CLI_REFERENCE.md)** | The 11 `wisp` commands, `--json` / `--color` rules, and the 9 built-in tools |
+| **[CLI Reference](docs/CLI_REFERENCE.md)** | The 11 `wisp` commands, `--json` rules, and the 9 built-in tools |
 | **[LuaJIT & Modular Config Guide](docs/LUA_GUIDE.md)** | Minimal `init.lua`, `lua/*.lua` (`require`), `wisp trust`, `wisp.register_mode` + `wisp.sys.info()`, lifecycle hooks, custom roles/tools/harnesses, and Host SDK |
 | **[Universal IDE Protocol](docs/IDE_PROTOCOL.md)** | NDJSON over Unix Domain Socket contract (`SocketIdeBridge`) for connecting any external editor |
 | **[System Architecture](docs/ARCHITECTURE.md)** | Five-crate layout, adaptive hardware governor, `hyper` HTTP/1.1 + UDS client, KV prefix pinning, and IPC invariants |
@@ -74,7 +74,7 @@ Run `doctor` to inspect detected CPU P-cores/E-cores, live `MemAvailable`, backe
 wisp doctor --no-daemon
 ```
 
-> **Tip:** `wisp` adapts output automatically to terminal width (`COLUMNS` or TTY size), switches tables to compact cards on narrow splits (`< 72` cols), and honors `NO_COLOR=1` and `--color <auto|always|never>`.
+> **Tip:** `wisp` adapts output automatically to terminal width (`COLUMNS` or TTY size), switches tables to compact cards on narrow splits (`< 72` cols), and colors only interactive terminals (off for pipes, `--json`, `TERM=dumb`, or `NO_COLOR=1`).
 
 ### Step 3 — Connect Your Model Backend
 

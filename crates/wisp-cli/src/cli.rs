@@ -4,8 +4,6 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::ui::CliColorMode;
-
 /// `wisp` — a small, Lua-extensible coding agent for local models.
 #[derive(Debug, Parser)]
 #[command(
@@ -17,10 +15,6 @@ pub(crate) struct Cli {
     /// Print machine-readable JSON (full detail) instead of the short human view.
     #[arg(long, global = true)]
     pub(crate) json: bool,
-
-    /// When to use colors.
-    #[arg(long, global = true, value_enum, default_value_t = CliColorMode::Auto)]
-    pub(crate) color: CliColorMode,
 
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
