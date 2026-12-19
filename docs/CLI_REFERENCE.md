@@ -1,30 +1,27 @@
-# `wisp` CLI Reference
+# CLI Reference
 
-The CLI is deliberately small. Each command prints a short human view; `--json` prints every field. Anything beyond that, such as telemetry footers, routing notes, or child-model chatter, is rendered by your Lua config (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)). Behaviour such as roles, the assistant, reasoning effort, and child lifelines is set in `init.lua`, not with flags.
+Each command prints a short human view; `--json` prints every field. Behaviour (roles, assistant, reasoning, routing) lives in `init.lua`, not in flags, and extra output such as the run footer comes from Lua ([Lua guide](LUA_GUIDE.md#cli-output)).
 
 ```
-wisp ask       Ask a one-shot question (pipe context in on stdin)
+wisp ask       One-shot question (pipe context in on stdin)
 wisp run       Run the coding agent on a task
-wisp status    Show whether the daemon is up and which child models are loaded
-wisp doctor    Check hardware, backend, and models
-wisp config    Create, show, or locate the config
+wisp chat      Continuous conversation in the terminal
+wisp undo      Revert the files a run changed
+wisp warm      Prefill main's prompt cache so the first reply starts fast
+wisp status    Daemon state and loaded models
+wisp doctor    Check hardware, backend and models
+wisp config    Create, show or locate the config
 wisp sessions  List or show past sessions
-wisp server    Manage a local llama-server
-wisp trust     Allow a project's .wisp/*.lua script to run
-wisp daemon    Start, stop, or reload the background daemon
+wisp server    Manage a wisp-run llama-server
+wisp trust     Allow a project's .wisp/*.lua file to run
+wisp daemon    Start, stop or reload the background daemon
 ```
 
-The daemon (`wispd`) starts automatically on the first `ask`, `run`, or `doctor`.
+Bare `wisp` in a terminal with no config starts first-run setup. The daemon starts automatically when a command needs it.
 
----
+**Global:** `--json` (streaming commands emit one `AgentEvent` per line), `-h`, `-V`. Colors are automatic: on for terminals, off for pipes, `--json`, `TERM=dumb` or `NO_COLOR`.
 
-## Global Options
-
-- `--json`: print JSON instead of the human view. Streaming commands (`ask`, `run`) emit one `AgentEvent` per line.
-- Colors are automatic: on for interactive terminals, off for pipes/files, `--json`, `TERM=dumb`, or `NO_COLOR`.
-- `-h, --help` / `-V, --version`.
-
-**Streams:** during `ask` and `run`, stdout carries only the answer, so it is safe to pipe. Tool and edit lines, plus anything your Lua prints with `wisp.notify`, go to stderr.
+**Streams:** during `ask` and `run`, stdout carries only the answer, so it is safe to pipe. Tool lines and `wisp.notify` output go to stderr.
 
 ---
 
@@ -32,236 +29,152 @@ The daemon (`wispd`) starts automatically on the first `ask`, `run`, or `doctor`
 
 Single-turn answer. Piped stdin (up to 256 KiB) is added as context.
 
-| Flag | Description |
+| Flag | |
 | :--- | :--- |
-| `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run |
+| `--model <MODEL>` | Use this model as main for this run |
 | `--no-stdin` | Ignore piped stdin |
-| `--no-daemon` | Run in-process without the daemon |
+| `--no-daemon` | Run in-process |
 
 ```bash
-git diff | wisp ask "Draft a concise commit message"
 cargo test 2>&1 | wisp ask "Explain the failing assertion"
 ```
 
----
-
 ## `wisp run [PROMPT...]`
 
-Multi-step coding agent with tools, KV prefix caching, and verification.
+Multi-step agent with tools and verification. Takes the `ask` flags plus:
 
-| Flag | Description |
+| Flag | |
 | :--- | :--- |
-| `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run |
-| `--harness <NAME\|PATH>` | Run a Lua harness (`wisp.register_harness`) or a standalone `.lua` script |
-| `--ide-socket <PATH>` | Connect to an editor bridge ([IDE_PROTOCOL.md](IDE_PROTOCOL.md)) |
-| `--auto-approve` | Apply every edit and run every shell command without asking. Commands are **not** filtered, so use it only in a disposable or version-controlled workspace |
-| `--max-steps <1..24>` | Stop after this many agent steps |
-| `--plan` | Plan mode: read and explain only. Edit tools are hidden and refused; only `tools.allow_commands` may run |
-| `--no-stdin` | Ignore piped stdin |
-| `--no-daemon` | Run in-process without the daemon |
+| `--auto-approve` | Apply every edit and run every command without asking. Commands are **not** filtered; use only in a version-controlled workspace. |
+| `--plan` | Read and explain only: edit tools are hidden and only `tools.allow_commands` may run |
+| `--max-steps <1..24>` | Stop after this many steps |
+| `--continue <SESSION_ID>` | Continue that session's chat |
+| `--compact` | With `--continue`: fold the earlier chat into one summary first |
+| `--role <ROLE=MODEL>` | Run `main` or `assistant` on another model ([details](CONFIGURATION.md#switching-models-for-one-run)); repeatable |
+| `--assistant <thinker\|worker>` | How the assistant helps for this run |
+| `--harness <NAME\|PATH>` | Run a Lua harness or a standalone `.lua` script |
+| `--ide-socket <PATH>` | Connect to this editor socket |
 
-```bash
-wisp run "Fix the clippy warning in src/lib.rs"
-wisp run --auto-approve --max-steps 6 "Add unit tests for parse_config"
-wisp run --harness quick_ask "Summarize README.md"
-```
+Without `--ide-socket`, `run` uses `ide.socket` / `WISP_IDE_SOCKET`, else the editor open on a directory containing yours ([IDE protocol](IDE_PROTOCOL.md#finding-the-editor)). Ctrl-C stops the run; what happened so far is saved for `--continue`.
 
-Models, roles (`main`, `assistant`, custom roles), routing and reasoning are configured in `init.lua`.
+### `@path` mentions
 
----
+`@src/lib.rs:42` or `@src/lib.rs:12-30` in a prompt attaches those lines. A bare `@src/lib.rs` attaches only its line count, so the model reads just the range it needs. Up to 8 mentions, 120 lines / 32 KiB each.
 
-### `@path:L-R` mentions (`ask` and `run`)
+### Approvals
 
-`@src/lib.rs:42` or `@src/lib.rs:12-30` in a prompt attaches exactly those lines (relative to the current directory) as a fenced snippet. A bare `@src/lib.rs` attaches only a one-line size header (`@src/lib.rs: 204 lines`), never the file, so the model greps and reads just the range it needs. Up to 8 mentions, 120 lines / 32 KiB each; unknown paths stay plain text. `:WispSend` in Neovim types these for you.
-
-### Editor attachment
-
-`wisp run` connects to an editor automatically: `--ide-socket`, else `WISP_IDE_SOCKET`, else the editor whose lockfile names a directory containing yours ([IDE_PROTOCOL.md](IDE_PROTOCOL.md#finding-the-editor)).
-
-### Approving edits and commands in the terminal
-
-Without an editor to review changes, and without `--auto-approve`, `wisp run` asks in the terminal before each file write or shell command:
+Without an editor and without `--auto-approve`, `run` asks in the terminal before each write or command:
 
 ```text
 → apply edit? edit_file src/lib.rs (1 hunks)
-  --- src/lib.rs
-  +++ src/lib.rs
   @@ -12,1 +12,1 @@
   -    let x = parse(input).unwrap();
   +    let x = parse(input)?;
   [y]es  [n]o  [a]lways allow edits this run >
 ```
 
-- `y` applies this one, `n` (or Enter, or anything else) refuses it, and the model is told so.
-- `a` allows this and every later action **of the same kind** (edits, or commands) for the rest of the run.
-- Answers are read from `/dev/tty`, so prompting works even when the prompt itself was piped in on stdin.
-- There is no prompt with `--json` (scripts can't answer), or when no terminal is attached. Edits are then skipped and commands refused, as before.
-- Ctrl-C during a run stops it. What happened so far is saved, so `--continue <id>` picks it up.
+`y` applies it, anything else refuses it, `a` allows every later action of the same kind this run. Answers come from `/dev/tty`, so piped prompts still work. With `--json` or no terminal, edits are skipped and commands refused.
 
-Rules in `init.lua` skip the question for commands you always or never want:
+Rules skip the question:
 
 ```lua
 wisp.setup({
   tools = {
-    allow_commands = { "cargo test*", "cargo check*", "git status*", "git diff*" },  -- run without asking
-    deny_commands  = { "git push*", "rm -rf *" },                                   -- never run, even with --auto-approve
+    allow_commands = { "cargo test*", "git status*" },  -- run without asking
+    deny_commands  = { "git push*", "rm -rf *" },        -- never run, even with --auto-approve
   },
 })
 ```
 
-- `*` matches anything. Deny is checked first.
-- An allow rule only applies to a **simple** command. Anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks, so `cargo test; rm -rf ~` can't ride on `cargo test*`.
-- Deny rules are best effort (a command can be rephrased); approvals remain the real guard.
-- Shell commands never see secret-looking environment variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, `*_PASSWORD`, ...) from wisp's environment. List any your commands need in `tools.keep_env`.
+`*` matches anything; deny wins. Allow rules apply only to simple commands: anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks. Deny rules are best effort; approval is the real guard. Shell commands never see secret-looking variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, …) unless listed in `tools.keep_env`. For logic, use an `on_approval` hook ([Lua guide](LUA_GUIDE.md#hooks)).
 
-For decisions that need logic, a Lua `on_approval` hook is asked before you are, for both edits and commands:
+Other clients can opt in with `interactive_approval: true` in the `run` request, then answer each `approval_requested` event on the same connection:
 
-```lua
-wisp.on("on_approval", function(ev)  -- ev = { kind = "edit"|"shell", summary, detail }
-  if ev.kind == "edit" and ev.summary:match("%.md ") then return "allow" end      -- docs edits: no prompt
-  if ev.kind == "shell" and ev.detail:match("sudo") then
-    return { action = "deny", reason = "no sudo" }
-  end
-  -- return nil to ask as usual
-end)
+```json
+{"id":"r1","version":1,"method":"approval_reply","params":{"approval_id":"a1","decision":"allow"}}
 ```
 
-Clients other than the CLI can opt in too: set `interactive_approval: true` in the `run` request, answer each `approval_requested` event (`{ approval_id, kind, summary, detail }`) with `{"id":…,"version":…,"method":"approval_reply","params":{"approval_id":…,"decision":"allow"|"allow_always"|"deny"}}` on the same connection.
+`decision` is `allow`, `allow_always` or `deny`.
 
----
+## `wisp chat`
 
-## `wisp chat [--auto-approve] [--max-steps N] [--continue ID] [--no-daemon]`
+Each message is a `wisp run` continuing the previous one, so approvals, `undo`, mentions and session logs work the same. Flags: `--auto-approve`, `--plan`, `--max-steps`, `--continue <ID>`, `--no-daemon`.
 
-A continuous conversation in the terminal. Every message is a normal `wisp run` that continues the previous one, so terminal approvals, `wisp undo`, `AGENTS.md`, `@path:L-R` mentions and the session log all work the same.
-
-```text
-wisp chat · /help for commands · Ctrl-D to quit
-wisp> why does parse() panic on empty input?
-...
-wisp> /model qwen-14b
-main → qwen-14b (from the next message)
-wisp> fix it then
-```
-
-| Command | What it does |
+| Command | |
 | :--- | :--- |
-| `/model <model>` or `/model <role>=<model>` | Switch a role's model from the next message. The old model is unloaded, the new one loaded, and the chat so far is folded into a summary first. |
-| `/assistant thinker\|worker` | How the assistant helps `main` |
-| `/plan` (or `/plan on|off`) | Toggle plan mode: no edits, only allow-listed commands. The prompt shows `plan>` while it is on (`wisp chat --plan` starts in it) |
-| `/undo` | Revert the files the last reply changed |
-| `/new` | Start a fresh chat |
-| `/session` | Show the current session id (use it with `wisp run --continue`) |
-| `/exit` | Quit (also Ctrl-D) |
+| `/model <model>` · `/model <role>=<model>` | Switch a role's model from the next message (the chat is summarized first) |
+| `/assistant thinker\|worker` | How the assistant helps |
+| `/plan [on\|off]` | Toggle plan mode (prompt shows `plan>`) |
+| `/undo` | Revert the last reply's edits |
+| `/new` · `/session` · `/exit` | Fresh chat · show session id · quit (also Ctrl-D) |
 
-- End a line with `\` to continue the message on the next line.
-- **Ctrl-C** while a reply is running stops just that reply; what was said so far is kept and the chat continues from it. At an empty prompt Ctrl-C quits. With `--no-daemon`, Ctrl-C always quits.
-- `wisp chat` needs a terminal and has no `--json` mode; scripts use `wisp run`.
+End a line with `\` to continue it. Ctrl-C stops the running reply; at an empty prompt it quits.
 
----
+## `wisp undo [SESSION_ID] [--dry-run] [--force]`
+
+Reverts every file a run wrote, newest first; without an id, the newest run here with edits left. Created files are deleted, edited files restored. A file you changed after wisp wrote it is left alone and reported (`--force` reverts it anyway). Each `--continue` run is its own session. Contents over 8 MiB or not UTF-8 are not kept.
+
+## `wisp warm [--status] [--plan] [--role main=MODEL]`
+
+Prefills main's prompt prefix for this directory in the background so the first reply skips it. `wisp chat` and wisp.nvim do this on their own. `--status` reports cold / warming / warm and why it was last cold.
 
 ## `wisp status [--release [CHILD_ID]]`
 
-One line for the daemon (pid, RSS, uptime) plus one line per loaded child model. Never starts the daemon.
-
-```bash
-wisp status
-wisp status --release              # unload all child models
-wisp status --release role:fast    # stop one on-demand role server
-```
-
----
+Daemon pid, RSS and uptime, plus one line per loaded model. Never starts the daemon. `--release` unloads all child models, or one (`role:fast`).
 
 ## `wisp doctor [--no-daemon]`
 
-Three lines: host (cores, free RAM, profile), backend (URL, reachable), and selected model. `wisp --json doctor` prints the full report (CPU sets, SIMD, every discovered model, the adaptive governor).
-
----
+Host, backend and model in three lines; `--json` adds CPU sets, SIMD, every discovered model and the computed profile.
 
 ## `wisp config <init | show | path>`
 
 ```bash
-wisp config init            # interactive setup in a terminal
-wisp config init --defaults # write defaults without prompts (--force to overwrite)
-wisp config show            # active machine mode, defined modes, backend(s), init.lua path
-wisp --json config show     # every resolved setting
-wisp config path            # config, Lua, trust, sessions, and socket paths
+wisp config init             # interactive in a terminal
+wisp config init --defaults  # no prompts; --force overwrites existing files
+wisp config show             # resolved machine, models and roles
+wisp config path             # config, trust, session and socket paths
 ```
 
-`init` writes `init.lua`, the default plugins `plugin/profiles.lua` (machine modes `daily_driver`, `max`, `eco`) and `plugin/ui.lua` (run footer), plus `lua/wisp_meta.lua` and `.luarc.json` for editor completion, under `$XDG_CONFIG_HOME/wisp/`. The plugins are yours: delete one and it stays deleted; run `wisp config init` again to put back missing ones, `--force` to reset all of them. Without a terminal, wisp never writes it on its own: commands run on the built-in defaults and say when a model is missing.
+`init` writes `init.lua`, `plugin/profiles.lua`, `plugin/ui.lua`, and editor completion files (`.luarc.json`, `lua/wisp_meta.lua`, kept current by wisp). Without a terminal nothing is written; wisp runs on defaults.
 
----
+## `wisp sessions [--search Q] [--limit N] | show ID`
 
-## `wisp sessions [list [--search Q] [--limit N] | show ID]`
-
-```bash
-wisp sessions --search refactor --limit 10
-wisp sessions show <SESSION_ID>
-```
-
----
+Lists recent sessions or prints one transcript (a unique id prefix is enough).
 
 ## `wisp server <cmd | start | stop | bench> [MODEL]`
 
-Manage the `llama-server` for a model wisp loads itself (`models.<key>.file`). `MODEL` is a `models` key; the default is `roles.main`. Each model gets its own socket and pid file.
+For models wisp runs itself. `MODEL` defaults to `roles.main`.
 
 ```bash
-wisp server cmd               # exact taskset-pinned launch line
-wisp server cmd tiny --raw    # just the shell line, for another managed model
+wisp server cmd [--raw]   # the exact pinned launch command
 wisp server start small
 wisp server stop small
-wisp server bench             # thread sweep (llama-bench) + speculative A/B (llama-server)
-wisp server bench --quick     # fewer repetitions
-wisp --json server bench      # every measurement
+wisp server bench [--quick]
 ```
 
-`bench` prints prefill and decode tok/s for each thread layout (P-cores, P-1, P+E) and each `--spec-type`, then a line to paste into `models.<key>`, for example `threads = 6, threads_batch = 14, speculative = { type = "ngram-mod" }`. Speculation is only suggested if it beats `none` by at least 5%.
-
----
+`bench` measures prefill and decode tok/s for each thread layout and speculation type, then prints a line to paste into `models.<key>` ([method](BENCHMARKS.md#tuning-wisp-server-bench)).
 
 ## `wisp trust <PATH>`
 
-Record the SHA-256 of a project `.wisp/*.lua` file so it is allowed to run.
-
----
-
-## `wisp undo [SESSION_ID] [--dry-run] [--force]`
-
-Revert every file a run wrote, newest first. Without an id it picks the newest run in the current directory that still has edits to undo.
-
-```bash
-wisp undo --dry-run      # show what would be restored or removed
-wisp undo                # undo the last run here
-wisp undo 3f2a… --force  # a specific session, even over later changes
-```
-
-- Every write (auto-approved, approved in the terminal, or applied by your editor) is journaled in `<session>.undo.jsonl` next to the session log, with the file's previous contents.
-- Files the run **created** are deleted; edited files get their previous contents back.
-- A file you changed after wisp wrote it is left alone and listed as *changed since*. Older writes to that file are kept too, so your edits are never overwritten by an intermediate state. `--force` reverts it anyway.
-- After a complete undo the journal is retired (`.undone.jsonl`), so the same undo cannot run twice. A partial one keeps it, so `--force` can finish later.
-- Each `--continue` run is its own session; undo them one at a time, newest first.
-- Previous contents larger than 8 MiB or not UTF-8 are not kept and are reported as *not kept*.
-
----
+Records the SHA-256 of a project `.wisp/*.lua` file so it may run. Changing the file requires trusting it again.
 
 ## `wisp daemon <start [--detach] | stop | reload>`
 
-```bash
-wisp daemon start --detach  # usually unnecessary: ask/run/doctor auto-start it
-wisp daemon reload          # re-read init.lua + lua/*.lua, rebuild backends if URLs changed
-wisp daemon stop
-```
+`reload` re-reads all Lua config and plugins and rebuilds backends whose URL changed.
 
 ---
 
-## Built-In Agent Tools
+## Built-in tools
 
-`wisp run` always offers the five core tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `run_command`) and adds optional ones up to `profile.max_tools_exposed` (filter them with `wisp.setup({ tools = ... })`). File tools are confined to the workspace unless `tools.allow_outside_workspace = true`:
+`read_file`, `edit_file`, `write_file`, `grep_search` and `run_command` are always offered; the rest fill up to `tools.max_tools`. File tools stay inside the workspace unless `tools.allow_outside_workspace = true`.
 
-- **`read_file`**: up to 120 lines per call (`path`, optional `start_line`, `end_line`), as `N|text`. A file over 120 lines needs a range: without one, the tool returns only the line count and points the model at `grep_search`. `start_line` alone reads 60 lines.
-- **`edit_file`**: targeted `SEARCH/REPLACE` blocks, via the connected IDE's diff review when available.
-- **`write_file`**: create or atomically overwrite a file.
-- **`grep_search`**: bounded workspace regex search (ripgrep; without it `grep -E`, skipping `tools.find_ignore` dirs; a literal substring walk as the last resort). Hits show workspace-relative paths, cut at 200 characters per line.
-- **`find_files`**: list workspace files in sorted order (reporting how many were cut), filtered by a glob (`*.rs`, `src/**/mod.rs`; `*` stays in one directory, `**` crosses them) or a plain substring, skipping the `tools.find_ignore` dirs (none unless set, e.g. `.git`, `target`, `node_modules`).
-- **`lsp_query`**: `diagnostics`, `definition`, `references`, `hover`, `symbols` through the IDE's LSP.
-- **`git_status`** / **`git_diff`**: compact, bounded git views.
-- **`run_command`**: shell commands pinned to harness CPUs (timeout up to 300 s; on timeout the whole process group is killed), output truncated head+tail to 8 KiB.
+| Tool | |
+| :--- | :--- |
+| `read_file` | Up to 120 lines as `N\|text`. Longer files need a range; without one it returns the line count. |
+| `edit_file` | `SEARCH/REPLACE` blocks, reviewed in the editor when one is attached |
+| `write_file` | Create or atomically overwrite a file |
+| `grep_search` | Bounded regex search (ripgrep, else `grep -E`) |
+| `find_files` | Sorted file list by glob or substring, skipping `tools.find_ignore` |
+| `lsp_query` | `diagnostics`, `definition`, `references`, `hover`, `symbols` through the editor's LSP |
+| `git_status`, `git_diff` | Compact git views |
+| `run_command` | Shell command pinned to harness CPUs; process group killed on timeout; output cut head+tail to 8 KiB |

@@ -190,6 +190,18 @@ pub enum ChildLifelinePolicy {
     WaitForUser,
 }
 
+impl ChildLifelinePolicy {
+    /// The Lua-facing `after` name: `"unload"`, `"keep_warm"`, or `"keep"`.
+    #[must_use]
+    pub fn after_name(self) -> &'static str {
+        match self {
+            Self::FreeImmediately => "unload",
+            Self::IdleTtl { .. } => "keep_warm",
+            Self::WaitForUser => "keep",
+        }
+    }
+}
+
 impl fmt::Display for ChildLifelinePolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

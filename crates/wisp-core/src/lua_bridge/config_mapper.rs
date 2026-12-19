@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use wisp_lua::runtime::{LoadedLuaState, default_worker_capabilities};
 
 use wisp_lua::{
-    Capability, CapabilitySet, LuaAgentOverrides, LuaConfigOverrides, LuaMachine,
-    LuaResourcesOverrides, LuaRoleSpec, LuaRuntimeConfig,
+    Capability, CapabilitySet, LuaAgentOverrides, LuaConfigOverrides, LuaMachine, LuaRoleSpec,
+    LuaRuntimeConfig,
 };
 
 use crate::config::parsers::{apply_profile_or_mode, parse_concurrency_gate_strict};
@@ -114,16 +114,10 @@ fn apply_overrides(
 ) -> Result<(), CoreError> {
     let (desugared, registered) = desugar(over, registered_roles)?;
     let over = &desugared;
-    if let Some(ref prof) = over.profile {
-        apply_profile_or_mode(cfg, prof);
-    }
     if let Some(ref machine) = over.machine {
         apply_machine(cfg, machine);
     }
     resolve_roles(cfg, over, &registered)?;
-    if let Some(ref r) = over.resources {
-        apply_resources_overrides(cfg, r);
-    }
     if let Some(ref a) = over.agent {
         apply_agent_overrides(cfg, a);
     }
@@ -156,7 +150,7 @@ fn apply_overrides(
     Ok(())
 }
 
-/// Lower `machine` onto the chosen mode name and `resources` overrides.
+/// Lower `machine` onto the chosen mode name and resource overrides.
 fn apply_machine(cfg: &mut WispConfig, machine: &LuaMachine) {
     if let Some(preset) = machine.preset() {
         apply_profile_or_mode(cfg, preset);
@@ -164,52 +158,33 @@ fn apply_machine(cfg: &mut WispConfig, machine: &LuaMachine) {
     let LuaMachine::Table(m) = machine else {
         return;
     };
-    apply_resources_overrides(
-        cfg,
-        &LuaResourcesOverrides {
-            os_reserved_cores: m.reserve_cores,
-            min_avail_ram_mib: m.keep_free_ram_mib,
-            max_ram_pct: m.max_ram_pct,
-            max_swap_used_mib: m.max_swap_used_mib,
-            max_mem_stall_pct: m.max_mem_stall_pct,
-            idle_unload_secs: m.idle_unload_secs,
-            harness_cpus: None,
-        },
-    );
-    // Caps on top of the mode, kept out of `modes` so they never make an undefined mode look defined.
-    if m.max_threads.is_some() {
-        cfg.resources.max_threads = m.max_threads;
+    let r = &mut cfg.resources;
+    if let Some(cores) = m.reserve_cores {
+        r.os_reserved_cores = Some(cores);
     }
-    if m.max_ctx.is_some() {
-        cfg.resources.max_ctx = m.max_ctx;
-    }
-}
-
-fn apply_resources_overrides(cfg: &mut WispConfig, r: &LuaResourcesOverrides) {
-    if let Some(cores) = r.os_reserved_cores {
-        cfg.resources.os_reserved_cores = Some(cores);
-    }
-    if let Some(min_ram) = r.min_avail_ram_mib
+    if let Some(min_ram) = m.keep_free_ram_mib
         && min_ram >= 256
     {
-        cfg.resources.min_avail_ram_mib = Some(min_ram);
+        r.min_avail_ram_mib = Some(min_ram);
     }
-    if let Some(pct) = r.max_ram_pct {
-        cfg.resources.max_ram_pct = Some(pct.clamp(10, 95));
+    if let Some(pct) = m.max_ram_pct {
+        r.max_ram_pct = Some(pct.clamp(10, 95));
     }
-    if let Some(swap) = r.max_swap_used_mib {
-        cfg.resources.max_swap_used_mib = swap;
+    if let Some(swap) = m.max_swap_used_mib {
+        r.max_swap_used_mib = swap;
     }
-    if let Some(pct) = r.max_mem_stall_pct {
-        cfg.resources.max_mem_stall_pct = pct.min(100);
+    if let Some(pct) = m.max_mem_stall_pct {
+        r.max_mem_stall_pct = pct.min(100);
     }
-    if let Some(secs) = r.idle_unload_secs {
-        cfg.resources.idle_unload_secs = secs;
+    if let Some(secs) = m.idle_unload_secs {
+        r.idle_unload_secs = secs;
     }
-    if let Some(ref cpus) = r.harness_cpus
-        && !cpus.is_empty()
-    {
-        cfg.resources.harness_cpus = Some(cpus.clone());
+    // Caps on top of the mode, kept out of `modes` so they never make an undefined mode look defined.
+    if m.max_threads.is_some() {
+        r.max_threads = m.max_threads;
+    }
+    if m.max_ctx.is_some() {
+        r.max_ctx = m.max_ctx;
     }
 }
 
@@ -360,12 +335,11 @@ mod tests {
     fn apply_lua_state_maps_sections_modes_and_roles() -> Result<(), Box<dyn std::error::Error>> {
         let mut cfg = WispConfig::baseline();
         let mut config: LuaConfigOverrides = serde_json::from_value(serde_json::json!({
-            "profile": "max",
+            "machine": { "preset": "max", "max_ram_pct": 85, "keep_free_ram_mib": 2048, "reserve_cores": 2 },
             "backends": { "openai": { "kind": "openai", "url": "https://api.openai.com/v1",
                                       "api_key_env": "OPENAI_API_KEY" } },
             "models": { "gpt": { "name": "gpt-4o-mini" } },
-            "roles": { "main": "gpt" },
-            "resources": { "max_ram_pct": 85, "min_avail_ram_mib": 2048, "os_reserved_cores": 2 }
+            "roles": { "main": "gpt" }
         }))?;
         config.agent = Some(LuaAgentOverrides {
             max_steps: Some(24),
@@ -423,7 +397,7 @@ mod tests {
         let before = cfg.backend.clone();
         let state = LoadedLuaState {
             config: serde_json::from_value(serde_json::json!({
-                "profile": "eco",
+                "machine": "eco",
                 "models": { "x": { "name": "y" } },
                 "roles": { "main": "x" }
             }))?,
@@ -456,8 +430,7 @@ mod tests {
         let mut explicit = WispConfig::baseline();
         let state = LoadedLuaState {
             config: serde_json::from_value(serde_json::json!({
-                "profile": "eco",
-                "resources": { "os_reserved_cores": 2, "max_ram_pct": 50 },
+                "machine": { "preset": "eco", "reserve_cores": 2, "max_ram_pct": 50 },
                 "backends": { "laptop": { "kind": "llama_cpp" } },
                 "models": { "coder-3b": { "file": gguf.display().to_string(), "ctx": 4096 } },
                 "roles": { "main": "coder-3b" }

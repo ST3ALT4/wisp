@@ -438,7 +438,7 @@ wisp.register_mode("gaming", function(sys)
 end)
 
 wisp.setup({
-  profile = "gaming",
+  machine = "gaming",
   backends = { laptop = { kind = "llama_cpp" } },
   models = {
     small = { file = "/m/3b.gguf", llama = { port = 8095, lazy_mode = true, extra_args = { "--jinja" } } },
@@ -626,7 +626,7 @@ wisp.register_tool({
     }
 
     #[tokio::test]
-    async fn on_assistant_hook_fires_and_old_name_is_refused()
+    async fn on_assistant_hook_fires_and_can_rewrite_advice()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
@@ -650,20 +650,6 @@ wisp.register_tool({
             .await?
             .ok_or("on_assistant hook did not run")?;
         assert_eq!(out["advice"], "check foo.rs!");
-
-        fs::write(
-            &init_lua,
-            r#"wisp.on("on_advice", function(ev) return ev end)"#,
-        )?;
-        let err = worker
-            .load_configured_scripts()
-            .await
-            .err()
-            .ok_or("on_advice should be refused")?;
-        assert!(
-            err.to_string().contains("renamed to \"on_assistant\""),
-            "{err}"
-        );
         Ok(())
     }
 

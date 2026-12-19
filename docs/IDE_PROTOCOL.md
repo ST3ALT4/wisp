@@ -1,6 +1,6 @@
-# Universal IDE Bridge Protocol (`wisp-ide` / `--ide-socket`)
+# IDE Protocol
 
-`wisp` decouples editor UI, buffer state, diff review, and IDE LSP queries from core agent loops via `wisp-ide::SocketIdeBridge`. Any editor (Neovim, VS Code, Zed, Helix, Emacs) can take part: it listens on a Unix Domain Socket, and `wisp` connects to it.
+An editor takes part in wisp runs by listening on a Unix socket that `wisp` connects to (`wisp-ide::SocketIdeBridge`). Through it the editor reviews diffs, answers approvals, serves LSP queries and receives progress events.
 
 ## Finding the Editor
 
@@ -70,4 +70,4 @@ Editors should write the lockfile when the socket is ready, rewrite it on direct
 
 ## Neovim Client
 
-[`wisp.nvim`](../../wisp.nvim) implements all of the above: lockfile, native diff tabs for `propose_diff`, `vim.ui.select` approvals, LSP queries through attached clients, and `event` → statusline.
+[`wisp.nvim`](https://github.com/ST3ALT4/wisp.nvim) implements all of the above; see its README for usage.

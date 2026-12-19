@@ -99,36 +99,18 @@ pub fn format_cpu_list(cpus: &[usize]) -> String {
         .join(",")
 }
 
-/// Parse child lifeline text (`free_immediately`, `idle_ttl[:secs]`, `wait_for_user`).
+/// Parse an `after` value: `"unload"`, `"keep_warm"` (for `keep_warm_secs`, default 30), or
+/// `"keep"`. Returns `None` for anything else.
 #[must_use]
-pub fn parse_child_lifeline(raw: &str, idle_ttl_secs: Option<u64>) -> ChildLifelinePolicy {
-    let lower = raw.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "wait" | "wait_for_user" | "wait-for-user" | "keep" | "keep_alive" | "persistent"
-    ) {
-        return ChildLifelinePolicy::WaitForUser;
+pub fn parse_after(raw: &str, keep_warm_secs: Option<u64>) -> Option<ChildLifelinePolicy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "unload" => Some(ChildLifelinePolicy::FreeImmediately),
+        "keep_warm" => Some(ChildLifelinePolicy::IdleTtl {
+            secs: keep_warm_secs.unwrap_or(30).max(1),
+        }),
+        "keep" => Some(ChildLifelinePolicy::WaitForUser),
+        _ => None,
     }
-    if let Some(secs_str) = lower.strip_prefix("idle_ttl:")
-        && let Ok(secs) = secs_str.trim().parse::<u64>()
-    {
-        return ChildLifelinePolicy::IdleTtl { secs: secs.max(1) };
-    }
-    if matches!(
-        lower.as_str(),
-        "idle_ttl" | "idle-ttl" | "ttl" | "keep_warm"
-    ) {
-        return ChildLifelinePolicy::IdleTtl {
-            secs: idle_ttl_secs.unwrap_or(30).max(1),
-        };
-    }
-    if let Some(secs) = idle_ttl_secs
-        && secs > 0
-        && lower.is_empty()
-    {
-        return ChildLifelinePolicy::IdleTtl { secs };
-    }
-    ChildLifelinePolicy::FreeImmediately
 }
 
 /// Normalize a user-provided HTTP, HTTPS, or Unix socket endpoint URL.

@@ -1,48 +1,18 @@
-# wisp Benchmarks & Evaluation Methodology
+# Benchmarks
 
-This document defines the target Service Level Objectives (SLOs), reproducible microbenchmarks, and agent reliability ablation suite for `wisp`.
+wisp's job is to get as close as possible to the tok/s your hardware and model can reach. This page lists the targets for harness overhead, how to tune a model, and measured results. Only measured numbers are reported.
 
-> **Note:** Measured results will be appended here only after running the benchmark and evaluation scripts on real hardware. No synthetic or unmeasured figures are reported.
+## Targets
 
----
-
-## 1. Systems & Latency Target SLOs
-
-| Metric | Target SLO | Measurement Tool |
+| Metric | Target | Tool |
 | :--- | :--- | :--- |
-| CLI cold startup (`wisp --version`) | `< 10 ms` | `hyperfine` |
-| UDS client round-trip (`wisp status` warm daemon) | `< 10 ms` | `hyperfine` + internal timer |
-| Daemon idle RSS (no active inference) | `< 25 MiB` | `/proc/<pid>/statm` / `/usr/bin/time -v` |
-| `tree-sitter` repo-map indexing throughput *(planned, not implemented)* | `> 1,000 files/s` | `criterion` |
-| Deterministic event replay throughput *(Phase 5)* | `> 50,000 events/s` | `criterion` |
+| CLI cold start (`wisp --version`) | `< 10 ms` | `hyperfine` |
+| Client round-trip (`wisp status`, warm daemon) | `< 10 ms` | `hyperfine` |
+| Daemon idle RSS | `< 25 MiB` | `/proc/<pid>/status` |
 
----
+Every turn records `ttft_ms`, `prompt_tokens`, `prompt_eval_ms`, `decode_tokens`, `decode_ms` and cache hits in the session store, so `wisp --json ask` runs can be compared directly with raw backend timings.
 
-## 2. Inference Telemetry Captured Per Turn
-
-Every streamed completion records exact backend timings in `InferenceStats` and persists them to the plain-text session store (`index.tsv` + `<session_id>.log`):
-- `ttft_ms`: Time to first non-empty token delta (milliseconds).
-- `prompt_tokens` & `prompt_eval_ms`: Prompt token count and prefill duration (measures AST context packer + KV-prefix savings).
-- `decode_tokens` & `decode_ms`: Generated token count and decode duration (`decode_tok_s`).
-
----
-
-## 3. Phase 5 Ablation Eval Plan
-
-To quantify how much `wisp`'s systems pipeline improves local CPU coding agents over a naive harness:
-
-1. **Baseline Mode:** Raw whole-file prompt stuffing + unconstrained JSON tool calls + no automated compile/LSP verify loop.
-2. **Full `wisp` Mode:** `AdaptiveProfile` thread/KV governor + *(planned)* `tree-sitter` AST context packer + KV-prefix stabilization + constrained tool schema + fuzzy hunk patcher + automatic `verify.command` (e.g. `cargo check`) verify-repair loop.
-
-Metrics evaluated across `Micro` (`<= 2B`), `Small` (`3B–6B`), and `Medium` (`7B–14B`) local models:
-- **Pass@1 (%)** on curated Rust/Lua coding tasks
-- **Valid Tool-Call Rate (%)**
-- **Patch Apply Success Rate (%)**
-- **Median Wall-Clock Time (s)** and **Peak Combined RSS (MiB)**
-
----
-
-## 4. Tuning a Model on Your Machine (`wisp server bench`)
+## Tuning: `wisp server bench`
 
 `wisp server bench [MODEL] [--quick]` measures one `models` entry (default `roles.main`):
 
@@ -52,23 +22,23 @@ Metrics evaluated across `Micro` (`<= 2B`), `Small` (`3B–6B`), and `Medium` (`
 
 Why the default placement splits cores: decode is memory-bandwidth bound and waits for the slowest thread, so `-t` stays on P-cores. Prefill is compute bound, so with a mode that sets `prefill_e_cores = true` (`max` does) or an explicit `threads_batch`, `-tb`/`-Cb` add the E-cores.
 
-## 5. More tok/s on CPU: What Matters Most
+## More tok/s on CPU
 
 In rough order of impact:
 
 - **Model size dominates decode speed.** Each decoded token streams every active weight from RAM. Use the smallest model that does the job as `roles.main` and keep a big one as `roles.assistant`. MoE models (e.g. ~3B active parameters) decode like small dense models but need RAM for all experts.
 - **Quantization:** Q4_0 / IQ4_XS are usually fastest on x86 (Q4_0 gets online repacking for AVX2/VNNI). Q4_K_M is a good quality default. Avoid Q8 for decode-bound use unless quality demands it.
 - **Speculation is free speed for edits:** `speculative = { type = "ngram-mod" }` uses no extra RAM. A same-family 0.5B draft (`draft = ...`) helps more on novel text.
-- **Fewer tokens beats faster tokens:** short system prompts and tool schemas (less prefill), `reasoning = "off"` for executor turns, tight `max_tokens`, tool-output truncation.
+- **Fewer tokens beats faster tokens:** short system prompts and tool schemas (less prefill), `reasoning_effort = "off"` for simple turns, tight `max_tokens`, tool-output truncation.
 - **Keep the KV cache warm:** stable prompt prefixes (dynamic context last), `cache_prompt`, and `--cache-reuse 256` (wisp default) so compaction and mid-context edits don't force a full re-prefill.
 - **OS:** performance power profile and AC power (laptops cap frequency hard on battery), transparent hugepages on, `load_mode = "mlock"` when RAM allows, and close memory-bandwidth-heavy apps (video in a browser).
 - **Threads:** more is not better for decode. Past the memory-bandwidth limit, extra threads add sync overhead. Let `bench` decide.
 
 ---
 
-## 6. Measured Results
+## Measured results
 
-Host: 12 threads, 31 GiB RAM (about 25 GiB already in use by the resident models), `machine = "max"` (then named `pure_ai`), llama-server with Q4_K_M GGUFs, `-fa on`, q8_0 KV cache, `--cache-reuse 256`. Date: 2026-12-13. The box was serving live traffic, so treat these as a lower bound, not a clean-room figure.
+Host: 12 threads, 31 GiB RAM (about 25 GiB already in use by the resident models), `machine = "max"`, llama-server with Q4_K_M GGUFs, `-fa on`, q8_0 KV cache, `--cache-reuse 256`. Date: 2026-12-13. The box was serving live traffic, so treat these as a lower bound, not a clean-room figure.
 
 ### Systems (SLO check)
 
@@ -78,7 +48,7 @@ Host: 12 threads, 31 GiB RAM (about 25 GiB already in use by the resident models
 | `wisp status` (warm daemon) | < 10 ms | **7.9 ms** median, 8.9 ms p95 (n=50) | Same harness overhead included |
 | Daemon idle RSS | < 25 MiB | **6.2 MiB** (peak 8.2 MiB) | `/proc/<pid>/status`, after 2 h uptime |
 
-The daemon under test was the installed 0.1.3 build, and the CLI was a fresh `--release` build. Not measured: tree-sitter indexing and event replay (not implemented), and `wisp server bench` (it would have disturbed the live servers).
+The daemon under test was the installed 0.1.3 build, and the CLI was a fresh `--release` build. `wisp server bench` was not run here (it would have disturbed the live servers).
 
 ### Inference (via `wisp --json ask`, 3 runs per cell, `InferenceStats` from the store)
 

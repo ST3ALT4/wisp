@@ -855,7 +855,7 @@ mod tests {
             return Ok(());
         }
 
-        // (hook return, roles.assistant.on includes "stuck", expected consults)
+        // (hook return, roles.assistant.when includes "stuck", expected consults)
         for (ret, on_stuck, expected) in [
             ("{ consult = false }", true, 0),
             (

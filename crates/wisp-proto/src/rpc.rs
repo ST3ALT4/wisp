@@ -372,7 +372,6 @@ pub enum AgentEvent {
         /// The question (thinker) or task (worker) from main.
         question: String,
         /// The advice or report main gets back.
-        #[serde(alias = "advice")]
         answer: String,
         /// Assistant inference statistics, if reported.
         stats: Option<InferenceStats>,

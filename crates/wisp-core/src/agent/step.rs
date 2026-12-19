@@ -9,10 +9,12 @@ use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, RunRequest};
 
 use super::setup::PreparedSession;
-use super::verify::{RouteHookInput, SdkDrain, apply_lua_route_hook, call_hook_draining};
+use super::verify::{
+    RouteHookInput, SdkDrain, apply_lua_route_hook, call_hook_draining, hook_after,
+};
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
-use crate::config::parsers::parse_child_lifeline;
+
 use crate::context::budget::{apply_compaction, split_for_compaction, work_digest};
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, ChatRequest, CollectedTurn, collect_stream_events};
@@ -480,7 +482,7 @@ pub(super) fn reclaim_history(history: Arc<Vec<ChatMessage>>) -> Vec<ChatMessage
 
 /// Start (or reuse) the routed role's own server when wisp manages it on demand.
 ///
-/// `on_child_start` may patch `model`/`lifeline`, or return `{ cancel = true }` to run the turn
+/// `on_child_start` may patch `model`/`after`, or return `{ cancel = true }` to run the turn
 /// on `main` instead.
 async fn maybe_acquire_role_server<F>(
     input: &TurnExecutionInput<'_>,
@@ -514,7 +516,7 @@ where
                 "role": role.name,
                 "model": assignment.model,
                 "prompt": input.req.prompt,
-                "lifeline": lifeline.to_string(),
+                "after": lifeline.after_name(),
                 "step": input.step,
             }),
             sess.sdk_bridge.as_ref(),
@@ -535,9 +537,8 @@ where
             assignment.reason = format!("on_child_start cancelled role {}", role.name);
             return Ok(None);
         }
-        if let Some(raw) = patch.get("lifeline").and_then(Value::as_str) {
-            let ttl = patch.get("idle_ttl_secs").and_then(Value::as_u64);
-            lifeline = parse_child_lifeline(raw, ttl);
+        if let Some(after) = hook_after(&patch, "on_child_start") {
+            lifeline = after;
         }
         if let Some(model) = patch.get("model").and_then(Value::as_str) {
             assignment.model = model.to_string();
@@ -606,7 +607,7 @@ where
                 "child_id": child_id,
                 "model": model,
                 "duration_ms": u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "lifeline": lifeline.to_string(),
+                "after": lifeline.after_name(),
                 "output": output_text,
             }),
             sess.sdk_bridge.as_ref(),
@@ -617,10 +618,9 @@ where
             },
         )
         .await
-        && let Some(action) = decision.get("action").and_then(Value::as_str)
+        && let Some(after) = hook_after(&decision, "on_child_done")
     {
-        let ttl = decision.get("ttl_secs").and_then(Value::as_u64);
-        lifeline = parse_child_lifeline(action, ttl);
+        lifeline = after;
     }
 
     let ev = match input

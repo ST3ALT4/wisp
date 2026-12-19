@@ -16,7 +16,7 @@ use wisp_proto::{
 
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
-use crate::config::parsers::{parse_child_lifeline, parse_reasoning_effort};
+use crate::config::parsers::{parse_after, parse_reasoning_effort};
 use crate::context::budget::{
     DEFAULT_CHARS_PER_TOKEN, DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES,
     estimate_tokens_at, truncate_tool_output,
@@ -550,10 +550,17 @@ impl CoreSdkBridge {
             .get("child_id")
             .and_then(Value::as_str)
             .map_or_else(|| format!("role:{role_name}"), ToString::to_string);
-        let lifeline = params.get("lifeline").and_then(Value::as_str).map(|raw| {
-            let ttl = params.get("idle_ttl_secs").and_then(Value::as_u64);
-            parse_child_lifeline(raw, ttl)
-        });
+        let lifeline = match params.get("after").and_then(Value::as_str) {
+            None => None,
+            Some(raw) => {
+                let secs = params.get("keep_warm_secs").and_then(Value::as_u64);
+                Some(parse_after(raw, secs).ok_or_else(|| {
+                    LuaRuntimeError::Runtime(format!(
+                        "wisp.child.run: unknown after `{raw}` (use \"unload\", \"keep_warm\" or \"keep\")"
+                    ))
+                })?)
+            }
+        };
         let slot = params
             .get("id_slot")
             .and_then(Value::as_i64)
@@ -705,7 +712,7 @@ impl CoreSdkBridge {
             "profile_description": self.config.active_profile_description(),
             "backend_kind": self.config.backend.kind.to_string(),
             "backend_url": self.config.active_backend_url(),
-            "child_lifeline": self.config.roles.lifeline.to_string(),
+            "after": self.config.roles.lifeline.after_name(),
             "main_model": self.roles.main().model,
             "max_num_ctx": self.profile.max_num_ctx,
             "inference_threads": self.profile.inference_threads,

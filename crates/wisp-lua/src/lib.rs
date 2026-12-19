@@ -11,9 +11,9 @@ pub use config_types::{
     DEFAULT_MAX_INSTRUCTIONS_PER_HOOK, DEFAULT_MAX_MEMORY_KIB, HarnessDescriptor, LlamaOverrides,
     LuaAgentOverrides, LuaAssistantRole, LuaBackendCapabilitiesOverrides, LuaBackendExecOverrides,
     LuaBackendPathsOverrides, LuaBackendSpec, LuaConfigOverrides, LuaIdeOverrides, LuaMachine,
-    LuaMachineSpec, LuaModeSpec, LuaModelSpec, LuaPromptOverrides, LuaResourcesOverrides,
-    LuaRoleSpec, LuaRuntimeConfig, LuaSamplingOverrides, LuaSamplingProfiles, LuaSandboxOverrides,
-    LuaSpeculativeSpec, LuaSysInfo, LuaToolDescriptor, LuaToolsOverrides, LuaVerifyOverrides,
+    LuaMachineSpec, LuaModeSpec, LuaModelSpec, LuaPromptOverrides, LuaRoleSpec, LuaRuntimeConfig,
+    LuaSamplingOverrides, LuaSamplingProfiles, LuaSandboxOverrides, LuaSpeculativeSpec, LuaSysInfo,
+    LuaToolDescriptor, LuaToolsOverrides, LuaVerifyOverrides,
 };
 pub use error::LuaRuntimeError;
 pub use trust::TrustRegistry;

@@ -37,30 +37,13 @@ struct Found {
 ///
 /// # Errors
 /// Returns [`CoreError::Config`] for unreadable folders, duplicate names, ambiguous references,
-/// `dirs` on a non-managed backend, or `machine` combined with `profile` / `resources`.
+/// `dirs` on a non-managed backend.
 pub(crate) fn desugar(
     over: &LuaConfigOverrides,
     registered: &BTreeMap<String, LuaRoleSpec>,
 ) -> Result<(LuaConfigOverrides, BTreeMap<String, LuaRoleSpec>), CoreError> {
-    if over.machine.is_some() && over.profile.is_some() {
-        return Err(cfg_err(
-            "set `machine` or the older `profile`, not both".to_string(),
-        ));
-    }
-    if over.machine.is_some() && over.resources.is_some() {
-        return Err(cfg_err(
-            "set the limits inside `machine = { ... }` instead of the older `resources`"
-                .to_string(),
-        ));
-    }
-
     let mut out = over.clone();
     let mut registered = registered.clone();
-    if out.roles.contains_key("advisor") {
-        return Err(cfg_err(
-            "roles.advisor was renamed to roles.assistant (works_as = \"thinker\")".to_string(),
-        ));
-    }
     let found = scan_backend_dirs(&over.backends)?;
 
     // Full declarations first; tuning-only entries are applied once the found models exist.
@@ -373,13 +356,6 @@ mod tests {
     }
 
     #[test]
-    fn roles_advisor_is_refused_with_its_new_name() -> TestResult {
-        let err = run_err(json!({ "roles": { "main": "small", "advisor": "big" } }))?;
-        assert!(err.contains("renamed to roles.assistant"), "{err}");
-        Ok(())
-    }
-
-    #[test]
     fn one_model_in_a_folder_becomes_main() -> TestResult {
         let dir = folder(&["Qwen2.5-Coder-3B-Q4_K_M.gguf", "notes.txt"])?;
         let out = run(dirs_cfg(&dir))?;
@@ -499,12 +475,15 @@ mod tests {
     }
 
     #[test]
-    fn machine_conflicts_with_older_keys() -> TestResult {
-        let e = run_err(json!({ "machine": "eco", "profile": "eco" }))?;
-        assert!(e.contains("not both"), "{e}");
-        let e =
-            run_err(json!({ "machine": { "preset": "eco" }, "resources": { "max_ram_pct": 50 } }))?;
-        assert!(e.contains("inside `machine"), "{e}");
+    fn old_and_misspelled_machine_keys_are_unknown() -> TestResult {
+        for v in [
+            json!({ "profile": "eco" }),
+            json!({ "resources": { "max_ram_pct": 50 } }),
+            json!({ "machine": { "os_reserved_cores": 2 } }),
+        ] {
+            let e = run_err(v).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains("unknown field"), "{e}");
+        }
         let e = run_err(json!({ "machine": { "preset": "eco", "max_ram": 50 } }))
             .err()
             .map(|e| e.to_string())

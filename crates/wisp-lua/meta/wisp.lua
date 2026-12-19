@@ -30,12 +30,6 @@
 ---| "thinker" # Main asks it for advice; it answers in text and never edits. Use a bigger model than main.
 ---| "worker" # Main hands it tasks (`delegate`); it does them with the same tools and approvals and reports back. Use a smaller, faster model.
 
----@alias WispChildLifeline
----| WispAfter
----| "free_immediately" # Older name for "unload".
----| "idle_ttl" # Older name for "keep_warm".
----| "wait_for_user" # Older name for "keep".
-
 ---@alias WispModelRef string A `models` key, a GGUF file name from `dirs` (or a unique part of it, e.g. `"coder-3b"`), or `"<backend>/<model>"` (e.g. `"ollama/qwen2.5-coder:7b"`).
 
 ---@alias WispReasoningEffort
@@ -66,13 +60,13 @@
 ---| "on_session_end"
 ---| "pre_prompt"
 ---| "on_context_pack"
----| "on_route" # Before each turn: `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, ... }`; return `{ role?, model?, reasoning_effort?, sampling?, lifeline? }` to re-route.
----| "on_child_start" # Before a role's on-demand server is used: `{ child_id, role, model, prompt, lifeline, step }`; return `{ cancel = true }` (run on main) or `{ model?, lifeline?, idle_ttl_secs? }`.
----| "on_child_done" # After that turn: `{ child_id, model, duration_ms, lifeline, output }`; return `{ action = "free"|"idle_ttl"|"wait_for_user", ttl_secs? }`.
+---| "on_route" # Before each turn: `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, ... }`; return `{ role?, model?, reasoning_effort?, sampling?, after?, keep_warm_secs? }` to re-route.
+---| "on_child_start" # Before a role's on-demand server is used: `{ child_id, role, model, prompt, after, step }`; return `{ cancel = true }` (run on main) or `{ model?, after?, keep_warm_secs? }`.
+---| "on_child_done" # After that turn: `{ child_id, model, duration_ms, after, output }`; return `{ after = "unload"|"keep_warm"|"keep", keep_warm_secs? }`.
 ---| "pre_tool_call"
 ---| "post_edit"
 ---| "on_verify"
----| "on_verify_fail" # After a failed verification: `{ diagnostics, failures, fail_streak }`; return `{ consult = true|false, question? }` to force or skip asking the thinker assistant (default: ask after 2 failures in a row when `roles.assistant.on` has `"stuck"`).
+---| "on_verify_fail" # After a failed verification: `{ diagnostics, failures, fail_streak }`; return `{ consult = true|false, question? }` to force or skip asking the thinker assistant (default: ask after 2 failures in a row when `roles.assistant.when` has `"stuck"`).
 ---| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `"allow"`, `"deny"`, a boolean, or `{ action, reason }`; `nil` asks the user as usual. SDK calls are unavailable here.
 ---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary = "..." }` to replace the deterministic digest.
 ---| "on_assistant" # After a thinker assistant answers: `{ works_as, trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.
@@ -149,7 +143,7 @@
 ---@class WispAssistantRole
 ---@field model WispModelRef The assistant's model (bigger for a thinker, smaller and faster for a worker).
 ---@field works_as? WispWorksAs `"thinker"` (default) or `"worker"`.
----@field when? WispAssistantWhen[] When it is called. Required, no default: `"ask"` and/or `"stuck"` (`"stuck"` is thinker-only). Older name: `on`.
+---@field when? WispAssistantWhen[] When it is called. Required, no default: `"ask"` and/or `"stuck"` (`"stuck"` is thinker-only)..
 ---@field max_steps? integer Worker only: step cap for one delegated task (default `8`).
 ---@field after? WispAfter What happens to its server after each consultation. Unset: loaded when the daemon starts and kept loaded.
 ---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`).
@@ -161,8 +155,8 @@
 
 ---@class WispRoleSpec
 ---@field model? WispModelRef The model this role uses (default: `roles.main`'s). Runs on that model's own backend; a wisp-run model that is not preloaded starts on demand.
----@field after? WispAfter What happens to its server after the role's turn (default `"unload"`). Older name: `lifeline`.
----@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`; setting it alone implies `"keep_warm"`). Older name: `idle_ttl_secs`.
+---@field after? WispAfter What happens to its server after the role's turn (default `"unload"`)..
+---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`; setting it alone implies `"keep_warm"`)..
 ---@field on_error? "unload"|"keep" What happens to its server when a turn fails (default `"unload"`: free it and its KV slot, so the next task starts on a clean server). `"keep"` follows `after` instead.
 ---@field system_prompt? string Optional role-specific system prompt.
 ---@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
@@ -195,16 +189,6 @@
 ---@field idle_unload_secs? integer Seconds without any run or ask after which wisp stops its model servers to free RAM (default `0` = never). The next request starts them again.
 ---@field max_threads? integer Upper bound on inference threads.
 ---@field max_ctx? integer Upper bound on any model's context window.
-
----Older name for the limits in `machine = { ... }`.
----@class WispResourcesConfig
----@field os_reserved_cores? integer Override physical cores reserved for OS/editor/LSP (`nil` = from active `profile`).
----@field min_avail_ram_mib? integer Override minimum available RAM reserve in MiB (`nil` = from active `profile`).
----@field max_ram_pct? integer Override maximum percentage (`10..=95`) of available RAM budgeted for models (`nil` = from active `profile`).
----@field max_swap_used_mib? integer Swap in use (MiB) that counts as pressure only when PSI is unavailable and available RAM is under twice the floor (default `512`; `0` disables this fallback).
----@field max_mem_stall_pct? integer Memory-stall share (PSI `some avg10`, percent, `0`-`100`) that counts as pressure (default `10`; `0` disables PSI).
----@field idle_unload_secs? integer Seconds without any run or ask after which wisp stops its model servers to free RAM (default `0` = never). The next request starts them again.
----@field harness_cpus? integer[] Explicit logical CPU IDs pinned to `wispd` + tools (`nil` = auto non-inference CPUs).
 
 ---@class WispAgentConfig
 ---@field max_steps? integer Default max steps per `wisp run` session (default `8`).
@@ -287,8 +271,6 @@
 ---@field backends? table<string, WispBackendSpec> 1. Where models live, by name: `dirs` of GGUFs wisp runs, or a server (`kind` + `url`). (`local` is a Lua keyword; use e.g. `laptop`.)
 ---@field models? table<WispModelRef, WispModelSpec> 2. How each model runs (ctx, threads, llama flags). Optional; list only the ones you tune.
 ---@field roles? WispRoles 3. Who does what by default: `main`, optional `assistant`, and custom roles.
----@field profile? WispProfileName Older name for `machine = "<preset>"`.
----@field resources? WispResourcesConfig Older name for the limits in `machine = { ... }`.
 ---@field agent? WispAgentConfig Multi-turn agent loop defaults (`max_steps`, `auto_approve`, compaction, default harness).
 ---@field tools? WispToolsConfig Built-in tool exposure and timeout policy.
 ---@field verify? WispVerifyConfig Post-edit verification pipeline settings.
@@ -377,8 +359,8 @@
 ---@field prompt? string User prompt for child task.
 ---@field system_prompt? string Optional system prompt.
 ---@field messages? WispChatMessage[] Full message list (overrides `prompt`/`system_prompt`).
----@field lifeline? WispChildLifeline Override retention policy.
----@field idle_ttl_secs? integer Idle TTL seconds when `lifeline == "idle_ttl"`.
+---@field after? WispAfter What happens to its server afterwards (default: the role's `after`).
+---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`).
 ---@field id_slot? integer KV cache slot ID.
 ---@field max_tokens? integer Max tokens to generate.
 

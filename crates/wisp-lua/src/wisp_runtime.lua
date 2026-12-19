@@ -132,9 +132,6 @@ wisp = {
     if type(event_name) ~= "string" or type(fn) ~= "function" then
       error("wisp.on(event_name, fn) requires string and function")
     end
-    if event_name == "on_advice" then
-      error("wisp.on: \"on_advice\" was renamed to \"on_assistant\"")
-    end
     state.hooks[event_name] = state.hooks[event_name] or {}
     table.insert(state.hooks[event_name], fn)
   end,

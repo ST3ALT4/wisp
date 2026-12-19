@@ -14,7 +14,8 @@ use wisp_lua::{
 use wisp_proto::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WarmupMode, WorksAs};
 
 use crate::config::parsers::{
-    normalize_http_url, parse_backend_kind_strict, parse_child_lifeline, parse_reasoning_effort,
+    normalize_http_url, parse_after as parse_after_value, parse_backend_kind_strict,
+    parse_reasoning_effort,
 };
 use crate::config::paths::default_llama_unix_socket;
 use crate::config::{
@@ -120,7 +121,6 @@ pub fn resolve_roles(
                 "after",
                 "keep_warm_secs",
                 "on_error",
-                "on",
                 "max_calls",
                 "max_tokens",
                 "reasoning",
@@ -633,17 +633,6 @@ fn custom_role(
     })
 }
 
-/// Values accepted for `roles.<name>.after` (first three are the documented ones).
-const AFTER_VALUES: &[&str] = &[
-    "unload",
-    "keep_warm",
-    "keep",
-    "free",
-    "free_immediately",
-    "idle_ttl",
-    "wait_for_user",
-];
-
 /// Parse `roles.<name>.on_error`: `"unload"` (default) frees the server after a failed turn,
 /// `"keep"` leaves it to `after`. Returns whether to keep.
 fn parse_on_error(role: &str, raw: Option<&str>) -> Result<bool, CoreError> {
@@ -668,14 +657,14 @@ fn parse_after(
         (None, Some(_)) => "keep_warm".to_string(),
         (None, None) => return Ok(None),
     };
-    let known = AFTER_VALUES.contains(&raw.as_str()) || raw.starts_with("idle_ttl:");
-    if !known {
-        return Err(cfg_err(format!(
-            "roles.{role}.after: unknown `{raw}` (use \"unload\" = free its RAM when done, \
+    parse_after_value(&raw, keep_warm_secs)
+        .map(Some)
+        .ok_or_else(|| {
+            cfg_err(format!(
+                "roles.{role}.after: unknown `{raw}` (use \"unload\" = free its RAM when done, \
              \"keep_warm\" = stay loaded keep_warm_secs, \"keep\" = stay loaded until released)"
-        )));
-    }
-    Ok(Some(parse_child_lifeline(&raw, keep_warm_secs)))
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -727,8 +716,8 @@ mod tests {
             },
             "roles": {
                 "main": "small",
-                "fast": { "model": "tiny", "lifeline": "idle_ttl", "idle_ttl_secs": 30 },
-                "assistant": { "model": "big", "on": ["stuck"], "max_calls": 2 }
+                "fast": { "model": "tiny", "after": "keep_warm", "keep_warm_secs": 30 },
+                "assistant": { "model": "big", "when": ["stuck"], "max_calls": 2 }
             }
         }))?;
         assert_eq!(cfg.backend.llama.model.as_deref(), Some("/m/3b.gguf"));
@@ -1005,6 +994,20 @@ mod tests {
         v["roles"] = json!({ "main": "small", "x": { "model": "big", "after": "sleep" } });
         let e = resolve_err(v)?;
         assert!(e.contains("roles.x.after: unknown `sleep`"), "{e}");
+
+        // Pre-`after` names are gone: no aliases for keys or values.
+        for x in [
+            json!({ "model": "big", "lifeline": "keep" }),
+            json!({ "model": "big", "idle_ttl_secs": 30 }),
+            json!({ "model": "big", "after": "wait_for_user" }),
+        ] {
+            let mut v = base.clone();
+            v["roles"] = json!({ "main": "small", "x": x });
+            assert!(resolve_err(v).is_ok(), "old role spelling must be rejected");
+        }
+        let mut v = base.clone();
+        v["roles"] = json!({ "main": "small", "assistant": { "model": "big", "on": ["ask"] } });
+        assert!(resolve_err(v).is_ok(), "assistant `on` must be rejected");
 
         let mut v = base.clone();
         v["roles"] =

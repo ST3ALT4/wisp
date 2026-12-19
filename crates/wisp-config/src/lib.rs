@@ -19,9 +19,9 @@ pub use lua_init::{
     render_default_init_lua, render_luarc_json, render_minimal_init_lua, write_default_plugins,
 };
 pub use parsers::{
-    apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind_strict,
-    parse_child_lifeline, parse_concurrency_gate_strict, parse_cpu_list, parse_reasoning_effort,
-    parse_warmup_mode,
+    apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_after,
+    parse_backend_kind_strict, parse_concurrency_gate_strict, parse_cpu_list,
+    parse_reasoning_effort, parse_warmup_mode,
 };
 pub use paths::{
     ConfigSupportPaths, default_config_dir, default_llama_unix_socket, default_lua_init_path,

@@ -13,7 +13,7 @@ use wisp_proto::{
 };
 
 use crate::config::WispConfig;
-use crate::config::parsers::{parse_child_lifeline, parse_reasoning_effort};
+use crate::config::parsers::{parse_after, parse_reasoning_effort};
 use crate::context::budget::{DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES, truncate_tool_output};
 use crate::context::prefix::DynamicSuffixContext;
 use crate::error::CoreError;
@@ -88,9 +88,9 @@ where
     .await
 }
 
-/// Let Lua's `on_route` pick the turn's role, model, effort, sampling, and lifeline.
+/// Let Lua's `on_route` pick the turn's role, model, effort, sampling, and `after` policy.
 ///
-/// Returns the lifeline the hook asked for, if any.
+/// Returns the `after` policy the hook asked for, if any.
 pub(super) async fn apply_lua_route_hook<F>(
     worker: &LuaWorker,
     roles: &RoleRegistry,
@@ -154,14 +154,7 @@ where
         }
     }
 
-    patch
-        .get("lifeline")
-        .or_else(|| patch.get("child_lifeline"))
-        .and_then(Value::as_str)
-        .map(|raw| {
-            let ttl = patch.get("idle_ttl_secs").and_then(Value::as_u64);
-            parse_child_lifeline(raw, ttl)
-        })
+    hook_after(&patch, "on_route")
 }
 
 pub(super) async fn apply_pre_tool_hook<F>(
@@ -392,4 +385,18 @@ pub(super) fn build_suffix(
         editor_snapshot,
         diagnostics,
     }
+}
+
+/// Read `{ after, keep_warm_secs }` from a hook's return value; an unknown `after` is ignored
+/// with a warning, like other invalid hook fields.
+pub(super) fn hook_after(patch: &Value, hook: &str) -> Option<wisp_proto::ChildLifelinePolicy> {
+    let raw = patch.get("after").and_then(Value::as_str)?;
+    let secs = patch.get("keep_warm_secs").and_then(Value::as_u64);
+    let parsed = parse_after(raw, secs);
+    if parsed.is_none() {
+        tracing::warn!(
+            "{hook} returned after = `{raw}`; use \"unload\", \"keep_warm\" or \"keep\""
+        );
+    }
+    parsed
 }
