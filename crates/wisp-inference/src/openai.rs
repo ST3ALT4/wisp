@@ -116,6 +116,7 @@ impl InferenceProvider for OpenAiProvider {
                             quantization: None,
                             size_mib: size_bytes / (1024 * 1024),
                             max_ctx_trained: entry.context_length,
+                            served_ctx: None,
                             class: ModelClass::from_params_billions(params),
                             supports_tools,
                         }
@@ -181,6 +182,7 @@ fn synthetic_profile(model: &str, supports_tools: bool) -> ModelProfile {
         quantization: None,
         size_mib: 0,
         max_ctx_trained: None,
+        served_ctx: None,
         class: ModelClass::from_params_billions(params),
         supports_tools,
     }

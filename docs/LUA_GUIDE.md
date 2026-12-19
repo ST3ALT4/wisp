@@ -45,7 +45,7 @@ wisp.register_mode("gaming", function(sys)
 end)
 ```
 
-Fields: `description`, `os_reserved_cores`, `min_avail_ram_mib`, `max_ram_pct`, `max_threads`, `max_ctx_cap`, `min_ctx`, `prefill_e_cores`, `nice_level`, `daemon_worker_threads`, `concurrency_gate` (`"mutual_exclusion"`, `"throttled_concurrent"`, `"parallel_budgeted"`). See `plugin/profiles.lua` for the three default modes.
+Fields: `description`, `os_reserved_cores`, `min_avail_ram_mib`, `max_ram_pct`, `max_threads`, `max_ctx_cap`, `min_ctx`, `max_prompt_tokens` (prompt cap in tokens, independent of the context window), `prefill_e_cores`, `nice_level`, `daemon_worker_threads`, `concurrency_gate` (`"mutual_exclusion"`, `"throttled_concurrent"`, `"parallel_budgeted"`). See `plugin/profiles.lua` for the three default modes.
 
 ---
 

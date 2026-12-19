@@ -80,6 +80,7 @@ pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) -> Result<(
             max_threads: spec.max_threads,
             max_ctx_cap: spec.max_ctx_cap,
             min_ctx: spec.min_ctx,
+            max_prompt_tokens: spec.max_prompt_tokens,
             prefill_e_cores: spec.prefill_e_cores,
             nice_level: spec.nice_level,
             daemon_worker_threads: spec.daemon_worker_threads,

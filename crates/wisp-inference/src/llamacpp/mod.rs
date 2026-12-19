@@ -21,7 +21,7 @@ pub use server::{
     mlock_limit_warning, resolve_backend_launch_spec, resolve_placement, server_log_path_for,
     server_log_stdio, start_managed_server,
 };
-use wire::{LlamaModelsResponse, LlamaPropsResponse, build_llama_payload};
+use wire::{LlamaModelsResponse, build_llama_payload};
 
 use super::local_http::LocalHttpClient;
 use super::openai_sse::spawn_openai_sse_stream;
@@ -100,15 +100,6 @@ impl LlamaCppProvider {
             .await
             .is_ok())
     }
-
-    async fn fetch_props(&self) -> Option<LlamaPropsResponse> {
-        let bytes = self
-            .client
-            .get_bytes("/props", Duration::from_secs(8))
-            .await
-            .ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
 }
 
 #[async_trait]
@@ -127,19 +118,23 @@ impl InferenceProvider for LlamaCppProvider {
             .get_bytes(&self.opts.models_path, Duration::from_secs(8))
             .await?;
         let models_resp: LlamaModelsResponse = serde_json::from_slice(&body)?;
-        let props = self.fetch_props().await;
-        let n_ctx_trained = props
-            .as_ref()
-            .and_then(|p| p.default_generation_settings.as_ref())
-            .and_then(|s| s.n_ctx);
 
         let supports_tools = self.opts.capabilities.supports_tools;
         let mut profiles: Vec<ModelProfile> = models_resp
             .data
             .into_iter()
             .map(|entry| {
-                let size_bytes = entry.meta.as_ref().and_then(|m| m.size).unwrap_or(0);
-                let params = estimate_params_billions(&entry.id, size_bytes);
+                let meta = entry.meta.as_ref();
+                let size_bytes = meta.and_then(|m| m.size).unwrap_or(0);
+                // The GGUF's own parameter count beats guessing from the name or file size.
+                #[allow(clippy::cast_precision_loss)]
+                let params = meta.and_then(|m| m.n_params).map_or_else(
+                    || estimate_params_billions(&entry.id, size_bytes),
+                    |n| n as f32 / 1e9,
+                );
+                // `n_ctx_train`, not the running server's `n_ctx`: wisp picked that `-c` itself,
+                // so reading it back would pin the context at whatever it first chose.
+                let n_ctx_trained = meta.and_then(|m| m.n_ctx_train);
                 ModelProfile {
                     name: entry.id,
                     backend: BackendKind::LlamaCpp,
@@ -147,6 +142,7 @@ impl InferenceProvider for LlamaCppProvider {
                     quantization: None,
                     size_mib: size_bytes / (1024 * 1024),
                     max_ctx_trained: n_ctx_trained,
+                    served_ctx: meta.and_then(|m| m.n_ctx),
                     class: ModelClass::from_params_billions(params),
                     supports_tools,
                 }
@@ -163,7 +159,8 @@ impl InferenceProvider for LlamaCppProvider {
                 param_billions: params,
                 quantization: None,
                 size_mib: 0,
-                max_ctx_trained: n_ctx_trained,
+                max_ctx_trained: None,
+                served_ctx: None,
                 class: ModelClass::from_params_billions(params),
                 supports_tools,
             });
@@ -236,6 +233,42 @@ mod tests {
     use crate::openai_sse::{SseOutcome, ToolCallAccumulator};
     use crate::{ChatMessage, pre_serialize_tools};
     use wisp_config::LlamaServerConfig;
+
+    #[tokio::test]
+    async fn discovery_reads_trained_ctx_and_params_from_gguf_meta()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await?;
+            // Recorded from llama-server serving a 35B-A3B GGUF with `-c 4096`.
+            let body = r#"{"object":"list","data":[{"id":"/m/Qwen3.5-35B-A3B-Q4_K_M.gguf","meta":{"n_ctx":4096,"n_ctx_train":262144,"n_params":34660610688,"size":22005033472}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        });
+
+        let models = LlamaCppProvider::new(format!("http://{addr}"))?
+            .discover_models()
+            .await?;
+        server.await??;
+        let m = models.first().ok_or("no model")?;
+        // The trained length, not the running server's `-c 4096`.
+        assert_eq!(m.max_ctx_trained, Some(262_144));
+        assert!(
+            (m.param_billions - 34.66).abs() < 0.01,
+            "{}",
+            m.param_billions
+        );
+        assert_eq!(m.class, ModelClass::Large);
+        Ok(())
+    }
 
     #[test]
     fn parses_llamacpp_sse_reasoning_tool_calls_timings_and_done()

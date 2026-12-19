@@ -73,6 +73,10 @@ pub struct ModelProfile {
     pub size_mib: u64,
     /// Maximum trained context window reported by backend, if known.
     pub max_ctx_trained: Option<u32>,
+    /// Context the running server was started with (`llama-server -c`), if it reports one.
+    /// This is what a request can actually use, whatever the host could fit.
+    #[serde(default)]
+    pub served_ctx: Option<u32>,
     /// Coarse capability bucket used for prompt and tool budgeting.
     pub class: ModelClass,
     /// Whether the model template advertises native tool calling.

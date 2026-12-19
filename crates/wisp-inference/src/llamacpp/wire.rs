@@ -21,19 +21,20 @@ pub(super) struct LlamaModelEntry {
     pub(super) meta: Option<LlamaModelMeta>,
 }
 
+/// GGUF facts `llama-server` reports per model in `/v1/models` (`data[].meta`).
 #[derive(Debug, Deserialize)]
 pub(super) struct LlamaModelMeta {
+    /// Weight bytes.
     pub(super) size: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct LlamaPropsResponse {
-    pub(super) default_generation_settings: Option<LlamaGenSettings>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(super) struct LlamaGenSettings {
+    /// Total parameter count (all experts for MoE models).
+    #[serde(default)]
+    pub(super) n_params: Option<u64>,
+    /// Context the server is running with (its `-c`).
+    #[serde(default)]
     pub(super) n_ctx: Option<u32>,
+    /// Context length the model was trained for (not the server's `-c`).
+    #[serde(default)]
+    pub(super) n_ctx_train: Option<u32>,
 }
 
 pub(super) fn build_llama_payload<'a>(

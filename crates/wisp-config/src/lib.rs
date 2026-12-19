@@ -235,6 +235,7 @@ impl WispConfig {
             }),
             max_ctx_cap: None,
             min_ctx: None,
+            max_prompt_tokens: None,
             prefill_e_cores: None,
             nice_level: Some(10),
             daemon_worker_threads: Some(1),

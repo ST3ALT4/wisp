@@ -404,6 +404,7 @@ fn build_model_profile(entry: &OllamaTagEntry, show: Option<&OllamaShowResponse>
         quantization,
         size_mib: entry.size / (1024 * 1024),
         max_ctx_trained,
+        served_ctx: None,
         class: ModelClass::from_params_billions(param_billions),
         supports_tools,
     }

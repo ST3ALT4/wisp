@@ -467,6 +467,7 @@ mod tests {
                 quantization: None,
                 size_mib: 450,
                 max_ctx_trained: Some(4096),
+                served_ctx: None,
                 class: ModelClass::Micro,
                 supports_tools: true,
             }])

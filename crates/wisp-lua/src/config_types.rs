@@ -493,6 +493,9 @@ pub struct LuaModeSpec {
     pub max_ctx_cap: Option<u32>,
     /// Context window floor for this mode (raises the host/model-class ceilings, never above the model's trained context).
     pub min_ctx: Option<u32>,
+    /// Cap on the packed prompt (system prompt, repo map, file context, diagnostics, history), in
+    /// tokens, independent of the context window: on CPU every prompt token costs prefill time.
+    pub max_prompt_tokens: Option<u32>,
     /// Let llama-server prefill also use efficiency cores (hybrid CPUs).
     pub prefill_e_cores: Option<bool>,
     /// OS `nice` priority applied to tool/build child processes (`-20..=19`).

@@ -259,6 +259,7 @@
 ---@field max_threads? integer Maximum inference thread cap for this mode.
 ---@field max_ctx_cap? integer Maximum context window (`num_ctx`) cap for this mode.
 ---@field min_ctx? integer Context window floor: lifts the host ceiling (and the model-size ceiling for medium/large models); never above the model's trained context.
+---@field max_prompt_tokens? integer Cap on the packed prompt in tokens (system prompt, repo map, file context, diagnostics, history), independent of the context window. On CPU every prompt token costs prefill time, so a big context does not have to mean a big prompt.
 ---@field prefill_e_cores? boolean Let llama-server prompt processing (prefill) also use efficiency cores on hybrid CPUs (default `false`).
 ---@field nice_level? integer OS `nice` priority applied to tool/build child processes (`-20..=19`).
 ---@field daemon_worker_threads? integer Tokio daemon worker thread count (`1..=4`).

@@ -971,6 +971,7 @@ mod tests {
             quantization: Some("Q4_K_M".to_string()),
             size_mib: 3200,
             max_ctx_trained: Some(32768),
+            served_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -1194,6 +1195,7 @@ wisp.register_harness("lua_editor", {
             quantization: None,
             size_mib: 1200,
             max_ctx_trained: Some(32768),
+            served_ctx: None,
             class: ModelClass::Small,
             supports_tools: false,
         };
@@ -1599,6 +1601,7 @@ end)
             quantization: None,
             size_mib: 3200,
             max_ctx_trained: Some(32768),
+            served_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -1690,6 +1693,7 @@ end)
             quantization: None,
             size_mib: 3200,
             max_ctx_trained: Some(32768),
+            served_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2192,6 +2196,7 @@ end)
             quantization: Some("Q4_K_M".to_string()),
             size_mib: 3200,
             max_ctx_trained: Some(32768),
+            served_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2387,6 +2392,7 @@ end)
             quantization: None,
             size_mib: 3200,
             max_ctx_trained: Some(32768),
+            served_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2504,6 +2510,7 @@ end)
             quantization: None,
             size_mib: 3200,
             max_ctx_trained: Some(32768),
+            served_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2576,6 +2583,7 @@ end)
             quantization: None,
             size_mib: 3200,
             max_ctx_trained: Some(32768),
+            served_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };

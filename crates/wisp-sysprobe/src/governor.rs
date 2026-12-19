@@ -104,8 +104,22 @@ pub fn compute_adaptive_profile(
         max_num_ctx = ctx_override.min(trained_ctx_cap);
         notes.push(format!("max_num_ctx overridden to {max_num_ctx}"));
     }
+    // A running server already holds its context: that, not a guess from the RAM left after
+    // its weights loaded, is what a request can use.
+    if let Some(served) = active_model.and_then(|m| m.served_ctx).filter(|c| *c > 0) {
+        max_num_ctx = served;
+        notes.push(format!(
+            "max_num_ctx = {served} (the running server's context)"
+        ));
+    }
 
-    let prompt_ceiling = (max_num_ctx * 3) / 4;
+    // The prompt budget follows the window, capped by the mode: a larger context leaves room
+    // for history and tool output without making every prompt longer to prefill.
+    let prompt_ceiling = mode_spec
+        .max_prompt_tokens
+        .map_or((max_num_ctx * 3) / 4, |cap| {
+            ((max_num_ctx * 3) / 4).min(cap)
+        });
     if token_budget.total() > prompt_ceiling && prompt_ceiling > 0 {
         token_budget = scale_token_budget(token_budget, prompt_ceiling);
     }

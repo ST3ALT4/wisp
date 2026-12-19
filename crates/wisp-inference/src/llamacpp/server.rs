@@ -6,11 +6,11 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tokio::process::Child;
-use wisp_proto::BackendKind;
+use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
 use super::devices::{draft_device_for, needs_device_probe, probe_devices};
-use crate::InferenceError;
 use crate::local_http::LocalHttpClient;
+use crate::{InferenceError, estimate_params_billions};
 use wisp_config::paths::model_stem;
 use wisp_config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list, server_log_path};
 use wisp_sysprobe::{compute_adaptive_profile, probe_host_for_config, probe_memlock_soft_bytes};
@@ -398,11 +398,39 @@ fn ready_timeout(backend: &BackendConfig) -> Duration {
     Duration::from_secs(backend.exec.ready_timeout_secs.max(by_size).clamp(1, 300))
 }
 
+/// What wisp knows about a GGUF before its server runs: name, file size, and the parameter
+/// count read from the name (else estimated from the size). `None` without a readable file.
+fn gguf_model_profile(server_cfg: &LlamaServerConfig) -> Option<ModelProfile> {
+    let path = Path::new(server_cfg.model.as_deref()?);
+    let size = std::fs::metadata(path).ok()?.len();
+    let name = model_stem(path)?;
+    let params = estimate_params_billions(&name, size);
+    Some(ModelProfile {
+        name,
+        backend: BackendKind::LlamaCpp,
+        param_billions: params,
+        quantization: None,
+        size_mib: size / (1024 * 1024),
+        max_ctx_trained: None,
+        served_ctx: None,
+        class: ModelClass::from_params_billions(params),
+        supports_tools: true,
+    })
+}
+
 /// CPU placement for a managed server (`server_cfg.side` = the reserved side cores).
 #[must_use]
 pub fn resolve_placement(config: &WispConfig, server_cfg: &LlamaServerConfig) -> ServerPlacement {
     let host = probe_host_for_config(config);
-    let profile = compute_adaptive_profile(&host, &[], config, None);
+    // Size the server for the GGUF it loads: without it the profile falls back to the
+    // smallest model class and its context cap.
+    let gguf = gguf_model_profile(server_cfg);
+    let profile = compute_adaptive_profile(
+        &host,
+        gguf.as_slice(),
+        config,
+        gguf.as_ref().map(|m| m.name.as_str()),
+    );
 
     if server_cfg.side {
         let cpus = if host.side_cpu_ids.is_empty() {
@@ -795,6 +823,24 @@ mod tests {
         let (_, args) = build_llama_server_argv(&base_cfg(), &same)?;
         assert!(flag(&args, "-tb").is_none());
         assert!(flag(&args, "-C").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn launch_profile_classes_the_gguf_it_loads() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let gguf = dir.path().join("Qwen3.5-35B-A3B-Q4_K_M.gguf");
+        // Sparse: 20 GiB on paper, nothing on disk.
+        std::fs::File::create(&gguf)?.set_len(20 * 1024 * 1024 * 1024)?;
+        let mut cfg = BackendConfig::primary_default().llama;
+        cfg.model = Some(gguf.display().to_string());
+        let m = gguf_model_profile(&cfg).ok_or("no profile")?;
+        assert_eq!(m.name, "qwen3.5-35b-a3b-q4_k_m");
+        assert_eq!(m.class, ModelClass::Large);
+        assert_eq!(m.size_mib, 20 * 1024);
+
+        cfg.model = Some(dir.path().join("missing.gguf").display().to_string());
+        assert!(gguf_model_profile(&cfg).is_none());
         Ok(())
     }
 
