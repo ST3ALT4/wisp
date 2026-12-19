@@ -16,7 +16,7 @@ use crate::config::WispConfig;
 use crate::error::CoreError;
 use crate::inference::InferenceProvider;
 use crate::inference::llamacpp::{
-    ManagedServer, backend_healthy, server_log_path_for, start_managed_server,
+    ManagedServer, backend_healthy, mlock_limit_warning, server_log_path_for, start_managed_server,
 };
 use crate::lua_bridge::{apply_lua_state, build_lua_runtime_config};
 use crate::routing::InferenceGates;
@@ -482,7 +482,12 @@ impl DaemonRuntime {
             kv_prefix: Some(self.warm.status()),
             server_log: wisp_managed(&cfg.backend)
                 .then(|| server_log_path_for(&cfg.backend).display().to_string()),
-            warnings: Vec::new(),
+            warnings: mlock_limit_warning(
+                &cfg.backend,
+                crate::sysprobe::probe_memlock_soft_bytes(),
+            )
+            .into_iter()
+            .collect(),
         }
     }
 

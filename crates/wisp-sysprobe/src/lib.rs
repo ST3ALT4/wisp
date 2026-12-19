@@ -11,7 +11,8 @@ use wisp_config::WispConfig;
 pub use governor::compute_adaptive_profile;
 pub use memory::{
     PressureLatch, PressureLevel, PressurePolicy, classify_pressure, fast_available_ram_mib,
-    parse_proc_meminfo_snapshot, parse_psi_some_avg10, probe_memory_psi, probe_memory_snapshot,
+    parse_memlock_soft_bytes, parse_proc_meminfo_snapshot, parse_psi_some_avg10,
+    probe_memlock_soft_bytes, probe_memory_psi, probe_memory_snapshot,
 };
 pub use topology::{
     build_pinned_command, build_pinned_command_with_nice, current_cpu_affinity_matches,

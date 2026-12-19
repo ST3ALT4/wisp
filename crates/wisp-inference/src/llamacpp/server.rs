@@ -13,7 +13,7 @@ use crate::InferenceError;
 use crate::local_http::LocalHttpClient;
 use wisp_config::paths::model_stem;
 use wisp_config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list, server_log_path};
-use wisp_sysprobe::{compute_adaptive_profile, probe_host_for_config};
+use wisp_sysprobe::{compute_adaptive_profile, probe_host_for_config, probe_memlock_soft_bytes};
 
 /// Resolved launch specification (`program`, `args`, `endpoint`) for a managed backend process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +254,9 @@ pub async fn start_managed_server(
     if let Some(warning) = parallel_slot_warning(config, backend) {
         tracing::warn!("{warning}");
     }
+    if let Some(warning) = mlock_limit_warning(backend, probe_memlock_soft_bytes()) {
+        tracing::warn!("{warning}");
+    }
     match spawn_until_healthy(backend, &spec).await {
         Err(e) if spec.draft_device.is_some() => {
             // Degrade instead of failing: the same server with the draft on the CPU.
@@ -337,6 +340,29 @@ pub fn parallel_slot_warning(config: &WispConfig, backend: &BackendConfig) -> Op
             "llama-server at {} runs with parallel = {n}: the {ctx}-token context is split, so each \
              slot gets only {per_slot} tokens; raise ctx to give each slot more",
             backend.effective_url()
+        )
+    })
+}
+
+/// Warning for `load_mode = "mlock"` when the inherited `RLIMIT_MEMLOCK` (`memlock_bytes`,
+/// `None` = unlimited) is smaller than the GGUF: llama.cpp then loads without locking, and the
+/// weights can be paged out under pressure.
+#[must_use]
+pub fn mlock_limit_warning(backend: &BackendConfig, memlock_bytes: Option<u64>) -> Option<String> {
+    if backend.llama.load_mode.as_deref() != Some("mlock") || backend.exec.cmd.is_some() {
+        return None;
+    }
+    let limit = memlock_bytes?;
+    let size = std::fs::metadata(backend.llama.model.as_deref()?)
+        .ok()?
+        .len();
+    (limit < size).then(|| {
+        format!(
+            "load_mode = \"mlock\" cannot lock {:.1} GiB: RLIMIT_MEMLOCK is {} MiB, so the weights stay \
+             pageable; raise it (systemd: LimitMEMLOCK=infinity, NixOS user units: \
+             systemd.user.extraConfig = \"DefaultLimitMEMLOCK=infinity\")",
+            size as f64 / f64::from(1u32 << 30),
+            limit / (1024 * 1024)
         )
     })
 }
@@ -795,6 +821,26 @@ mod tests {
         assert!(err.contains("exited early"), "{err}");
         assert!(err.contains("failed to mlock 21 GiB"), "{err}");
         assert!(err.contains(&log.display().to_string()), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn mlock_warning_only_when_the_limit_is_below_the_gguf()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let gguf = dir.path().join("m.gguf");
+        std::fs::File::create(&gguf)?.set_len(64 * 1024 * 1024)?;
+        let mut backend = BackendConfig::primary_default();
+        backend.llama.model = Some(gguf.display().to_string());
+        backend.llama.load_mode = Some("mlock".to_string());
+
+        let msg = mlock_limit_warning(&backend, Some(8 * 1024 * 1024)).ok_or("no warning")?;
+        assert!(msg.contains("RLIMIT_MEMLOCK is 8 MiB"), "{msg}");
+        // Unlimited, large enough, or no mlock requested: nothing to say.
+        assert!(mlock_limit_warning(&backend, None).is_none());
+        assert!(mlock_limit_warning(&backend, Some(1 << 30)).is_none());
+        backend.llama.load_mode = None;
+        assert!(mlock_limit_warning(&backend, Some(8 * 1024 * 1024)).is_none());
         Ok(())
     }
 

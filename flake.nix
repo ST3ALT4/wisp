@@ -317,6 +317,8 @@
                   PrivateTmp = true;
                   ProtectSystem = "strict";
                   ProtectHome = "read-only";
+                  # Lets `--mlock` / `-lm mlock` lock the whole model (the default limit is a few MiB).
+                  LimitMEMLOCK = "infinity";
                 }
                 // lib.optionalAttrs (cfg.cpuAffinity != null) {
                   CPUAffinity = cfg.cpuAffinity;

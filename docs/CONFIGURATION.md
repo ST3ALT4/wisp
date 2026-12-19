@@ -133,6 +133,10 @@ Optional. An entry with only tuning fields tunes the model its key refers to; an
 
 Keep `parallel = 1` on main's server: llama-server splits `ctx` between slots, and wisp uses one slot for main.
 
+`threads_batch` is capped at the CPUs the server is pinned to: more prefill threads than pinned cores only oversubscribes them (measured ~25% slower prefill, see [Benchmarks](BENCHMARKS.md)).
+
+`load_mode = "mlock"` needs an `RLIMIT_MEMLOCK` at least as large as the GGUF, or llama.cpp loads without locking and the weights stay pageable. wisp warns at server start and in `wisp doctor` when the limit is too low. Raise it for the daemon's service: `LimitMEMLOCK=infinity` on a system unit, and for a systemd **user** unit (such as `wispd.service`) also the user manager's ceiling, e.g. on NixOS `systemd.user.extraConfig = "DefaultLimitMEMLOCK=infinity";` plus `security.pam.loginLimits` for `memlock` if your login sessions need it.
+
 ---
 
 ## `roles`

@@ -90,6 +90,33 @@ pub fn probe_memory_psi() -> Option<f32> {
     }
 }
 
+/// Parse the soft "Max locked memory" limit (bytes) from `/proc/<pid>/limits` content.
+///
+/// `None` when the limit is `unlimited` or the line is missing.
+#[must_use]
+pub fn parse_memlock_soft_bytes(raw: &str) -> Option<u64> {
+    let rest = raw
+        .lines()
+        .find_map(|l| l.strip_prefix("Max locked memory"))?;
+    rest.split_whitespace().next()?.parse::<u64>().ok()
+}
+
+/// The soft `RLIMIT_MEMLOCK` of this process, inherited by servers it starts.
+///
+/// `None` when unlimited, unknown, or off Linux.
+#[must_use]
+pub fn probe_memlock_soft_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read_to_string("/proc/self/limits").ok()?;
+        parse_memlock_soft_bytes(&raw)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// How urgently the host needs memory back. Ordered: `None < Stall < Low < Critical`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum PressureLevel {
@@ -231,6 +258,21 @@ mod tests {
         assert_eq!(parse_psi_some_avg10(raw), Some(12.34));
         assert_eq!(parse_psi_some_avg10("garbage"), None);
         assert_eq!(parse_psi_some_avg10(""), None);
+    }
+
+    #[test]
+    fn parses_memlock_soft_limit() {
+        let head =
+            "Limit                     Soft Limit           Hard Limit           Units     \n";
+        let limited = format!(
+            "{head}Max open files            1024                 524288               files     \nMax locked memory         8388608              8388608              bytes     \n"
+        );
+        assert_eq!(parse_memlock_soft_bytes(&limited), Some(8_388_608));
+        let unlimited = format!(
+            "{head}Max locked memory         unlimited            unlimited            bytes     \n"
+        );
+        assert_eq!(parse_memlock_soft_bytes(&unlimited), None);
+        assert_eq!(parse_memlock_soft_bytes(head), None);
     }
 
     #[test]
