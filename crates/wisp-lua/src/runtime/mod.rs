@@ -773,7 +773,11 @@ wisp.register_tool({
         let tool_names =
             |s: &LoadedLuaState| s.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
 
-        // No files at all: nothing runs (no hidden defaults in the binary).
+        // An explicit init.lua that does not exist is an error, never a silent default config.
+        assert!(worker(&init).load_configured_scripts().await.is_err());
+
+        // An empty init.lua and no plugins: nothing runs (no hidden defaults in the binary).
+        fs::write(&init, "")?;
         let state = worker(&init).load_configured_scripts().await?;
         assert_eq!(state.hook_count, 0);
         assert!(state.modes.is_empty());

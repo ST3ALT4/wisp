@@ -58,27 +58,19 @@ pub async fn serve_until_shutdown(
     runtime: Arc<DaemonRuntime>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), CoreError> {
-    match runtime
+    // A broken init.lua stops the daemon: serving on built-in defaults would quietly run a
+    // different model and profile. (`reload` keeps the last good config instead.)
+    let state = runtime
         .lua_worker
         .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
-        .await
-    {
-        Ok(state) => {
-            let prev = runtime.config.read().await.clone();
-            let mut next = prev.clone();
-            if let Err(err) = apply_lua_state(&mut next, &state) {
-                tracing::warn!(error = %err, "invalid Lua startup config");
-            } else {
-                if let Err(err) = runtime.rebuild_providers_if_changed(&prev, &next).await {
-                    tracing::warn!(error = %err, "failed updating providers from Lua startup config");
-                }
-                *runtime.config.write().await = next;
-            }
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "failed loading Lua startup config");
-        }
+        .await?;
+    let prev = runtime.config.read().await.clone();
+    let mut next = prev.clone();
+    apply_lua_state(&mut next, &state)?;
+    if let Err(err) = runtime.rebuild_providers_if_changed(&prev, &next).await {
+        tracing::warn!(error = %err, "failed updating providers from Lua startup config");
     }
+    *runtime.config.write().await = next;
 
     runtime.ensure_primary_backend_started().await;
 

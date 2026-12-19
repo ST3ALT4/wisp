@@ -61,6 +61,7 @@ wisp server bench                               # measure the best threads for y
 
 - **Backend unreachable:** `wisp server cmd` prints the exact launch line; check that the GGUF path exists or the server URL answers.
 - **Lua changes not applied:** `wisp daemon reload`. Project `.wisp/*.lua` files run only after `wisp trust <file>`.
+- **Broken `init.lua`:** wisp refuses to start (or run) and names the file and key; it never falls back to built-in defaults. `wisp config show` prints the same error. A failed `wisp daemon reload` keeps the last good config.
 - **RAM or swap pressure:** use `machine = "eco"`, or `after = "unload"` on extra roles.
 
 ## Development

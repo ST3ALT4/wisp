@@ -4,7 +4,6 @@ use std::io::{self, IsTerminal, Read};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -38,33 +37,27 @@ pub(crate) fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtim
 
 /// Load `init.lua` configuration overrides asynchronously into `config`.
 ///
-/// A broken or unloadable config is reported once on stderr (defaults stay in effect)
-/// instead of being silently ignored.
-pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
+/// A broken config is an error: running on built-in defaults instead would quietly use a
+/// different model, socket and machine profile than the user wrote.
+pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) -> Result<()> {
     let lua_cfg = build_lua_runtime_config(config, None, false);
+    let path = lua_cfg
+        .user_init_path
+        .as_ref()
+        .map_or_else(|| "init.lua".to_string(), |p| p.display().to_string());
     let worker = LuaWorker::new(lua_cfg);
-    let applied = worker
+    let state = worker
         .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))
         .await
-        .map_err(|e| e.to_string())
-        .and_then(|state| apply_lua_state(config, &state).map_err(|e| e.to_string()));
-    match applied {
-        Ok(()) => {}
-        Err(err) => {
-            // Several code paths load the config in one process; warn only once.
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                eprintln!("wisp: Lua config not applied, using defaults: {err}");
-            }
-        }
-    }
+        .with_context(|| format!("{path} could not be loaded"))?;
+    apply_lua_state(config, &state).with_context(|| format!("{path} is invalid"))?;
+    Ok(())
 }
 
 /// Synchronously apply `init.lua` overrides for CLI commands that run without `wispd`.
 pub(crate) fn apply_user_lua_setup_for_cli(config: &mut WispConfig) -> Result<()> {
     let rt = build_tokio_runtime(1)?;
-    rt.block_on(apply_user_lua_setup_async(config));
-    Ok(())
+    rt.block_on(apply_user_lua_setup_async(config))
 }
 
 /// Connect to the running `wispd` UDS listener, optionally auto-spawning it when `auto_spawn == true`.
@@ -107,7 +100,8 @@ pub(crate) fn spawn_detached_daemon(config: &WispConfig) -> Result<()> {
     }
 
     let mut effective_cfg = config.clone();
-    let _ = apply_user_lua_setup_for_cli(&mut effective_cfg);
+    // The detached daemon would fail on the same config; say why here, not as a socket timeout.
+    apply_user_lua_setup_for_cli(&mut effective_cfg)?;
     let host = probe_host_for_config(&effective_cfg);
     let harness_cpus = resolve_harness_cpus(&host, &effective_cfg);
     let exe = std::env::current_exe().context("cannot locate current wisp executable")?;
@@ -169,7 +163,7 @@ where
         let rt = build_tokio_runtime(1)?;
         rt.block_on(async {
             let mut effective_cfg = config.clone();
-            apply_user_lua_setup_async(&mut effective_cfg).await;
+            apply_user_lua_setup_async(&mut effective_cfg).await?;
             let (client_stream, server_stream) = AsyncUnixStream::pair()?;
             let runtime = build_inprocess_runtime(effective_cfg).await?;
             tokio::spawn(async move {

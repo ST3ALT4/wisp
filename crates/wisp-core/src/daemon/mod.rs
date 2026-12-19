@@ -36,6 +36,40 @@ mod tests {
     use crate::store::EventStore;
 
     #[tokio::test]
+    async fn daemon_refuses_to_start_on_a_broken_init_lua() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let sock_path = dir.path().join("wisp.sock");
+        let sessions_dir = dir.path().join("sessions");
+        let init = dir.path().join("init.lua");
+        std::fs::write(&init, "wisp.setup({ warmup = 'off' })")?;
+        let mut cfg = WispConfig {
+            socket_path: sock_path.clone(),
+            db_path: sessions_dir.clone(),
+            ..Default::default()
+        };
+        cfg.sandbox.init_path = Some(init);
+        let provider = Arc::new(MockProvider::sample(Vec::new()));
+        let runtime = Arc::new(DaemonRuntime::new(
+            cfg,
+            provider,
+            EventStore::open(&sessions_dir)?,
+            sock_path.clone(),
+        ));
+        let listener = bind_unix_socket(&sock_path).await?;
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            serve_until_shutdown(listener, runtime, shutdown_rx),
+        )
+        .await?;
+        let err = res.err().ok_or("daemon started on a broken init.lua")?;
+        assert!(err.to_string().contains("warmup"), "{err}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn uds_daemon_handles_ping_doctor_sync_client_and_streaming_ask()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
@@ -48,6 +82,7 @@ mod tests {
             ..Default::default()
         };
         cfg.models.warmup = WarmupMode::Off;
+        std::fs::write(dir.path().join("init.lua"), "")?;
         cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
 
         let provider = Arc::new(MockProvider::sample(vec![
@@ -160,6 +195,7 @@ mod tests {
             ..Default::default()
         };
         cfg.models.warmup = WarmupMode::Off;
+        std::fs::write(dir.path().join("init.lua"), "")?;
         cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
         cfg.verify.auto_verify = false;
 
@@ -295,6 +331,7 @@ mod tests {
             db_path: dir.path().join("sessions"),
             ..Default::default()
         };
+        std::fs::write(dir.path().join("init.lua"), "")?;
         cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
         cfg.prompt.instruction_files = Some(vec!["AGENTS.md".to_string()]);
         cfg.verify.auto_verify = false;

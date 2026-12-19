@@ -54,6 +54,14 @@ pub(super) fn resolve_script_paths(
     let mut plugins = Vec::new();
 
     if let Some(user_path) = &cfg.user_init_path {
+        // The default `init.lua` is only passed when it exists, so a missing file here was
+        // named explicitly (`WISP_LUA_INIT`): running on defaults would hide the typo.
+        if !user_path.is_file() {
+            return Err(LuaRuntimeError::Io(format!(
+                "init.lua not found at {} (set by WISP_LUA_INIT or sandbox.init_path)",
+                user_path.display()
+            )));
+        }
         if let Some(user_dir) = user_path.parent() {
             let lua_dir = user_dir.join("lua");
             for plugin in plugin_files(&user_dir.join("plugin")) {
@@ -64,16 +72,10 @@ pub(super) fn resolve_script_paths(
             package_paths.push(format!("{}/?.lua", lua_dir.display()));
             package_paths.push(format!("{}/?/init.lua", lua_dir.display()));
             collect_lua_files_recursive(&lua_dir, &mut watched_paths);
-            if user_path.is_file() {
-                let s = user_path.display().to_string();
-                scripts.push(s.clone());
-                watched_paths.push(s);
-            }
-        } else if user_path.is_file() {
-            let s = user_path.display().to_string();
-            scripts.push(s.clone());
-            watched_paths.push(s);
         }
+        let s = user_path.display().to_string();
+        scripts.push(s.clone());
+        watched_paths.push(s);
     }
 
     // `.wisp/init.lua` and/or `.wisp/plugin/**/*.lua`: every file runs only from trusted bytes.
