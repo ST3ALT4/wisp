@@ -151,29 +151,6 @@ impl Default for SamplingParams {
     }
 }
 
-/// Startup warm-up mode for pre-faulting mmap'd weights/n-gram pages and Slot 0 KV cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WarmupMode {
-    /// Pre-warm Slot 0 with the immutable system prompt and tool schemas (`max_tokens: 1`).
-    #[default]
-    Prefix,
-    /// Send a minimal 1-token ping (`max_tokens: 1`) to fault hot pages into RAM.
-    Ping,
-    /// Disable automatic startup warm-up.
-    Off,
-}
-
-impl fmt::Display for WarmupMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Prefix => f.write_str("prefix"),
-            Self::Ping => f.write_str("ping"),
-            Self::Off => f.write_str("off"),
-        }
-    }
-}
-
 /// Resource lifetime policy applied after a managed role server finishes a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

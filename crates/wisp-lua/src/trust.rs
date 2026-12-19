@@ -195,7 +195,7 @@ mod tests {
 
         let dir = TempDir::new()?;
         let script = dir.path().join("init.lua");
-        fs::write(&script, "wisp.setup({ warmup = 'ping' })")?;
+        fs::write(&script, "wisp.setup({ machine = 'eco' })")?;
 
         let reg = TrustRegistry::new(dir.path().join("trusted.tsv"));
         assert!(reg.verify_trusted(&script).is_err());
@@ -203,7 +203,7 @@ mod tests {
         let _ = reg.trust_file(&script)?;
         reg.verify_trusted(&script)?;
 
-        fs::write(&script, "wisp.setup({ warmup = 'off' })")?;
+        fs::write(&script, "wisp.setup({ machine = 'max' })")?;
         assert!(reg.verify_trusted(&script).is_err());
         Ok(())
     }

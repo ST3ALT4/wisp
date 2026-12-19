@@ -10,9 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use wisp_proto::{
-    KvPrefixState, KvPrefixStatus, ReasoningEffort, SamplingParams, WarmRequest, WarmupMode,
-};
+use wisp_proto::{KvPrefixState, KvPrefixStatus, ReasoningEffort, SamplingParams, WarmRequest};
 
 use super::handlers::{role_switch_pending, setup_roles};
 use super::runtime::DaemonRuntime;
@@ -232,7 +230,7 @@ async fn ensure_warm_inner(
     decided: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), CoreError> {
     let mut cfg = rt.config.read().await.clone();
-    if cfg.models.warmup == WarmupMode::Off {
+    if !cfg.models.warmup {
         return Ok(());
     }
     rt.warm.set_target(target.clone());
@@ -251,44 +249,29 @@ async fn ensure_warm_inner(
         .clone()
         .ok_or(CoreError::NoModelsAvailable)?;
 
-    let (messages, tools, tools_raw_json, key) = if cfg.models.warmup == WarmupMode::Ping {
-        // Only faults pages in; the prefix is left to the first run.
-        (vec![ChatMessage::user("hi")], Vec::new(), None, None)
-    } else {
-        let built = build_main_prefix(&PrefixInputs {
-            config: &cfg,
-            profile: &profile,
-            cwd: &target.cwd,
-            read_only: target.read_only,
-            assistant_tool: assistant_tool_for(&cfg),
-            lua_worker: Some(&lua_worker),
-        })
-        .await;
-        let prefix = built.prefix;
-        let key = prefix_key(&prefix, &model, &cfg);
-        // About 4 bytes per token: only for the ETA.
-        let bytes =
-            prefix.system_prompt().len() + prefix.tools_raw_json().map_or(0, |r| r.get().len());
-        let claimed = rt
-            .warm
-            .begin(key, u32::try_from(bytes / 4).unwrap_or(u32::MAX));
-        if let Some(tx) = decided.take() {
-            // The receiver may have timed out and gone; nothing else waits on it.
-            let _ = tx.send(());
-        }
-        if !claimed {
-            return Ok(());
-        }
-        (
-            vec![
-                ChatMessage::system(prefix.system_prompt().to_string()),
-                ChatMessage::user("ready"),
-            ],
-            prefix.tools().to_vec(),
-            prefix.tools_raw_json(),
-            Some(key),
-        )
-    };
+    let built = build_main_prefix(&PrefixInputs {
+        config: &cfg,
+        profile: &profile,
+        cwd: &target.cwd,
+        read_only: target.read_only,
+        assistant_tool: assistant_tool_for(&cfg),
+        lua_worker: Some(&lua_worker),
+    })
+    .await;
+    let prefix = built.prefix;
+    let key = prefix_key(&prefix, &model, &cfg);
+    // About 4 bytes per token: only for the ETA.
+    let bytes = prefix.system_prompt().len() + prefix.tools_raw_json().map_or(0, |r| r.get().len());
+    let claimed = rt
+        .warm
+        .begin(key, u32::try_from(bytes / 4).unwrap_or(u32::MAX));
+    if let Some(tx) = decided.take() {
+        // The receiver may have timed out and gone; nothing else waits on it.
+        let _ = tx.send(());
+    }
+    if !claimed {
+        return Ok(());
+    }
 
     // Waits behind a running turn; a turn sent meanwhile waits behind this one and reuses it.
     let _permit = rt
@@ -297,12 +280,15 @@ async fn ensure_warm_inner(
         .acquire()
         .await
         .map_err(|e| CoreError::Internal(format!("main gate closed: {e}")))?;
-    if key.is_some_and(|k| !rt.warm.still_wanted(k)) {
+    if !rt.warm.still_wanted(key) {
         return Ok(());
     }
     let req = ChatRequest {
         model,
-        messages: Arc::from(messages),
+        messages: Arc::from(vec![
+            ChatMessage::system(prefix.system_prompt().to_string()),
+            ChatMessage::user("ready"),
+        ]),
         num_ctx: profile.max_num_ctx,
         num_thread: profile.inference_threads,
         keep_alive: None,
@@ -314,8 +300,8 @@ async fn ensure_warm_inner(
             max_tokens: Some(1),
             ..SamplingParams::default()
         },
-        tools: Arc::new(tools),
-        tools_raw_json,
+        tools: Arc::new(prefix.tools().to_vec()),
+        tools_raw_json: prefix.tools_raw_json(),
         tool_choice: None,
         response_format: None,
         grammar: None,
@@ -325,11 +311,8 @@ async fn ensure_warm_inner(
     let started = Instant::now();
     match roles.main_provider.warmup(req).await {
         Ok(tokens) => {
-            if let Some(k) = key {
-                rt.warm.finished(k, tokens, started.elapsed());
-            }
+            rt.warm.finished(key, tokens, started.elapsed());
             tracing::info!(
-                mode = %cfg.models.warmup,
                 tokens = tokens.unwrap_or(0),
                 ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "KV prefix warm"
@@ -337,9 +320,7 @@ async fn ensure_warm_inner(
             Ok(())
         }
         Err(err) => {
-            if let Some(k) = key {
-                rt.warm.failed(k, format!("warm-up failed: {err}"));
-            }
+            rt.warm.failed(key, format!("warm-up failed: {err}"));
             Err(err.into())
         }
     }

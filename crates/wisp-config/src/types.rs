@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use wisp_proto::{
-    BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort, WarmupMode, WorksAs,
-};
+use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort, WorksAs};
 
 use super::paths::default_llama_unix_socket;
 use super::{
@@ -444,8 +442,9 @@ pub struct ModelsConfig {
     pub threads: Option<usize>,
     /// Explicit context window (`num_ctx`) override.
     pub num_ctx: Option<u32>,
-    /// Startup warm-up mode (`prefix`, `ping`, `off`).
-    pub warmup: WarmupMode,
+    /// Prefill main's KV prefix (system prompt + tools) at daemon start and on `wisp warm`.
+    /// On exactly when main's model has `preload = true`.
+    pub warmup: bool,
     /// Primary KV cache slot pinned for the active agent loop.
     pub primary_slot: i32,
 }
@@ -456,7 +455,7 @@ impl Default for ModelsConfig {
             main: None,
             threads: None,
             num_ctx: None,
-            warmup: WarmupMode::Prefix,
+            warmup: true,
             primary_slot: 0,
         }
     }

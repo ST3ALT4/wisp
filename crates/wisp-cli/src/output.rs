@@ -312,7 +312,7 @@ pub(crate) struct ConfigShowReport {
     pub(crate) model_details: Vec<ConfigModelView>,
     pub(crate) threads: Option<usize>,
     pub(crate) num_ctx: Option<u32>,
-    pub(crate) warmup: String,
+    pub(crate) warmup: bool,
     pub(crate) os_reserved_cores: usize,
     pub(crate) min_avail_ram_mib: u64,
     pub(crate) max_ram_pct: u64,

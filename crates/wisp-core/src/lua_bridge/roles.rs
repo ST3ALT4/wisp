@@ -11,7 +11,7 @@ use serde_json::Value;
 use wisp_lua::{
     LlamaOverrides, LuaAssistantRole, LuaBackendSpec, LuaConfigOverrides, LuaModelSpec, LuaRoleSpec,
 };
-use wisp_proto::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WarmupMode, WorksAs};
+use wisp_proto::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WorksAs};
 
 use crate::config::parsers::{
     normalize_http_url, parse_after as parse_after_value, parse_backend_kind_strict,
@@ -105,7 +105,7 @@ pub fn resolve_roles(
     cfg.models.threads = main.endpoint.llama.threads;
     cfg.models.num_ctx = main.endpoint.llama.ctx_size;
     if !main.preload {
-        cfg.models.warmup = WarmupMode::Off;
+        cfg.models.warmup = false;
     }
 
     cfg.assistant = None;

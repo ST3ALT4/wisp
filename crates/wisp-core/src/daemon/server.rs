@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
-use wisp_proto::WarmupMode;
 
 use super::handlers::handle_connection;
 use super::runtime::DaemonRuntime;
@@ -74,7 +73,7 @@ pub async fn serve_until_shutdown(
 
     runtime.ensure_primary_backend_started().await;
 
-    if runtime.config.read().await.models.warmup != WarmupMode::Off {
+    if runtime.config.read().await.models.warmup {
         // Best guess until a client opens a session and warms its own cwd.
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())

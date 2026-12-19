@@ -1,6 +1,6 @@
 //! Canonical configuration string parsers shared across env vars and Lua overrides.
 
-use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort, WarmupMode};
+use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort};
 
 use super::WispConfig;
 
@@ -36,16 +36,6 @@ pub fn parse_concurrency_gate_strict(raw: &str) -> Option<ConcurrencyGate> {
             Some(ConcurrencyGate::ParallelBudgeted)
         }
         _ => None,
-    }
-}
-
-/// Parse a startup warm-up mode (`prefix`, `ping`, `off`).
-#[must_use]
-pub fn parse_warmup_mode(raw: &str) -> WarmupMode {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "ping" => WarmupMode::Ping,
-        "off" | "none" | "false" | "0" => WarmupMode::Off,
-        _ => WarmupMode::Prefix,
     }
 }
 

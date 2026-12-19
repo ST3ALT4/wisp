@@ -200,7 +200,7 @@ pub(crate) fn build_config_show_report(
         model_details,
         threads: cfg.models.threads,
         num_ctx: cfg.models.num_ctx,
-        warmup: cfg.models.warmup.to_string(),
+        warmup: cfg.models.warmup,
         os_reserved_cores: cfg.effective_os_reserved_cores(host.preferred_inference_cores),
         min_avail_ram_mib: cfg.effective_min_avail_ram_mib(host.total_ram_mib),
         max_ram_pct: cfg.effective_max_ram_pct(),

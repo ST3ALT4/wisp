@@ -22,7 +22,7 @@ pub use ide::{
 };
 pub use policy::{
     BackendKind, ChildLifelinePolicy, ConcurrencyGate, ModelClass, ReasoningEffort, SamplingParams,
-    WarmupMode, WorksAs,
+    WorksAs,
 };
 pub use rpc::{
     AgentEvent, ApprovalDecision, AskRequest, ChildStatus, DaemonStatus, DoctorReport,

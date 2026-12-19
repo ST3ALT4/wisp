@@ -25,7 +25,6 @@ mod tests {
     use tokio::sync::watch;
     use wisp_proto::{
         AgentEvent, AskRequest, BackendKind, PROTOCOL_VERSION, RpcMethod, RpcPayload, RpcRequest,
-        WarmupMode,
     };
 
     use super::*;
@@ -81,7 +80,7 @@ mod tests {
             db_path: sessions_dir.clone(),
             ..Default::default()
         };
-        cfg.models.warmup = WarmupMode::Off;
+        cfg.models.warmup = false;
         std::fs::write(dir.path().join("init.lua"), "")?;
         cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
 
@@ -194,7 +193,7 @@ mod tests {
             db_path: dir.path().join("sessions"),
             ..Default::default()
         };
-        cfg.models.warmup = WarmupMode::Off;
+        cfg.models.warmup = false;
         std::fs::write(dir.path().join("init.lua"), "")?;
         cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
         cfg.verify.auto_verify = false;
@@ -424,7 +423,7 @@ mod tests {
             db_path: dir.path().join("sessions"),
             ..Default::default()
         };
-        cfg.models.warmup = WarmupMode::Off;
+        cfg.models.warmup = false;
         cfg.backend.kind = BackendKind::LlamaCpp;
         cfg.backend.url = Some("http://127.0.0.1:8080".to_string());
         cfg.sandbox.init_path = Some(init_lua.clone());
