@@ -37,6 +37,7 @@ Decode is memory-bandwidth bound, so `-t` stays on P-cores; prefill is compute b
 
 - **Transport:** `hyper` 1.x over `unix://` (default for managed servers on Linux), `http://` and `https://` (rustls). HTTP/2 is compiled out.
 - **One slot for main:** main's server has one KV slot, owned by main. The prompt is ordered so the stable part (system prompt, tool schemas, project instructions) is a byte-identical prefix and dynamic context comes last, so each turn prefills only what is new. Roles that need their own context (assistant, summarizer) run on their own servers.
+- **Continued chats:** each user turn is saved exactly as sent (prompt plus its `<context>` block), so a `--continue` request repeats the tokens already in the slot and prefills only the reply and the new prompt.
 - **Warm-up:** a `Warm` request (from `wisp warm`, `wisp chat` and wisp.nvim) prefills the exact prefix the next run will send while the user types. A run arriving mid-warm-up waits for it and reuses it.
 - **Retries:** a request that fails before any token (connection refused, 429, 5xx) is retried with backoff; once tokens stream nothing is retried. Stalled streams fail with a clear error instead of hanging.
 - **Bounded output:** tool output, IDE snapshots and verify failures are cut head+tail to fixed budgets so they never flood the context.

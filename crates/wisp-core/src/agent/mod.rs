@@ -211,7 +211,7 @@ where
             steps: out.steps,
             final_stats: out.final_stats,
             log_events: out.log_events,
-            chat: chat_after(prior_chat, &req.prompt, None),
+            chat: chat_after(prior_chat, req.prompt.trim(), None),
             main_prefix: None,
         });
     }
@@ -259,6 +259,13 @@ where
             .unwrap_or_default(),
     );
     let first_new = sess.messages.len().saturating_sub(1);
+    // History keeps this prompt exactly as sent (with its `<context>` suffix), so the next
+    // `--continue` request matches the tokens already in main's KV slot instead of diverging
+    // at this message and re-prefilling everything after it.
+    let sent_prompt = sess
+        .messages
+        .get(first_new)
+        .map_or_else(|| req.prompt.trim().to_string(), |m| m.content.clone());
 
     let mut final_stats: Option<InferenceStats> = None;
     let mut repair_attempt = 0u32;
@@ -473,7 +480,7 @@ where
         .get(first_new..)
         .filter(|m| !m.is_empty())
         .unwrap_or(&sess.messages);
-    let chat = chat_after(chat_before, &req.prompt, Some(final_answer(run_part)));
+    let chat = chat_after(chat_before, &sent_prompt, Some(final_answer(run_part)));
 
     Ok(AgentRunResult {
         steps: steps_taken,
@@ -526,11 +533,11 @@ fn final_answer(run_messages: &[ChatMessage]) -> String {
     format!("{text}\n\n[tools used: {}]", used.join(", "))
 }
 
-/// `before` + this prompt + (when the run produced one) its answer.
+/// `before` + this prompt (stored byte for byte) + (when the run produced one) its answer.
 fn chat_after(mut before: Vec<ChatTurn>, prompt: &str, answer: Option<String>) -> Vec<ChatTurn> {
     before.push(ChatTurn {
         role: "user".to_string(),
-        content: prompt.trim().to_string(),
+        content: prompt.to_string(),
     });
     if let Some(text) = answer.filter(|t| !t.trim().is_empty()) {
         before.push(ChatTurn {
@@ -2578,7 +2585,11 @@ end)
         };
         let provider = Arc::new(MockProvider::scripted(
             vec![model],
-            vec![answer("the bug is in parse()"), answer("fixed it")],
+            vec![
+                answer("the bug is in parse()"),
+                answer("same place"),
+                answer("fixed it"),
+            ],
         ));
         let prior = vec![
             ChatTurn {
@@ -2638,8 +2649,17 @@ end)
         assert!(first.messages[3].content.contains("look again"));
         let roles: Vec<&str> = res.chat.iter().map(|t| t.role.as_str()).collect();
         assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
-        assert_eq!(res.chat[2].content, "look again");
+        // Stored byte for byte as sent (prompt + `<context>` suffix), not the raw prompt.
+        assert_eq!(res.chat[2].content, first.messages[3].content);
+        assert!(res.chat[2].content.starts_with("look again"));
+        assert!(res.chat[2].content.contains("<context>"));
         assert_eq!(res.chat[3].content, "the bug is in parse()");
+
+        // The next `--continue` re-sends that turn unchanged, so main's KV slot still matches.
+        let (_, _) = run(false, res.chat.clone()).await?;
+        let reqs = provider.recorded_requests()?;
+        let next = reqs.last().ok_or("no request")?;
+        assert_eq!(next.messages[3].content, first.messages[3].content);
 
         // compact = true: the earlier chat becomes one summary turn.
         let (res, events) = run(true, prior).await?;
