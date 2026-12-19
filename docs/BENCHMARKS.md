@@ -82,9 +82,31 @@ Run with only this model resident (daemon stopped), using `wisp server bench` fo
 | 4 (P-1) | n/a | 6.0 |
 
 - **Speculation:** `none`, `ngram-simple` and `ngram-mod` all decoded at 6.3 tok/s, and `ngram-cache` was slower at 5.7 (25% accepted). Nothing beat `none` by the 5% bar, so it stays off.
-- **Chosen settings:** `threads = 5` (decode) and `threads_batch = 8` (prefill). The server runs under `taskset -c 0-4`, so `-tb 8` oversubscribes those 5 CPUs. The end-to-end run below still improved, but the gain is smaller than the 25% `llama-bench` shows.
+- **Chosen settings:** `threads = 5` (decode) and `threads_batch = 8` (prefill). The server runs under `taskset -c 0-4`, so `-tb 8` oversubscribes those 5 CPUs. The end-to-end run below still improved, but the gain is smaller than the 25% `llama-bench` shows. **Superseded:** the 2026-12-19 A/B below measured `-tb 8` about 25% slower than `-tb 5` on that pin, and wisp now caps `-tb` at the pinned prefill CPUs.
 - **End to end through `wisp` (3 runs):** cold 978-token prompt TTFT 27.2 s, about 36 tok/s prefill (up from 30.7 s and 32 tok/s with the earlier settings). Warm-prefix TTFT is 296-313 ms. Decode is 6.1-6.3 tok/s. A cold 38-token prompt took 2.6 s, slower than the earlier 1.6 s; this is likely noise from a first request after loading.
 - **Not measured:** a HumanEval/SWE-bench style pass@1 (not run). Reasoning tokens are included in decode counts, so these tok/s figures are decode speed, not answer length.
+
+### Feature A/B through wisp (2026-12-19, same host and model, only the 35B loaded)
+
+Branch daemon (release build), `wisp --json run --max-steps 1` with a one-word reply, stats from `inference_completed`. Each row is a daemon restart (cold llama-server, so its host prompt cache is empty too). The prefix is 1218 tokens (system + tools); the first turn adds 39 tokens, the `--continue` turn 63.
+
+| Variant | Server argv | Cold prefix prefill (warm-up) | 1st turn TTFT | `--continue` TTFT | Decode |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `threads_batch = 8`, before the cap | `-t 5 -tb 8` | 48.4-50.4 s (~24.5 tok/s) | 5.4-5.5 s | 6.2-6.7 s | 6.1-6.2 tok/s |
+| `threads_batch = 5` | `-t 5` | 37.5 s (32.5 tok/s) | 3.15 s | 4.08 s | 6.2 tok/s |
+| `threads_batch` unset (auto) | `-t 5` | 40.9 s (29.8 tok/s) | 3.14 s | 4.09 s | 6.1 tok/s |
+| `threads_batch = 8`, with the cap | `-t 5` | 38.7 s (31.5 tok/s) | 3.29 s | 4.10 s | 6.1 tok/s |
+| `cache_reuse = 0` (`-tb 8`) | `-t 5 -tb 8` | 49.0 s | 5.44 s | 6.50 s | 6.1 tok/s |
+| warm-up off (`preload = false`) | `-t 5 -tb 8` | none at start | **52.2 s** (+~15 s load) | 6.53 s | 6.2 tok/s |
+
+- **Prefill threads:** `-tb` above the pinned CPU count was the largest single loss: about 25% slower bulk prefill and +2.3 s on every short turn. `build_llama_server_argv` now caps `-tb` at `batch_cpus.len()`.
+- **Prefix warm-up:** saves the whole cold prefill on the first turn (52 s → 3-5 s TTFT) as long as the user takes longer than the warm-up (~40 s) to send it. Warm-up runs only when main has `preload = true`.
+- **Exact repeats** (same prefix and prompt) reuse 1240 tokens: TTFT 330-350 ms.
+- **`--cache-reuse 256`:** no measurable effect (5.44 vs 5.49 s, 6.50 vs 6.73 s). Qwen3.5 is a hybrid recurrent model, and llama.cpp can only roll its state back to saved checkpoints, so chunk reuse doesn't apply. It should still help dense models.
+- **Rollback cost (raw llama-server, `-tb 8`):** after a 1.9k-token system prompt, a new user message that diverges from the cached one prefilled ~41 tokens in 5.6-5.9 s. Appending after the cached prompt (small rollback) took 2.4 s for 38 tokens. `cache_prompt: false` re-prefilled 1920 tokens in 85.5 s. wisp's first-turn TTFT (5.55 s) matched the raw 5.8 s.
+- **Continued chats:** history stores the user prompt without the `<context>` suffix that was sent, so a continued turn diverges at the previous user message. Raw replay: 70 tokens re-prefilled (7.0-7.2 s) vs 45 (6.2 s) if history kept the sent text.
+- **Harness overhead:** wall clock minus (TTFT + decode) is 40-55 ms per run, including CLI process start, session setup, Lua and prefix build. wisp's `ttft_ms` is within 15 ms of llama-server's `prompt_ms`.
+- **`load_mode = "mlock"`:** not in effect. `RLIMIT_MEMLOCK` is 8 MiB (shell and `wispd.service`), `VmLck` is 0, and llama-server's warning is lost because its stderr goes to `/dev/null`.
 
 ### Lua runtime: `luajit` child process vs in-process `mlua` (2026-12-14, i7-10710U, release build)
 
