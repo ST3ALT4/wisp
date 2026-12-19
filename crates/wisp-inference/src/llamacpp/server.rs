@@ -433,8 +433,14 @@ pub fn build_llama_server_argv(
         push("--port", cfg.port.to_string());
     }
     push("-t", threads.to_string());
-    if let Some(tb) = place.threads_batch.filter(|tb| *tb != threads) {
-        push("-tb", tb.max(1).to_string());
+    // More prefill threads than pinned prefill CPUs only oversubscribes them: measured on a
+    // 5-CPU pin, `-tb 8` prefilled ~25% slower than `-tb 5` (docs/BENCHMARKS.md).
+    let threads_batch = place.threads_batch.map(|tb| match place.batch_cpus.len() {
+        0 => tb.max(1),
+        n => tb.clamp(1, n),
+    });
+    if let Some(tb) = threads_batch.filter(|tb| *tb != threads) {
+        push("-tb", tb.to_string());
     }
     let split_batch = !place.cpus.is_empty() && place.batch_cpus != place.cpus;
     if split_batch {
@@ -690,6 +696,38 @@ mod tests {
         let (_, args) = build_llama_server_argv(&base_cfg(), &same)?;
         assert!(flag(&args, "-tb").is_none());
         assert!(flag(&args, "-C").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn threads_batch_is_capped_at_pinned_prefill_cpus() -> Result<(), InferenceError> {
+        // 6C/12T laptop: main pinned to 0-4, user asked for `threads_batch = 8`.
+        let pinned = ServerPlacement {
+            cpus: vec![0, 1, 2, 3, 4],
+            batch_cpus: vec![0, 1, 2, 3, 4],
+            threads: 4,
+            threads_batch: Some(8),
+            ..hybrid_placement()
+        };
+        let (_, args) = build_llama_server_argv(&base_cfg(), &pinned)?;
+        assert_eq!(flag(&args, "-tb"), Some("5"));
+
+        // Capped down to `-t`: no separate `-tb` at all.
+        let same = ServerPlacement {
+            threads: 5,
+            ..pinned.clone()
+        };
+        let (_, args) = build_llama_server_argv(&base_cfg(), &same)?;
+        assert!(flag(&args, "-tb").is_none());
+
+        // Unpinned (no CPU list): the request goes through as given.
+        let unpinned = ServerPlacement {
+            cpus: Vec::new(),
+            batch_cpus: Vec::new(),
+            ..pinned
+        };
+        let (_, args) = build_llama_server_argv(&base_cfg(), &unpinned)?;
+        assert_eq!(flag(&args, "-tb"), Some("8"));
         Ok(())
     }
 
