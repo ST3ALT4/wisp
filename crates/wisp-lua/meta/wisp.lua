@@ -93,7 +93,7 @@
 ---@field batch_size? integer Logical batch size `-b` (default: llama-server's own).
 ---@field ubatch_size? integer Physical ubatch size `-ub` (default: llama-server's own).
 ---@field lazy_mode? boolean `--lazy-mode on` (default `false`).
----@field cache_reuse? integer Reuse cached KV chunks of at least N tokens after edits/compaction (`--cache-reuse`, default off).
+---@field cache_reuse? integer Reuse cached KV chunks of at least N tokens after edits/compaction (`--cache-reuse`, default 256, `0` = off).
 ---@field load_mode? string Weight loading `-lm` (`"auto"`, `"mmap"`, `"mlock"`, `"mmap+mlock"`). `mlock` pins weights so they are never re-read from disk, but on a tight host it pushes other memory into swap.
 ---@field poll? integer Busy-poll level `0..100` while waiting for work (`--poll`).
 ---@field extra_args? string[] Extra flags appended to `llama-server` (e.g. `{ "--jinja" }`).
