@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result};
 use wisp_core::config::WispConfig;
 use wisp_core::inference::llamacpp::{
-    ServerTarget, format_launch_command, resolve_backend_launch_spec,
+    ServerTarget, format_launch_command, resolve_backend_launch_spec, server_log_stdio,
 };
 
 use crate::cli::ServerAction;
@@ -34,11 +34,12 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOut
         ServerAction::Start { model } => {
             let label = target_label(config, model.as_deref());
             let spec = resolve_backend_launch_spec(config, target(model.as_deref()))?;
+            let (stdout, stderr) = server_log_stdio(spec.log_path.as_deref());
             let mut cmd = Command::new(&spec.program);
             cmd.args(&spec.args)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stdout(stdout)
+                .stderr(stderr);
             let exec_cfg = model
                 .as_deref()
                 .and_then(|k| config.model_endpoints.get(k))

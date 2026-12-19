@@ -15,7 +15,9 @@ use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
 use crate::error::CoreError;
 use crate::inference::InferenceProvider;
-use crate::inference::llamacpp::{ManagedServer, backend_healthy, start_managed_server};
+use crate::inference::llamacpp::{
+    ManagedServer, backend_healthy, server_log_path_for, start_managed_server,
+};
 use crate::lua_bridge::{apply_lua_state, build_lua_runtime_config};
 use crate::routing::InferenceGates;
 use crate::store::EventStore;
@@ -478,6 +480,9 @@ impl DaemonRuntime {
             models,
             profile,
             kv_prefix: Some(self.warm.status()),
+            server_log: wisp_managed(&cfg.backend)
+                .then(|| server_log_path_for(&cfg.backend).display().to_string()),
+            warnings: Vec::new(),
         }
     }
 
@@ -589,6 +594,13 @@ pub(super) struct RoleSwitch {
     pub(super) from: String,
     /// `models` key it runs now.
     pub(super) to: String,
+}
+
+/// Whether wisp itself starts `backend`'s llama-server (a `file = ...` model, no `exec.cmd`).
+fn wisp_managed(backend: &crate::config::BackendConfig) -> bool {
+    backend.kind == BackendKind::LlamaCpp
+        && backend.exec.cmd.is_none()
+        && backend.llama.model.is_some()
 }
 
 #[cfg(test)]

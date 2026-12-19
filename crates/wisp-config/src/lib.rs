@@ -25,7 +25,7 @@ pub use parsers::{
 };
 pub use paths::{
     ConfigSupportPaths, default_config_dir, default_llama_unix_socket, default_lua_init_path,
-    default_trust_path, support_paths_for_init,
+    default_state_dir, default_trust_path, server_log_path, support_paths_for_init,
 };
 pub use types::{
     AgentPolicyConfig, AssistantConfig, BackendCapabilitiesConfig, BackendConfig,

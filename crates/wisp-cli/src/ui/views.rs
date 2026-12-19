@@ -101,6 +101,16 @@ impl UiContext {
             let styled = self.style(false, kv_prefix_style(kv.state), &plain);
             rows.push(KvRow::styled("kv prefix", plain, styled));
         }
+        if let Some(log) = report.server_log.as_deref() {
+            rows.push(KvRow::plain("server log", log.to_string()));
+        }
+        for warning in &report.warnings {
+            rows.push(KvRow::styled(
+                "warning",
+                warning.clone(),
+                self.style(false, style_warn(), warning),
+            ));
+        }
 
         let mut lines = Vec::new();
         push_kv_block(self, &mut lines, &rows);

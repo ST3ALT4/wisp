@@ -125,6 +125,12 @@ pub struct DoctorReport {
     /// What main's KV slot holds, as far as the daemon knows.
     #[serde(default)]
     pub kv_prefix: Option<KvPrefixStatus>,
+    /// Log file of main's server when wisp starts it (stdout and stderr, replaced per start).
+    #[serde(default)]
+    pub server_log: Option<String>,
+    /// Setup problems that cost speed without failing anything (e.g. an `mlock` that cannot lock).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Whether main's KV slot holds the session prefix (system prompt + tool schemas).

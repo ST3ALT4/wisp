@@ -1,5 +1,7 @@
 //! Hardware-pinned `llama-server` and custom `backend.exec` command builders shared by `wispd` and `wisp server`.
 
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,8 @@ use wisp_proto::BackendKind;
 use super::devices::{draft_device_for, needs_device_probe, probe_devices};
 use crate::InferenceError;
 use crate::local_http::LocalHttpClient;
-use wisp_config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list};
+use wisp_config::paths::model_stem;
+use wisp_config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list, server_log_path};
 use wisp_sysprobe::{compute_adaptive_profile, probe_host_for_config};
 
 /// Resolved launch specification (`program`, `args`, `endpoint`) for a managed backend process.
@@ -23,6 +26,70 @@ pub struct LlamaLaunchSpec {
     pub endpoint: String,
     /// Device the speculative draft model is offloaded to (`None` = CPU or no draft).
     pub draft_device: Option<String>,
+    /// File the server's stdout and stderr go to (`None` = discarded).
+    pub log_path: Option<PathBuf>,
+}
+
+/// Log file for `backend`'s managed server: named after its GGUF, else its model name.
+#[must_use]
+pub fn server_log_path_for(backend: &BackendConfig) -> PathBuf {
+    let name = backend
+        .llama
+        .model
+        .as_deref()
+        .and_then(|m| model_stem(Path::new(m)))
+        .or_else(|| backend.model.clone())
+        .unwrap_or_default();
+    server_log_path(&name)
+}
+
+/// Last lines of a server log, to explain why the server stopped.
+fn log_tail(path: &Path) -> Option<String> {
+    const TAIL_BYTES: u64 = 4096;
+    const TAIL_LINES: usize = 20;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(TAIL_LINES);
+    (!lines.is_empty()).then(|| lines[start..].join("\n"))
+}
+
+/// stdout/stderr for a server: its log file, truncated per start, else discarded.
+///
+/// The file is handed to the child directly, so logging costs wisp nothing per token.
+pub fn server_log_stdio(path: Option<&Path>) -> (Stdio, Stdio) {
+    let Some(path) = path else {
+        return (Stdio::null(), Stdio::null());
+    };
+    let opened = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::File::create(path))
+        .and_then(|f| Ok((f.try_clone()?, f)));
+    match opened {
+        Ok((out, err)) => (Stdio::from(out), Stdio::from(err)),
+        Err(e) => {
+            // The server still starts; only its log is lost, and this says so.
+            tracing::warn!(error = %e, path = %path.display(), "cannot open server log");
+            (Stdio::null(), Stdio::null())
+        }
+    }
+}
+
+/// ` (log: <path>)` plus its last lines, for a startup failure message.
+fn log_context(spec: &LlamaLaunchSpec) -> String {
+    let Some(path) = spec.log_path.as_deref() else {
+        return String::new();
+    };
+    match log_tail(path) {
+        Some(tail) => format!(" (log: {})\n{tail}", path.display()),
+        None => format!(" (log: {})", path.display()),
+    }
 }
 
 /// Which managed server to launch.
@@ -97,6 +164,7 @@ fn launch_spec_with(
             args: backend_cfg.exec.args.clone(),
             endpoint: backend_cfg.effective_url(),
             draft_device: None,
+            log_path: Some(server_log_path_for(backend_cfg)),
         });
     }
 
@@ -123,6 +191,7 @@ fn launch_spec_with(
         args,
         endpoint,
         draft_device: placement.draft_device,
+        log_path: Some(server_log_path_for(backend_cfg)),
     })
 }
 
@@ -205,11 +274,12 @@ async fn spawn_until_healthy(
     spec: &LlamaLaunchSpec,
 ) -> Result<ManagedServer, InferenceError> {
     remove_dead_socket(backend).await;
+    let (stdout, stderr) = server_log_stdio(spec.log_path.as_deref());
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(&spec.args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
         .kill_on_drop(true);
     if let Some(ref cwd) = backend.exec.cwd {
         cmd.current_dir(cwd);
@@ -227,8 +297,9 @@ async fn spawn_until_healthy(
     while Instant::now() < deadline {
         if let Ok(Some(status)) = server.child.try_wait() {
             return Err(InferenceError::Backend(format!(
-                "`{}` exited early with {status}",
-                spec.program
+                "`{}` exited early with {status}{}",
+                spec.program,
+                log_context(spec)
             )));
         }
         if backend_healthy(backend).await {
@@ -238,8 +309,10 @@ async fn spawn_until_healthy(
     }
     server.stop().await;
     Err(InferenceError::Backend(format!(
-        "timed out waiting for `{}` at {}",
-        spec.program, spec.endpoint
+        "timed out waiting for `{}` at {}{}",
+        spec.program,
+        spec.endpoint,
+        log_context(spec)
     )))
 }
 
@@ -696,6 +769,45 @@ mod tests {
         let (_, args) = build_llama_server_argv(&base_cfg(), &same)?;
         assert!(flag(&args, "-tb").is_none());
         assert!(flag(&args, "-C").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_exit_error_carries_the_server_log() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let mut backend = BackendConfig::primary_default();
+        backend.llama.host = dir.path().join("llama.sock").display().to_string();
+        let log = dir.path().join("logs").join("fake.log");
+        let spec = LlamaLaunchSpec {
+            program: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "echo 'warning: failed to mlock 21 GiB' >&2; exit 3".to_string(),
+            ],
+            endpoint: backend.effective_url(),
+            draft_device: None,
+            log_path: Some(log.clone()),
+        };
+        let err = match spawn_until_healthy(&backend, &spec).await {
+            Ok(_) => return Err("fake server came up".into()),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("exited early"), "{err}");
+        assert!(err.contains("failed to mlock 21 GiB"), "{err}");
+        assert!(err.contains(&log.display().to_string()), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn log_tail_keeps_the_last_lines() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let path = dir.path().join("s.log");
+        let text: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&path, text)?;
+        let tail = log_tail(&path).ok_or("no tail")?;
+        assert!(tail.starts_with("line 31"), "{tail}");
+        assert!(tail.ends_with("line 50"), "{tail}");
+        assert!(log_tail(&dir.path().join("missing.log")).is_none());
         Ok(())
     }
 

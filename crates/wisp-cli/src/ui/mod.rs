@@ -238,6 +238,8 @@ mod tests {
                 eta_secs: None,
                 last_cold: Some("memory pressure".to_string()),
             }),
+            server_log: None,
+            warnings: Vec::new(),
         };
         (cfg, report)
     }

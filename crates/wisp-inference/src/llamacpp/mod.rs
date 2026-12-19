@@ -18,7 +18,8 @@ pub use devices::{
 pub use server::{
     LlamaLaunchSpec, ManagedServer, SPEC_TYPES, ServerPlacement, ServerTarget, backend_healthy,
     build_llama_server_argv, cpu_mask_hex, format_launch_command, launch_spec_for,
-    resolve_backend_launch_spec, resolve_placement, start_managed_server,
+    resolve_backend_launch_spec, resolve_placement, server_log_path_for, server_log_stdio,
+    start_managed_server,
 };
 use wire::{LlamaModelsResponse, LlamaPropsResponse, build_llama_payload};
 

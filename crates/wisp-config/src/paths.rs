@@ -52,6 +52,38 @@ pub struct ConfigSupportPaths {
     pub luarc_json: PathBuf,
 }
 
+/// Default directory for logs and other state (`$XDG_STATE_HOME/wisp`, `~/.local/state/wisp`).
+#[must_use]
+pub fn default_state_dir() -> PathBuf {
+    dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(env::temp_dir)
+        .join("wisp")
+}
+
+/// Log file of the managed server for `model` (`<state>/llama/<model>.log`, replaced per start).
+#[must_use]
+pub fn server_log_path(model: &str) -> PathBuf {
+    let name: String = model
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if name.is_empty() {
+        "server".to_string()
+    } else {
+        name
+    };
+    default_state_dir()
+        .join("llama")
+        .join(format!("{name}.log"))
+}
+
 /// Default path to trusted workspace scripts index (`~/.local/share/wisp/trusted_scripts.tsv`).
 #[must_use]
 pub fn default_trust_path() -> PathBuf {
