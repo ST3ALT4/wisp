@@ -106,7 +106,26 @@ Branch daemon (release build), `wisp --json run --max-steps 1` with a one-word r
 - **Rollback cost (raw llama-server, `-tb 8`):** after a 1.9k-token system prompt, a new user message that diverges from the cached one prefilled ~41 tokens in 5.6-5.9 s. Appending after the cached prompt (small rollback) took 2.4 s for 38 tokens. `cache_prompt: false` re-prefilled 1920 tokens in 85.5 s. wisp's first-turn TTFT (5.55 s) matched the raw 5.8 s.
 - **Continued chats:** history stores the user prompt without the `<context>` suffix that was sent, so a continued turn diverges at the previous user message. Raw replay: 70 tokens re-prefilled (7.0-7.2 s) vs 45 (6.2 s) if history kept the sent text.
 - **Harness overhead:** wall clock minus (TTFT + decode) is 40-55 ms per run, including CLI process start, session setup, Lua and prefix build. wisp's `ttft_ms` is within 15 ms of llama-server's `prompt_ms`.
-- **`load_mode = "mlock"`:** not in effect. `RLIMIT_MEMLOCK` is 8 MiB (shell and `wispd.service`), `VmLck` is 0, and llama-server's warning is lost because its stderr goes to `/dev/null`.
+- **`load_mode = "mlock"`:** not in effect. `RLIMIT_MEMLOCK` is 8 MiB (shell and `wispd.service`) and `VmLck` is 0. At the time, llama-server's warning was lost because its stderr went to `/dev/null` (fixed: see below).
+
+### After the fixes (2026-12-19, same host and method, real `init.lua` without `threads_batch`)
+
+Server argv `-t 5 -c 16384` (was `-t 5 -tb 8 -c 4096`). Presets set `max_prompt_tokens = 3072`, so the token budget and the 1218-token prefix are unchanged.
+
+| Metric | Before (`-tb 8`, 4096 ctx) | `-tb 5` only | Now |
+| :--- | :--- | :--- | :--- |
+| Cold prefix prefill (1218 tok) | 48.4-50.4 s | 37.5 s | 38.0 s |
+| 1st turn TTFT | 5.4-5.5 s | 3.15 s | 3.14 s |
+| `--continue` TTFT | 6.2-6.7 s | 4.08 s | **3.58-3.73 s** |
+| `--continue` cached / new tokens | 1205 / 63 | 1205 / 63 | **1240-1280 / 44** |
+| Context window (server and profile) | 4096 | 4096 | **16384** |
+| llama-server RSS | 20.6 GB | 20.6 GB | 22.2 GB |
+| Decode | 6.1-6.2 tok/s | 6.2 tok/s | 6.1 tok/s |
+| Harness overhead (wall - TTFT - decode) | 40-55 ms | 49-50 ms | 18-22 ms |
+
+- Continued turns now reuse the previous user message (it is stored as sent), so each follow-up prefills 19 fewer tokens and starts about 0.4-0.5 s sooner.
+- The context window is 4x larger at the same prompt size: there is more room for history and tool output before compaction, at the cost of ~1.6 GB more KV memory.
+- `load_mode = "mlock"` still cannot lock (RLIMIT_MEMLOCK 8 MiB). Now wisp says so at startup and in `wisp doctor`, and llama.cpp's own warning is in `~/.local/state/wisp/llama/<model>.log`.
 
 ### Lua runtime: `luajit` child process vs in-process `mlua` (2026-12-14, i7-10710U, release build)
 
