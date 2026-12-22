@@ -15,24 +15,22 @@ pub fn probe_memory_snapshot() -> MemorySnapshot {
             return parse_proc_meminfo_snapshot(&raw);
         }
     }
-    if let Ok(mut sys) = System::new_with_specifics(
+    let mut sys = System::new_with_specifics(
         RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
-    ) {
-        sys.refresh_memory();
-        let avail = if sys.available_memory() > 0 {
-            sys.available_memory()
-        } else {
-            sys.free_memory()
-        };
-        return MemorySnapshot {
-            total_mib: sys.total_memory() / (1024 * 1024),
-            available_mib: avail / (1024 * 1024),
-            free_mib: sys.free_memory() / (1024 * 1024),
-            cached_mib: 0,
-            swap_used_mib: sys.used_swap() / (1024 * 1024),
-        };
+    );
+    sys.refresh_memory();
+    let avail = if sys.available_memory() > 0 {
+        sys.available_memory()
+    } else {
+        sys.free_memory()
+    };
+    MemorySnapshot {
+        total_mib: sys.total_memory() / (1024 * 1024),
+        available_mib: avail / (1024 * 1024),
+        free_mib: sys.free_memory() / (1024 * 1024),
+        cached_mib: 0,
+        swap_used_mib: sys.used_swap() / (1024 * 1024),
     }
-    MemorySnapshot::default()
 }
 
 /// Parse `MemTotal`, `MemAvailable`, `MemFree`, `Cached`, `SwapTotal`, `SwapFree` in one pass.
@@ -189,7 +187,7 @@ pub(super) fn fast_load_avg_1m() -> f32 {
             return val;
         }
     }
-    System::load_average().map_or(0.0, |l| l.one as f32)
+    System::load_average().one as f32
 }
 
 #[cfg(test)]

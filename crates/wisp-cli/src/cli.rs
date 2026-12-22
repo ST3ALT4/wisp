@@ -22,8 +22,32 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = CliColorMode::Auto)]
     pub(crate) color: CliColorMode,
 
+    /// Open the full-screen terminal UI.
+    #[arg(short = 't', long)]
+    pub(crate) tui: bool,
+
+    #[command(flatten)]
+    pub(crate) tui_args: TuiArgs,
+
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
+}
+
+/// Options for `wisp -t`, with the same meaning as in `wisp chat`.
+#[derive(Debug, Default, Args)]
+pub(crate) struct TuiArgs {
+    /// With -t: pick up the chat of this session.
+    #[arg(long = "continue", value_name = "SESSION_ID", requires = "tui")]
+    pub(crate) continue_session: Option<String>,
+    /// With -t: start in plan mode (toggle with /plan).
+    #[arg(long, requires = "tui", conflicts_with = "auto_approve")]
+    pub(crate) plan: bool,
+    /// With -t: apply every edit and run every shell command without asking.
+    #[arg(long, requires = "tui")]
+    pub(crate) auto_approve: bool,
+    /// With -t: stop each reply after this many agent steps (1-24).
+    #[arg(long, requires = "tui")]
+    pub(crate) max_steps: Option<u32>,
 }
 
 /// Top-level `wisp` subcommands.
@@ -186,6 +210,13 @@ pub(crate) enum ConfigAction {
     Show,
     /// Print config, session, and socket paths.
     Path,
+    /// Print a prompt that lets your own cloud AI write init.lua (nothing is sent).
+    Prompt,
+    /// Validate an init.lua without installing it.
+    Check {
+        /// File to check, or `-` for stdin (default: the installed init.lua).
+        file: Option<PathBuf>,
+    },
 }
 
 /// Subcommands for `wisp server`.
@@ -347,6 +378,13 @@ mod tests {
             };
             assert_eq!(got, expected);
         }
+
+        let tui = Cli::try_parse_from(["wisp", "-t", "--plan", "--continue", "s1"])?;
+        assert!(tui.tui && tui.tui_args.plan && tui.command.is_none());
+        assert_eq!(tui.tui_args.continue_session.as_deref(), Some("s1"));
+        assert!(Cli::try_parse_from(["wisp", "--plan"]).is_err());
+        let run_plan = Cli::try_parse_from(["wisp", "run", "--plan", "x"])?;
+        assert!(!run_plan.tui && !run_plan.tui_args.plan);
 
         // Flags used by wisp.nvim keep working.
         let nvim_run = Cli::try_parse_from([

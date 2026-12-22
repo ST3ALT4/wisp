@@ -13,7 +13,8 @@ wisp.setup({
   --   "daily_driver": desktop/laptop default — keeps a core and some RAM free, models use <= 65% RAM.
   --   "pure_ai":      dedicated inference box — uses every core, models use <= 80% RAM.
   --   "eco":          battery & quiet — keeps up to 2 cores free, <= 55% RAM, ctx <= 4096.
-  machine = "daily_driver",
+  -- idle_unload_secs stops model servers after that many idle seconds (0 = never).
+  machine = { preset = "daily_driver", idle_unload_secs = 1800 },
   -- machine = { preset = "daily_driver", reserve_cores = 1, keep_free_ram_mib = 4096, max_ram_pct = 60 },
 
   -- 1. Where models live.
@@ -45,7 +46,6 @@ wisp.setup({
   -- },
 
   -- Behavior below is off until you set it here. The values shown are the recommended ones.
-  resources = { idle_unload_secs = 1800 },  -- stop model servers after 30 idle minutes (0 = never)
   tools = { find_ignore = { ".git", "target", "node_modules" } },
   prompt = { instruction_files = { "AGENTS.md" } },  -- {} = no project instructions
   -- Per-model llama-server flags (nothing is passed unless set), e.g. on a `models` entry:

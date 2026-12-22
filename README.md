@@ -1,90 +1,74 @@
-# `wisp` — CPU-First Extensible Agent Harness
+# wisp
 
-`wisp` is a local-first Rust coding agent harness built for **CPU-bound workstations, daily-driver laptops, and remote Tailscale inference servers**. It dynamically inspects host CPU topology and live free RAM, aims for minimal daemon overhead (targets: `< 25 MiB` idle RSS, `< 10 ms` CLI round-trip; see [BENCHMARKS.md](docs/BENCHMARKS.md)), defaults to Unix Domain Sockets on Linux for `llama-server` IPC, decouples editors behind `wisp-ide` (`--ide-socket`), and exposes an out-of-process sandboxed LuaJIT control plane.
+A local-first coding agent for the terminal, built for machines that run models on the CPU. It reads your hardware, runs `llama-server` with sensible settings, and lets you program the whole harness in Lua.
 
----
+- **Local by default.** Runs GGUF models through `llama-server`, or uses Ollama or any OpenAI-compatible server.
+- **Fits the machine.** Threads, context and memory limits come from your CPU and free RAM.
+- **Asks first.** Edits and commands need your approval, and `wisp undo` reverts a run.
+- **Programmable.** Models, roles, tools, hooks and harnesses are Lua.
 
-## Documentation & Guides
+wisp supports **Linux** (x86_64, aarch64). macOS is untested, and Windows is not supported.
 
-| Guide | What You'll Learn |
-| :--- | :--- |
-| **[Complete User & Developer Guide](docs/GUIDE.md)** | End-to-end setup, local UDS `llama-server`, `backend.exec`, modular Lua, custom `sysinfo` modes, prompt/sampling tuning, and Neovim usage |
-| **[Configuration & Tailscale Guide](docs/CONFIGURATION.md)** | Lua `wisp.setup` layering, machine presets, `llama-server` / `Ollama`, remote Tailscale setup, `backends` → `models` → `roles`, the assistant (thinker or worker), switching models per run, and `WISP_*` env vars |
-| **[CLI Reference](docs/CLI_REFERENCE.md)** | The 11 `wisp` commands, `--json` / `--color` rules, and the 9 built-in tools |
-| **[LuaJIT & Modular Config Guide](docs/LUA_GUIDE.md)** | Minimal `init.lua`, `lua/*.lua` (`require`), `wisp trust`, `wisp.register_mode` + `wisp.sys.info()`, lifecycle hooks, custom roles/tools/harnesses, and Host SDK |
-| **[Universal IDE Protocol](docs/IDE_PROTOCOL.md)** | NDJSON over Unix Domain Socket contract (`SocketIdeBridge`) for connecting any external editor |
-| **[System Architecture](docs/ARCHITECTURE.md)** | Five-crate layout, adaptive hardware governor, `hyper` HTTP/1.1 + UDS client, KV prefix pinning, and IPC invariants |
-| **[Benchmarks & SLOs](docs/BENCHMARKS.md)** | Target latency/RSS SLOs, recorded per-turn telemetry fields, and offline verification methodology |
-| **[Example Config](docs/init.lua.example)** | Minimal starter [init.lua.example](docs/init.lua.example) template |
+## 1. Install
 
----
+You need:
 
-## 1. Prerequisites & Installation
+- `luajit` (or `lua`), which runs your config
+- a model server: [`llama-server`](https://github.com/ggml-org/llama.cpp) (recommended), [Ollama](https://ollama.com/), or an OpenAI-compatible API
+- optional: `ripgrep` for faster search
 
-### Requirements
-- **Rust toolchain** (`>= 1.89`, Edition `2024`) to build `wisp`
-- **Inference backend** running locally (Unix socket / TCP) or on a Tailscale machine:
-  - [`llama.cpp` (`llama-server`)](https://github.com/ggml-org/llama.cpp) *(recommended for KV slot pinning, speculative decoding, and `wisp server` management)*, or
-  - [Ollama](https://ollama.com/), or
-  - Any OpenAI-compatible server launched via `backend.exec` in Lua
-- **Optional:**
-  - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for modular Lua configuration, custom `sysinfo` modes, hooks, tools, and harnesses
-  - `lua-language-server` (`lua_ls`) for IDE autocompletion and type checking via generated `.luarc.json` and `lua/wisp_meta.lua`
-  - [`wisp.nvim`](../wisp.nvim) for Neovim (`>= 0.12.7`) docked sidebar, floating diff review, and zero-duplicate `vim.lsp` bridge over `--ide-socket`
-
-### Build & Install from Source
+Download a binary from the [releases page](https://github.com/ST3ALT4/wisp/releases), or build with Rust 1.89 or newer:
 
 ```bash
 git clone https://github.com/ST3ALT4/wisp.git
 cd wisp
-
-# Install the unified `wisp` CLI/daemon binary into ~/.cargo/bin
 cargo install --path crates/wisp-cli --locked
-
-# Or build in release mode inside target/release/wisp
-cargo build --release --workspace
 ```
 
----
+## 2. Set up with your cloud AI
 
-## 2. Five-Minute Quick Start
-
-### Step 1 — Initialize Config (`init.lua`)
+You don't have to learn the config. Let Claude, ChatGPT, Gemini or any other AI write it:
 
 ```bash
-wisp config init            # Interactive setup wizard in TTY (or --defaults for non-interactive)
+wisp config prompt | wl-copy       # or: xclip -selection clipboard
 ```
 
-This writes a streamlined, explicit config bundle under `$XDG_CONFIG_HOME/wisp/`:
-- `init.lua` (`wisp.setup({...})`)
-- `lua/profiles.lua` (explicitly defines and describes `daily_driver`, `pure_ai`, and `eco`)
-- `lua/ui.lua` (optional extra CLI output, such as the `wisp run` stats footer, via `wisp.notify`)
-- `lua/wisp_meta.lua` (LuaLS `---@meta` type definitions)
-- `.luarc.json` (LuaLS workspace config for `~/.config/wisp/`)
+1. Paste it into your AI and answer its questions. The prompt holds your hardware, your model files and the config rules. wisp sends nothing itself, and leaves out your username and keys.
+2. Save the reply as `reply.lua`, read it, and check it:
 
-*(In non-TTY environments, `wisp` creates the default bundle automatically if missing; running bare `wisp` in an interactive TTY launches first-run setup.)*
+   ```bash
+   wisp config check reply.lua
+   ```
 
-Verify all active paths or inspect resolved settings at any time:
+   If it reports an error, paste the message back to the AI.
+3. Install it:
+
+   ```bash
+   mkdir -p ~/.config/wisp && mv reply.lua ~/.config/wisp/init.lua
+   wisp doctor
+   ```
+
+Using a coding agent such as Claude Code or Codex? Point it at [docs/AI_SETUP.md](docs/AI_SETUP.md).
+
+**Prefer to do it yourself?** `wisp config init` asks three questions. Or write `~/.config/wisp/init.lua` from an example [below](#config-by-hand).
+
+## 3. Use it
 
 ```bash
-wisp config path
-wisp config show
+wisp run "Fix the compiler warning in src/lib.rs"   # agent: reads, edits, runs commands, asks first
+wisp -t                                             # full-screen terminal UI
+wisp chat                                           # the same conversation, line by line
+git diff | wisp ask "Write a commit message"        # one answer on stdout, easy to pipe
+wisp undo                                           # revert what the last run changed
 ```
 
-### Step 2 — Check Hardware & Model Discovery
+`wisp run --plan` reads and explains without editing. `wisp status` shows loaded models, and `wisp sessions` lists past runs. The background daemon starts by itself; `wisp daemon stop` ends it. The [CLI reference](docs/CLI_REFERENCE.md) has the rest.
 
-Run `doctor` to inspect detected CPU P-cores/E-cores, live `MemAvailable`, backend reachability, discovered models, and the computed `AdaptiveProfile`:
+## Config by hand
 
-```bash
-wisp doctor --no-daemon
-```
+`backends` says where models live, `models` how each one runs, and `roles` who does what.
 
-> **Tip:** `wisp` adapts output automatically to terminal width (`COLUMNS` or TTY size), switches tables to compact cards on narrow splits (`< 72` cols), and honors `NO_COLOR=1` and `--color <auto|always|never>`.
-
-### Step 3 — Connect Your Model Backend
-
-#### Option A: Local GGUF (wisp manages `llama-server`)
-Config has three layers: `backends` (where), `models` (what), `roles` (who does what). In `~/.config/wisp/init.lua`:
+**A local GGUF**, run by wisp:
 
 ```lua
 wisp.setup({
@@ -94,91 +78,49 @@ wisp.setup({
 })
 ```
 
-wisp starts a core-pinned `llama-server` per model on `unix://$XDG_RUNTIME_DIR/wisp-<key>.sock`:
-
-```bash
-wisp server cmd      # print the exact launch command
-wisp server bench    # measure threads + speculative decoding, print settings to paste
-```
-
-#### Option B: Two models: main plus an assistant
-The small model runs every step. A bigger one, local or on another machine over Tailscale, is the `assistant`: as a `thinker` it is asked through an `ask_assistant` tool, or automatically when verification keeps failing; as a `worker` (`works_as = "worker"`) main hands it tasks instead:
+**Two models.** The small one does every step and asks the bigger one, here on another machine, when it needs help:
 
 ```lua
 wisp.setup({
   backends = {
     laptop = { kind = "llama_cpp" },
-    tower  = { kind = "llama_cpp", url = "http://my-workstation.tailnet-abc.ts.net:8080" },
+    tower  = { kind = "llama_cpp", url = "http://my-workstation:8080" },
   },
   models = {
     small = { backend = "laptop", file = "~/models/qwen2.5-coder-3b-q4_k_m.gguf" },
     big   = { backend = "tower", name = "qwen2.5-coder-14b" },
   },
-  roles = { main = "small", assistant = "big" },
+  roles = {
+    main = "small",
+    assistant = { model = "big", works_as = "thinker", when = { "ask", "stuck" } },
+  },
 })
 ```
 
-#### Option C: Ollama / OpenAI-compatible
+**Ollama, or an OpenAI-compatible API:**
+
 ```lua
 wisp.setup({
-  backends = { api = { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY" } },
-  models = { mini = { name = "gpt-4o-mini" } },
-  roles = { main = "mini" },
+  backends = {
+    ollama = { kind = "ollama", url = "http://127.0.0.1:11434" },
+    api = { kind = "openai", url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY" },
+  },
+  roles = { main = "ollama/qwen2.5-coder:7b" },   -- or "api/<model>"
 })
 ```
 
-See the **[Tailscale Setup section](docs/CONFIGURATION.md#remote-inference-over-tailscale)** for firewall and launch tips.
+`wisp config show` prints what wisp made of it. `wisp server bench` measures the best thread settings for a local model.
 
----
+## Documentation
 
-## 3. Everyday Workflows
+- [Guide](docs/GUIDE.md): setup, workflows and troubleshooting
+- [Configuration](docs/CONFIGURATION.md): every setting
+- [CLI reference](docs/CLI_REFERENCE.md): every command
+- [Lua guide](docs/LUA_GUIDE.md): hooks, tools, roles and harnesses
+- [Architecture](docs/ARCHITECTURE.md), [IDE protocol](docs/IDE_PROTOCOL.md), [benchmarks](docs/BENCHMARKS.md)
+- Neovim: [`wisp.nvim`](https://github.com/ST3ALT4/wisp.nvim) adds a chat sidebar and reviews edits in your buffer
 
-### Quick Single-Turn Q&A (`wisp ask`)
-stdout carries **only the answer**, so it pipes cleanly:
-
-```bash
-git diff | wisp ask "Write a crisp conventional commit message"
-wisp ask "Explain Rust Pin<P> in five lines" > answer.txt
-```
-
-### Coding Agent (`wisp run`)
-Runs the built-in tool loop (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`) with KV prefix caching, context compaction, and automatic verification:
-
-```bash
-wisp run "Fix compiler warning in src/lib.rs"
-wisp run --auto-approve --max-steps 4 "Refactor parse_config"
-wisp run --harness quick_ask "What does ChildLifecycleManager do?"
-```
-
-Roles, routing, role-server lifelines and reasoning effort live in `init.lua`, not in flags. Extra output such as the stats footer comes from `lua/ui.lua` (see the [Lua guide](docs/LUA_GUIDE.md#cli-output-is-yours-lua-ui)).
-
-### Daemon & Sessions
-
-```bash
-wisp status                       # daemon up? which child models are loaded?
-wisp status --release             # unload child models now
-wisp daemon reload                # re-read init.lua + lua/*.lua
-wisp daemon stop
-wisp sessions --limit 10          # recent sessions
-wisp sessions show <SESSION_ID>   # one transcript
-```
-
-### Use Inside Neovim (`wisp.nvim`)
-Neovim integration lives in the standalone [`wisp.nvim`](../wisp.nvim) repository (`https://github.com/ST3ALT4/wisp.nvim`) and connects via `--ide-socket` (`wisp-ide::SocketIdeBridge`) for sidebar chat (`:WispToggle`), floating diff approvals, and zero-duplicate `vim.lsp` queries.
-
----
-
-## 4. Workspace Structure & Testing
-
-| Crate | Purpose |
-| :--- | :--- |
-| [`crates/wisp-proto`](crates/wisp-proto) | Pure DTOs, UDS NDJSON RPC protocol frames, telemetry structs, and error codes |
-| [`crates/wisp-ide`](crates/wisp-ide) | Editor-agnostic `IdeBridge` trait, `SocketIdeBridge` (UDS NDJSON), `LspQuery` contract, and capability flags |
-| [`crates/wisp-lua`](crates/wisp-lua) | Out-of-process sandboxed `/usr/bin/luajit` worker, modular `lua/*.lua` loader, bitmask hooks, and SDK RPC bridge |
-| [`crates/wisp-core`](crates/wisp-core) | `sysprobe`, `AdaptiveProfile`, `hyper` HTTP/1.1 + UDS client, role registry, `ChildLifecycleManager`, 9 dev-env/file tools, verify pipeline, plain-text store, and daemon |
-| [`crates/wisp-cli`](crates/wisp-cli) | `wisp` binary entrypoint, sync UDS client, daemon spawner, server manager, and adaptive terminal UI |
-
-Run the offline verification suite anytime (all HTTP/UDS/Lua tests use deterministic mocks and temporary directories):
+## Contributing
 
 ```bash
 cargo fmt --check
@@ -186,4 +128,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Contributor conventions are documented in [AGENTS.md](AGENTS.md).
+The tests run offline. Conventions are in [AGENTS.md](AGENTS.md), and changes in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

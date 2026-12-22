@@ -151,7 +151,7 @@ Optional. An entry with only tuning fields (no `file`, `name` or `backend`) tune
 | `"keep_warm"` | Stay loaded for `keep_warm_secs` (default 30), then unload |
 | `"keep"` | Stay loaded until `wisp status --release role:<name>` or RAM pressure |
 
-An `assistant` without `after` is loaded when the daemon starts and stays loaded. With `after`, it starts at its first call and follows `after`.
+An `assistant` that wisp runs starts at its first call. Without `after` it then stays loaded (set `preload = true` on its model to load it with the daemon); with `after` it follows that.
 
 **`works_as`**: where the assistant sits next to `main`:
 

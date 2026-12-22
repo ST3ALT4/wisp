@@ -611,6 +611,36 @@ wisp.register_harness("mini_custom", {
     }
 
     #[tokio::test]
+    async fn script_errors_name_the_script_and_not_the_worker_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if find_lua_binary().is_none() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        for (text, expect) in [
+            ("wisp.setup({", "init.lua:1: "),
+            ("\nerror('mine')", "init.lua:2: mine"),
+            ("\nwisp.on('run_start')", "init.lua:2: wisp.on"),
+            ("\nrequire('absent')", "init.lua:2: module 'absent'"),
+        ] {
+            fs::write(&init_lua, text)?;
+            let worker = LuaWorker::new(LuaRuntimeConfig {
+                user_init_path: Some(init_lua.clone()),
+                capabilities: default_worker_capabilities(),
+                ..LuaRuntimeConfig::default()
+            });
+            let Err(err) = worker.load_configured_scripts().await else {
+                return Err(format!("accepted {text:?}").into());
+            };
+            let err = err.to_string();
+            assert!(err.contains(expect), "{text:?}: {err}");
+            assert!(!err.contains("wisp-runtime-"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn user_scripts_cannot_reach_os_io_or_debug() -> Result<(), Box<dyn std::error::Error>> {
         if find_lua_binary().is_none() {
             return Ok(());

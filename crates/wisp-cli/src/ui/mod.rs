@@ -10,7 +10,7 @@ mod views;
 use anstyle::{AnsiColor, Effects, Style};
 use clap::ValueEnum;
 
-pub(crate) use self::bootstrap::run_interactive_bootstrap;
+pub(crate) use self::bootstrap::{BootstrapOutcome, run_interactive_bootstrap};
 use self::layout::{detect_terminal_width, detect_unicode_support, resolve_stdout_stderr_color};
 
 #[cfg(test)]

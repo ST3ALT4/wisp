@@ -41,14 +41,7 @@ pub(crate) fn build_tokio_runtime(worker_threads: usize) -> Result<tokio::runtim
 /// A broken or unloadable config is reported once on stderr (defaults stay in effect)
 /// instead of being silently ignored.
 pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
-    let lua_cfg = build_lua_runtime_config(config, None, &[], false);
-    let worker = LuaWorker::new(lua_cfg);
-    let applied = worker
-        .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|state| apply_lua_state(config, &state).map_err(|e| e.to_string()));
-    match applied {
+    match try_user_lua_setup(config).await {
         Ok(()) => {}
         Err(err) => {
             // Several code paths load the config in one process; warn only once.
@@ -58,6 +51,61 @@ pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
             }
         }
     }
+}
+
+/// Load `init.lua` into `config`, or return why it cannot be used (`config` is then unchanged).
+async fn try_user_lua_setup(config: &mut WispConfig) -> Result<()> {
+    let worker = LuaWorker::new(build_lua_runtime_config(config, None, &[], false));
+    let state = worker
+        .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))
+        .await?;
+    apply_lua_state(config, &state)?;
+    Ok(())
+}
+
+/// Resolve `init.lua` on top of `config`, returning the raw config error if it is broken.
+pub(crate) fn resolve_user_config(config: &WispConfig) -> Result<WispConfig> {
+    let mut effective = config.clone();
+    build_tokio_runtime(1)?.block_on(try_user_lua_setup(&mut effective))?;
+    Ok(effective)
+}
+
+/// Like [`resolve_user_config`], for commands that must not run on a broken config: the error
+/// names the file and says how to check a fix.
+pub(crate) fn require_user_config(config: &WispConfig) -> Result<WispConfig> {
+    resolve_user_config(config).map_err(|err| {
+        let path = config
+            .sandbox
+            .init_path
+            .clone()
+            .unwrap_or_else(wisp_core::config::default_lua_init_path);
+        anyhow::anyhow!(
+            "{} was not applied: {err}\nFix it, then run `wisp config check`.",
+            path.display()
+        )
+    })
+}
+
+/// Whether the config names no model at all, so only the default local socket could answer.
+pub(crate) fn has_no_model(config: &WispConfig) -> bool {
+    config.model_endpoints.is_empty() && config.backend == WispConfig::baseline().backend
+}
+
+/// Next step to print when no model is configured.
+pub(crate) const NO_MODEL_HINT: &str = "no model is set up yet. Run `wisp config init --force` to set one up here, or `wisp config prompt` to have your cloud AI write the config";
+
+/// Turn a bare connection failure into the next command to run.
+pub(crate) fn explain_backend_error(effective: &WispConfig, err: anyhow::Error) -> anyhow::Error {
+    if !err.to_string().contains("backend transport error") {
+        return err;
+    }
+    if has_no_model(effective) {
+        return anyhow::anyhow!(NO_MODEL_HINT);
+    }
+    anyhow::anyhow!(
+        "cannot reach the model server at {}: {err}\nCheck that it is running, then run `wisp doctor`.",
+        effective.active_backend_url()
+    )
 }
 
 /// Synchronously apply `init.lua` overrides for CLI commands that run without `wispd`.

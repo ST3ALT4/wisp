@@ -192,6 +192,7 @@ impl DaemonRuntime {
     /// When a role's model differs, its previous server is stopped first (unless another role
     /// still uses that model) and the new one started, so one model per role is loaded. The
     /// returned guard is held for the whole run: a later swap waits until the run finishes.
+    /// `main`'s server is also started here when it is not running yet (no `preload`) or died.
     ///
     /// # Errors
     /// Returns an error when the new model is unknown or its server cannot start.
@@ -202,7 +203,9 @@ impl DaemonRuntime {
     ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, Vec<RoleSwitch>), CoreError> {
         self.touch();
         self.resume_after_idle(cfg).await?;
-        if self.pending_switches(cfg, want).await.is_empty() {
+        if self.pending_switches(cfg, want).await.is_empty()
+            && self.main_to_start(cfg, want).await.is_none()
+        {
             return Ok((self.swap_lock.read().await, Vec::new()));
         }
         let write = self.swap_lock.write().await;
@@ -218,7 +221,33 @@ impl DaemonRuntime {
             }
             done.push(switch);
         }
+        if let Some(ep) = self.main_to_start(cfg, want).await {
+            tracing::info!(endpoint = %ep.effective_url(), "starting main's model server on demand");
+            let server = start_managed_server(cfg, ep).await?;
+            *self.managed_primary.lock().await = Some(server);
+        }
         Ok((write.downgrade(), done))
+    }
+
+    /// Endpoint of the wanted `main` model when wisp has to start its server first.
+    async fn main_to_start<'c>(
+        &self,
+        cfg: &'c WispConfig,
+        want: &[(&str, String)],
+    ) -> Option<&'c crate::config::BackendConfig> {
+        let (_, key) = want.iter().find(|(role, _)| *role == "main")?;
+        let ep = cfg
+            .model_endpoints
+            .get(key)
+            .filter(|ep| ep.is_wisp_managed())?;
+        let running = self
+            .managed_primary
+            .lock()
+            .await
+            .as_mut()
+            .is_some_and(ManagedServer::is_running);
+        // The health probe finds a server another role or `wisp server start` already runs.
+        (!running && !backend_healthy(ep).await).then_some(ep)
     }
 
     async fn pending_switches(&self, cfg: &WispConfig, want: &[(&str, String)]) -> Vec<RoleSwitch> {
@@ -602,9 +631,7 @@ pub fn current_process_rss_mib() -> f64 {
     }
 
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let Ok(mut sys) = System::new() else {
-        return 0.0;
-    };
+    let mut sys = System::new();
     let pid = Pid::from_u32(std::process::id());
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
@@ -741,6 +768,32 @@ mod tests {
             .await?;
         drop(guard);
         assert_eq!(switches[0].from, "");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn main_is_started_on_demand_without_preload() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (rt, mut cfg) = runtime(&dir)?;
+        let mut managed = endpoint(4, "local");
+        managed.exec.cmd = Some("/nonexistent/wisp-test-server".to_string());
+        assert!(!managed.exec.auto_start && !managed.llama.auto_start);
+        cfg.model_endpoints.insert("local".to_string(), managed);
+        cfg.role_keys.main = Some("local".to_string());
+
+        let main = [("main", "local".to_string())];
+        let Err(err) = rt.ensure_role_models(&cfg, &main).await else {
+            return Err("the server was never started".into());
+        };
+        assert!(err.to_string().contains("cannot start"), "{err}");
+
+        // A server that is already running is left alone.
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()?;
+        *rt.managed_primary.lock().await = Some(ManagedServer::from_child(child));
+        assert!(rt.ensure_role_models(&cfg, &main).await?.1.is_empty());
         Ok(())
     }
 

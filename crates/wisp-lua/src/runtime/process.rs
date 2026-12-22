@@ -77,7 +77,10 @@ pub(super) async fn read_bounded_line(
 
 pub(super) fn spawn_lua_worker(cfg: &LuaRuntimeConfig) -> Result<WorkerProcess, LuaRuntimeError> {
     let lua_bin = find_lua_binary().ok_or_else(|| {
-        LuaRuntimeError::Runtime("no 'luajit' or 'lua' binary found in PATH".to_string())
+        LuaRuntimeError::Runtime(
+            "no 'luajit' or 'lua' binary found in PATH; install luajit (it runs init.lua)"
+                .to_string(),
+        )
     })?;
 
     let seq = WORKER_COUNTER.fetch_add(1, Ordering::Relaxed);

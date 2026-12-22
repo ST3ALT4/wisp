@@ -23,12 +23,23 @@ enum BackendChoice {
     Mock,
 }
 
-/// Launch the interactive setup wizard over stdin/stdout; returns `None` if user cancels.
+/// How the setup wizard ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BootstrapOutcome {
+    /// `init.lua` was written from these answers.
+    Written(InitLuaBootstrapSpec),
+    /// The user wants their own cloud AI to write the config; nothing was written.
+    CloudAi,
+    /// The user cancelled; nothing was written.
+    Cancelled,
+}
+
+/// Launch the interactive setup wizard over stdin/stdout; says how it ended.
 pub(crate) fn run_interactive_bootstrap(
     ui: &UiContext,
     config: &WispConfig,
     init_path: &Path,
-) -> Result<Option<InitLuaBootstrapSpec>> {
+) -> Result<BootstrapOutcome> {
     let host = probe_host_for_config(config);
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -43,7 +54,7 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
     init_path: &Path,
     reader: &mut R,
     writer: &mut W,
-) -> Result<Option<InitLuaBootstrapSpec>> {
+) -> Result<BootstrapOutcome> {
     let g = ui.glyphs();
     writeln!(writer)?;
     writeln!(writer, "{}", section_banner(ui, "wisp setup"))?;
@@ -77,6 +88,22 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         )
     )?;
 
+    match prompt_choice(
+        ui,
+        reader,
+        writer,
+        "Setup",
+        &[
+            "Set up with your cloud AI: paste a prompt into Claude, ChatGPT, ...",
+            "Answer 3 questions here",
+        ],
+        0,
+    )? {
+        None => return Ok(BootstrapOutcome::Cancelled),
+        Some(0) => return Ok(BootstrapOutcome::CloudAi),
+        Some(_) => {}
+    }
+
     let Some(backend_idx) = prompt_choice(
         ui,
         reader,
@@ -92,7 +119,7 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         0,
     )?
     else {
-        return Ok(None);
+        return Ok(BootstrapOutcome::Cancelled);
     };
     let backend_choice = match backend_idx {
         0 => BackendChoice::LocalLlamaCpp,
@@ -115,7 +142,7 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
         0,
     )?
     else {
-        return Ok(None);
+        return Ok(BootstrapOutcome::Cancelled);
     };
     let profile = match profile_idx {
         1 => MachineProfile::PureAi,
@@ -124,7 +151,7 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
     };
 
     let Some(spec) = collect_target_spec(ui, backend_choice, profile, reader, writer)? else {
-        return Ok(None);
+        return Ok(BootstrapOutcome::Cancelled);
     };
 
     let rendered = render_minimal_init_lua(&spec);
@@ -151,7 +178,7 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
                 init_path.display()
             )?;
             writer.flush()?;
-            Ok(Some(spec))
+            Ok(BootstrapOutcome::Written(spec))
         }
         _ => {
             writeln!(
@@ -160,7 +187,7 @@ fn run_bootstrap_wizard_with_io<R: BufRead, W: Write>(
                 ui.style(false, style_warn(), g.dot)
             )?;
             writer.flush()?;
-            Ok(None)
+            Ok(BootstrapOutcome::Cancelled)
         }
     }
 }
@@ -425,15 +452,15 @@ mod tests {
         let dir = TestDir::new("bootstrap-default")?;
         let init_path = dir.0.join("init.lua");
         let ui = UiContext::with_dims(80, false, false);
-        let mut input = Cursor::new(b"\n\n\n\n".to_vec());
+        let mut input = Cursor::new(b"2\n\n\n\n\n".to_vec());
         let mut out = Vec::new();
 
         let res =
             run_bootstrap_wizard_with_io(&ui, &sample_host(), &init_path, &mut input, &mut out)?;
-        assert!(res.is_some());
+        assert!(matches!(res, BootstrapOutcome::Written(_)));
         let written = fs::read_to_string(&init_path)?;
         assert!(written.contains("require(\"profiles\")"));
-        assert!(written.contains("machine = \"daily_driver\""));
+        assert!(written.contains("preset = \"daily_driver\""));
         assert!(written.contains("kind = \"llama_cpp\""));
         Ok(())
     }
@@ -445,13 +472,15 @@ mod tests {
         let init_path = dir.0.join("init.lua");
         let ui = UiContext::with_dims(80, false, false);
         let mut input = Cursor::new(
-            b"4\n2\nhttps://api.openai.com/v1\ngpt-4o-mini\nOPENAI_API_KEY\ny\n".to_vec(),
+            b"2\n4\n2\nhttps://api.openai.com/v1\ngpt-4o-mini\nOPENAI_API_KEY\ny\n".to_vec(),
         );
         let mut out = Vec::new();
 
-        let spec =
+        let BootstrapOutcome::Written(spec) =
             run_bootstrap_wizard_with_io(&ui, &sample_host(), &init_path, &mut input, &mut out)?
-                .ok_or("expected written spec")?;
+        else {
+            return Err("expected written spec".into());
+        };
         assert_eq!(spec.backend, BackendKind::OpenAi);
         assert_eq!(spec.profile, MachineProfile::PureAi);
         assert_eq!(
@@ -462,7 +491,7 @@ mod tests {
         assert_eq!(spec.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
 
         let cancel_path = dir.0.join("cancelled.lua");
-        let mut cancel_in = Cursor::new(b"1\n1\n\nn\n".to_vec());
+        let mut cancel_in = Cursor::new(b"2\n1\n1\n\nn\n".to_vec());
         let mut cancel_out = Vec::new();
         let cancelled = run_bootstrap_wizard_with_io(
             &ui,
@@ -471,7 +500,18 @@ mod tests {
             &mut cancel_in,
             &mut cancel_out,
         )?;
-        assert!(cancelled.is_none());
+        assert_eq!(cancelled, BootstrapOutcome::Cancelled);
+        assert!(!cancel_path.exists());
+
+        let mut enter = Cursor::new(b"\n".to_vec());
+        let ai = run_bootstrap_wizard_with_io(
+            &ui,
+            &sample_host(),
+            &cancel_path,
+            &mut enter,
+            &mut Vec::new(),
+        )?;
+        assert_eq!(ai, BootstrapOutcome::CloudAi);
         assert!(!cancel_path.exists());
         Ok(())
     }

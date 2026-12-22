@@ -106,15 +106,17 @@ impl Advisor {
         &self.model
     }
 
-    /// The `after` policy and endpoint when wisp starts this advisor's server per
-    /// consultation (a wisp-managed model on its own server with `after` set).
+    /// The retention policy and endpoint when wisp starts this advisor's server at its first
+    /// call: a wisp-managed model on its own server that is not loaded with the daemon.
+    /// Without `after`, the server then stays loaded.
     pub(super) fn on_demand(&self) -> Option<(ChildLifelinePolicy, &BackendConfig)> {
         let b = &self.cfg.backend;
-        let managed = b.llama.model.is_some() && b.url.is_none();
         let own_server = self.id_slot.is_some();
+        let preloaded = b.llama.auto_start || b.exec.auto_start;
         self.cfg
             .after
-            .filter(|_| managed && own_server)
+            .or((!preloaded).then_some(ChildLifelinePolicy::WaitForUser))
+            .filter(|_| b.is_wisp_managed() && own_server)
             .map(|policy| (policy, b))
     }
 
@@ -428,6 +430,28 @@ mod tests {
             works_as: WorksAs::Thinker,
             max_steps: 8,
         }
+    }
+
+    #[test]
+    fn a_managed_advisor_starts_on_demand_unless_preloaded() {
+        let policy = |after, preload, file: Option<&str>, shared| {
+            let mut c = cfg(1);
+            c.after = after;
+            c.backend.llama.model = file.map(str::to_string);
+            c.backend.llama.auto_start = preload;
+            let provider = Arc::new(MockProvider::new(Vec::new(), Vec::new()));
+            Advisor::new(c, provider, shared, 1)
+                .on_demand()
+                .map(|(p, _)| p)
+        };
+        let gguf = Some("/m/big.gguf");
+        let keep = ChildLifelinePolicy::WaitForUser;
+        let free = ChildLifelinePolicy::FreeImmediately;
+        assert_eq!(policy(None, false, gguf, false), Some(keep));
+        assert_eq!(policy(Some(free), false, gguf, false), Some(free));
+        assert_eq!(policy(None, true, gguf, false), None);
+        assert_eq!(policy(None, false, gguf, true), None);
+        assert_eq!(policy(None, false, None, false), None);
     }
 
     #[tokio::test]

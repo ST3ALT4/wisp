@@ -607,8 +607,9 @@ pub struct AdvisorConfig {
     pub reasoning: ReasoningEffort,
     /// Transcript token budget per consultation.
     pub context_tokens: u32,
-    /// What happens to a wisp-managed advisor server after each consultation. `None` keeps
-    /// it loaded from daemon start (the default); otherwise it starts on demand.
+    /// What happens to a wisp-managed advisor server after each consultation. `None` (the
+    /// default) keeps it loaded. It starts at its first call, or with the daemon when it is
+    /// preloaded and this is `None`.
     pub after: Option<ChildLifelinePolicy>,
     /// Keep the server per `after` even after a failed consultation (default: free it).
     pub keep_on_error: bool,

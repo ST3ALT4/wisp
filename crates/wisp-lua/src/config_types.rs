@@ -276,7 +276,7 @@ pub struct LuaAdvisorRole {
     #[serde(default, alias = "on", deserialize_with = "deserialize_opt_lua_list")]
     pub when: Option<Vec<String>>,
     /// What happens to the advisor's model after each consultation: `"unload"`, `"keep_warm"`,
-    /// or `"keep"`. Unset: loaded when the daemon starts and kept.
+    /// or `"keep"`. Unset: starts at its first call and stays loaded.
     pub after: Option<String>,
     /// Seconds to stay loaded when `after = "keep_warm"` (default 30).
     pub keep_warm_secs: Option<u64>,

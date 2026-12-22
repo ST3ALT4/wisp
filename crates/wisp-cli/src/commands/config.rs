@@ -1,4 +1,4 @@
-//! `wisp config <init|show|path>` command handlers.
+//! `wisp config <init|show|path|prompt|check>` command handlers.
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
@@ -18,7 +18,7 @@ use crate::output::{
     ConfigModeView, ConfigModelView, ConfigPathsReport, ConfigRoleView, ConfigRolesView,
     ConfigShowReport,
 };
-use crate::ui::run_interactive_bootstrap;
+use crate::ui::{BootstrapOutcome, run_interactive_bootstrap};
 
 pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOutput) -> Result<()> {
     let init_path = config
@@ -29,6 +29,8 @@ pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOut
     let support = support_paths_for_init(&init_path);
 
     match action {
+        ConfigAction::Prompt => super::setup_ai::cmd_prompt(config, out),
+        ConfigAction::Check { file } => super::setup_ai::cmd_check(config, file.as_deref(), out),
         ConfigAction::Path => out.emit(&ConfigPathsReport {
             init_lua: init_path.display().to_string(),
             lua_dir: support.lua_dir.display().to_string(),
@@ -47,18 +49,21 @@ pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOut
                 && io::stdout().is_terminal()
                 && (!init_path.exists() || force)
             {
-                if run_interactive_bootstrap(&out.ui, config, &init_path)?.is_some() {
-                    let entries = ensure_support_files_for_init(&init_path, force)?;
-                    for entry in entries {
-                        eprintln!(
-                            "  {} {} ({})",
-                            entry.name,
-                            entry.path.display(),
-                            entry.status
-                        );
+                return match run_interactive_bootstrap(&out.ui, config, &init_path)? {
+                    BootstrapOutcome::Written(_) => {
+                        for entry in ensure_support_files_for_init(&init_path, force)? {
+                            eprintln!(
+                                "  {} {} ({})",
+                                entry.name,
+                                entry.path.display(),
+                                entry.status
+                            );
+                        }
+                        Ok(())
                     }
-                }
-                return Ok(());
+                    BootstrapOutcome::CloudAi => super::setup_ai::cmd_prompt(config, out),
+                    BootstrapOutcome::Cancelled => Ok(()),
+                };
             }
 
             let report = ensure_default_config_bundle(&init_path, force)?;

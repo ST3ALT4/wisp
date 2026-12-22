@@ -70,4 +70,4 @@ Editors should write the lockfile when the socket is ready, rewrite it on direct
 
 ## Neovim Client
 
-[`wisp.nvim`](../../wisp.nvim) implements all of the above: lockfile, native diff tabs for `propose_diff`, `vim.ui.select` approvals, LSP queries through attached clients, and `event` → statusline.
+[`wisp.nvim`](https://github.com/ST3ALT4/wisp.nvim) implements all of the above: lockfile, native diff tabs for `propose_diff`, `vim.ui.select` approvals, LSP queries through attached clients, and `event` → statusline.

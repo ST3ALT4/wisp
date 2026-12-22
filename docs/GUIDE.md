@@ -12,9 +12,9 @@ This guide walks you through installing `wisp`, connecting `llama-server` (over 
   - [`llama.cpp` (`llama-server`)](https://github.com/ggml-org/llama.cpp) *(recommended for KV slot pinning, `q8_0` KV cache, speculative decoding, and Unix socket transport)*, or
   - [Ollama](https://ollama.com/), or
   - Any custom OpenAI-compatible HTTP/UDS server launched via `backend.exec`
-- **Lua Runtime:**
+- **Lua runtime (required):**
   - `luajit` (`/usr/bin/luajit` or `lua` on `$PATH`) for Lua configuration (`init.lua`, `lua/*.lua`), hooks, custom modes, custom tools, and custom harnesses
-  - [`wisp.nvim`](../../wisp.nvim) for Neovim (`>= 0.12.7`): editor half of the CLI (native diff review, LSP, statusline, `:WispSend`, inline completion)
+- **Optional:** [`wisp.nvim`](https://github.com/ST3ALT4/wisp.nvim) for Neovim
 
 ### Build & Install
 
@@ -35,13 +35,13 @@ wisp config path
 
 ## 2. First-Run Setup
 
-Initialize `~/.config/wisp/init.lua` in `$XDG_CONFIG_HOME/wisp/`:
+The quickest way is to let your own cloud AI write the config: see [AI_SETUP.md](AI_SETUP.md). To do it here instead, initialize `~/.config/wisp/init.lua` in `$XDG_CONFIG_HOME/wisp/`:
 
 ```bash
 wisp config init            # Interactive terminal setup wizard (pass --defaults for scripted minimal file)
 ```
 
-In an interactive terminal, running `wisp config init` (or bare `wisp` when no `init.lua` exists yet) walks you through hardware probing, backend choice, machine profile, and model/URL setup before writing a minimal:
+In an interactive terminal, running `wisp config init` (or bare `wisp` when no `init.lua` exists yet) offers the cloud-AI prompt, or asks three questions (backend, machine profile, model or URL) before writing a minimal:
 - **`~/.config/wisp/init.lua`** — keeps only strictly needed entrypoint settings (`wisp.setup(...)`) plus optional `require(...)` calls into `~/.config/wisp/lua/*.lua`. *Note: In non-TTY / scripted runs, `wisp` seeds minimal defaults automatically if `init.lua` does not exist yet.*
 
 Next, inspect your detected CPU topology, live `MemAvailable`, SIMD capabilities, backend reachability, and computed `AdaptiveProfile`:
@@ -265,6 +265,10 @@ wisp run --harness quick_ask "Summarize README.md"
 
 Built-in tools are token-compact and workspace-bounded (`read_file`, `edit_file`, `write_file`, `grep_search`, `find_files`, `lsp_query`, `git_status`, `git_diff`, `run_command`). File tools refuse paths outside the workspace (absolute paths elsewhere, `..`, or symlinks pointing out) unless you set `tools.allow_outside_workspace = true`. `read_file`, `edit_file`, `write_file`, `grep_search` and `run_command` are always offered; `max_tools` only caps the optional ones. You can restrict or tune them in Lua via `wisp.setup({ tools = { max_tools = ..., enabled = ..., disabled = ..., find_ignore = ..., git_diff_context = ..., allow_outside_workspace = ... } })`.
 
+### Terminal UI (`wisp -t`)
+
+`wisp -t` opens a full-screen chat with the agent. It is the same conversation as `wisp chat`, with approvals in place. Keys are in the [CLI reference](CLI_REFERENCE.md#wisp--t-terminal-ui).
+
 ### Inspecting Sessions & Daemon Health
 
 ```bash
@@ -278,26 +282,11 @@ Want a stats footer, routing notes, or child-model events while `wisp run` strea
 
 ### Pairing with Neovim (`wisp.nvim`)
 
-wisp stays a CLI; [`wisp.nvim`](../../wisp.nvim) makes Neovim its editor half. Keep Neovim in one tmux pane and run `wisp` in another (or in `:Wisp`, a toggleable terminal):
+[`wisp.nvim`](https://github.com/ST3ALT4/wisp.nvim) puts wisp beside your code in Neovim: a chat sidebar (`:Wisp`), quick questions at the cursor (`:Wisp ask`), and edits reviewed in the real buffer. Its README covers setup and keys.
 
-```bash
-wisp run "make the parser accept trailing commas"   # no flags: finds the Neovim open on this project
-```
+`wisp run` in another terminal also finds the Neovim open on the same project through `$XDG_RUNTIME_DIR/wisp/ide/<pid>.json` ([IDE_PROTOCOL.md](IDE_PROTOCOL.md#finding-the-editor)), so edits are reviewed there and `lsp_query` uses its language servers.
 
-- **Discovery:** Neovim writes `$XDG_RUNTIME_DIR/wisp/ide/<pid>.json`; `wisp run` attaches to the editor whose working directory contains yours (see [IDE_PROTOCOL.md](IDE_PROTOCOL.md#finding-the-editor)).
-- **Review in real diffs:** each proposed edit opens a tab with `:diffthis` (current vs proposed). Tweak the right side freely, then `ga` (or `:w`) to accept, `gr` / `q` to reject.
-- **Send code:** `:'<,'>WispSend` types `@src/parser.rs:40-72 ` into the wisp prompt (the `:Wisp` terminal, else your tmux pane). `wisp` expands `@path:L-R` into that line range.
-- **Status:** `require("wisp").statusline()` shows `wisp ▸ edit_file`, `wisp ▸ assistant (stuck)`, `wisp ✓ 18.2 tok/s`.
-- **LSP without duplicates:** `lsp_query` goes through Neovim's attached clients.
-- **Inline completion:** ghost text from a small local FIM model declared like any other model and started on demand:
-  ```lua
-  -- ~/.config/wisp/init.lua
-  models = { fim = { backend = "laptop", file = "~/models/qwen2.5-coder-1.5b-q8_0.gguf", ctx = 8192, threads = 4, preload = false } }
-  ```
-  ```lua
-  -- Neovim
-  require("wisp").setup({ complete = { model = "fim" } })   -- <Tab> accepts, <S-Tab> accepts one line
-  ```
+---
 
 ## 8. Troubleshooting
 

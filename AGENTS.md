@@ -19,7 +19,7 @@ Organize code strictly within the 5-crate workspace:
 - `crates/wisp-ide`: Editor-agnostic `IdeBridge` trait, `LspQuery` contract, capability flags, and error types decoupling core loops from specific IDEs.
 - `crates/wisp-core`: `sysprobe`, `AdaptiveProfile` governor, inference providers (`Ollama`, `llama-server`, `MockProvider`), plain-text session store, UDS daemon, orchestrator, child lifecycle manager, and diff-first/dev-env tool & verify subsystems.
 - `crates/wisp-lua`: Sandboxed LuaJIT worker, bitmask-gated lifecycle hooks, custom roles/tools/harnesses, and Host SDK bridge.
-- `crates/wisp-cli`: Single `wisp` binary entrypoint, CLI parser, daemon auto-spawner, and future `ratatui` TUI.
+- `crates/wisp-cli`: Single `wisp` binary entrypoint, CLI parser, daemon auto-spawner, and `ratatui` TUI (`wisp -t`).
 
 ---
 

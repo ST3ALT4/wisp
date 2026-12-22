@@ -107,6 +107,13 @@ pub struct ManagedServer {
 }
 
 impl ManagedServer {
+    /// Track an already spawned process.
+    #[cfg(test)]
+    pub(crate) fn from_child(child: Child) -> Self {
+        let pid = child.id();
+        Self { child, pid }
+    }
+
     /// Whether the process is still running.
     pub fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))

@@ -112,7 +112,12 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
         "  -- What this machine is: {}",
         spec.profile.description()
     );
-    let _ = writeln!(out, "  machine = \"{}\",\n", spec.profile);
+    let _ = writeln!(
+        out,
+        "  -- Model servers stop after 30 idle minutes (0 = never).\n  \
+           machine = {{ preset = \"{}\", idle_unload_secs = 1800 }},\n",
+        spec.profile
+    );
 
     let managed = spec.backend == BackendKind::LlamaCpp && spec.backend_url.is_none();
     let name = match spec.backend {
@@ -210,7 +215,7 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
     };
 
     out.push_str(
-        "  -- Off until set: idle unload, ignored dirs for find_files, project instruction files.\n  resources = { idle_unload_secs = 1800 },\n  tools = { find_ignore = { \".git\", \"target\", \"node_modules\" } },\n  prompt = { instruction_files = { \"AGENTS.md\" } },\n\n",
+        "  -- Off until set: ignored dirs for find_files, project instruction files.\n  tools = { find_ignore = { \".git\", \"target\", \"node_modules\" } },\n  prompt = { instruction_files = { \"AGENTS.md\" } },\n\n",
     );
     out.push_str(
         "  -- Who does what. Switch per task from Lua with `on_route` (docs/examples/router.lua).\n",
@@ -223,7 +228,7 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
                 escape_lua_string(&r)
             );
             out.push_str(
-                "    -- assistant = { model = \"<another model>\", works_as = \"thinker\", after = \"unload\" },  -- or \"worker\"\n  },\n",
+                "    -- assistant = { model = \"<another model>\", works_as = \"thinker\", when = { \"ask\", \"stuck\" }, after = \"unload\" },  -- or \"worker\"\n  },\n",
             );
         }
         None => out.push_str("  -- roles = { main = \"main\" },\n"),
@@ -356,7 +361,7 @@ mod tests {
 
         let content = fs::read_to_string(&lua_path)?;
         assert!(content.contains("require(\"profiles\")"));
-        assert!(content.contains("machine = \"daily_driver\""));
+        assert!(content.contains("preset = \"daily_driver\""));
         assert!(content.contains("backends = {"));
         assert!(content.contains("-- roles = {"));
         assert!(content.contains("-- laptop = { dirs = {"));
@@ -381,7 +386,7 @@ mod tests {
             api_key_env: None,
         });
         // No folder we can name on this OS: falls back to an explicit `file`.
-        assert!(local.contains("machine = \"pure_ai\""));
+        assert!(local.contains("preset = \"pure_ai\""));
         if !cfg!(windows) {
             assert!(local.contains("laptop = { kind = \"llama_cpp\" }"));
             assert!(local.contains(r#"file = "C:\\models\\qwen-\"4b\".gguf""#));
@@ -410,6 +415,157 @@ mod tests {
             "api = { kind = \"openai\", url = \"https://api.openai.com/v1\", api_key_env = \"OPENAI_API_KEY\" }"
         ));
         assert!(openai.contains("main = \"api/gpt-4o-mini\","));
+        Ok(())
+    }
+
+    fn has_lua() -> bool {
+        std::env::var_os("PATH").is_some_and(|p| {
+            std::env::split_paths(&p).any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
+        })
+    }
+
+    /// Load `init_path` exactly as wisp does and apply it to a baseline config.
+    async fn load(init_path: &Path) -> Result<crate::config::WispConfig, CoreError> {
+        let mut cfg = crate::config::WispConfig::baseline();
+        cfg.sandbox.init_path = Some(init_path.to_path_buf());
+        let worker = wisp_lua::runtime::LuaWorker::new(
+            crate::lua_bridge::build_lua_runtime_config(&cfg, None, &[], false),
+        );
+        let state = worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
+        crate::lua_bridge::apply_lua_state(&mut cfg, &state)?;
+        Ok(cfg)
+    }
+
+    /// A folder with the GGUF names the docs use.
+    fn fake_models(dir: &Path) -> Result<PathBuf, std::io::Error> {
+        let models = dir.join("models");
+        fs::create_dir_all(&models)?;
+        for name in ["qwen2.5-coder-3b-q4_k_m", "qwen3-4b-q4_k_m", "coder-14b"] {
+            fs::write(models.join(format!("{name}.gguf")), "")?;
+        }
+        Ok(models)
+    }
+
+    #[tokio::test]
+    async fn every_generated_config_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
+        if !has_lua() {
+            return Ok(());
+        }
+        let dir = tempfile::TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        ensure_default_config_bundle(&init, false)?;
+        let starter = load(&init).await?;
+        assert_eq!(starter.resources.idle_unload_secs, 1800);
+
+        let model = fake_models(dir.path())?.join("coder-14b.gguf");
+        let base = InitLuaBootstrapSpec::default();
+        let specs = [
+            base.clone(),
+            InitLuaBootstrapSpec {
+                llama_model: Some(model.display().to_string()),
+                preload: true,
+                ..base.clone()
+            },
+            InitLuaBootstrapSpec {
+                backend_url: Some("http://127.0.0.1:8080".to_string()),
+                ..base.clone()
+            },
+            InitLuaBootstrapSpec {
+                backend: BackendKind::Ollama,
+                profile: MachineProfile::PureAi,
+                model: Some("qwen2.5-coder:7b".to_string()),
+                ..base.clone()
+            },
+            InitLuaBootstrapSpec {
+                backend: BackendKind::OpenAi,
+                profile: MachineProfile::Eco,
+                backend_url: Some("https://api.example.com/v1".to_string()),
+                model: Some("some-model".to_string()),
+                api_key_env: Some("EXAMPLE_KEY".to_string()),
+                ..base.clone()
+            },
+            InitLuaBootstrapSpec {
+                backend: BackendKind::Mock,
+                ..base
+            },
+        ];
+        for spec in specs {
+            let text = render_minimal_init_lua(&spec);
+            fs::write(&init, &text)?;
+            let cfg = load(&init).await.map_err(|e| format!("{e}\n{text}"))?;
+            assert_eq!(cfg.resources.idle_unload_secs, 1800, "{text}");
+            assert_eq!(cfg.backend.kind, spec.backend, "{text}");
+            // The suggested assistant line must work once uncommented.
+            if spec.backend == BackendKind::Ollama {
+                let with_assistant = text
+                    .replace("-- assistant = {", "assistant = {")
+                    .replace("<another model>", "ollama/big");
+                assert_ne!(with_assistant, text);
+                fs::write(&init, &with_assistant)?;
+                assert!(load(&init).await?.advisor.is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn documented_configs_are_accepted() -> Result<(), Box<dyn std::error::Error>> {
+        if !has_lua() {
+            return Ok(());
+        }
+        let dir = tempfile::TempDir::new()?;
+        let models = fake_models(dir.path())?.display().to_string();
+        // Without `roles`, the only model in the folder becomes `main`.
+        let single = dir.path().join("single");
+        fs::create_dir_all(&single)?;
+        fs::write(single.join("only.gguf"), "")?;
+        let single = single.display().to_string();
+        let empty = dir.path().join("empty");
+        fs::create_dir_all(&empty)?;
+        let init = dir.path().join("init.lua");
+        ensure_support_files_for_init(&init, false)?;
+        for (name, doc, at_least) in [
+            ("README.md", include_str!("../../../../README.md"), 3),
+            ("GUIDE.md", include_str!("../../../../docs/GUIDE.md"), 5),
+            (
+                "CONFIGURATION.md",
+                include_str!("../../../../docs/CONFIGURATION.md"),
+                2,
+            ),
+            (
+                "ai_prompt.md",
+                include_str!("../../../../docs/ai_prompt.md"),
+                3,
+            ),
+        ] {
+            let mut checked = 0;
+            for block in doc.split("```lua\n").skip(1) {
+                let lua = block.split("```").next().unwrap_or_default();
+                // Full configs only: fragments and Neovim snippets have no `backends`.
+                if !lua.contains("wisp.setup({") || !lua.contains("backends = {") {
+                    continue;
+                }
+                let folder = if lua.contains("roles = {") {
+                    &models
+                } else {
+                    &single
+                };
+                let lua = lua
+                    .replace("~/models", folder)
+                    .replace("/mnt/ssd/gguf", &empty.display().to_string());
+                fs::write(&init, &lua)?;
+                load(&init)
+                    .await
+                    .map_err(|e| format!("{name}: {e}\n{lua}"))?;
+                checked += 1;
+            }
+            assert!(
+                checked >= at_least,
+                "{name}: only {checked} configs checked"
+            );
+        }
         Ok(())
     }
 }

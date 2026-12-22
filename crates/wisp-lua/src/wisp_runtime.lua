@@ -88,7 +88,7 @@ do
     local out = {}
     while pos <= len do
       local hit = str:find('["\\]', pos)
-      if not hit then error("unterminated JSON string") end
+      if not hit then error("unterminated JSON string", 0) end
       if hit > pos then
         out[#out + 1] = str:sub(pos, hit - 1)
       end
@@ -99,7 +99,7 @@ do
       end
       -- Backslash escape
       local esc_pos = hit + 1
-      if esc_pos > len then error("unterminated JSON escape") end
+      if esc_pos > len then error("unterminated JSON escape", 0) end
       local esc = str:sub(esc_pos, esc_pos)
       if esc == '"' then out[#out + 1] = '"'
       elseif esc == '\\' then out[#out + 1] = '\\'
@@ -111,7 +111,7 @@ do
       elseif esc == 't' then out[#out + 1] = '\t'
       elseif esc == 'u' then
         local code = tonumber(str:sub(esc_pos + 1, esc_pos + 4), 16)
-        if not code then error("invalid \\u escape at " .. esc_pos) end
+        if not code then error("invalid \\u escape at " .. esc_pos, 0) end
         esc_pos = esc_pos + 4
         -- A high surrogate followed by a low one encodes a code point above U+FFFF.
         if code >= 0xD800 and code <= 0xDBFF and str:sub(esc_pos + 1, esc_pos + 2) == "\\u" then
@@ -127,12 +127,12 @@ do
       end
       pos = esc_pos + 1
     end
-    error("unterminated JSON string")
+    error("unterminated JSON string", 0)
   end
 
   local function parse_num()
     local s, e = str:find("^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
-    if not s then error("invalid number at " .. pos) end
+    if not s then error("invalid number at " .. pos, 0) end
     local num = tonumber(str:sub(s, e))
     pos = e + 1
     return num
@@ -148,7 +148,7 @@ do
       skip_ws()
       local ch = str:sub(pos, pos)
       if ch == ']' then pos = pos + 1; return out end
-      if ch ~= ',' then error("expected ',' or ']' at " .. pos) end
+      if ch ~= ',' then error("expected ',' or ']' at " .. pos, 0) end
       pos = pos + 1
     end
   end
@@ -160,16 +160,16 @@ do
     if str:sub(pos, pos) == '}' then pos = pos + 1; return out end
     while true do
       skip_ws()
-      if str:sub(pos, pos) ~= '"' then error("expected object key at " .. pos) end
+      if str:sub(pos, pos) ~= '"' then error("expected object key at " .. pos, 0) end
       local k = parse_str()
       skip_ws()
-      if str:sub(pos, pos) ~= ':' then error("expected ':' at " .. pos) end
+      if str:sub(pos, pos) ~= ':' then error("expected ':' at " .. pos, 0) end
       pos = pos + 1
       out[k] = parse_val()
       skip_ws()
       local ch = str:sub(pos, pos)
       if ch == '}' then pos = pos + 1; return out end
-      if ch ~= ',' then error("expected ',' or '}' at " .. pos) end
+      if ch ~= ',' then error("expected ',' or '}' at " .. pos, 0) end
       pos = pos + 1
     end
   end
@@ -230,11 +230,11 @@ local function host_rpc(method, params)
   send_msg({ sdk_rpc = id, method = method, params = params or {} })
   local line = io.stdin:read("*l")
   if not line then
-    error("host closed Lua worker pipe during SDK call: " .. method)
+    error("host closed Lua worker pipe during SDK call: " .. method, 0)
   end
   local reply = json.decode(line)
   if not reply or not reply.ok then
-    error(reply and reply.error or ("SDK call failed: " .. method))
+    error(reply and reply.error or ("SDK call failed: " .. method), 0)
   end
   return reply.result
 end
@@ -242,7 +242,7 @@ end
 local function run_with_quota(use_quota, fn, ...)
   if use_quota and state.max_instructions > 0 then
     debug.sethook(function()
-      error("Lua instruction quota exceeded")
+      error("Lua instruction quota exceeded", 0)
     end, "", state.max_instructions)
   end
   local ok, res = pcall(fn, ...)
@@ -252,10 +252,10 @@ local function run_with_quota(use_quota, fn, ...)
   if state.max_memory_kib > 0 and collectgarbage("count") > state.max_memory_kib then
     collectgarbage("collect")
     if collectgarbage("count") > state.max_memory_kib then
-      error("Lua memory quota exceeded")
+      error("Lua memory quota exceeded", 0)
     end
   end
-  if not ok then error(res) end
+  if not ok then error(res, 0) end
   return res
 end
 
@@ -320,20 +320,20 @@ wisp = {
   end,
   on = function(event_name, fn)
     if type(event_name) ~= "string" or type(fn) ~= "function" then
-      error("wisp.on(event_name, fn) requires string and function")
+      error("wisp.on(event_name, fn) requires string and function", 2)
     end
     state.hooks[event_name] = state.hooks[event_name] or {}
     table.insert(state.hooks[event_name], fn)
   end,
   register_tool = function(spec)
     if type(spec) ~= "table" or type(spec.name) ~= "string" or type(spec.execute) ~= "function" then
-      error("wisp.register_tool requires { name, execute, ... }")
+      error("wisp.register_tool requires { name, execute, ... }", 2)
     end
     state.tools[spec.name] = spec
   end,
   register_harness = function(name, spec)
     if type(name) ~= "string" or type(spec) ~= "table" or type(spec.run) ~= "function" then
-      error("wisp.register_harness(name, { run = fn }) requires name and run function")
+      error("wisp.register_harness(name, { run = fn }) requires name and run function", 2)
     end
     state.harnesses[name] = {
       name = name,
@@ -343,13 +343,13 @@ wisp = {
   end,
   register_role = function(name, spec)
     if type(name) ~= "string" or type(spec) ~= "table" then
-      error("wisp.register_role(name, spec) requires name string and table")
+      error("wisp.register_role(name, spec) requires name string and table", 2)
     end
     state.roles[name] = spec
   end,
   register_mode = function(name, spec_or_fn)
     if type(name) ~= "string" then
-      error("wisp.register_mode(name, spec_or_fn) requires string name")
+      error("wisp.register_mode(name, spec_or_fn) requires string name", 2)
     end
     local resolved = spec_or_fn
     if type(spec_or_fn) == "function" then
@@ -357,7 +357,7 @@ wisp = {
       resolved = spec_or_fn(sys)
     end
     if type(resolved) ~= "table" then
-      error("wisp.register_mode(name, spec_or_fn) must resolve to a table")
+      error("wisp.register_mode(name, spec_or_fn) must resolve to a table", 2)
     end
     if type(state.modes[name]) == "table" then
       deep_merge(state.modes[name], resolved)
@@ -475,10 +475,10 @@ local sandbox = {}
 -- which can bypass the Lua verifier.
 local function compile_sandboxed(src, chunkname)
   if type(src) ~= "string" then
-    error("expected Lua source text")
+    error("expected Lua source text", 0)
   end
   if src:byte(1) == 27 then
-    error("precompiled Lua bytecode is not allowed: " .. tostring(chunkname))
+    error("precompiled Lua bytecode is not allowed: " .. tostring(chunkname), 0)
   end
   local fn, err
   if real_setfenv then
@@ -512,14 +512,14 @@ end
 
 local function load_file_sandboxed(path)
   local src, read_err = read_source(path)
-  if not src then error(read_err) end
+  if not src then error(read_err, 0) end
   local fn, err = compile_sandboxed(src, "@" .. path)
-  if not fn then error(err) end
+  if not fn then error(err, 0) end
   return fn
 end
 
 local function sandbox_require(name)
-  if type(name) ~= "string" then error("require expects a module name") end
+  if type(name) ~= "string" then error("require expects a module name", 2) end
   local cached = sandbox_loaded[name]
   if cached ~= nil then return cached end
   local rel = name:gsub("%.", "/")
@@ -532,7 +532,7 @@ local function sandbox_require(name)
       return ret
     end
   end
-  error("module '" .. name .. "' not found in wisp Lua paths")
+  error("module '" .. name .. "' not found in wisp Lua paths", 2)
 end
 
 local function sandbox_load(chunk, chunkname)
@@ -585,7 +585,7 @@ sandbox._VERSION = _VERSION
 local function load_script_file(path)
   local ok, err = pcall(function() return load_file_sandboxed(path)() end)
   if not ok then
-    error("failed loading Lua script '" .. path .. "': " .. tostring(err))
+    error("failed loading Lua script '" .. path .. "': " .. tostring(err), 0)
   end
 end
 
@@ -660,7 +660,7 @@ local function handle_request(req)
       end
     end)
     state.in_load = false
-    if not ok then error(err) end
+    if not ok then error(err, 0) end
     return list_metadata()
   elseif op == "call_hook" then
     local list = state.hooks[req.event]
@@ -678,7 +678,7 @@ local function handle_request(req)
   elseif op == "call_tool" then
     local spec = state.tools[req.name]
     if not spec then
-      error("unknown Lua tool: " .. tostring(req.name))
+      error("unknown Lua tool: " .. tostring(req.name), 0)
     end
     local res = run_with_quota(true, spec.execute, req.arguments or {}, req.ctx or {})
     return res
@@ -697,13 +697,13 @@ local function handle_request(req)
       end
     end
     if not harness then
-      error("unknown Lua harness: " .. tostring(target))
+      error("unknown Lua harness: " .. tostring(target), 0)
     end
     -- Custom harnesses invoke long-lived SDK calls, so skip instruction sethook here.
     local out = run_with_quota(false, harness.run, req.ctx or {})
     return out or {}
   else
-    error("unknown worker op: " .. tostring(op))
+    error("unknown worker op: " .. tostring(op), 0)
   end
 end
 

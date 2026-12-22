@@ -3,18 +3,23 @@
 The CLI is deliberately small. Each command prints a short human view; `--json` prints every field. Anything beyond that, such as telemetry footers, routing notes, or child-model chatter, is rendered by your Lua config (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)). Behaviour such as roles, the advisor, reasoning effort, and child lifelines is set in `init.lua`, not with flags.
 
 ```
+wisp -t        Open the full-screen terminal UI
 wisp ask       Ask a one-shot question (pipe context in on stdin)
 wisp run       Run the coding agent on a task
+wisp chat      Chat with the agent, line by line
 wisp status    Show whether the daemon is up and which child models are loaded
 wisp doctor    Check hardware, backend, and models
 wisp config    Create, show, or locate the config
 wisp sessions  List or show past sessions
 wisp server    Manage a local llama-server
 wisp trust     Allow a project's .wisp/*.lua script to run
+wisp undo      Revert the files a run changed
 wisp daemon    Start, stop, or reload the background daemon
 ```
 
-The daemon (`wispd`) starts automatically on the first `ask`, `run`, or `doctor`.
+The daemon (`wispd`) starts automatically on the first `ask`, `run`, `chat`, `doctor`, or `wisp -t`.
+
+If `init.lua` is broken, `ask`, `run`, `chat`, `server` and `wisp -t` stop with the error; `doctor` prints its report first, then fails. `wisp config check` tests a fix.
 
 ---
 
@@ -159,6 +164,23 @@ wisp> fix it then
 
 ---
 
+## `wisp -t` (terminal UI)
+
+A full-screen version of `wisp chat`: transcript, input box, and a status line with the model, plan mode and step. It takes `--continue ID`, `--plan`, `--auto-approve` and `--max-steps N` with the same meaning, and the same `/commands`.
+
+| Key | What it does |
+| :--- | :--- |
+| `Enter` | Send. Pasted newlines don't send. |
+| `Alt-Enter`, `Ctrl-J` | Add a line |
+| `PgUp`, `PgDn` | Scroll the transcript |
+| `y`, `n`, `a` | Answer an approval: yes, no, or always for this kind in this reply. `Esc` also refuses. Keys typed in the first half second are ignored, so stray typing can't approve anything. |
+| `Ctrl-C` | Stop the reply; quit when idle |
+| `Ctrl-D` | Quit when the input is empty |
+
+It needs a terminal, has no `--json` mode, and always uses the daemon.
+
+---
+
 ## `wisp status [--release [CHILD_ID]]`
 
 One line for the daemon (pid, RSS, uptime) plus one line per loaded child model. Never starts the daemon.
@@ -177,17 +199,21 @@ Three lines: host (cores, free RAM, profile), backend (URL, reachable), and sele
 
 ---
 
-## `wisp config <init | show | path>`
+## `wisp config <init | show | path | prompt | check>`
 
 ```bash
 wisp config init            # interactive setup in a terminal
 wisp config init --defaults # write defaults without prompts (--force to overwrite)
 wisp config show            # active profile, backend(s), init.lua path
 wisp --json config show     # every resolved setting
+wisp config prompt          # a prompt that lets your cloud AI write init.lua
+wisp config check reply.lua # validate a file without installing it (- = stdin)
 wisp config path            # config, Lua, trust, sessions, and socket paths
 ```
 
 `init` writes `init.lua`, `lua/profiles.lua`, `lua/ui.lua`, `lua/wisp_meta.lua`, and `.luarc.json` under `$XDG_CONFIG_HOME/wisp/`.
+
+`prompt` only prints; wisp contacts no AI service ([AI_SETUP.md](AI_SETUP.md)). `check` defaults to the installed `init.lua`. It exits non-zero on an error, prints `Warning` for things that will not work yet (an unset API key variable), and `Review` for settings to agree to first (a remote server, `auto_approve`).
 
 ---
 

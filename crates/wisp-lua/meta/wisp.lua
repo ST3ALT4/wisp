@@ -148,7 +148,7 @@
 ---@field works_as? WispWorksAs `"thinker"` (default) or `"worker"`.
 ---@field when? WispAdvisorWhen[] When it is called. Required, no default: `"ask"` and/or `"stuck"` (`"stuck"` is thinker-only). Older name: `on`.
 ---@field max_steps? integer Worker only: step cap for one delegated task (default `8`).
----@field after? WispAfter What happens to its server after each consultation. Unset: loaded when the daemon starts and kept loaded.
+---@field after? WispAfter What happens to its server after each consultation. Unset: starts at its first call (or with the daemon, with `preload = true`) and stays loaded.
 ---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`).
 ---@field on_error? "unload"|"keep" What happens to its server when a consultation or task fails (default `"unload"`; `"keep"` follows `after`).
 ---@field max_calls? integer Calls (advice or tasks) per run (default `3`).

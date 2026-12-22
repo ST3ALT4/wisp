@@ -442,6 +442,36 @@ impl Renderable for TrustReport {
     }
 }
 
+/// Report emitted by `wisp config check` when the file is valid.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigCheckReport {
+    pub(crate) ok: bool,
+    pub(crate) file: String,
+    /// `models` key that `main` runs on.
+    pub(crate) main: Option<String>,
+    /// Things that will stop it from working on this machine.
+    pub(crate) warnings: Vec<String>,
+    /// Settings with consequences the user should agree to before installing the file.
+    pub(crate) review: Vec<String>,
+}
+
+impl Renderable for ConfigCheckReport {
+    fn render_human(&self, ui: &UiContext) -> String {
+        let tone = if self.warnings.is_empty() {
+            StatusTone::Ok
+        } else {
+            StatusTone::Warn
+        };
+        let mut rows = vec![("File", self.file.clone())];
+        if let Some(main) = &self.main {
+            rows.push(("Main", main.clone()));
+        }
+        rows.extend(self.warnings.iter().map(|w| ("Warning", w.clone())));
+        rows.extend(self.review.iter().map(|r| ("Review", r.clone())));
+        ui.render_action_block(tone, "config is valid", &rows)
+    }
+}
+
 /// Report emitted by `wisp undo`.
 #[derive(Debug, Serialize)]
 pub(crate) struct UndoView {

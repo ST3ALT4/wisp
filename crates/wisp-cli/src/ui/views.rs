@@ -58,8 +58,15 @@ impl UiContext {
             config.active_mode_name(),
         );
 
+        // wisp starts this server itself at the first request, so "not running" is no error.
+        let on_demand = !report.backend_reachable
+            && config.backend.is_wisp_managed()
+            && !config.backend.llama.auto_start
+            && !config.backend.exec.auto_start;
         let (reach_plain, reach_style) = if report.backend_reachable {
             ("reachable", style_ok())
+        } else if on_demand {
+            ("starts on first use", style_muted())
         } else {
             ("unreachable", style_err())
         };
@@ -76,6 +83,7 @@ impl UiContext {
         );
 
         let models = match p.selected_model.as_deref() {
+            None if on_demand => config.role_keys.main.clone().unwrap_or_default(),
             None if report.models.is_empty() => "none found".to_string(),
             selected => format!(
                 "{} ({} found)",
@@ -88,7 +96,7 @@ impl UiContext {
             KvRow::plain("host", host),
             KvRow::styled("backend", backend_plain, backend_styled),
         ];
-        if let Some(err) = &report.backend_error {
+        if let Some(err) = report.backend_error.as_ref().filter(|_| !on_demand) {
             rows.push(KvRow::styled(
                 "error",
                 err.clone(),
@@ -96,6 +104,12 @@ impl UiContext {
             ));
         }
         rows.push(KvRow::plain("model", models));
+        if !report.backend_reachable && crate::client::has_no_model(config) {
+            rows.push(KvRow::plain(
+                "next",
+                crate::client::NO_MODEL_HINT.to_string(),
+            ));
+        }
 
         let mut lines = Vec::new();
         push_kv_block(self, &mut lines, &rows);
