@@ -112,8 +112,10 @@ impl ApprovalHook {
             Ok(Some(v)) => parse_hook_decision(&v),
             Ok(None) => None,
             Err(e) => {
-                tracing::warn!(error = %e, "on_approval hook failed; asking the user instead");
-                None
+                // A policy that cannot answer must not let the action through.
+                Some(HookDecision::Deny(format!(
+                    "the on_approval hook failed: {e}"
+                )))
             }
         }
     }

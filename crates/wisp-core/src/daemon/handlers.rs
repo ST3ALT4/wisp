@@ -31,7 +31,6 @@ use crate::config::WispConfig;
 use crate::context::instructions::{
     append_to_system_prompt, instructions_event, load_session_instructions,
 };
-use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
 use crate::inference::sampling::sampling_for_effort;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
@@ -139,11 +138,21 @@ pub(super) async fn handle_connection(
                 send_result(&mut framed, req_id, RpcPayload::Children(list)).await?;
             }
             RpcMethod::ReleaseChild { child_id } => {
-                let _ = rt
+                let released = rt
                     .child_manager
                     .release_child(child_id.as_deref(), "user_released")
                     .await;
                 let remaining = rt.child_manager.list_children().await;
+                if let Some(id) = child_id.filter(|_| released.is_empty()) {
+                    let why = if remaining.iter().any(|c| c.child_id == id) {
+                        "is busy with a run"
+                    } else {
+                        "is not loaded (`wisp status` lists child models)"
+                    };
+                    let err = CoreError::Config(format!("`{id}` {why}"));
+                    send_error(&mut framed, &req_id, &err).await?;
+                    continue;
+                }
                 send_result(&mut framed, req_id, RpcPayload::Children(remaining)).await?;
             }
             RpcMethod::Shutdown => {
@@ -173,11 +182,11 @@ pub(super) async fn handle_connection(
     Ok(())
 }
 
-/// A request that failed to reach a backend while no model is configured gets a setup hint
-/// instead of a bare transport error.
 /// Longest a `Warm` reply waits for its warm-up to start, so it can report `warming`.
 const WARM_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// A request that failed to reach a backend while no model is configured gets a setup hint
+/// instead of a bare transport error.
 async fn explain_missing_model(rt: &DaemonRuntime, err: CoreError) -> CoreError {
     if !matches!(err, CoreError::Http(_) | CoreError::Inference(_)) {
         return err;
@@ -202,6 +211,7 @@ async fn handle_ask(
     mut ask: AskRequest,
     framed: &mut Framed<UnixStream, LinesCodec>,
 ) -> Result<(), CoreError> {
+    rt.reload_if_config_changed().await?;
     let mut cfg = rt.config.read().await.clone();
     // Settle roles before taking the inference permit: a swap waits for running sessions,
     // and those may be waiting for this permit.
@@ -351,6 +361,7 @@ async fn handle_run(
     mut run_req: RunRequest,
     framed: &mut Framed<UnixStream, LinesCodec>,
 ) -> Result<(), CoreError> {
+    rt.reload_if_config_changed().await?;
     let mut cfg = rt.config.read().await.clone();
     let host = probe_host_for_config(&cfg);
     let harness_cpus = resolve_harness_cpus(&host, &cfg);
@@ -537,7 +548,6 @@ async fn begin_rpc_session(
     stored_prompt: &str,
     profile: &wisp_proto::AdaptiveProfile,
 ) -> Result<Vec<AgentEvent>, CoreError> {
-    let _ = DEFAULT_AGENT_SYSTEM_PROMPT;
     rt.store.create_session(summary, stored_prompt)?;
 
     let ev_started = AgentEvent::SessionStarted {
@@ -606,21 +616,28 @@ where
                     None => rx_open = false,
                 }
             }
-            // An interactive client answers approvals on this connection. Its EOF means the
-            // user quit (Ctrl-C): stop the run instead of waiting on an answer forever.
-            incoming = framed.next(), if approvals.is_some() => {
+            // The client answers approvals on this connection, and its EOF means the user quit
+            // (Ctrl-C): stop the run instead of generating for nobody.
+            incoming = framed.next() => {
                 let Some(Ok(line)) = incoming else {
                     return Err(CoreError::DaemonUnavailable(
                         "client disconnected during the run".to_string(),
                     ));
                 };
-                if let Ok(RpcRequest {
-                    call: RpcMethod::ApprovalReply { approval_id, decision },
-                    ..
-                }) = serde_json::from_str::<RpcRequest>(&line)
-                    && let Some(pending) = approvals
-                {
-                    pending.resolve(&approval_id, decision);
+                match (serde_json::from_str::<RpcRequest>(&line), approvals) {
+                    (
+                        Ok(RpcRequest { call: RpcMethod::ApprovalReply { approval_id, decision }, .. }),
+                        Some(pending),
+                    ) => {
+                        pending.resolve(&approval_id, decision);
+                    }
+                    (Ok(other), _) => {
+                        let err = CoreError::Config(
+                            "this connection is busy with a run; open another one".to_string(),
+                        );
+                        send_error(framed, &other.id, &err).await?;
+                    }
+                    (Err(_), _) => {}
                 }
             }
             res = &mut fut => {
@@ -736,6 +753,51 @@ pub(super) struct RoleSetup<'a> {
     pub(super) models: Vec<ModelProfile>,
 }
 
+/// Refuse a `--model` name that main's server does not serve: some servers would answer with
+/// whatever model they have loaded. Names in the config and servers without a list are trusted.
+async fn check_served_model(
+    cfg: &WispConfig,
+    provider: &dyn InferenceProvider,
+    name: &str,
+) -> Result<(), CoreError> {
+    let configured = std::iter::once(&cfg.backend)
+        .chain(cfg.model_endpoints.values())
+        .filter(|ep| ep.same_server(&cfg.backend))
+        .any(|ep| ep.model.as_deref() == Some(name));
+    if configured {
+        return Ok(());
+    }
+    let Some(served) = provider.served_models().await? else {
+        return Ok(());
+    };
+    // Ollama lists `name:latest` for a model pulled as `name`.
+    if served
+        .iter()
+        .any(|s| s == name || s.strip_suffix(":latest") == Some(name))
+    {
+        return Ok(());
+    }
+    const SHOWN: usize = 20;
+    let mut list = served
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if served.len() > SHOWN {
+        list.push_str(&format!(", and {} more", served.len() - SHOWN));
+    }
+    let keys: Vec<&str> = cfg.model_endpoints.keys().map(String::as_str).collect();
+    let keys = if keys.is_empty() {
+        "none".to_string()
+    } else {
+        keys.join(", ")
+    };
+    Err(CoreError::Config(format!(
+        "--model {name}: no such model (in init.lua: {keys}; on main's server: {list})"
+    )))
+}
+
 /// Settle which model fills `main` and `assistant` for this run and bind `cfg` to them.
 ///
 /// `roles` (and a `--model` that names a `models` key) pick the models; a role not named runs
@@ -767,6 +829,9 @@ pub(super) async fn setup_roles<'a>(
         let models = provider.discover_models().await?;
         (provider, models)
     };
+    if let Some(name) = model_override.as_deref() {
+        check_served_model(cfg, main_provider.as_ref(), name).await?;
+    }
     Ok(RoleSetup {
         _swap: swap,
         switches,

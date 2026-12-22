@@ -149,7 +149,10 @@ pub(super) fn resolve_script_paths(
 }
 
 /// Read a workspace script through the trust check and return it as source text.
-fn trusted_source(registry: &TrustRegistry, path: &Path) -> Result<String, LuaRuntimeError> {
+pub(super) fn trusted_source(
+    registry: &TrustRegistry,
+    path: &Path,
+) -> Result<String, LuaRuntimeError> {
     let bytes = registry.read_trusted(path)?;
     String::from_utf8(bytes)
         .map_err(|_| LuaRuntimeError::Runtime(format!("{} is not UTF-8 text", path.display())))

@@ -166,16 +166,14 @@ impl Assistant {
         &self.model
     }
 
-    /// The `after` policy and endpoint when wisp starts this assistant's server per call
-    /// (a wisp-managed model on its own server with `after` set).
+    /// The retention policy and endpoint when wisp runs this assistant's own server: it is
+    /// started at the first call unless `preload` already did (or again if it died since).
+    /// Without `after`, the server stays loaded.
     pub(super) fn on_demand(&self) -> Option<(ChildLifelinePolicy, &BackendConfig)> {
         let b = &self.cfg.backend;
-        let managed = b.llama.model.is_some() && b.url.is_none();
         let own_server = self.id_slot.is_some();
-        self.cfg
-            .after
-            .filter(|_| managed && own_server)
-            .map(|policy| (policy, b))
+        let after = self.cfg.after.unwrap_or(ChildLifelinePolicy::WaitForUser);
+        (b.is_wisp_managed() && own_server).then_some((after, b))
     }
 
     /// Whether a failed call leaves its on-demand server to `after` instead of freeing it.
@@ -334,6 +332,7 @@ impl Assistant {
         question: &str,
         transcript: &[ChatMessage],
     ) -> Result<(String, Option<InferenceStats>), CoreError> {
+        let (seen, turns) = (self.seen, self.history.len());
         self.push_question(transcript, question);
         let sampling = SamplingParams {
             temperature: 0.3,
@@ -366,7 +365,15 @@ impl Assistant {
             Err(e) => Err(e),
         };
         self.history = reclaim_history(history);
-        let collected = collected?;
+        let collected = match collected {
+            Ok(c) => c,
+            Err(e) => {
+                // Forget the unanswered question, so the next one sends this part again.
+                self.history.truncate(turns);
+                self.seen = seen;
+                return Err(e);
+            }
+        };
 
         let text = collected.text.trim().to_string();
         self.history
@@ -509,6 +516,28 @@ mod tests {
             works_as: WorksAs::Thinker,
             max_steps: 8,
         }
+    }
+
+    #[test]
+    fn a_managed_assistant_on_its_own_server_is_started_on_demand() {
+        let policy = |after, preload, file: Option<&str>, shared| {
+            let mut c = cfg(1);
+            c.after = after;
+            c.backend.llama.model = file.map(str::to_string);
+            c.backend.llama.auto_start = preload;
+            let provider = Arc::new(MockProvider::new(Vec::new(), Vec::new()));
+            Assistant::new(c, provider, shared, 1, None)
+                .on_demand()
+                .map(|(p, _)| p)
+        };
+        let gguf = Some("/m/big.gguf");
+        let keep = ChildLifelinePolicy::WaitForUser;
+        let free = ChildLifelinePolicy::FreeImmediately;
+        assert_eq!(policy(None, false, gguf, false), Some(keep));
+        assert_eq!(policy(Some(free), false, gguf, false), Some(free));
+        assert_eq!(policy(None, true, gguf, false), Some(keep));
+        assert_eq!(policy(None, false, gguf, true), None);
+        assert_eq!(policy(None, false, None, false), None);
     }
 
     #[tokio::test]

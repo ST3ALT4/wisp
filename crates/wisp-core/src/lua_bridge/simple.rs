@@ -37,7 +37,7 @@ struct Found {
 ///
 /// # Errors
 /// Returns [`CoreError::Config`] for unreadable folders, duplicate names, ambiguous references,
-/// `dirs` on a non-managed backend.
+/// or `dirs` on a non-managed backend.
 pub(crate) fn desugar(
     over: &LuaConfigOverrides,
     registered: &BTreeMap<String, LuaRoleSpec>,
@@ -475,15 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn old_and_misspelled_machine_keys_are_unknown() -> TestResult {
-        for v in [
-            json!({ "profile": "eco" }),
-            json!({ "resources": { "max_ram_pct": 50 } }),
-            json!({ "machine": { "os_reserved_cores": 2 } }),
-        ] {
-            let e = run_err(v).err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(e.contains("unknown field"), "{e}");
-        }
+    fn a_typo_inside_machine_names_the_field() -> TestResult {
         let e = run_err(json!({ "machine": { "preset": "eco", "max_ram": 50 } }))
             .err()
             .map(|e| e.to_string())

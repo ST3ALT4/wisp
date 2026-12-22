@@ -232,7 +232,7 @@ pub struct LuaRoleSpec {
     /// What happens to its server when a turn fails: `"unload"` (default: free it so the next task
     /// starts clean) or `"keep"` (follow `after`).
     pub on_error: Option<String>,
-    /// Optional role-specific system prompt.
+    /// Extra system prompt text for this role, added after the shared one.
     pub system_prompt: Option<String>,
     /// Reasoning effort (`"off"`, `"low"`, `"high"`).
     pub reasoning_effort: Option<String>,
@@ -245,7 +245,7 @@ pub struct LuaRoleSpec {
     pub keep_thinking: Option<bool>,
 }
 
-/// Bigger model consulted by `roles.main` (`roles.assistant`).
+/// Second model next to main (`roles.assistant`): a thinker main asks or a worker it delegates to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaAssistantRole {
@@ -255,8 +255,8 @@ pub struct LuaAssistantRole {
     /// repeated failed fixes). Required.
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub when: Option<Vec<String>>,
-    /// What happens to the assistant's model after each call: `"unload"`, `"keep_warm"`,
-    /// or `"keep"`. Unset: loaded when the daemon starts and kept.
+    /// What happens to the assistant's model after each consultation: `"unload"`, `"keep_warm"`,
+    /// or `"keep"`. Unset: starts at its first call and stays loaded.
     pub after: Option<String>,
     /// Seconds to stay loaded when `after = "keep_warm"` (default 30).
     pub keep_warm_secs: Option<u64>,
@@ -560,10 +560,13 @@ pub struct LuaMachineSpec {
     pub max_mem_stall_pct: Option<u8>,
     /// Idle seconds before wisp stops its model servers to free RAM (`0` = never).
     pub idle_unload_secs: Option<u64>,
-    /// Upper bound on inference threads.
+    /// Upper bound on the inference threads wisp picks (a model's own `threads` wins).
     pub max_threads: Option<usize>,
-    /// Upper bound on any model's context window.
+    /// Upper bound on the context wisp picks (a model's own `ctx` wins).
     pub max_ctx: Option<u32>,
+    /// Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use).
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub harness_cpus: Option<Vec<usize>>,
 }
 
 /// Streamlined, strict `wisp.setup({...})` declaration decoded from `init.lua`.
@@ -682,10 +685,9 @@ mod tests {
     }
 
     #[test]
-    fn setup_config_decodes_backends_models_roles_and_rejects_old_keys()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn setup_config_decodes_backends_models_and_roles() -> Result<(), Box<dyn std::error::Error>> {
         let val = serde_json::json!({
-            "machine": "daily_driver",
+            "machine": { "preset": "daily_driver", "harness_cpus": {} },
             "backends": {
                 "laptop": { "kind": "llama_cpp" },
                 "openai": {

@@ -7,10 +7,9 @@ mod runtime;
 mod server;
 mod warm;
 
-pub use ipc::{
-    call_unix_stream, call_unix_stream_replying, call_unix_stream_sync,
-    call_unix_stream_sync_replying,
-};
+#[cfg(test)]
+use ipc::call_unix_stream;
+pub use ipc::{call_unix_stream_replying, call_unix_stream_sync, call_unix_stream_sync_replying};
 pub use runtime::{DaemonRuntime, current_process_rss_mib};
 pub use server::{bind_unix_socket, serve_single_stream, serve_until_shutdown};
 
@@ -128,6 +127,24 @@ mod tests {
             }
             other => return Err(format!("unexpected doctor payload: {other:?}").into()),
         }
+
+        // A model the server does not list is refused, not answered by another model.
+        let stream = UnixStream::connect(&sock_path).await?;
+        let typo = call_unix_stream(
+            stream,
+            &RpcRequest::new(
+                "2b",
+                RpcMethod::Ask(AskRequest {
+                    prompt: "hi".to_string(),
+                    stdin_context: None,
+                    model_override: Some("no-such-model".to_string()),
+                    cwd: "/tmp/repo".to_string(),
+                }),
+            ),
+            |_| Ok(()),
+        )
+        .await;
+        assert!(typo.is_err_and(|e| e.to_string().contains("no-such-model")));
 
         // 3. Streaming Ask + Plain-Text Transcript Persistence
         let stream = UnixStream::connect(&sock_path).await?;
@@ -331,10 +348,14 @@ mod tests {
             db_path: dir.path().join("sessions"),
             ..Default::default()
         };
-        std::fs::write(dir.path().join("init.lua"), "")?;
+        std::fs::write(
+            dir.path().join("init.lua"),
+            r#"wisp.setup({
+  prompt = { instruction_files = { "AGENTS.md" } },
+  verify = { auto_verify = false },
+})"#,
+        )?;
         cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
-        cfg.prompt.instruction_files = Some(vec!["AGENTS.md".to_string()]);
-        cfg.verify.auto_verify = false;
         let provider = Arc::new(MockProvider::sample(vec!["ok".to_string()]));
         let store = EventStore::open(&cfg.db_path)?;
         let sock = cfg.socket_path.clone();
@@ -405,16 +426,6 @@ mod tests {
 
     #[tokio::test]
     async fn reload_lua_updates_provider_urls() -> Result<(), Box<dyn std::error::Error>> {
-        let has_lua = std::env::var_os("PATH")
-            .map(|p| {
-                std::env::split_paths(&p)
-                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
-            })
-            .unwrap_or(false);
-        if !has_lua {
-            return Ok(());
-        }
-
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(&init_lua, "")?;

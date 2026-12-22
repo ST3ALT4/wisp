@@ -14,6 +14,27 @@ pub(super) fn compute_hook_mask(events: &BTreeSet<HookEvent>) -> u32 {
     events.iter().fold(0u32, |acc, ev| acc | ev.bit())
 }
 
+/// Hooks that have callbacks. An unknown name is an error: such a hook would never run.
+fn parse_hook_events(val: &Value) -> Result<BTreeSet<HookEvent>, LuaRuntimeError> {
+    let names = val
+        .get("registered_hooks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    names
+        .map(|name| {
+            HookEvent::from_name(name).ok_or_else(|| {
+                let known: Vec<_> = HookEvent::ALL.iter().map(|e| e.as_str()).collect();
+                let known = known.join(", ");
+                LuaRuntimeError::Runtime(format!(
+                    "wisp.on(\"{name}\"): unknown hook (hooks: {known})"
+                ))
+            })
+        })
+        .collect()
+}
+
 pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRuntimeError> {
     let config: LuaConfigOverrides = val
         .get("config")
@@ -29,16 +50,7 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(0);
 
-    let hook_events: BTreeSet<HookEvent> = val
-        .get("registered_hooks")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter_map(HookEvent::from_name)
-                .collect()
-        })
-        .unwrap_or_default();
+    let hook_events = parse_hook_events(val)?;
 
     let tools: Vec<LuaToolDescriptor> = val
         .get("tools")

@@ -15,27 +15,28 @@ use wisp_proto::ConcurrencyGate;
 pub use error::ConfigError;
 pub use lua_init::{
     ConfigBundleWriteReport, InitLuaBootstrapSpec, STARTER_MODES, ensure_default_config_bundle,
-    ensure_default_init_lua, ensure_support_files_for_init, refresh_luals_support,
-    render_default_init_lua, render_luarc_json, render_minimal_init_lua, write_default_plugins,
+    ensure_support_files_for_init, refresh_luals_support, render_default_init_lua,
+    render_luarc_json, render_minimal_init_lua, write_default_plugins,
 };
 pub use parsers::{
-    apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_after,
-    parse_backend_kind_strict, parse_concurrency_gate_strict, parse_cpu_list,
-    parse_reasoning_effort,
+    after_from_lua, after_words, apply_profile_or_mode, format_cpu_list, normalize_http_url,
+    parse_after, parse_backend_kind_strict, parse_concurrency_gate_strict, parse_cpu_list,
+    parse_ide_adapter, parse_reasoning_effort,
 };
 pub use paths::{
     ConfigSupportPaths, default_config_dir, default_llama_unix_socket, default_lua_init_path,
-    default_state_dir, default_trust_path, server_log_path, support_paths_for_init,
+    default_socket_path, default_state_dir, default_trust_path, server_log_path,
+    support_paths_for_init,
 };
 pub use types::{
     AgentPolicyConfig, AssistantConfig, BackendCapabilitiesConfig, BackendConfig,
     BackendExecConfig, BackendPathsConfig, DEFAULT_WORKER_STEPS, IdeConfig, LlamaServerConfig,
-    ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig, RoleConfig, RoleKeys, RolesConfig,
-    SamplingOverride, SamplingProfilesConfig, SandboxConfig, SpeculativeConfig, ToolPolicyConfig,
-    VerifyConfig,
+    MAX_RUN_STEPS, MIN_FREE_RAM_MIB, ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig,
+    RoleConfig, RoleKeys, RolesConfig, SamplingOverride, SamplingProfilesConfig, SandboxConfig,
+    SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
 };
 
-use self::paths::{default_sessions_dir, default_socket_path};
+use self::paths::default_sessions_dir;
 
 /// Default Ollama HTTP endpoint.
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
@@ -75,7 +76,7 @@ pub struct WispConfig {
     pub resources: ResourcePolicyConfig,
     /// Multi-turn agent defaults (`max_steps`, `auto_approve`, compaction, default harness).
     pub agent: AgentPolicyConfig,
-    /// Custom roles and on-demand server lifelines, derived from `roles`.
+    /// Custom roles and their models, derived from `roles`.
     pub roles: RolesConfig,
     /// Every `models` entry resolved to an endpoint, by key.
     pub model_endpoints: BTreeMap<String, BackendConfig>,
@@ -99,6 +100,8 @@ pub struct WispConfig {
     pub socket_path: PathBuf,
     /// Directory for plain-text session index (`index.tsv`) and `<id>.log` transcripts.
     pub db_path: PathBuf,
+    /// `WISP_*` variables that hold no usable value; reported when the config is applied.
+    pub env_errors: Vec<String>,
 }
 
 impl Default for WispConfig {
@@ -130,6 +133,7 @@ impl WispConfig {
             sandbox: SandboxConfig::default(),
             socket_path: default_socket_path(),
             db_path: default_sessions_dir(),
+            env_errors: Vec::new(),
         }
     }
 
@@ -156,7 +160,7 @@ impl WispConfig {
         unconfigured.then(|| {
             "no model configured: add one to ~/.config/wisp/init.lua, e.g.\n  \
              wisp.setup({ backends = { laptop = { dirs = { \"~/models\" } } } })\n\
-             (`wisp config init` writes a starter file)"
+             (`wisp config init` writes a starter file, `wisp config prompt` lets your cloud AI write it)"
                 .to_string()
         })
     }
@@ -341,7 +345,6 @@ impl WispConfig {
         self.active_mode_spec()
             .and_then(|m| m.daemon_worker_threads)
             .unwrap_or(1)
-            .clamp(1, 4)
     }
 
     /// Return the OS `nice` priority for tool/build child processes (`None` = normal priority).
@@ -351,7 +354,7 @@ impl WispConfig {
             .active_mode_spec()
             .and_then(|m| m.nice_level)
             .unwrap_or(10);
-        (nice != 0).then(|| nice.clamp(-20, 19))
+        (nice != 0).then_some(nice)
     }
 
     /// Whether llama-server prefill may also use efficiency cores (active mode's `prefill_e_cores`).

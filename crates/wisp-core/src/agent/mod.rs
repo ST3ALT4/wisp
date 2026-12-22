@@ -346,6 +346,7 @@ where
         }
         // Lua may rewrite the reply, e.g. turn tool calls written as plain text into real ones.
         let text_mode = apply_response_hook(
+            session_id,
             lua_worker.as_ref(),
             &role,
             step,
@@ -466,6 +467,7 @@ where
             }),
             sess.sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id,
                 rx: &mut sess.sdk_rx,
                 emit: &mut emit,
                 log_events: &mut sess.log_events,
@@ -553,9 +555,7 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
-    use wisp_proto::{
-        BackendKind, ChildLifelinePolicy, ConcurrencyGate, ModelClass, ModelProfile, TokenBudget,
-    };
+    use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ModelClass, ModelProfile};
 
     use super::*;
     use crate::inference::{MockProvider, MockTurn, ToolCall};
@@ -585,7 +585,7 @@ mod tests {
             max_num_ctx: 8192,
             max_tools_exposed: 4,
             concurrency_gate: ConcurrencyGate::ThrottledConcurrent,
-            token_budget: TokenBudget {
+            token_budget: wisp_proto::TokenBudget {
                 system: 500,
                 repo_map: 1000,
                 target_ast: 2000,
@@ -852,16 +852,6 @@ mod tests {
     #[tokio::test]
     async fn on_verify_fail_overrides_the_stuck_consult() -> Result<(), Box<dyn std::error::Error>>
     {
-        let has_lua = std::env::var_os("PATH")
-            .map(|p| {
-                std::env::split_paths(&p)
-                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
-            })
-            .unwrap_or(false);
-        if !has_lua {
-            return Ok(());
-        }
-
         // (hook return, roles.assistant.when includes "stuck", expected consults)
         for (ret, on_stuck, expected) in [
             ("{ consult = false }", true, 0),
@@ -1052,16 +1042,6 @@ mod tests {
 
     #[tokio::test]
     async fn agent_runs_custom_lua_harness_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
-        let has_lua = std::env::var_os("PATH")
-            .map(|p| {
-                std::env::split_paths(&p)
-                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
-            })
-            .unwrap_or(false);
-        if !has_lua {
-            return Ok(());
-        }
-
         let dir = TempDir::new()?;
         let target = dir.path().join("app.rs");
         fs::write(&target, "let v = 1;\n")?;
@@ -1134,6 +1114,15 @@ wisp.register_harness("lua_editor", {
         .await?;
 
         assert!(fs::read_to_string(&target)?.contains("let v = 99;"));
+        // The returned text is shown even though `wisp.infer` already streamed something else.
+        let shown: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TokenDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(shown.starts_with("lua-ok\nlua-ok | "), "{shown}");
         // `wisp.infer` sampling overrides reach the request, and `estimate_tokens` is the same
         // estimate compaction uses.
         let infer_req = provider
@@ -1163,15 +1152,6 @@ wisp.register_harness("lua_editor", {
     /// `on_response`, and history stays plain text (no `tool` roles, no structured calls).
     #[tokio::test]
     async fn text_tool_calls_via_on_response_example() -> Result<(), Box<dyn std::error::Error>> {
-        let has_lua = std::env::var_os("PATH")
-            .map(|p| {
-                std::env::split_paths(&p)
-                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
-            })
-            .unwrap_or(false);
-        if !has_lua {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1286,15 +1266,6 @@ wisp.register_harness("lua_editor", {
     #[tokio::test]
     async fn lua_harness_tools_use_approver_and_undo_journal()
     -> Result<(), Box<dyn std::error::Error>> {
-        let has_lua = std::env::var_os("PATH")
-            .map(|p| {
-                std::env::split_paths(&p)
-                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
-            })
-            .unwrap_or(false);
-        if !has_lua {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(
@@ -1363,18 +1334,74 @@ wisp.register_harness("writer", {
     }
 
     #[tokio::test]
+    async fn a_role_system_prompt_is_added_only_for_that_role()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut cfg = WispConfig::baseline();
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.setup({
+  backends = { here = { kind = "mock", url = "http://127.0.0.1:1" } },
+  models = { coder = { backend = "here", name = "coder" } },
+  roles = { main = "coder", review = { system_prompt = "ROLE RULES" } },
+})
+wisp.on("on_route", function(ev)
+  if ev.prompt:match("review") then return { role = "review" } end
+end)
+"#,
+        )?;
+        cfg.sandbox.init_path = Some(init_lua);
+        let worker = Arc::new(LuaWorker::new(crate::lua_bridge::build_lua_runtime_config(
+            &cfg, None, true,
+        )));
+        let state = worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
+        crate::lua_bridge::apply_lua_state(&mut cfg, &state)?;
+
+        let mut systems = Vec::new();
+        for prompt in ["review it", "write it"] {
+            let main = Arc::new(MockProvider::sample(vec!["ok".to_string()]));
+            let req = RunRequest {
+                prompt: prompt.to_string(),
+                cwd: dir.path().display().to_string(),
+                max_steps: 1,
+                ..RunRequest::default()
+            };
+            run_agent_loop(
+                AgentLoopContext {
+                    session_id: "sess-role-prompt",
+                    req: &req,
+                    config: &cfg,
+                    profile: &sample_profile(),
+                    harness_cpus: &[],
+                    main_provider: main.clone(),
+                    main_model: "coder".to_string(),
+                    gates: InferenceGates::default(),
+                    assistant_provider: None,
+                    lua_worker: Some(Arc::clone(&worker)),
+                    child_manager: None,
+                    prior_chat: Vec::new(),
+                    approver: None,
+                    edit_journal: None,
+                },
+                |_| Ok(()),
+            )
+            .await?;
+            let reqs = main.recorded_requests()?;
+            systems.push(reqs[0].messages[0].content.clone());
+        }
+        assert!(systems[0].ends_with("\n\nROLE RULES"), "{}", systems[0]);
+        assert!(!systems[1].contains("ROLE RULES"));
+        assert!(systems[0].starts_with(&systems[1]), "main's prefix is kept");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn lua_on_route_sends_a_turn_to_a_custom_role_on_its_own_backend()
     -> Result<(), Box<dyn std::error::Error>> {
-        let has_lua = std::env::var_os("PATH")
-            .map(|p| {
-                std::env::split_paths(&p)
-                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
-            })
-            .unwrap_or(false);
-        if !has_lua {
-            return Ok(());
-        }
-
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(
@@ -1388,7 +1415,7 @@ wisp.setup({
   models = { coder = { backend = "here", name = "coder" }, tiny = { backend = "there", name = "tiny" } },
   roles = {
     main = "coder",
-    fast = { model = "tiny", lifeline = "wait_for_user", reasoning_effort = "off" },
+    fast = { model = "tiny", after = "keep", reasoning_effort = "off" },
   },
 })
 
@@ -1461,12 +1488,6 @@ end)
         Ok(())
     }
 
-    fn lua_on_path() -> bool {
-        std::env::var_os("PATH").is_some_and(|p| {
-            std::env::split_paths(&p).any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
-        })
-    }
-
     async fn load_lua(
         cfg: &mut WispConfig,
         init_lua: std::path::PathBuf,
@@ -1484,9 +1505,6 @@ end)
     #[tokio::test]
     async fn lua_on_approval_allows_and_denies_before_any_prompt()
     -> Result<(), Box<dyn std::error::Error>> {
-        if !lua_on_path() {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(
@@ -1556,11 +1574,138 @@ end)
     }
 
     #[tokio::test]
+    async fn lua_on_approval_denies_even_with_auto_approve()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.on("on_approval", function(ev)
+  if ev.summary:match("secret") or ev.detail:match("sudo") then
+    return { action = "deny", reason = "POLICY" }
+  end
+end)
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        let exec = crate::tools::ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            wisp_proto::ConcurrencyGate::MutualExclusion,
+            true,
+        )
+        .with_approval_hook(Some(crate::tools::approval::ApprovalHook(worker)));
+        let mut outputs = Vec::new();
+        for (name, args) in [
+            ("write_file", r#"{"path":"secret.txt","content":"x"}"#),
+            ("run_command", r#"{"command":"sudo true"}"#),
+            ("write_file", r#"{"path":"ok.txt","content":"x"}"#),
+            ("run_command", r#"{"command":"echo fine"}"#),
+        ] {
+            let call = ToolCall {
+                id: "c".to_string(),
+                name: name.to_string(),
+                arguments: args.to_string(),
+            };
+            outputs.push(exec.execute(&call, None).await.output);
+        }
+        assert!(outputs[0].contains("POLICY"), "{}", outputs[0]);
+        assert!(!dir.path().join("secret.txt").exists());
+        assert!(outputs[1].contains("POLICY"), "{}", outputs[1]);
+        // No opinion: `--auto-approve` still means nobody is asked.
+        assert!(dir.path().join("ok.txt").exists(), "{}", outputs[2]);
+        assert!(outputs[3].contains("fine"), "{}", outputs[3]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_broken_guard_hook_blocks_the_call_and_tells_the_user()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.on("pre_tool_call", function(ev) return ev.no_such.field end)
+wisp.on("on_approval", function(ev) return ev.no_such.field end)
+wisp.on("on_route", function(ev) return { role = "nobody", after = "forever" } end)
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        let provider = Arc::new(MockProvider::scripted(
+            Vec::new(),
+            vec![
+                MockTurn {
+                    tool_calls: vec![ToolCall {
+                        id: "c".to_string(),
+                        name: "write_file".to_string(),
+                        arguments: r#"{"path":"a.txt","content":"x"}"#.to_string(),
+                    }],
+                    ..MockTurn::default()
+                },
+                MockTurn::default(),
+            ],
+        ));
+        let req = RunRequest {
+            prompt: "write".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 2,
+            ..RunRequest::default()
+        };
+        let profile = sample_profile();
+        let mut events = Vec::new();
+        let _ = run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-guard",
+                req: &req,
+                config: &cfg,
+                profile: &profile,
+                harness_cpus: &[],
+                main_provider: provider,
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                assistant_provider: None,
+                lua_worker: Some(Arc::clone(&worker)),
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |ev| {
+                events.push(ev);
+                Ok(())
+            },
+        )
+        .await?;
+        assert!(!dir.path().join("a.txt").exists());
+        let noticed = |part: &str| {
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains(part)))
+        };
+        assert!(noticed("Lua hook pre_tool_call failed"), "{events:?}");
+        assert!(noticed("no role `nobody`"), "{events:?}");
+        assert!(noticed("unknown `forever`"), "{events:?}");
+
+        // `--auto-approve` asks nobody, so a broken approval policy must refuse.
+        let decision = crate::tools::approval::ApprovalHook(worker)
+            .decide("shell", "ls", "ls")
+            .await;
+        assert!(
+            matches!(decision, Some(crate::tools::approval::HookDecision::Deny(ref r)) if r.contains("on_approval hook failed")),
+            "{decision:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn lua_on_compact_summary_replaces_the_deterministic_digest()
     -> Result<(), Box<dyn std::error::Error>> {
-        if !lua_on_path() {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         fs::write(dir.path().join("notes.txt"), "hello\n")?;
         let init_lua = dir.path().join("init.lua");
@@ -1779,9 +1924,6 @@ end)
     #[tokio::test]
     async fn compaction_summarizer_adds_llm_notes_on_top_of_the_digest()
     -> Result<(), Box<dyn std::error::Error>> {
-        if !lua_on_path() {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(
@@ -1794,12 +1936,13 @@ wisp.setup({
   },
   models = { coder = { backend = "here", name = "coder" }, tiny = { backend = "there", name = "tiny" } },
   roles = { main = "coder", fast = "tiny" },
-  agent = { compaction_summarizer = "fast", compaction_trigger_tokens = 1 },
+  agent = { compaction_summarizer = "fast" },
 })
 "#,
         )?;
         let mut cfg = WispConfig::default();
         let worker = load_lua(&mut cfg, init_lua).await?;
+        cfg.agent.compaction_trigger_tokens = Some(1);
         let (events, last) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
         let by = compacted_by(&events);
         assert!(by.iter().any(|s| s == "llm:fast"), "{by:?}");
@@ -1831,9 +1974,6 @@ wisp.setup({
     #[tokio::test]
     async fn compaction_summarizer_on_mains_server_is_skipped_to_keep_the_kv_cache()
     -> Result<(), Box<dyn std::error::Error>> {
-        if !lua_on_path() {
-            return Ok(());
-        }
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(
@@ -1843,12 +1983,13 @@ wisp.setup({
   backends = { here = { kind = "mock", url = "http://127.0.0.1:1" } },
   models = { coder = { backend = "here", name = "coder" } },
   roles = { main = "coder", fast = "coder" },
-  agent = { compaction_summarizer = "fast", compaction_trigger_tokens = 1 },
+  agent = { compaction_summarizer = "fast" },
 })
 "#,
         )?;
         let mut cfg = WispConfig::default();
         let worker = load_lua(&mut cfg, init_lua).await?;
+        cfg.agent.compaction_trigger_tokens = Some(1);
         let (events, _) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
         assert!(compacted_by(&events).iter().all(|s| s == "digest"));
         let notices = events
@@ -1944,9 +2085,6 @@ wisp.setup({
         );
 
         // A server that accepts but never answers: the timeout gives up and keeps the digest.
-        if !lua_on_path() {
-            return Ok(());
-        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let hold = tokio::spawn(async move {
@@ -1968,7 +2106,7 @@ wisp.setup({{
   }},
   models = {{ coder = {{ backend = "here", name = "coder" }}, tiny = {{ backend = "slow", name = "tiny" }} }},
   roles = {{ main = "coder", fast = "tiny" }},
-  agent = {{ compaction_summarizer = "fast", compaction_trigger_tokens = 1 }},
+  agent = {{ compaction_summarizer = "fast" }},
 }})
 "#
             ),
@@ -1976,6 +2114,7 @@ wisp.setup({{
         let mut cfg = WispConfig::default();
         let worker = load_lua(&mut cfg, init_lua).await?;
         cfg.agent.compaction_timeout_secs = 1;
+        cfg.agent.compaction_trigger_tokens = Some(1);
         let started = std::time::Instant::now();
         let (events, _) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
         hold.abort();
@@ -1991,9 +2130,6 @@ wisp.setup({{
     #[tokio::test]
     async fn managed_custom_role_is_started_on_demand_and_freed_by_on_child_done()
     -> Result<(), Box<dyn std::error::Error>> {
-        if !lua_on_path() {
-            return Ok(());
-        }
         let has_python = std::env::var_os("PATH")
             .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("python3").is_file()));
         if !has_python {
@@ -2032,14 +2168,14 @@ wisp.setup({
   models = { coder = { backend = "here", name = "coder" }, tiny = { backend = "side", name = "tiny" } },
   roles = {
     main = "coder",
-    fast = { model = "tiny", lifeline = "wait_for_user" },
+    fast = { model = "tiny", after = "keep" },
   },
 })
 
 wisp.on("on_route", function() return { role = "fast" } end)
 wisp.on("on_child_done", function(ev)
   if ev.child_id == "role:fast" then
-    return { action = "free" }
+    return { after = "unload" }
   end
 end)
 "#
@@ -2097,16 +2233,6 @@ end)
     #[tokio::test]
     async fn on_session_end_receives_stats_and_notifies_stderr_channel()
     -> Result<(), Box<dyn std::error::Error>> {
-        let has_lua = std::env::var_os("PATH")
-            .map(|p| {
-                std::env::split_paths(&p)
-                    .any(|d| d.join("luajit").is_file() || d.join("lua").is_file())
-            })
-            .unwrap_or(false);
-        if !has_lua {
-            return Ok(());
-        }
-
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(

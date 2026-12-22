@@ -67,12 +67,13 @@ Modes exist only when Lua defines them. `wisp config init` writes `plugin/profil
 | :--- | :--- |
 | `preset` | Mode to start from |
 | `reserve_cores` | Physical cores kept free for the OS, editor and LSP |
-| `keep_free_ram_mib` | RAM always left free |
+| `keep_free_ram_mib` | RAM always left free (at least 256) |
 | `max_ram_pct` | Largest share (10–95 %) of available RAM models may use |
 | `max_swap_used_mib` | Swap use above which wisp stops loading models (default 512) |
 | `max_mem_stall_pct` | Memory-stall share (PSI) that counts as pressure (default 10, `0` = off) |
 | `idle_unload_secs` | Stop managed model servers after this long without a request (default `0` = never) |
-| `max_threads`, `max_ctx` | Caps on inference threads and context |
+| `max_threads`, `max_ctx` | Upper bounds on the threads and context wisp picks; a model's own `threads` / `ctx` win |
+| `harness_cpus` | Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use) |
 
 ---
 
@@ -147,7 +148,7 @@ Keep `parallel = 1` on main's server: llama-server splits `ctx` between slots, a
 | :--- | :--- |
 | `main` | A model, or `{ model, reasoning_effort, max_tokens, keep_thinking }`. Runs every step. Optional when only one model exists. `reasoning_effort`: `"off"`, `"low"` (default), `"high"`. `keep_thinking = false` drops thinking from history to save context. |
 | `assistant` | A second model main works with. `{ model, works_as, when, after, keep_warm_secs, on_error, max_calls (3), max_steps (8), max_tokens (512), reasoning ("high"), context_tokens (4096) }`. Must run on its own server, not main's. |
-| any other | `{ model, after, keep_warm_secs, on_error, system_prompt, reasoning_effort, max_tokens, temperature, keep_thinking }` |
+| any other | `{ model, after, keep_warm_secs, on_error, system_prompt (added after the shared one), reasoning_effort, max_tokens, temperature, keep_thinking }` |
 
 **`works_as`** — how the assistant helps:
 
@@ -166,7 +167,7 @@ Keep `parallel = 1` on main's server: llama-server splits `ctx` between slots, a
 | `"keep_warm"` | Stay loaded for `keep_warm_secs` (default 30) |
 | `"keep"` | Stay loaded until `wisp status --release` or RAM pressure |
 
-An assistant without `after` loads with the daemon and stays. A failed turn frees the role's server whatever `after` says, unless `on_error = "keep"`.
+An `assistant` that wisp runs starts at its first call. Without `after` it then stays loaded (set `preload = true` on its model to load it with the daemon). A failed turn frees the role's server whatever `after` says, unless `on_error = "keep"`.
 
 ### Switching models for one run
 
@@ -218,7 +219,7 @@ wisp.setup({ plugins = { ui = false } })
 
 ## Environment variables
 
-Models and backends are Lua-only. Environment variables cover machine policy and paths:
+Models and backends are Lua-only. Environment variables cover machine policy and paths. A value wisp cannot use is an error, as in `init.lua`:
 
 | Variable | Meaning |
 | :--- | :--- |

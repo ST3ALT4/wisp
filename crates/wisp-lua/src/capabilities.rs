@@ -20,7 +20,7 @@ pub enum HookEvent {
     OnRoute,
     /// Runs right before a turn on a role whose model server wisp starts on demand.
     OnChildStart,
-    /// Runs right after a child completes; can override `"free"`, `"keep"`, or `"idle_ttl"`.
+    /// Runs right after that turn; may return `{ after = ..., keep_warm_secs = ... }`.
     OnChildDone,
     /// Runs before executing any tool call; can approve, transform, or deny.
     PreToolCall,
@@ -42,6 +42,25 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// Every hook, in the order `wisp.on` documents them.
+    pub const ALL: [Self; 15] = [
+        Self::OnSessionStart,
+        Self::OnSessionEnd,
+        Self::PrePrompt,
+        Self::OnContextPack,
+        Self::OnRoute,
+        Self::OnChildStart,
+        Self::OnChildDone,
+        Self::PreToolCall,
+        Self::PostEdit,
+        Self::OnVerify,
+        Self::OnVerifyFail,
+        Self::OnApproval,
+        Self::OnCompact,
+        Self::OnAssistant,
+        Self::OnResponse,
+    ];
+
     /// Canonical snake_case event name used in `wisp.on(name, fn)` and JSON frames.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -64,27 +83,10 @@ impl HookEvent {
         }
     }
 
-    /// Parse a canonical snake_case event name into [`HookEvent`].
+    /// Parse an event name exactly as `wisp.on` stores it into [`HookEvent`].
     #[must_use]
     pub fn from_name(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "on_session_start" => Some(Self::OnSessionStart),
-            "on_session_end" => Some(Self::OnSessionEnd),
-            "pre_prompt" => Some(Self::PrePrompt),
-            "on_context_pack" => Some(Self::OnContextPack),
-            "on_route" => Some(Self::OnRoute),
-            "on_child_start" => Some(Self::OnChildStart),
-            "on_child_done" => Some(Self::OnChildDone),
-            "pre_tool_call" => Some(Self::PreToolCall),
-            "post_edit" => Some(Self::PostEdit),
-            "on_verify" => Some(Self::OnVerify),
-            "on_verify_fail" => Some(Self::OnVerifyFail),
-            "on_approval" => Some(Self::OnApproval),
-            "on_compact" => Some(Self::OnCompact),
-            "on_assistant" => Some(Self::OnAssistant),
-            "on_response" => Some(Self::OnResponse),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|ev| ev.as_str() == raw)
     }
 
     /// Single-bit flag for lock-free zero-allocation hook dispatch checks.
@@ -104,8 +106,8 @@ impl HookEvent {
             Self::OnVerifyFail => 1 << 10,
             Self::OnApproval => 1 << 11,
             Self::OnCompact => 1 << 12,
-            Self::OnAssistant => 1 << 15,
-            Self::OnResponse => 1 << 16,
+            Self::OnAssistant => 1 << 13,
+            Self::OnResponse => 1 << 14,
         }
     }
 }
@@ -130,15 +132,15 @@ pub enum Capability {
 
 impl Capability {
     /// Parse a capability name as written in `sandbox.capabilities` or `WISP_LUA_CAPS`
-    /// (`fs_read`/`read`, `fs_write`/`write`, `shell`, `net`, `ide_rpc`/`ide`, `infer`).
+    /// (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`).
     #[must_use]
     pub fn from_name(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "fs_read" | "read" => Some(Self::FsRead),
-            "fs_write" | "write" => Some(Self::FsWrite),
+            "fs_read" => Some(Self::FsRead),
+            "fs_write" => Some(Self::FsWrite),
             "shell" => Some(Self::Shell),
             "net" => Some(Self::Net),
-            "ide_rpc" | "ide" => Some(Self::IdeRpc),
+            "ide_rpc" => Some(Self::IdeRpc),
             "infer" => Some(Self::Infer),
             _ => None,
         }
@@ -184,19 +186,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capability_names_and_aliases_parse() {
+    fn capability_names_parse_and_others_do_not() {
         for (raw, cap) in [
             ("fs_read", Capability::FsRead),
-            ("read", Capability::FsRead),
-            (" Write ", Capability::FsWrite),
+            (" FS_Write ", Capability::FsWrite),
             ("shell", Capability::Shell),
             ("net", Capability::Net),
-            ("ide", Capability::IdeRpc),
             ("ide_rpc", Capability::IdeRpc),
             ("infer", Capability::Infer),
         ] {
             assert_eq!(Capability::from_name(raw), Some(cap), "{raw}");
         }
-        assert_eq!(Capability::from_name("root"), None);
+        for raw in ["root", "read", "ide"] {
+            assert_eq!(Capability::from_name(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn every_hook_has_its_own_bit_and_round_trips_its_name() {
+        let mut mask = 0u32;
+        for ev in HookEvent::ALL {
+            assert_eq!(mask & ev.bit(), 0, "{} shares a bit", ev.as_str());
+            mask |= ev.bit();
+            assert_eq!(HookEvent::from_name(ev.as_str()), Some(ev));
+        }
     }
 }

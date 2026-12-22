@@ -9,8 +9,7 @@ use wisp_ide::DynIdeBridge;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{
-    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorSnapshot, HostCapabilities, RunRequest,
-    WorksAs,
+    AdaptiveProfile, AgentEvent, EditorSnapshot, HostCapabilities, RunRequest, WorksAs,
 };
 
 use super::assistant::{Assistant, assistant_tool_schema};
@@ -40,8 +39,6 @@ pub(super) struct PreparedSession {
     pub(super) roles: Arc<RoleRegistry>,
     pub(super) sdk_bridge: Arc<CoreSdkBridge>,
     pub(super) sdk_rx: mpsc::Receiver<AgentEvent>,
-    /// `RunRequest.child_lifeline`: overrides every role's lifeline for this run.
-    pub(super) lifeline_override: Option<ChildLifelinePolicy>,
     pub(super) max_steps: u32,
     pub(super) assistant: Option<Assistant>,
     pub(super) verify_fail_streak: u32,
@@ -206,6 +203,7 @@ where
             }),
             sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id,
                 rx: &mut sdk_rx,
                 emit,
                 log_events: &mut log_events,
@@ -226,6 +224,7 @@ where
             }),
             sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id,
                 rx: &mut sdk_rx,
                 emit,
                 log_events: &mut log_events,
@@ -272,6 +271,7 @@ where
             serde_json::json!({ "prompt": full_prompt, "system": prefix.system_prompt() }),
             sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id,
                 rx: &mut sdk_rx,
                 emit,
                 log_events: &mut log_events,
@@ -289,7 +289,7 @@ where
     } else {
         req.max_steps
     };
-    let max_steps = requested_steps.clamp(1, 24);
+    let max_steps = requested_steps.clamp(1, crate::config::MAX_RUN_STEPS);
 
     Ok(PreparedSession {
         has_lsp_diagnostics,
@@ -302,7 +302,6 @@ where
         roles,
         sdk_bridge,
         sdk_rx,
-        lifeline_override: req.child_lifeline,
         max_steps,
         assistant,
         verify_fail_streak: 0,

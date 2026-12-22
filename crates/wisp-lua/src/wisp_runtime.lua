@@ -62,10 +62,10 @@ local function run_with_quota(use_quota, fn, ...)
   if state.max_memory_kib > 0 and collectgarbage("count") > state.max_memory_kib then
     collectgarbage("collect")
     if collectgarbage("count") > state.max_memory_kib then
-      error("Lua memory quota exceeded")
+      error("Lua memory quota exceeded", 0)
     end
   end
-  if not ok then error(res) end
+  if not ok then error(res, 0) end
   return res
 end
 
@@ -130,20 +130,20 @@ wisp = {
   end,
   on = function(event_name, fn)
     if type(event_name) ~= "string" or type(fn) ~= "function" then
-      error("wisp.on(event_name, fn) requires string and function")
+      error("wisp.on(event_name, fn) requires string and function", 2)
     end
     state.hooks[event_name] = state.hooks[event_name] or {}
     table.insert(state.hooks[event_name], fn)
   end,
   register_tool = function(spec)
     if type(spec) ~= "table" or type(spec.name) ~= "string" or type(spec.execute) ~= "function" then
-      error("wisp.register_tool requires { name, execute, ... }")
+      error("wisp.register_tool requires { name, execute, ... }", 2)
     end
     state.tools[spec.name] = spec
   end,
   register_harness = function(name, spec)
     if type(name) ~= "string" or type(spec) ~= "table" or type(spec.run) ~= "function" then
-      error("wisp.register_harness(name, { run = fn }) requires name and run function")
+      error("wisp.register_harness(name, { run = fn }) requires name and run function", 2)
     end
     state.harnesses[name] = {
       name = name,
@@ -153,13 +153,13 @@ wisp = {
   end,
   register_role = function(name, spec)
     if type(name) ~= "string" or type(spec) ~= "table" then
-      error("wisp.register_role(name, spec) requires name string and table")
+      error("wisp.register_role(name, spec) requires name string and table", 2)
     end
     state.roles[name] = spec
   end,
   register_mode = function(name, spec_or_fn)
     if type(name) ~= "string" then
-      error("wisp.register_mode(name, spec_or_fn) requires string name")
+      error("wisp.register_mode(name, spec_or_fn) requires string name", 2)
     end
     local resolved = spec_or_fn
     if type(spec_or_fn) == "function" then
@@ -167,7 +167,7 @@ wisp = {
       resolved = spec_or_fn(sys)
     end
     if type(resolved) ~= "table" then
-      error("wisp.register_mode(name, spec_or_fn) must resolve to a table")
+      error("wisp.register_mode(name, spec_or_fn) must resolve to a table", 2)
     end
     if type(state.modes[name]) == "table" then
       deep_merge(state.modes[name], resolved)
@@ -285,10 +285,10 @@ local sandbox = {}
 -- which can bypass the Lua verifier.
 local function compile_sandboxed(src, chunkname)
   if type(src) ~= "string" then
-    error("expected Lua source text")
+    error("expected Lua source text", 0)
   end
   if src:byte(1) == 27 then
-    error("precompiled Lua bytecode is not allowed: " .. tostring(chunkname))
+    error("precompiled Lua bytecode is not allowed: " .. tostring(chunkname), 0)
   end
   local fn, err
   if real_setfenv then
@@ -322,14 +322,14 @@ end
 
 local function load_file_sandboxed(path)
   local src, read_err = read_source(path)
-  if not src then error(read_err) end
+  if not src then error(read_err, 0) end
   local fn, err = compile_sandboxed(src, "@" .. path)
-  if not fn then error(err) end
+  if not fn then error(err, 0) end
   return fn
 end
 
 local function sandbox_require(name)
-  if type(name) ~= "string" then error("require expects a module name") end
+  if type(name) ~= "string" then error("require expects a module name", 2) end
   local cached = sandbox_loaded[name]
   if cached ~= nil then return cached end
   local rel = name:gsub("%.", "/")
@@ -342,7 +342,7 @@ local function sandbox_require(name)
       return ret
     end
   end
-  error("module '" .. name .. "' not found in wisp Lua paths")
+  error("module '" .. name .. "' not found in wisp Lua paths", 2)
 end
 
 local function sandbox_load(chunk, chunkname)
@@ -395,7 +395,7 @@ sandbox._VERSION = _VERSION
 local function load_script_file(path)
   local ok, err = pcall(function() return load_file_sandboxed(path)() end)
   if not ok then
-    error("failed loading Lua script '" .. path .. "': " .. tostring(err))
+    error("failed loading Lua script '" .. path .. "': " .. tostring(err), 0)
   end
 end
 
@@ -482,25 +482,35 @@ local function handle_request(req)
       end
     end)
     state.in_load = false
-    if not ok then error(err) end
+    if not ok then error(err, 0) end
     return list_metadata()
   elseif op == "call_hook" then
     local list = state.hooks[req.event]
     if not list or #list == 0 then
       return { handled = false }
     end
-    local current = req.payload
+    -- Every callback sees the event with earlier answers merged in; only what callbacks return
+    -- goes back to Rust. A non-table answer ("allow", false) or a denial is final.
+    local event, answer = req.payload, nil
     for _, fn in ipairs(list) do
-      local out = run_with_quota(true, fn, current)
-      if out ~= nil then
-        current = out
+      local out = run_with_quota(true, fn, event)
+      if type(out) == "table" then
+        answer = answer or {}
+        for k, v in pairs(out) do
+          answer[k] = v
+          if type(event) == "table" then event[k] = v end
+        end
+        if out.action == "deny" then break end
+      elseif out ~= nil then
+        answer = out
+        break
       end
     end
-    return { handled = true, result = current }
+    return { handled = answer ~= nil, result = answer }
   elseif op == "call_tool" then
     local spec = state.tools[req.name]
     if not spec then
-      error("unknown Lua tool: " .. tostring(req.name))
+      error("unknown Lua tool: " .. tostring(req.name), 0)
     end
     local res = run_with_quota(true, spec.execute, req.arguments or {}, req.ctx or {})
     return res
@@ -508,24 +518,31 @@ local function handle_request(req)
     local target = req.harness
     local harness = state.harnesses[target]
     if not harness and req.script_path then
-      -- Standalone script file returning { run = fn } or registering itself
+      -- Standalone script file returning { run = fn } or registering one harness itself.
+      -- `req.source` is the text the host trust-checked, so the file is not read again.
+      if req.source then state.sources[req.script_path] = req.source end
+      local before = copy_table(state.harnesses)
       local ret = load_file_sandboxed(req.script_path)()
       if type(ret) == "table" and type(ret.run) == "function" then
         harness = ret
-      elseif state.harnesses[target] then
-        harness = state.harnesses[target]
       else
-        for _, h in pairs(state.harnesses) do harness = h; break end
+        for name, h in pairs(state.harnesses) do
+          if before[name] ~= h then harness = h; break end
+        end
+      end
+      state.harnesses = before
+      if not harness then
+        error(target .. " must return { run = function(ctx) ... end } or call wisp.register_harness", 0)
       end
     end
     if not harness then
-      error("unknown Lua harness: " .. tostring(target))
+      error("unknown Lua harness: " .. tostring(target), 0)
     end
     -- Custom harnesses invoke long-lived SDK calls, so skip instruction sethook here.
     local out = run_with_quota(false, harness.run, req.ctx or {})
     return out or {}
   else
-    error("unknown worker op: " .. tostring(op))
+    error("unknown worker op: " .. tostring(op), 0)
   end
 end
 

@@ -279,9 +279,29 @@ pub trait InferenceProvider: Send + Sync {
         Ok(())
     }
 
-    /// Best-effort hint to unload a previously resident model when swapping tiers on low RAM.
+    /// Ask the server to unload `model`.
+    ///
+    /// # Errors
+    /// Returns [`InferenceError`] when the server refuses or has no way to unload a model.
     async fn unload_model(&self, _model: &str) -> Result<(), InferenceError> {
-        Ok(())
+        Err(InferenceError::Backend(format!(
+            "a {} server cannot unload models",
+            self.kind()
+        )))
+    }
+
+    /// Names the server says it serves, or `None` when it has no model list.
+    ///
+    /// # Errors
+    /// Returns [`InferenceError`] when the server cannot be reached.
+    async fn served_models(&self) -> Result<Option<Vec<String>>, InferenceError> {
+        let names: Vec<String> = self
+            .discover_models()
+            .await?
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        Ok((!names.is_empty()).then_some(names))
     }
 }
 

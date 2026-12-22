@@ -73,15 +73,6 @@ impl OpenAiProvider {
             opts,
         })
     }
-
-    /// Probe the configured health endpoint for readiness.
-    pub async fn health_check(&self) -> Result<bool, InferenceError> {
-        Ok(self
-            .client
-            .get_bytes(&self.opts.health_path, Duration::from_secs(2))
-            .await
-            .is_ok())
-    }
 }
 
 #[async_trait]
@@ -92,6 +83,23 @@ impl InferenceProvider for OpenAiProvider {
 
     fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    async fn served_models(&self) -> Result<Option<Vec<String>>, InferenceError> {
+        match self
+            .client
+            .get_bytes(&self.opts.models_path, Duration::from_secs(8))
+            .await
+        {
+            Ok(body) => {
+                let parsed: OpenAiModelsResponse = serde_json::from_slice(&body)?;
+                let names: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
+                Ok((!names.is_empty()).then_some(names))
+            }
+            Err(err @ InferenceError::Http(_)) => Err(err),
+            // It answered, but not with a list.
+            Err(_) => Ok(None),
+        }
     }
 
     async fn discover_models(&self) -> Result<Vec<ModelProfile>, InferenceError> {
@@ -129,6 +137,8 @@ impl InferenceProvider for OpenAiProvider {
                 }
                 Ok(profiles)
             }
+            // Nobody answered: the server is down, whatever the config says it serves.
+            Err(err @ InferenceError::Http(_)) => Err(err),
             Err(err) => {
                 // Some OpenAI-compatible proxy gateways omit `/models`; synthesize a profile when `backend.model` is known.
                 if let Some(ref fallback) = self.opts.configured_model {
@@ -425,6 +435,41 @@ mod tests {
 
     use super::*;
     use crate::collect_stream_events;
+
+    #[tokio::test]
+    async fn only_a_server_that_answers_counts_as_found() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let opts = || OpenAiProviderOptions {
+            configured_model: Some("m".to_string()),
+            ..OpenAiProviderOptions::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let answer = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await?;
+            sock.write_all(
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+        });
+        // No `/models` page: the configured model is used.
+        let provider = OpenAiProvider::with_options(&url, opts())?;
+        let found = provider.discover_models().await?;
+        assert_eq!(found[0].name, "m");
+        answer.await??;
+        // Without a list, any name may be right.
+        assert!(provider.unload_model("m").await.is_err(), "no unload API");
+        // Nothing listens there any more: that is an error, not a model.
+        assert!(
+            OpenAiProvider::with_options(&url, opts())?
+                .discover_models()
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn strict_openai_payload_omits_llama_extensions_by_default()

@@ -39,7 +39,7 @@ pub struct IdeLockfile {
 /// Resolve and connect an active [`IdeBridge`](wisp_ide::IdeBridge) for `run_req` / `config`.
 pub async fn connect_ide_bridge(config: &WispConfig, run_req: &RunRequest) -> Option<DynIdeBridge> {
     let adapter = config.ide.adapter.trim().to_ascii_lowercase();
-    if !matches!(adapter.as_str(), "auto" | "socket" | "ide" | "nvim") {
+    if !matches!(adapter.as_str(), "auto" | "socket") {
         return None;
     }
 

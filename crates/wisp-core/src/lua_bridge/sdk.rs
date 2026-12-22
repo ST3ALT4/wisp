@@ -16,7 +16,7 @@ use wisp_proto::{
 
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
-use crate::config::parsers::{parse_after, parse_reasoning_effort};
+use crate::config::parsers::{after_from_lua, parse_reasoning_effort};
 use crate::context::budget::{
     DEFAULT_CHARS_PER_TOKEN, DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES,
     estimate_tokens_at, truncate_tool_output,
@@ -245,6 +245,8 @@ impl CoreSdkBridge {
             .get("reasoning_effort")
             .and_then(Value::as_str)
             .map(parse_reasoning_effort)
+            .transpose()
+            .map_err(LuaRuntimeError::Runtime)?
             .or(role.reasoning_effort);
 
         // Same sampling as a routed turn on this role and effort, then the call's overrides.
@@ -550,17 +552,8 @@ impl CoreSdkBridge {
             .get("child_id")
             .and_then(Value::as_str)
             .map_or_else(|| format!("role:{role_name}"), ToString::to_string);
-        let lifeline = match params.get("after").and_then(Value::as_str) {
-            None => None,
-            Some(raw) => {
-                let secs = params.get("keep_warm_secs").and_then(Value::as_u64);
-                Some(parse_after(raw, secs).ok_or_else(|| {
-                    LuaRuntimeError::Runtime(format!(
-                        "wisp.child.run: unknown after `{raw}` (use \"unload\", \"keep_warm\" or \"keep\")"
-                    ))
-                })?)
-            }
-        };
+        let lifeline = after_from_lua(&params)
+            .map_err(|e| LuaRuntimeError::Runtime(format!("wisp.child.run: {e}")))?;
         let slot = params
             .get("id_slot")
             .and_then(Value::as_i64)
@@ -678,7 +671,10 @@ impl CoreSdkBridge {
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or(&main.model);
-        let _ = main.provider.unload_model(model).await;
+        main.provider
+            .unload_model(model)
+            .await
+            .map_err(|e| LuaRuntimeError::Runtime(format!("wisp.models.unload: {e}")))?;
         Ok(serde_json::json!({ "unloaded": model }))
     }
 
@@ -708,11 +704,10 @@ impl CoreSdkBridge {
 
     fn sdk_config_get(&self) -> Value {
         serde_json::json!({
-            "profile": self.config.active_mode_name(),
-            "profile_description": self.config.active_profile_description(),
+            "machine": self.config.active_mode_name(),
+            "machine_description": self.config.active_profile_description(),
             "backend_kind": self.config.backend.kind.to_string(),
             "backend_url": self.config.active_backend_url(),
-            "after": self.config.roles.lifeline.after_name(),
             "main_model": self.roles.main().model,
             "max_num_ctx": self.profile.max_num_ctx,
             "inference_threads": self.profile.inference_threads,

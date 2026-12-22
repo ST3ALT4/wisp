@@ -15,6 +15,16 @@ pub(crate) fn cmd_undo(
     dry_run: bool,
     out: &CliOutput,
 ) -> Result<()> {
+    out.emit(&undo_session(config, session_id, force, dry_run)?)
+}
+
+/// Revert a run's file writes and return what happened, without printing.
+pub(crate) fn undo_session(
+    config: &WispConfig,
+    session_id: Option<String>,
+    force: bool,
+    dry_run: bool,
+) -> Result<UndoView> {
     let store = EventStore::open(&config.db_path)?;
     let session_id = match session_id {
         Some(id) => id,
@@ -38,7 +48,7 @@ pub(crate) fn cmd_undo(
     if !dry_run && complete {
         store.mark_undone(&session_id)?;
     }
-    out.emit(&UndoView {
+    Ok(UndoView {
         session_id,
         dry_run,
         report,

@@ -54,11 +54,6 @@ pub struct RunRequest {
     pub ide_socket: Option<String>,
     /// Explicit model override (a `models` key or a model name main's backend serves).
     pub model_override: Option<String>,
-    /// Optional reasoning effort override.
-    pub reasoning_override: Option<ReasoningEffort>,
-    /// Optional child lifeline override (`free_immediately`, `idle_ttl`, `wait_for_user`).
-    #[serde(default)]
-    pub child_lifeline: Option<ChildLifelinePolicy>,
     /// Optional custom Lua harness name or script path (`--harness`).
     #[serde(default)]
     pub harness: Option<String>,
@@ -676,16 +671,12 @@ mod tests {
             cache_hit_tokens: None,
         };
         assert_eq!(zero.decode_tok_per_sec(), 0.0);
-        assert_eq!(zero.prefill_tok_per_sec(), 0.0);
 
         let nonzero = InferenceStats {
-            prompt_tokens: 500,
-            prompt_eval_ms: 250,
             decode_tokens: 100,
             decode_ms: 2000,
             ..zero
         };
-        assert!((nonzero.prefill_tok_per_sec() - 2000.0).abs() < f64::EPSILON);
         assert!((nonzero.decode_tok_per_sec() - 50.0).abs() < f64::EPSILON);
     }
 

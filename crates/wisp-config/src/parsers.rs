@@ -2,9 +2,11 @@
 
 use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort};
 
+use serde_json::Value;
+
 use super::WispConfig;
 
-/// Parse a backend kind strictly (`llama_cpp`, `ollama`, `openai`, `mock`, and common OpenAI-compatible aliases).
+/// Parse a backend kind strictly (`llama_cpp`, `ollama`, `openai`, `mock`).
 #[must_use]
 pub fn parse_backend_kind_strict(raw: &str) -> Option<BackendKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -26,26 +28,105 @@ pub fn apply_profile_or_mode(cfg: &mut WispConfig, raw: &str) {
 #[must_use]
 pub fn parse_concurrency_gate_strict(raw: &str) -> Option<ConcurrencyGate> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "mutual_exclusion" | "mutual-exclusion" | "exclusive" => {
-            Some(ConcurrencyGate::MutualExclusion)
-        }
-        "throttled_concurrent" | "throttled-concurrent" | "throttled" => {
-            Some(ConcurrencyGate::ThrottledConcurrent)
-        }
-        "parallel_budgeted" | "parallel-budgeted" | "parallel" => {
-            Some(ConcurrencyGate::ParallelBudgeted)
-        }
+        "mutual_exclusion" => Some(ConcurrencyGate::MutualExclusion),
+        "throttled_concurrent" => Some(ConcurrencyGate::ThrottledConcurrent),
+        "parallel_budgeted" => Some(ConcurrencyGate::ParallelBudgeted),
         _ => None,
     }
 }
 
-/// Parse a reasoning effort level (`off`/`none`, `low`, `high`).
-#[must_use]
-pub fn parse_reasoning_effort(raw: &str) -> ReasoningEffort {
+/// Parse a reasoning effort level (`off`, `low`, `high`).
+///
+/// # Errors
+/// Says what is accepted.
+pub fn parse_reasoning_effort(raw: &str) -> Result<ReasoningEffort, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "off" | "none" => ReasoningEffort::Off,
-        "high" => ReasoningEffort::High,
-        _ => ReasoningEffort::Low,
+        "off" => Ok(ReasoningEffort::Off),
+        "low" => Ok(ReasoningEffort::Low),
+        "high" => Ok(ReasoningEffort::High),
+        _ => Err(format!(
+            "unknown reasoning effort `{raw}` (use \"off\", \"low\" or \"high\")"
+        )),
+    }
+}
+
+/// Default for `keep_warm_secs`.
+const DEFAULT_KEEP_WARM_SECS: u64 = 30;
+
+/// Parse `after` + `keep_warm_secs`; `keep_warm_secs` alone means `keep_warm`.
+///
+/// # Errors
+/// Says what is accepted, or that the two contradict each other.
+pub fn parse_after(
+    after: Option<&str>,
+    keep_warm_secs: Option<u64>,
+) -> Result<Option<ChildLifelinePolicy>, String> {
+    let raw = after.map(|s| s.trim().to_ascii_lowercase());
+    let policy = match (raw.as_deref(), keep_warm_secs) {
+        (None, None) => return Ok(None),
+        (_, Some(0)) => return Err("keep_warm_secs: must be at least 1".to_string()),
+        (None | Some("keep_warm"), secs) => ChildLifelinePolicy::IdleTtl {
+            secs: secs.unwrap_or(DEFAULT_KEEP_WARM_SECS),
+        },
+        (Some(a @ ("unload" | "keep")), Some(_)) => {
+            return Err(format!(
+                "keep_warm_secs: only goes with after = \"keep_warm\", not \"{a}\""
+            ));
+        }
+        (Some("unload"), None) => ChildLifelinePolicy::FreeImmediately,
+        (Some("keep"), None) => ChildLifelinePolicy::WaitForUser,
+        (Some(other), _) => {
+            return Err(format!(
+                "after: unknown `{other}` (use \"unload\" = free its RAM when done, \"keep_warm\" = \
+                 stay loaded keep_warm_secs, \"keep\" = stay loaded until released)"
+            ));
+        }
+    };
+    Ok(Some(policy))
+}
+
+/// Read `after` / `keep_warm_secs` from a table a Lua hook returned or passed to the SDK.
+///
+/// # Errors
+/// As [`parse_after`], and for values of the wrong type.
+pub fn after_from_lua(table: &Value) -> Result<Option<ChildLifelinePolicy>, String> {
+    let after = match table.get("after") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(other) => return Err(format!("after: expected a string, got {other}")),
+    };
+    let secs = match table.get("keep_warm_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| format!("keep_warm_secs: expected whole seconds, got {v}"))?,
+        ),
+    };
+    parse_after(after, secs)
+}
+
+/// A policy in the words Lua uses: `after`, and `keep_warm_secs` when it applies.
+#[must_use]
+pub const fn after_words(policy: ChildLifelinePolicy) -> (&'static str, Option<u64>) {
+    match policy {
+        ChildLifelinePolicy::FreeImmediately => ("unload", None),
+        ChildLifelinePolicy::IdleTtl { secs } => ("keep_warm", Some(secs)),
+        ChildLifelinePolicy::WaitForUser => ("keep", None),
+    }
+}
+
+/// Parse an IDE adapter name.
+///
+/// # Errors
+/// Returns the reason when `raw` is not `auto`, `socket` or `none`.
+pub fn parse_ide_adapter(raw: &str) -> Result<String, String> {
+    let adapter = raw.trim().to_ascii_lowercase();
+    if matches!(adapter.as_str(), "auto" | "socket" | "none") {
+        Ok(adapter)
+    } else {
+        Err(format!(
+            "unknown `{adapter}` (use \"auto\", \"socket\" or \"none\")"
+        ))
     }
 }
 
@@ -87,20 +168,6 @@ pub fn format_cpu_list(cpus: &[usize]) -> String {
         .map(usize::to_string)
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// Parse an `after` value: `"unload"`, `"keep_warm"` (for `keep_warm_secs`, default 30), or
-/// `"keep"`. Returns `None` for anything else.
-#[must_use]
-pub fn parse_after(raw: &str, keep_warm_secs: Option<u64>) -> Option<ChildLifelinePolicy> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "unload" => Some(ChildLifelinePolicy::FreeImmediately),
-        "keep_warm" => Some(ChildLifelinePolicy::IdleTtl {
-            secs: keep_warm_secs.unwrap_or(30).max(1),
-        }),
-        "keep" => Some(ChildLifelinePolicy::WaitForUser),
-        _ => None,
-    }
 }
 
 /// Normalize a user-provided HTTP, HTTPS, or Unix socket endpoint URL.

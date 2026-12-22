@@ -229,6 +229,7 @@ async fn ensure_warm_inner(
     target: &WarmRequest,
     decided: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), CoreError> {
+    rt.reload_if_config_changed().await?;
     let mut cfg = rt.config.read().await.clone();
     if !cfg.models.warmup {
         return Ok(());

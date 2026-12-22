@@ -217,11 +217,10 @@ impl InferenceProvider for OllamaProvider {
             "stream": false,
             "keep_alive": 0
         }))?;
-        let _ = self
-            .client
+        self.client
             .post_json_bytes(&self.opts.chat_path, &body, Duration::from_secs(5))
-            .await;
-        Ok(())
+            .await
+            .map(drop)
     }
 }
 

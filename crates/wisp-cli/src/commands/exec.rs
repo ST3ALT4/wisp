@@ -9,7 +9,10 @@ use wisp_core::config::WispConfig;
 use wisp_proto::{AgentEvent, ApprovalDecision, AskRequest, RpcMethod, RpcRequest, RunRequest};
 
 use crate::cli::PromptExecArgs;
-use crate::client::{current_cwd_string, execute_streaming_rpc, resolve_prompt_and_stdin};
+use crate::client::{
+    current_cwd_string, execute_streaming_rpc, explain_backend_error, require_user_config,
+    resolve_prompt_and_stdin,
+};
 use crate::output::CliOutput;
 use crate::ui::parse_approval_answer;
 
@@ -28,6 +31,7 @@ pub(crate) struct RunArgs {
 }
 
 pub(crate) fn cmd_ask(config: &WispConfig, opts: PromptExecArgs, out: &CliOutput) -> Result<()> {
+    let effective = require_user_config(config)?;
     let (prompt, context) = resolve_prompt_and_stdin(opts.prompt, opts.no_stdin)?;
     let cwd = current_cwd_string();
     let prompt = wisp_core::context::mentions::expand_mentions(&prompt, std::path::Path::new(&cwd));
@@ -39,9 +43,11 @@ pub(crate) fn cmd_ask(config: &WispConfig, opts: PromptExecArgs, out: &CliOutput
     };
     let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::Ask(ask_req));
     execute_and_stream(config, &req, opts.no_daemon, out)
+        .map_err(|e| explain_backend_error(&effective, e))
 }
 
 pub(crate) fn cmd_run(config: &WispConfig, opts: RunArgs, out: &CliOutput) -> Result<()> {
+    let effective = require_user_config(config)?;
     let (prompt, context) = resolve_prompt_and_stdin(opts.exec.prompt, opts.exec.no_stdin)?;
     let cwd = current_cwd_string();
     let prompt = wisp_core::context::mentions::expand_mentions(&prompt, std::path::Path::new(&cwd));
@@ -51,11 +57,13 @@ pub(crate) fn cmd_run(config: &WispConfig, opts: RunArgs, out: &CliOutput) -> Re
         cwd,
         ide_socket: opts.ide_socket.or_else(|| config.ide.socket.clone()),
         model_override: opts.exec.model,
-        reasoning_override: None,
-        child_lifeline: None,
-        harness: opts.harness,
+        // A script path is relative to here, not to wherever the daemon was started.
+        harness: opts.harness.map(|h| match std::fs::canonicalize(&h) {
+            Ok(path) if path.is_file() => path.display().to_string(),
+            _ => h,
+        }),
         auto_approve: opts.auto_approve,
-        max_steps: opts.max_steps.map_or(0, |v| v.clamp(1, 24)),
+        max_steps: opts.max_steps.unwrap_or(0),
         continue_session: opts.continue_session,
         compact: opts.compact,
         roles: opts.roles.into_iter().collect(),
@@ -67,6 +75,7 @@ pub(crate) fn cmd_run(config: &WispConfig, opts: RunArgs, out: &CliOutput) -> Re
     };
     let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::Run(run_req));
     execute_and_stream(config, &req, opts.exec.no_daemon, out)
+        .map_err(|e| explain_backend_error(&effective, e))
 }
 
 fn execute_and_stream(

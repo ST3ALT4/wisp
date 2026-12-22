@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 use wisp_ide::DynIdeBridge;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
-use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, WorksAs};
+use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, InferenceStats, WorksAs};
 
 use super::assistant::{
     ASK_ASSISTANT_TOOL, AdviceTrigger, Assistant, AssistantOutcome, AssistantTask, DELEGATE_TOOL,
@@ -17,7 +17,9 @@ use super::step::{is_main, reclaim_history, render_text_result};
 use super::verify::{
     SdkDrain, VerifyContext, apply_pre_tool_hook, call_hook_draining, verify_after_edits,
 };
-use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
+use crate::child_manager::{
+    ASSISTANT_CHILD_ID, ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager,
+};
 use crate::config::WispConfig;
 use crate::context::budget::{DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES, truncate_tool_output};
 use crate::context::prefix::PrefixManager;
@@ -73,6 +75,7 @@ where
                 &mut active_call,
                 sess.sdk_bridge.as_ref(),
                 &mut SdkDrain {
+                    session_id: input.session_id,
                     rx: &mut sess.sdk_rx,
                     emit,
                     log_events: &mut sess.log_events,
@@ -201,6 +204,7 @@ where
                         serde_json::json!({ "file": file, "hunks": hunks }),
                         sess.sdk_bridge.as_ref(),
                         &mut SdkDrain {
+                            session_id: input.session_id,
                             rx: &mut sess.sdk_rx,
                             emit,
                             log_events: &mut sess.log_events,
@@ -264,6 +268,7 @@ where
                 max_output_bytes: sess.budgeter.tool_output_cap(),
             },
             &mut SdkDrain {
+                session_id: input.session_id,
                 rx: &mut sess.sdk_rx,
                 emit,
                 log_events: &mut sess.log_events,
@@ -328,9 +333,6 @@ where
     }
     Ok(())
 }
-
-/// Child id of an assistant server started per call (`roles.assistant.after`).
-const ASSISTANT_CHILD_ID: &str = "role:assistant";
 
 /// Stands in for a diagnostics block identical to the one already in history.
 const UNCHANGED_DIAGNOSTICS: &str = "unchanged since the last check (see above)";
@@ -414,6 +416,28 @@ where
     Ok(())
 }
 
+/// An assistant that cannot start or answer must not end main's run: tell the user, and tell
+/// main to carry on without it.
+fn assistant_failed<F>(
+    input: &ToolDispatchInput<'_>,
+    err: &CoreError,
+    sess: &mut PreparedSession,
+    emit: &mut F,
+) -> Result<String, CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    let ev = AgentEvent::Notice {
+        session_id: input.session_id.to_string(),
+        text: format!("assistant failed: {err}"),
+    };
+    emit(ev.clone())?;
+    sess.log_events.push(ev);
+    Ok(format!(
+        "the assistant is unavailable ({err}); continue on your own."
+    ))
+}
+
 /// Run one assistant task (advice from a thinker, or a delegated task for a worker): check the
 /// task fits `works_as` and the call budget, lease the assistant's server, run the task, apply
 /// `after`, let `on_assistant` rewrite advice, and emit `AssistantStarted` / `AssistantDone`.
@@ -462,21 +486,24 @@ where
         Ok(lease) => lease,
         Err(e) => {
             sess.assistant = Some(assistant);
-            return Err(e);
+            let text = assistant_failed(input, &e, sess, emit)?;
+            return Ok(AssistantOutcome::skipped(text));
         }
     };
+    let mut edited_files = Vec::new();
     let result = match task {
-        AssistantTask::Advise { question, .. } => assistant
-            .advise(question, &sess.messages)
-            .await
-            .map(|(text, stats)| AssistantOutcome {
-                text,
-                edited_files: Vec::new(),
-                stats,
-                ran: true,
-            }),
+        AssistantTask::Advise { question, .. } => assistant.advise(question, &sess.messages).await,
         AssistantTask::Delegate { task, files } => {
-            run_worker_turns(input, &assistant, task, files, sess, emit).await
+            run_worker_turns(
+                input,
+                &assistant,
+                task,
+                files,
+                &mut edited_files,
+                sess,
+                emit,
+            )
+            .await
         }
     };
     let failed = result.is_err() && !assistant.keep_on_error();
@@ -484,9 +511,20 @@ where
     if let Some(policy) = lease {
         release_assistant_server(input, policy, failed, sess, emit).await?;
     }
-    let mut outcome = result?;
+    // What a worker edited before it failed still counts: main has to verify it.
+    let (text, stats, ran) = match result {
+        Ok((text, stats)) => (text, stats, true),
+        Err(e) => (assistant_failed(input, &e, sess, emit)?, None, false),
+    };
+    let mut outcome = AssistantOutcome {
+        text,
+        edited_files,
+        stats,
+        ran,
+    };
 
-    if let AssistantTask::Advise { question, .. } = task
+    if outcome.ran
+        && let AssistantTask::Advise { question, .. } = task
         && let Some(worker) = input.lua_worker
         && worker.has_hook(HookEvent::OnAssistant)
         && let Ok(Some(patch)) = call_hook_draining(
@@ -501,6 +539,7 @@ where
             }),
             sess.sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id: input.session_id,
                 rx: &mut sess.sdk_rx,
                 emit,
                 log_events: &mut sess.log_events,
@@ -533,9 +572,10 @@ async fn run_worker_turns<F>(
     worker: &Assistant,
     task: &str,
     files: &[String],
+    edited_files: &mut Vec<String>,
     sess: &mut PreparedSession,
     emit: &mut F,
-) -> Result<AssistantOutcome, CoreError>
+) -> Result<(String, Option<InferenceStats>), CoreError>
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
@@ -567,7 +607,6 @@ where
         ChatMessage::system(Assistant::worker_system_prompt(sess.prefix.system_prompt())),
         ChatMessage::user(brief),
     ];
-    let mut edited_files: Vec<String> = Vec::new();
     let mut stats = None;
     let mut final_text = None;
     let gate = worker.gate();
@@ -626,6 +665,7 @@ where
                     &mut call,
                     sess.sdk_bridge.as_ref(),
                     &mut SdkDrain {
+                        session_id: input.session_id,
                         rx: &mut sess.sdk_rx,
                         emit,
                         log_events: &mut sess.log_events,
@@ -662,6 +702,7 @@ where
                         serde_json::json!({ "file": file, "hunks": hunks }),
                         sess.sdk_bridge.as_ref(),
                         &mut SdkDrain {
+                            session_id: input.session_id,
                             rx: &mut sess.sdk_rx,
                             emit,
                             log_events: &mut sess.log_events,
@@ -707,10 +748,5 @@ where
         text.push_str("\n\nFiles changed: ");
         text.push_str(&edited_files.join(", "));
     }
-    Ok(AssistantOutcome {
-        text,
-        edited_files,
-        stats,
-        ran: true,
-    })
+    Ok((text, stats))
 }

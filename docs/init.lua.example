@@ -9,8 +9,9 @@ wisp.setup({
   --   "daily_driver": desktop/laptop default — keeps a core and some RAM free, models use <= 65% RAM.
   --   "max":          dedicated inference box — uses every core, models use <= 80% RAM.
   --   "eco":          battery & quiet — keeps up to 2 cores free, <= 55% RAM, ctx <= 4096.
-  machine = "daily_driver",
-  -- machine = { preset = "daily_driver", reserve_cores = 1, keep_free_ram_mib = 4096, idle_unload_secs = 1800 },
+  -- idle_unload_secs stops model servers after that many idle seconds (0 = never).
+  machine = { preset = "daily_driver", idle_unload_secs = 1800 },
+  -- machine = { preset = "daily_driver", reserve_cores = 1, keep_free_ram_mib = 4096, max_ram_pct = 60 },
 
   -- 1. Where models live (required: wisp needs at least one model).
   --    `dirs`: every *.gguf in these folders becomes a model named after its file; wisp runs it.

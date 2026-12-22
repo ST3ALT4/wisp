@@ -19,7 +19,10 @@ use wisp_core::daemon::call_unix_stream_sync_replying;
 use wisp_proto::{AgentEvent, RpcMethod, RpcPayload, RpcRequest, RunRequest, WorksAs};
 
 use super::exec::{ask_on_tty, can_prompt, render_rpc_event};
-use crate::client::{connect_or_spawn_sync, current_cwd_string, execute_streaming_rpc};
+use crate::client::{
+    connect_or_spawn_sync, current_cwd_string, execute_streaming_rpc, explain_backend_error,
+    require_user_config,
+};
 use crate::output::CliOutput;
 
 /// Options for `wisp chat`.
@@ -33,25 +36,70 @@ pub(crate) struct ChatArgs {
 
 /// What carries over from one message to the next.
 #[derive(Debug, Default, PartialEq)]
-struct ChatState {
+pub(super) struct ChatState {
     /// Session the next message continues (`None` = a fresh chat).
-    session: Option<String>,
+    pub(super) session: Option<String>,
     /// Role → model overrides chosen with `/model`.
-    roles: BTreeMap<String, String>,
+    pub(super) roles: BTreeMap<String, String>,
     /// Fold the chat into a summary on the next message (after a model switch).
-    compact_next: bool,
+    pub(super) compact_next: bool,
     /// Assistant mode chosen with `/assistant`.
-    assistant: Option<WorksAs>,
+    pub(super) assistant: Option<WorksAs>,
     /// Plan mode: no edits, only `tools.allow_commands` run.
-    read_only: bool,
+    pub(super) read_only: bool,
 }
 
 /// Result of a `/command`.
 #[derive(Debug, PartialEq)]
-enum CommandOutcome {
+pub(super) enum CommandOutcome {
     Exit,
     Undo,
     Message(String),
+}
+
+impl ChatState {
+    /// Build the `run` request that sends `message` as the next turn of this chat.
+    pub(super) fn turn_request(
+        &self,
+        config: &WispConfig,
+        message: &str,
+        auto_approve: bool,
+        max_steps: Option<u32>,
+        interactive_approval: bool,
+    ) -> RpcRequest {
+        let cwd = current_cwd_string();
+        let prompt =
+            wisp_core::context::mentions::expand_mentions(message, std::path::Path::new(&cwd));
+        RpcRequest::new(
+            Uuid::new_v4().to_string(),
+            RpcMethod::Run(RunRequest {
+                prompt,
+                cwd,
+                ide_socket: config.ide.socket.clone(),
+                auto_approve,
+                max_steps: max_steps.unwrap_or(0),
+                continue_session: self.session.clone(),
+                compact: self.compact_next && self.session.is_some(),
+                roles: self.roles.clone(),
+                assistant_works_as: self.assistant,
+                read_only: self.read_only,
+                interactive_approval,
+                ..RunRequest::default()
+            }),
+        )
+    }
+
+    /// Carry the chat over after a turn. Even an interrupted or failed run saved its chat
+    /// under the id it `started` with.
+    pub(super) fn finish_turn(&mut self, started: Option<String>, result: &Result<RpcPayload>) {
+        if started.is_some() {
+            self.session = started;
+            self.compact_next = false;
+        }
+        if let Ok(RpcPayload::RunDone { session_id, .. }) = result {
+            self.session = Some(session_id.clone());
+        }
+    }
 }
 
 const HELP: &str = "\
@@ -65,7 +113,7 @@ const HELP: &str = "\
 End a line with \\ to continue the message on the next line. @path attaches a file.";
 
 /// Apply a `/command` to the chat state.
-fn handle_command(line: &str, state: &mut ChatState) -> CommandOutcome {
+pub(super) fn handle_command(line: &str, state: &mut ChatState) -> CommandOutcome {
     let mut parts = line.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or_default();
     let arg = parts.next().unwrap_or_default().trim();
@@ -189,6 +237,7 @@ pub(crate) fn cmd_chat(config: &WispConfig, args: ChatArgs, out: &CliOutput) -> 
     if !io::stdin().is_terminal() {
         bail!("wisp chat needs a terminal; use `wisp run` for scripts and pipes");
     }
+    let effective = require_user_config(config)?;
     let interrupt = Interrupt::install();
     let mut state = ChatState {
         session: args.continue_session.clone(),
@@ -230,7 +279,9 @@ pub(crate) fn cmd_chat(config: &WispConfig, args: ChatArgs, out: &CliOutput) -> 
             }
             continue;
         }
-        run_turn(config, &args, &mut state, message, &interrupt, out);
+        run_turn(
+            config, &effective, &args, &mut state, message, &interrupt, out,
+        );
     }
 }
 
@@ -277,30 +328,19 @@ fn read_message(
 /// Send one message as a `run` continuing the chat, streaming the reply.
 fn run_turn(
     config: &WispConfig,
+    effective: &WispConfig,
     args: &ChatArgs,
     state: &mut ChatState,
     message: &str,
     interrupt: &Interrupt,
     out: &CliOutput,
 ) {
-    let cwd = current_cwd_string();
-    let prompt = wisp_core::context::mentions::expand_mentions(message, std::path::Path::new(&cwd));
-    let req = RpcRequest::new(
-        Uuid::new_v4().to_string(),
-        RpcMethod::Run(RunRequest {
-            prompt,
-            cwd,
-            ide_socket: config.ide.socket.clone(),
-            auto_approve: args.auto_approve,
-            max_steps: args.max_steps.map_or(0, |v| v.clamp(1, 24)),
-            continue_session: state.session.clone(),
-            compact: state.compact_next && state.session.is_some(),
-            roles: state.roles.clone(),
-            assistant_works_as: state.assistant,
-            read_only: state.read_only,
-            interactive_approval: !args.auto_approve && can_prompt(),
-            ..RunRequest::default()
-        }),
+    let req = state.turn_request(
+        config,
+        message,
+        args.auto_approve,
+        args.max_steps,
+        !args.auto_approve && can_prompt(),
     );
 
     let mut stdout = io::stdout();
@@ -341,16 +381,11 @@ fn run_turn(
     if mid_line {
         let _ = writeln!(stdout);
     }
-    // The run (even an interrupted or failed one) saved its chat under the started id.
-    if started.is_some() {
-        state.session = started;
-        state.compact_next = false;
-    }
+    state.finish_turn(started, &result);
     match result {
-        Ok(RpcPayload::RunDone { session_id, .. }) => state.session = Some(session_id),
         Ok(_) => {}
         Err(_) if interrupted => eprintln!("interrupted; the chat continues from what was said"),
-        Err(e) => eprintln!("error: {e}"),
+        Err(e) => eprintln!("error: {}", explain_backend_error(effective, e)),
     }
 }
 

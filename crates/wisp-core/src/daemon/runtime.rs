@@ -11,7 +11,7 @@ use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{BackendKind, DaemonStatus, DoctorReport, ModelProfile, PROTOCOL_VERSION};
 
 use crate::build_provider;
-use crate::child_manager::ChildLifecycleManager;
+use crate::child_manager::{ASSISTANT_CHILD_ID, ChildLifecycleManager};
 use crate::config::WispConfig;
 use crate::error::CoreError;
 use crate::inference::InferenceProvider;
@@ -132,6 +132,24 @@ impl DaemonRuntime {
         &self.child_manager
     }
 
+    /// Reload everything when `init.lua` (or a module next to it) changed on disk, so a run never
+    /// mixes new settings with connections built from the old ones.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] when the changed config is broken.
+    pub(super) async fn reload_if_config_changed(&self) -> Result<(), CoreError> {
+        let changed = self
+            .lua_worker
+            .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?
+            .1;
+        if changed {
+            tracing::info!("init.lua changed; reloading");
+            self.reload_lua().await?;
+        }
+        Ok(())
+    }
+
     /// Load or hot-reload Lua scripts and environment configuration, clearing caches and updating providers.
     pub async fn reload_lua(&self) -> Result<(usize, usize, Vec<String>), CoreError> {
         let prev = self.config.read().await.clone();
@@ -180,6 +198,8 @@ impl DaemonRuntime {
                 .await;
         }
         if backend_launch_changed {
+            // Wait for in-flight runs instead of stopping a server under them.
+            let _exclusive = self.swap_lock.write().await;
             self.stop_managed_primary().await;
             self.warm.lost("config reload restarted the servers");
             self.ensure_primary_backend_started().await;
@@ -274,6 +294,10 @@ impl DaemonRuntime {
         let slot = if switch.role == "main" {
             &self.managed_primary
         } else {
+            // Runs are excluded here, so a server kept from earlier calls is free to go.
+            self.child_manager
+                .release_child(Some(ASSISTANT_CHILD_ID), "model_switched")
+                .await;
             &self.managed_assistant
         };
         let from = switch.from.as_str();
@@ -339,7 +363,7 @@ impl DaemonRuntime {
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Stop the managed model servers once nothing has run for `resources.idle_unload_secs`.
+    /// Stop the managed model servers once nothing has run for `machine.idle_unload_secs`.
     ///
     /// Called by the watchdog. A run holds `swap_lock` shared for its whole length, so a held
     /// lock means work is in flight: that refreshes the idle clock instead of unloading.
@@ -577,9 +601,7 @@ pub fn current_process_rss_mib() -> f64 {
     }
 
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let Ok(mut sys) = System::new() else {
-        return 0.0;
-    };
+    let mut sys = System::new();
     let pid = Pid::from_u32(std::process::id());
     sys.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
@@ -723,6 +745,34 @@ mod tests {
             .await?;
         drop(guard);
         assert_eq!(switches[0].from, "");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn main_is_started_on_demand_without_preload() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (rt, mut cfg) = runtime(&dir)?;
+        let mut managed = endpoint(4, "local");
+        managed.exec.cmd = Some("/nonexistent/wisp-test-server".to_string());
+        assert!(!managed.exec.auto_start && !managed.llama.auto_start);
+        cfg.model_endpoints
+            .insert("local".to_string(), managed.clone());
+        cfg.backend = managed;
+        cfg.role_keys.main = Some("local".to_string());
+
+        let main = [("main", "local".to_string())];
+        let Err(err) = rt.ensure_role_models(&cfg, &main).await else {
+            return Err("the server was never started".into());
+        };
+        assert!(err.to_string().contains("cannot start"), "{err}");
+
+        // A server that is already running is left alone.
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()?;
+        *rt.managed_primary.lock().await = Some(ManagedServer::from_child(child));
+        assert!(rt.ensure_role_models(&cfg, &main).await?.1.is_empty());
         Ok(())
     }
 
