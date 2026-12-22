@@ -37,6 +37,7 @@ pub(crate) trait Renderable {
 pub(crate) enum StatusTone {
     Ok,
     Warn,
+    Error,
     Muted,
 }
 
@@ -324,7 +325,6 @@ pub(crate) struct ConfigShowReport {
     pub(crate) auto_approve: bool,
     pub(crate) compaction_trigger_tokens: Option<u32>,
     pub(crate) default_harness: Option<String>,
-    pub(crate) child_lifeline: String,
     pub(crate) tools_max: Option<usize>,
     pub(crate) tools_enabled: Option<Vec<String>>,
     pub(crate) tools_disabled: Vec<String>,
@@ -436,6 +436,66 @@ impl Renderable for TrustReport {
                 ("SHA-256", self.sha256.clone()),
             ],
         )
+    }
+}
+
+/// Report emitted by `wisp config check`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigCheckReport {
+    /// Whether every checked file is valid.
+    pub(crate) ok: bool,
+    pub(crate) files: Vec<ConfigFileCheck>,
+}
+
+/// Result for one file of `wisp config check`.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigFileCheck {
+    pub(crate) file: String,
+    /// Why wisp cannot use the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+    /// `models` key that `main` runs on.
+    pub(crate) main: Option<String>,
+    /// Things that will stop it from working on this machine.
+    pub(crate) warnings: Vec<String>,
+    /// Settings with consequences the user should agree to before installing the file.
+    pub(crate) review: Vec<String>,
+}
+
+impl ConfigFileCheck {
+    pub(crate) fn rejected(file: String, err: &anyhow::Error) -> Self {
+        Self {
+            file,
+            error: Some(format!("{err:#}")),
+            main: None,
+            warnings: Vec::new(),
+            review: Vec::new(),
+        }
+    }
+}
+
+impl Renderable for ConfigCheckReport {
+    fn render_human(&self, ui: &UiContext) -> String {
+        let blocks: Vec<String> = self
+            .files
+            .iter()
+            .map(|f| {
+                let (tone, headline) = if f.error.is_some() {
+                    (StatusTone::Error, "config was rejected")
+                } else if f.warnings.is_empty() {
+                    (StatusTone::Ok, "config is valid")
+                } else {
+                    (StatusTone::Warn, "config is valid")
+                };
+                let mut rows = vec![("File", f.file.clone())];
+                rows.extend(f.error.iter().map(|e| ("Error", e.clone())));
+                rows.extend(f.main.iter().map(|m| ("Main", m.clone())));
+                rows.extend(f.warnings.iter().map(|w| ("Warning", w.clone())));
+                rows.extend(f.review.iter().map(|r| ("Review", r.clone())));
+                ui.render_action_block(tone, headline, &rows)
+            })
+            .collect();
+        blocks.join("\n\n")
     }
 }
 

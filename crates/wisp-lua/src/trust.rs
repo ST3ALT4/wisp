@@ -37,6 +37,7 @@ impl TrustRegistry {
     }
 
     /// Verify that `script_path` matches a trusted digest, returning `UntrustedWorkspaceScript` if not.
+    #[cfg(test)]
     pub fn verify_trusted(&self, script_path: &Path) -> Result<(), LuaRuntimeError> {
         self.read_trusted(script_path).map(drop)
     }

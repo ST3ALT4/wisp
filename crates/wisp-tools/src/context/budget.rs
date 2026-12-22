@@ -432,12 +432,8 @@ pub fn apply_compaction(
 /// exit codes, open problems, earlier requests and the agent's latest notes. An earlier
 /// compaction summary inside `middle` is merged rather than repeated (see
 /// [`super::digest::WorkDigest`]).
-#[must_use]
-pub fn deterministic_digest(middle: &[ChatMessage]) -> String {
-    work_digest(middle).render()
-}
-
-/// The structured digest of `middle`, for callers that add notes before rendering.
+///
+/// Returned unrendered, so callers can add notes first.
 #[must_use]
 pub fn work_digest(middle: &[ChatMessage]) -> super::digest::WorkDigest {
     super::digest::WorkDigest::from_messages(middle, summary_body, is_plain_prompt)
@@ -609,7 +605,7 @@ mod tests {
         msgs.push(ChatMessage::assistant("", None, vec![call("f")]));
         msgs.push(ChatMessage::tool("f", "out f"));
         let (_, middle, _) = split_for_compaction(&msgs, 2).ok_or("expected a split")?;
-        assert!(deterministic_digest(middle).contains("- digest"));
+        assert!(work_digest(middle).render().contains("- digest"));
         apply_compaction(&mut msgs, "- digest 2", 2);
         assert!(msgs[1].content.contains("second line of detail"));
         Ok(())

@@ -1,7 +1,6 @@
 //! Structured error type for `wisp-inference`.
 
 use thiserror::Error;
-use wisp_proto::ProtoError;
 
 /// Error returned by inference providers and the managed backend lifecycle.
 #[derive(Debug, Error)]
@@ -21,10 +20,6 @@ pub enum InferenceError {
     /// Internal synchronization lock or bounded channel closed unexpectedly.
     #[error("internal channel or lock error: {0}")]
     Internal(String),
-
-    /// Wire protocol serialization or framing error.
-    #[error("protocol error: {0}")]
-    Protocol(#[from] ProtoError),
 
     /// JSON encoding/decoding error.
     #[error("json error: {0}")]

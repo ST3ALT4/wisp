@@ -152,7 +152,7 @@ where
         session_id: session_id.to_string(),
         role: MAIN_ROLE.to_string(),
         model: roles.main().model.clone(),
-        reasoning: run_req.reasoning_override.unwrap_or(ReasoningEffort::Low),
+        reasoning: ReasoningEffort::Low,
         reason: format!("custom Lua harness '{harness_name}'"),
     };
     emit(ev_del.clone())?;
@@ -177,15 +177,26 @@ where
     )
     .await?;
 
+    // Show the returned text, unless it is what `wisp.infer` or `wisp.emit` just streamed.
+    let streamed: String = log_events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TokenDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
     if let Some(text) = out.get("text").and_then(Value::as_str)
-        && !text.is_empty()
-        && !log_events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::TokenDelta { .. }))
+        && !text.trim().is_empty()
+        && !streamed.trim_end().ends_with(text.trim())
     {
+        let gap = if streamed.is_empty() || streamed.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
         let ev = AgentEvent::TokenDelta {
             session_id: session_id.to_string(),
-            text: text.to_string(),
+            text: format!("{gap}{text}"),
         };
         emit(ev.clone())?;
         log_events.push(ev);

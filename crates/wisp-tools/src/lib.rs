@@ -16,7 +16,7 @@ use wisp_ide::IdeBridge;
 use wisp_proto::{AdaptiveProfile, ConcurrencyGate};
 
 pub use schemas::{tool_schemas, tool_schemas_filtered};
-pub use shell::run_bounded_shell;
+pub use shell::{MAX_COMMAND_TIMEOUT_SECS, run_bounded_shell};
 
 use crate::context::budget::{
     DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, truncate_tool_output,
@@ -533,7 +533,7 @@ mod tests {
             None,
             ToolPolicy {
                 allow_commands: vec!["echo ok*".to_string()],
-                deny_commands: vec!["rm *".to_string(), "*git push*".to_string()],
+                deny_commands: vec!["rm *".to_string(), "git push*".to_string()],
                 ..ToolPolicy::default()
             },
         )
@@ -559,8 +559,16 @@ mod tests {
             "{}",
             out.output
         );
-        let out = auto.execute(&cmd("cd x && git push origin"), None).await;
-        assert!(out.output.contains("denied pattern"), "{}", out.output);
+        // A denied command is found inside a chain, a pipe or a subshell too.
+        for chained in [
+            "cd x && git push origin",
+            "true; git push",
+            "(cd x\ngit push)",
+            "echo $(git push)",
+        ] {
+            let out = auto.execute(&cmd(chained), None).await;
+            assert!(out.output.contains("denied pattern"), "{}", out.output);
+        }
 
         // Allow-listed commands run without any approver or IDE.
         let asking = ruled_executor(dir.path(), false, false);
@@ -733,6 +741,31 @@ mod tests {
             )
             .await;
         assert!(lsp.output.contains("unavailable"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn find_files_does_not_follow_symlinked_directories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let outside = TempDir::new()?;
+        fs::write(outside.path().join("secret.txt"), "x\n")?;
+        fs::write(dir.path().join("a.txt"), "x\n")?;
+        std::os::unix::fs::symlink(".", dir.path().join("loop"))?;
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out"))?;
+        let exec = ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            ConcurrencyGate::MutualExclusion,
+            true,
+        );
+        let found = exec.execute(&call("find_files", "{}"), None).await;
+        assert_eq!(found.output, "a.txt");
+        let none = exec
+            .execute(&call("grep_search", r#"{"pattern":"zzz_none"}"#), None)
+            .await;
+        assert!(none.summary.contains("0 hits"), "{}", none.summary);
         Ok(())
     }
 }

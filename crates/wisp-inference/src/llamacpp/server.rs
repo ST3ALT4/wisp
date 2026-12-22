@@ -203,6 +203,14 @@ pub struct ManagedServer {
 }
 
 impl ManagedServer {
+    /// Track an already spawned process (tests of the daemon's server lifecycle).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_child(child: Child) -> Self {
+        let pid = child.id();
+        Self { child, pid }
+    }
+
     /// Whether the process is still running.
     pub fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -708,6 +716,23 @@ mod tests {
         cfg.host = "/run/wisp-small.sock".to_string();
         cfg.cache_reuse = 256;
         cfg
+    }
+
+    #[tokio::test]
+    async fn a_server_that_exits_early_says_why() -> Result<(), Box<dyn std::error::Error>> {
+        let mut backend = BackendConfig::primary_default();
+        backend.exec.cmd = Some("sh".to_string());
+        backend.exec.args = vec![
+            "-c".to_string(),
+            "echo 'error loading model: bad magic' >&2; exit 3".to_string(),
+        ];
+        backend.url = Some("http://127.0.0.1:1".to_string());
+        let err = match start_managed_server(&WispConfig::baseline(), &backend).await {
+            Ok(_) => return Err("it cannot start".into()),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("bad magic"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! Synchronous and asynchronous Unix Domain Socket NDJSON client/server framing helpers.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
 
 use futures_util::{SinkExt, StreamExt};
@@ -42,7 +42,8 @@ where
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader
+        let n = (&mut reader)
+            .take(MAX_RPC_LINE_BYTES as u64 + 1)
             .read_line(&mut line)
             .map_err(|e| CoreError::DaemonUnavailable(e.to_string()))?;
         if n == 0 {
@@ -65,8 +66,8 @@ where
                 }
             }
             RpcResponse::Result { payload, .. } => return Ok(payload),
-            RpcResponse::Error { code, message, .. } => {
-                return Err(CoreError::Inference(format!("{code}: {message}")));
+            RpcResponse::Error { message, .. } => {
+                return Err(CoreError::Remote(message));
             }
         }
     }
@@ -84,6 +85,7 @@ fn write_line_sync(stream: &mut StdUnixStream, line: &str) -> Result<(), CoreErr
 }
 
 /// Send one RPC request over an existing async `UnixStream`, forwarding streaming events to `on_event`.
+#[cfg(test)]
 pub async fn call_unix_stream<F>(
     stream: UnixStream,
     request: &RpcRequest,
@@ -95,7 +97,7 @@ where
     call_unix_stream_replying(stream, request, |ev| on_event(ev).map(|()| None)).await
 }
 
-/// Like [`call_unix_stream`], but `on_event` may return a reply that is written back on the
+/// Send one RPC request over an async `UnixStream`. `on_event` may return a reply that is written back on the
 /// same connection (used for [`RpcMethod::ApprovalReply`]).
 pub async fn call_unix_stream_replying<F>(
     stream: UnixStream,
@@ -126,8 +128,8 @@ where
                 }
             }
             RpcResponse::Result { payload, .. } => return Ok(payload),
-            RpcResponse::Error { code, message, .. } => {
-                return Err(CoreError::Inference(format!("{code}: {message}")));
+            RpcResponse::Error { message, .. } => {
+                return Err(CoreError::Remote(message));
             }
         }
     }

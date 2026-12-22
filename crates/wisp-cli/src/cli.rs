@@ -16,8 +16,32 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) json: bool,
 
+    /// Open the full-screen terminal UI.
+    #[arg(short = 't', long)]
+    pub(crate) tui: bool,
+
+    #[command(flatten)]
+    pub(crate) tui_args: TuiArgs,
+
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
+}
+
+/// Options for `wisp -t`, with the same meaning as in `wisp chat`.
+#[derive(Debug, Default, Args)]
+pub(crate) struct TuiArgs {
+    /// With -t: pick up the chat of this session.
+    #[arg(long = "continue", value_name = "SESSION_ID", requires = "tui")]
+    pub(crate) continue_session: Option<String>,
+    /// With -t: start in plan mode (toggle with /plan).
+    #[arg(long, requires = "tui", conflicts_with = "auto_approve")]
+    pub(crate) plan: bool,
+    /// With -t: apply every edit and run every shell command without asking.
+    #[arg(long, requires = "tui")]
+    pub(crate) auto_approve: bool,
+    /// With -t: stop each reply after this many agent steps (1-24).
+    #[arg(long, requires = "tui", value_parser = max_steps_parser())]
+    pub(crate) max_steps: Option<u32>,
 }
 
 /// Top-level `wisp` subcommands.
@@ -38,11 +62,11 @@ pub(crate) enum Commands {
         /// Connect to an editor over this Unix socket.
         #[arg(long)]
         ide_socket: Option<String>,
-        /// Apply every edit and run every shell command without asking (no command filtering).
+        /// Apply every edit and run every shell command without asking (`tools.deny_commands` still refuses).
         #[arg(long)]
         auto_approve: bool,
         /// Stop after this many agent steps (1-24).
-        #[arg(long)]
+        #[arg(long, value_parser = max_steps_parser())]
         max_steps: Option<u32>,
         /// Continue the chat of this session (its id is in `session_started` / `wisp sessions`).
         #[arg(long = "continue", value_name = "SESSION_ID")]
@@ -67,7 +91,7 @@ pub(crate) enum Commands {
         #[arg(long)]
         auto_approve: bool,
         /// Stop each reply after this many agent steps (1-24).
-        #[arg(long)]
+        #[arg(long, value_parser = max_steps_parser())]
         max_steps: Option<u32>,
         /// Run in-process without the daemon (Ctrl-C then quits instead of stopping a reply).
         #[arg(long)]
@@ -194,6 +218,14 @@ pub(crate) enum ConfigAction {
     Show,
     /// Print config, session, and socket paths.
     Path,
+    /// Print a prompt that lets your own cloud AI write init.lua (nothing is sent).
+    Prompt,
+    /// Validate the config, or one init.lua before installing it.
+    Check {
+        /// File to check, or `-` for stdin (default: this project's .wisp/init.lua and the
+        /// installed init.lua, whichever exist).
+        file: Option<PathBuf>,
+    },
 }
 
 /// Subcommands for `wisp server`.
@@ -254,6 +286,11 @@ pub(crate) enum SessionsAction {
 fn parse_works_as(raw: &str) -> Result<wisp_proto::WorksAs, String> {
     wisp_proto::WorksAs::parse(raw)
         .ok_or_else(|| format!("expected thinker or worker, got `{raw}`"))
+}
+
+/// `--max-steps`: 1 to [`MAX_RUN_STEPS`](wisp_core::config::MAX_RUN_STEPS).
+fn max_steps_parser() -> clap::builder::RangedI64ValueParser<u32> {
+    clap::value_parser!(u32).range(1..=i64::from(wisp_core::config::MAX_RUN_STEPS))
 }
 
 /// Parse `--role main=<model>` / `--role assistant=<model>`.
@@ -356,6 +393,13 @@ mod tests {
             assert_eq!(got, expected);
         }
 
+        let tui = Cli::try_parse_from(["wisp", "-t", "--plan", "--continue", "s1"])?;
+        assert!(tui.tui && tui.tui_args.plan && tui.command.is_none());
+        assert_eq!(tui.tui_args.continue_session.as_deref(), Some("s1"));
+        assert!(Cli::try_parse_from(["wisp", "--plan"]).is_err());
+        let run_plan = Cli::try_parse_from(["wisp", "run", "--plan", "x"])?;
+        assert!(!run_plan.tui && !run_plan.tui_args.plan);
+
         // Flags used by wisp.nvim keep working.
         let nvim_run = Cli::try_parse_from([
             "wisp",
@@ -388,6 +432,8 @@ mod tests {
             vec!["wisp", "run", "--reasoning", "high", "x"],
             vec!["wisp", "ask", "--tier", "fast", "x"],
             vec!["wisp", "server-cmd"],
+            vec!["wisp", "run", "--max-steps", "99", "x"],
+            vec!["wisp", "run", "--role", "advisor=x", "y"],
         ] {
             assert!(
                 Cli::try_parse_from(removed.clone()).is_err(),

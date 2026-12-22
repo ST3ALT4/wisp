@@ -109,7 +109,7 @@ impl TokenBudget {
 /// Hardware- and model-adaptive execution profile computed by `wisp`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdaptiveProfile {
-    /// Optimal thread count passed to the primary `Think` CPU inference backend.
+    /// Optimal thread count passed to the main model server.
     pub inference_threads: usize,
     /// Thread count for `placement = "side"` model servers.
     #[serde(default)]

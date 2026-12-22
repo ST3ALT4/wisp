@@ -13,7 +13,7 @@ use wisp_proto::{
 };
 
 use crate::config::WispConfig;
-use crate::config::parsers::{parse_after, parse_reasoning_effort};
+use crate::config::parsers::{after_from_lua, parse_reasoning_effort};
 use crate::context::budget::{DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES, truncate_tool_output};
 use crate::context::prefix::DynamicSuffixContext;
 use crate::error::CoreError;
@@ -27,6 +27,24 @@ pub(super) struct SdkDrain<'a, F> {
     pub rx: &'a mut mpsc::Receiver<AgentEvent>,
     pub emit: &'a mut F,
     pub log_events: &'a mut Vec<AgentEvent>,
+    pub session_id: &'a str,
+}
+
+impl<F> SdkDrain<'_, F>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    /// Tell the user something went wrong in their Lua without ending the run.
+    pub fn notice(&mut self, text: String) {
+        let ev = AgentEvent::Notice {
+            session_id: self.session_id.to_string(),
+            text,
+        };
+        // A client that went away is noticed at the next event that matters.
+        if (self.emit)(ev.clone()).is_ok() {
+            self.log_events.push(ev);
+        }
+    }
 }
 
 /// Turn metadata passed to the Lua `on_route` hook.
@@ -69,6 +87,8 @@ pub(super) struct VerifyOutcome {
     pub consult_question: Option<String>,
 }
 
+/// Run a hook while forwarding the events it emits. A hook that fails is reported to the user
+/// here, so callers can carry on as if it had no answer.
 pub(super) async fn call_hook_draining<F>(
     worker: &LuaWorker,
     event: HookEvent,
@@ -79,13 +99,17 @@ pub(super) async fn call_hook_draining<F>(
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
-    drain_sdk_events(
+    let res = drain_sdk_events(
         worker.call_hook(event, payload, sdk),
         drain.rx,
         drain.emit,
         drain.log_events,
     )
-    .await
+    .await;
+    if let Err(ref e) = res {
+        drain.notice(format!("Lua hook {} failed: {e}", event.as_str()));
+    }
+    res
 }
 
 /// Let Lua's `on_route` pick the turn's role, model, effort, sampling, and `after` policy.
@@ -128,15 +152,19 @@ where
     let effort = patch
         .get("reasoning_effort")
         .and_then(Value::as_str)
-        .map(parse_reasoning_effort);
+        .and_then(|raw| {
+            parse_reasoning_effort(raw)
+                .map_err(|e| drain.notice(format!("on_route: {e}; ignored")))
+                .ok()
+        });
     if let Some(name) = patch.get("role").and_then(Value::as_str) {
         match roles.get(name) {
             Some(role) => *assignment = roles.assign(role, effort, input.repair_attempt),
-            None => tracing::warn!(
-                role = name,
-                "on_route picked an unknown role; staying on {}",
+            None => drain.notice(format!(
+                "on_route: no role `{name}` (have: {}); staying on {}",
+                roles.names().join(", "),
                 assignment.role
-            ),
+            )),
         }
     }
     if let Some(model) = patch.get("model").and_then(Value::as_str) {
@@ -150,11 +178,14 @@ where
     if let Some(samp) = patch.get("sampling") {
         match serde_json::from_value::<wisp_lua::LuaSamplingOverrides>(samp.clone()) {
             Ok(ov) => ov.apply_to(&mut assignment.sampling),
-            Err(e) => tracing::warn!("on_route returned invalid sampling, ignoring it: {e}"),
+            Err(e) => drain.notice(format!("on_route: invalid sampling, ignored: {e}")),
         }
     }
 
-    hook_after(&patch, "on_route")
+    after_from_lua(&patch).unwrap_or_else(|e| {
+        drain.notice(format!("on_route: {e}; ignored"));
+        None
+    })
 }
 
 pub(super) async fn apply_pre_tool_hook<F>(
@@ -168,7 +199,7 @@ where
 {
     let parsed_args: Value = serde_json::from_str(&call.arguments)
         .unwrap_or_else(|_| Value::String(call.arguments.clone()));
-    let Ok(Some(decision)) = call_hook_draining(
+    let answer = call_hook_draining(
         worker,
         HookEvent::PreToolCall,
         serde_json::json!({
@@ -179,9 +210,12 @@ where
         sdk,
         drain,
     )
-    .await
-    else {
-        return None;
+    .await;
+    let decision = match answer {
+        Ok(Some(decision)) => decision,
+        Ok(None) => return None,
+        // The hook may be there to block this very call, so a broken one must not let it through.
+        Err(e) => return Some(format!("the pre_tool_call hook failed: {e}")),
     };
 
     match decision.get("action").and_then(Value::as_str) {
@@ -385,18 +419,4 @@ pub(super) fn build_suffix(
         editor_snapshot,
         diagnostics,
     }
-}
-
-/// Read `{ after, keep_warm_secs }` from a hook's return value; an unknown `after` is ignored
-/// with a warning, like other invalid hook fields.
-pub(super) fn hook_after(patch: &Value, hook: &str) -> Option<wisp_proto::ChildLifelinePolicy> {
-    let raw = patch.get("after").and_then(Value::as_str)?;
-    let secs = patch.get("keep_warm_secs").and_then(Value::as_u64);
-    let parsed = parse_after(raw, secs);
-    if parsed.is_none() {
-        tracing::warn!(
-            "{hook} returned after = `{raw}`; use \"unload\", \"keep_warm\" or \"keep\""
-        );
-    }
-    parsed
 }

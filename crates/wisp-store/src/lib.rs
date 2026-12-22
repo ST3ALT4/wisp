@@ -7,6 +7,7 @@ pub use error::StoreError;
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,6 +29,8 @@ impl EventStore {
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
         let root_dir = dir.to_path_buf();
         fs::create_dir_all(&root_dir)?;
+        // Transcripts hold prompts and undo journals hold file contents: owner only.
+        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700))?;
         Ok(Self {
             root_dir,
             write_lock: Arc::new(Mutex::new(())),
@@ -167,7 +170,9 @@ impl EventStore {
     pub fn load_session_lines(&self, session_id: &str) -> Result<Vec<String>, StoreError> {
         let log_path = self.session_log_path(session_id);
         if !log_path.exists() {
-            return Ok(Vec::new());
+            return Err(StoreError::Invalid(format!(
+                "no session `{session_id}` (`wisp sessions` lists them)"
+            )));
         }
         let file = fs::File::open(log_path)?;
         let reader = BufReader::new(file);
@@ -563,6 +568,7 @@ mod tests {
         ];
         store.append_events("sess-1", &events)?;
 
+        assert!(store.load_session_lines("sess-none").is_err());
         let lines = store.load_session_lines("sess-1")?;
         assert!(lines.len() >= 6);
         assert!(lines.iter().any(|l| l.contains("chore: clean lockfile")));
@@ -600,6 +606,18 @@ mod tests {
             store.load_chat("nope"),
             Err(StoreError::Invalid(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_session_directory_is_private() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("sessions");
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+        EventStore::open(&root)?;
+        // Undo journals hold copies of file contents and transcripts hold prompts.
+        assert_eq!(fs::metadata(&root)?.permissions().mode() & 0o777, 0o700);
         Ok(())
     }
 }

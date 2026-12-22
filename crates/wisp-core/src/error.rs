@@ -3,7 +3,6 @@
 use thiserror::Error;
 use wisp_ide::IdeError;
 use wisp_lua::LuaRuntimeError;
-use wisp_proto::ProtoError;
 
 /// Unified error type returned by `wisp-core` subsystems.
 #[derive(Debug, Error)]
@@ -24,10 +23,6 @@ pub enum CoreError {
     #[error("backend transport error: {0}")]
     Http(String),
 
-    /// Wire protocol serialization or framing error.
-    #[error("protocol error: {0}")]
-    Protocol(#[from] ProtoError),
-
     /// JSON encoding/decoding error.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -39,6 +34,10 @@ pub enum CoreError {
     /// Daemon socket could not be reached or started.
     #[error("daemon unavailable: {0}")]
     DaemonUnavailable(String),
+
+    /// An error the daemon already described in full.
+    #[error("{0}")]
+    Remote(String),
 
     /// Internal synchronization lock or bounded channel closed unexpectedly.
     #[error("internal channel or lock error: {0}")]
@@ -62,10 +61,10 @@ impl CoreError {
             Self::Inference(_) => "inference_error",
             Self::NoModelsAvailable => "no_models_available",
             Self::Http(_) => "backend_http_error",
-            Self::Protocol(_) => "protocol_error",
             Self::Json(_) => "json_error",
             Self::Io(_) => "io_error",
             Self::DaemonUnavailable(_) => "daemon_unavailable",
+            Self::Remote(_) => "remote_error",
             Self::Internal(_) => "internal_error",
             Self::Lua(_) => "lua_error",
             Self::Ide(_) => "ide_error",
@@ -101,7 +100,6 @@ impl From<wisp_inference::InferenceError> for CoreError {
             E::Backend(msg) => Self::Inference(msg),
             E::Http(msg) => Self::Http(msg),
             E::Internal(msg) => Self::Internal(msg),
-            E::Protocol(e) => Self::Protocol(e),
             E::Json(e) => Self::Json(e),
             E::Io(e) => Self::Io(e),
             E::ConfigResolve(e) => e.into(),

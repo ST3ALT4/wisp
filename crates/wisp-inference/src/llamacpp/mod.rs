@@ -91,15 +91,6 @@ impl LlamaCppProvider {
             opts,
         })
     }
-
-    /// Probe `/health` on `llama-server` to check readiness during managed launch.
-    pub async fn health_check(&self) -> Result<bool, InferenceError> {
-        Ok(self
-            .client
-            .get_bytes(&self.opts.health_path, Duration::from_secs(2))
-            .await
-            .is_ok())
-    }
 }
 
 #[async_trait]
@@ -212,12 +203,13 @@ impl InferenceProvider for LlamaCppProvider {
 
     async fn unload_model(&self, model: &str) -> Result<(), InferenceError> {
         let body = serde_json::to_vec(&serde_json::json!({ "model": model }))?;
-        let _ = self
+        // Only a router-mode server can unload; clearing the slot at least frees its cache.
+        let unloaded = self
             .client
             .post_json_bytes("/models/unload", &body, Duration::from_secs(5))
             .await;
         let _ = self.erase_slot(0).await;
-        Ok(())
+        unloaded.map(drop)
     }
 }
 

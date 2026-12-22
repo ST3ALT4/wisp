@@ -16,6 +16,9 @@ use crate::error::CoreError;
 use crate::inference::InferenceProvider;
 use crate::inference::sampling::sampling_for_effort;
 
+/// KV slot of a role's own server, which runs one role at a time.
+const ROLE_SERVER_SLOT: i32 = 0;
+
 /// Name of the role that runs every step unless Lua routes elsewhere.
 pub const MAIN_ROLE: &str = "main";
 
@@ -132,7 +135,7 @@ impl RoleRegistry {
             max_tokens: config.roles.main_max_tokens,
             temperature: None,
             system_prompt: None,
-            lifeline: config.roles.lifeline,
+            lifeline: ChildLifelinePolicy::default(),
             keep_on_error: false,
             on_demand: None,
             keep_thinking: config.roles.main_keep_thinking.unwrap_or(true),
@@ -168,7 +171,7 @@ impl RoleRegistry {
                     (
                         provider,
                         threads_for(ep, profile),
-                        config.roles.child_slot,
+                        ROLE_SERVER_SLOT,
                         on_demand,
                         gate_for(ep, gates),
                     )
@@ -191,7 +194,7 @@ impl RoleRegistry {
                     max_tokens: spec.max_tokens,
                     temperature: spec.temperature,
                     system_prompt: spec.system_prompt.clone(),
-                    lifeline: spec.lifeline.unwrap_or(config.roles.lifeline),
+                    lifeline: spec.lifeline.unwrap_or_default(),
                     keep_on_error: spec.keep_on_error,
                     on_demand,
                     keep_thinking: spec.keep_thinking.unwrap_or(true),
@@ -307,7 +310,7 @@ mod tests {
     use super::*;
     use crate::config::RoleConfig;
     use crate::inference::MockProvider;
-    use wisp_proto::{BackendKind, ConcurrencyGate, TokenBudget};
+    use wisp_proto::{BackendKind, ConcurrencyGate};
 
     fn profile() -> AdaptiveProfile {
         AdaptiveProfile {
@@ -317,12 +320,12 @@ mod tests {
             max_num_ctx: 8192,
             max_tools_exposed: 8,
             concurrency_gate: ConcurrencyGate::MutualExclusion,
-            token_budget: TokenBudget {
-                system: 1,
-                repo_map: 1,
-                target_ast: 1,
-                diagnostics: 1,
-                history: 1,
+            token_budget: wisp_proto::TokenBudget {
+                system: 500,
+                repo_map: 1000,
+                target_ast: 2000,
+                diagnostics: 800,
+                history: 2000,
             },
             selected_model: None,
             notes: Vec::new(),

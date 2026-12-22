@@ -1,8 +1,8 @@
 //! On-demand role servers and their lifelines.
 //!
 //! When a turn (or `wisp.child.run`) lands on a role whose model wisp manages but is not running,
-//! the server is started here. Afterwards the role's [`ChildLifelinePolicy`] (`free_immediately`,
-//! `idle_ttl`, `wait_for_user`) decides whether it stays warm; KV slots, Ollama weights, and the
+//! the server is started here. Afterwards the role's [`ChildLifelinePolicy`] (unload,
+//! keep warm, or keep) decides whether it stays warm; KV slots, Ollama weights, and the
 //! process are freed on release or under memory pressure.
 
 use std::collections::BTreeMap;
@@ -16,6 +16,9 @@ use crate::InferenceError;
 use crate::InferenceProvider;
 use crate::llamacpp::{ManagedServer, backend_healthy, start_managed_server};
 use wisp_config::{BackendConfig, WispConfig};
+
+/// Child id of the assistant's on-demand server.
+pub const ASSISTANT_CHILD_ID: &str = "role:assistant";
 
 /// Outcome of releasing or parking a child model after a completed turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +95,8 @@ struct ChildEntry {
     owners: Vec<String>,
     /// A turn on this child failed: it is freed (and never reused) once its last lease ends.
     dirty: bool,
+    /// Endpoint settings this child was acquired with, to notice a changed model.
+    backend: Option<BackendConfig>,
     managed: Option<ManagedServer>,
 }
 
@@ -99,6 +104,8 @@ struct ChildEntry {
 #[derive(Default)]
 pub struct ChildLifecycleManager {
     entries: Mutex<BTreeMap<String, ChildEntry>>,
+    /// Held while a child server starts.
+    starting: Mutex<()>,
 }
 
 impl ChildLifecycleManager {
@@ -116,35 +123,16 @@ impl ChildLifecycleManager {
         &self,
         req: ChildAcquireRequest<'_>,
     ) -> Result<AcquiredChild, InferenceError> {
-        let child_id = req.child_id;
-        {
-            let mut guard = self.entries.lock().await;
-            if let Some(existing) = guard.get_mut(child_id) {
-                let alive = existing
-                    .managed
-                    .as_mut()
-                    .is_none_or(ManagedServer::is_running);
-                if alive {
-                    existing.owners.push(req.owner.to_string());
-                    existing.waiting_for_user = false;
-                    existing.last_used = Instant::now();
-                    existing.lifeline = req.lifeline;
-                    if !req.model.is_empty() {
-                        existing.model = req.model.to_string();
-                    }
-                    return Ok(AcquiredChild {
-                        child_id: existing.child_id.clone(),
-                        role: existing.role.clone(),
-                        model: existing.model.clone(),
-                        provider: Arc::clone(&existing.provider),
-                        newly_spawned: false,
-                        managed_pid: existing.managed.as_ref().and_then(|m| m.pid),
-                    });
-                }
-                guard.remove(child_id);
-            }
+        if let Some(ready) = self.reuse(&req).await? {
+            return Ok(ready);
         }
-
+        // One start at a time: a second run asking for the same child waits here and then finds
+        // it running, and two big models never load at once.
+        let _starting = self.starting.lock().await;
+        if let Some(ready) = self.reuse(&req).await? {
+            return Ok(ready);
+        }
+        let child_id = req.child_id;
         let managed = match req.backend {
             Some(b) if b.is_wisp_managed() && !backend_healthy(b).await => {
                 Some(start_managed_server(req.config, b).await?)
@@ -166,6 +154,7 @@ impl ChildLifecycleManager {
             waiting_for_user: false,
             owners: vec![req.owner.to_string()],
             dirty: false,
+            backend: req.backend.cloned(),
             managed,
         };
         self.entries
@@ -182,7 +171,55 @@ impl ChildLifecycleManager {
         })
     }
 
+    /// Lease the running child when it already serves what `req` wants. A child on another model
+    /// (the role was switched or the config changed) is stopped so the caller starts a new one.
+    async fn reuse(
+        &self,
+        req: &ChildAcquireRequest<'_>,
+    ) -> Result<Option<AcquiredChild>, InferenceError> {
+        let mut guard = self.entries.lock().await;
+        let Some(existing) = guard.get_mut(req.child_id) else {
+            return Ok(None);
+        };
+        let alive = existing
+            .managed
+            .as_mut()
+            .is_none_or(ManagedServer::is_running);
+        let same = existing.backend.as_ref() == req.backend
+            && existing.endpoint == req.provider.base_url();
+        if alive && same {
+            existing.owners.push(req.owner.to_string());
+            existing.waiting_for_user = false;
+            existing.last_used = Instant::now();
+            existing.lifeline = req.lifeline;
+            if !req.model.is_empty() {
+                existing.model = req.model.to_string();
+            }
+            return Ok(Some(AcquiredChild {
+                child_id: existing.child_id.clone(),
+                role: existing.role.clone(),
+                model: existing.model.clone(),
+                provider: Arc::clone(&existing.provider),
+                newly_spawned: false,
+                managed_pid: existing.managed.as_ref().and_then(|m| m.pid),
+            }));
+        }
+        if alive && !existing.owners.is_empty() {
+            return Err(InferenceError::Config(format!(
+                "`{}` is busy with {} in another run; try again when that run finishes",
+                req.child_id, existing.model
+            )));
+        }
+        let old = guard.remove(req.child_id);
+        drop(guard);
+        if let Some(old) = old.filter(|_| alive) {
+            cleanup_child_entry(old).await;
+        }
+        Ok(None)
+    }
+
     /// Complete one lease for `child_id` and apply `effective_lifeline` (`free_immediately`, `idle_ttl`, `wait_for_user`).
+    #[cfg(test)]
     pub async fn finish_child(
         &self,
         child_id: &str,
@@ -717,6 +754,42 @@ mod tests {
         assert_eq!(pressured.len(), 1);
         assert_eq!(pressured[0].2, "memory_pressure");
         assert_eq!(models.lock().map_err(|e| e.to_string())?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_switched_model_replaces_the_kept_child() -> Result<(), Box<dyn std::error::Error>> {
+        let mgr = ChildLifecycleManager::new();
+        let cfg = WispConfig::baseline();
+        let provider = |url: &str| -> (Arc<dyn InferenceProvider>, ModelLog) {
+            let (mut rec, _slots, models) = RecordingProvider::new();
+            rec.base_url = url.to_string();
+            (Arc::new(rec), models)
+        };
+        let (old, old_unloads) = provider("http://127.0.0.1:1");
+        let (new, _) = provider("http://127.0.0.1:2");
+        let req = |owner, model, provider: &Arc<dyn InferenceProvider>| ChildAcquireRequest {
+            owner,
+            child_id: "role:assistant",
+            role: "assistant",
+            model,
+            slot_id: 0,
+            lifeline: ChildLifelinePolicy::WaitForUser,
+            config: &cfg,
+            backend: None,
+            provider: Arc::clone(provider),
+        };
+        mgr.acquire_child(req("a", "old", &old)).await?;
+
+        // While another run still uses the old model, the switch is refused, not mixed up.
+        let busy = mgr.acquire_child(req("b", "new", &new)).await;
+        assert!(busy.is_err_and(|e| e.to_string().contains("busy")));
+
+        mgr.finish_child("role:assistant", ChildLifelinePolicy::WaitForUser)
+            .await;
+        let acq = mgr.acquire_child(req("b", "new", &new)).await?;
+        assert_eq!(acq.provider.base_url(), "http://127.0.0.1:2");
+        assert_eq!(*old_unloads.lock().map_err(|e| e.to_string())?, vec!["old"]);
         Ok(())
     }
 }

@@ -61,11 +61,13 @@ Fields: `description`, `os_reserved_cores`, `min_avail_ram_mib`, `max_ram_pct`, 
 | `on_verify_fail` | `{ diagnostics, failures, fail_streak }` | `{ consult = true, question }` to ask the thinker now, `{ consult = false }` to skip |
 | `on_assistant` | `{ works_as, trigger, model, question, advice }` | `{ advice = "..." }` |
 | `on_compact` | `{ messages, digest, before_tokens, forced }` | `{ summary = "..." }` |
-| `on_child_start` | `{ child_id, role, model, prompt, after, step }` | `{ cancel = true }` to run on main, or `{ model, after, keep_warm_secs }` |
-| `on_child_done` | `{ child_id, model, duration_ms, after, output }` | `{ after = "unload"\|"keep_warm"\|"keep", keep_warm_secs }` |
+| `on_child_start` | `{ child_id, role, model, prompt, after, keep_warm_secs?, step }` | `{ cancel = true }` to run on main, or `{ model, after, keep_warm_secs }` |
+| `on_child_done` | `{ child_id, model, duration_ms, after, keep_warm_secs?, output }` | `{ after = "unload"\|"keep_warm"\|"keep", keep_warm_secs }` |
 | `on_session_end` | `{ session_id, steps, stats, profile }` | — |
 
-Also: `on_session_start`, `pre_prompt`, `on_context_pack`, `pre_tool_call`, `post_edit`, `on_verify`. `on_approval` cannot call the SDK and is not consulted inside custom harnesses.
+Also: `on_session_start`, `pre_prompt`, `on_context_pack`, `pre_tool_call`, `post_edit`, `on_verify`. `on_approval` cannot call the SDK and is not consulted inside custom harnesses. It also runs with `--auto-approve`, where a denial still counts.
+
+Several hooks on one event run in order: each sees the event with earlier answers merged in, and a denial or a non-table answer ends the chain. A hook that fails is reported and skipped, except `pre_tool_call` and `on_approval`: there the action is refused.
 
 `on_response` can turn tool calls written as text into real ones for models without native tool support; [`examples/text_tools.lua`](examples/text_tools.lua) does this for `<tool_call>{...}</tool_call>` blocks.
 

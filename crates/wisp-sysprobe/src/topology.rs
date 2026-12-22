@@ -75,20 +75,14 @@ fn init_static_topology() -> StaticHostTopology {
         };
     }
 
-    let (logical_cpus, total_ram_mib) = match System::new_with_specifics(
+    let mut sys = System::new_with_specifics(
         RefreshKind::nothing()
             .with_cpu(CpuRefreshKind::everything())
             .with_memory(MemoryRefreshKind::everything()),
-    ) {
-        Ok(mut sys) => {
-            sys.refresh_memory();
-            (
-                sys.cpus().len().max(fallback_cpus),
-                sys.total_memory() / (1024 * 1024),
-            )
-        }
-        Err(_) => (fallback_cpus, 0),
-    };
+    );
+    sys.refresh_memory();
+    let logical_cpus = sys.cpus().len().max(fallback_cpus);
+    let total_ram_mib = sys.total_memory() / (1024 * 1024);
     let physical_cores = System::physical_core_count().unwrap_or(logical_cpus).max(1);
 
     StaticHostTopology {

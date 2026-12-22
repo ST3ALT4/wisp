@@ -3,6 +3,7 @@
 Each command prints a short human view; `--json` prints every field. Behaviour (roles, assistant, reasoning, routing) lives in `init.lua`, not in flags, and extra output such as the run footer comes from Lua ([Lua guide](LUA_GUIDE.md#cli-output)).
 
 ```
+wisp -t        Open the full-screen terminal UI
 wisp ask       One-shot question (pipe context in on stdin)
 wisp run       Run the coding agent on a task
 wisp chat      Continuous conversation in the terminal
@@ -10,7 +11,7 @@ wisp undo      Revert the files a run changed
 wisp warm      Prefill main's prompt cache so the first reply starts fast
 wisp status    Daemon state and loaded models
 wisp doctor    Check hardware, backend and models
-wisp config    Create, show or locate the config
+wisp config    Create, check, show or locate the config
 wisp sessions  List or show past sessions
 wisp server    Manage a wisp-run llama-server
 wisp trust     Allow a project's .wisp/*.lua file to run
@@ -18,6 +19,8 @@ wisp daemon    Start, stop or reload the background daemon
 ```
 
 Bare `wisp` in a terminal with no config starts first-run setup. The daemon starts automatically when a command needs it.
+
+If `init.lua` is broken, `ask`, `run`, `chat`, `server` and `wisp -t` stop with the error; `doctor` prints its report first, then fails. `wisp config check` tests a fix.
 
 **Global:** `--json` (streaming commands emit one `AgentEvent` per line), `-h`, `-V`. Colors are automatic: on for terminals, off for pipes, `--json`, `TERM=dumb` or `NO_COLOR`.
 
@@ -31,7 +34,7 @@ Single-turn answer. Piped stdin (up to 256 KiB) is added as context.
 
 | Flag | |
 | :--- | :--- |
-| `--model <MODEL>` | Use this model as main for this run |
+| `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run. An unknown name is an error that lists what exists |
 | `--no-stdin` | Ignore piped stdin |
 | `--no-daemon` | Run in-process |
 
@@ -45,7 +48,7 @@ Multi-step agent with tools and verification. Takes the `ask` flags plus:
 
 | Flag | |
 | :--- | :--- |
-| `--auto-approve` | Apply every edit and run every command without asking. Commands are **not** filtered; use only in a version-controlled workspace. |
+| `--auto-approve` | Apply every edit and run every command without asking. `tools.deny_commands` and a denial from `on_approval` still refuse; nothing else is filtered, so use it only in a version-controlled workspace. |
 | `--plan` | Read and explain only: edit tools are hidden and only `tools.allow_commands` may run |
 | `--max-steps <1..24>` | Stop after this many steps |
 | `--continue <SESSION_ID>` | Continue that session's chat |
@@ -86,7 +89,7 @@ wisp.setup({
 })
 ```
 
-`*` matches anything; deny wins. Allow rules apply only to simple commands: anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks. Deny rules are best effort; approval is the real guard. Shell commands never see secret-looking variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, …) unless listed in `tools.keep_env`. For logic, use an `on_approval` hook ([Lua guide](LUA_GUIDE.md#hooks)).
+`*` matches anything; deny wins. Allow rules apply only to simple commands: anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks. A deny rule also matches inside a chain (`git push*` stops `cd app && git push`), but is still best effort; approval is the real guard. Shell commands never see secret-looking variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, …) unless listed in `tools.keep_env`. For logic, use an `on_approval` hook ([Lua guide](LUA_GUIDE.md#hooks)).
 
 Other clients can opt in with `interactive_approval: true` in the `run` request, then answer each `approval_requested` event on the same connection:
 
@@ -95,6 +98,8 @@ Other clients can opt in with `interactive_approval: true` in the `run` request,
 ```
 
 `decision` is `allow`, `allow_always` or `deny`.
+
+With `--auto-approve` the `on_approval` hook still runs: a denial blocks the action, and anything else goes ahead without asking. It is skipped for commands in `tools.allow_commands`, and for tools that your own Lua tools and harnesses call.
 
 ## `wisp chat`
 
@@ -118,6 +123,23 @@ Reverts every file a run wrote, newest first; without an id, the newest run here
 
 Prefills main's prompt prefix for this directory in the background so the first reply skips it. `wisp chat` and wisp.nvim do this on their own. `--status` reports cold / warming / warm and why it was last cold.
 
+## `wisp -t` (terminal UI)
+
+A full-screen version of `wisp chat`: transcript, input box, and a status line with the model, plan mode and step. It takes `--continue ID`, `--plan`, `--auto-approve` and `--max-steps N` with the same meaning, and the same `/commands`.
+
+| Key | What it does |
+| :--- | :--- |
+| `Enter` | Send. Pasted newlines don't send. |
+| `Alt-Enter`, `Ctrl-J` | Add a line |
+| `PgUp`, `PgDn` | Scroll the transcript |
+| `y`, `n`, `a` | Answer an approval: yes, no, or always for this kind in this reply. `Esc` also refuses. Keys typed in the first half second are ignored, so stray typing can't approve anything. |
+| `Ctrl-C` | Stop the reply; quit when idle |
+| `Ctrl-D` | Quit when the input is empty |
+
+It needs a terminal, has no `--json` mode, and always uses the daemon.
+
+---
+
 ## `wisp status [--release [CHILD_ID]]`
 
 Daemon pid, RSS and uptime, plus one line per loaded model. Never starts the daemon. `--release` unloads all child models, or one (`role:fast`).
@@ -126,16 +148,21 @@ Daemon pid, RSS and uptime, plus one line per loaded model. Never starts the dae
 
 Host, backend and model in three lines; `--json` adds CPU sets, SIMD, every discovered model and the computed profile.
 
-## `wisp config <init | show | path>`
+## `wisp config <init | show | path | prompt | check>`
 
 ```bash
 wisp config init             # interactive in a terminal
 wisp config init --defaults  # no prompts; --force overwrites existing files
+wisp config prompt           # a prompt that lets your cloud AI write init.lua
+wisp config check            # validate this project's .wisp/init.lua and the installed init.lua
+wisp config check reply.lua  # validate a file without installing it (- = stdin)
 wisp config show             # resolved machine, models and roles
 wisp config path             # config, trust, session and socket paths
 ```
 
 `init` writes `init.lua`, `plugin/profiles.lua`, `plugin/ui.lua`, and editor completion files (`.luarc.json`, `lua/wisp_meta.lua`, kept current by wisp). Without a terminal nothing is written; wisp runs on defaults.
+
+`prompt` prints the text and contacts no AI service ([AI_SETUP.md](AI_SETUP.md)); on a fresh machine it also writes the default `plugin/` files, which define the machine modes. `check` without a file covers what a run here would load: `.wisp/init.lua` in the current directory, then the installed `init.lua`. A project file is not run until you `wisp trust` it. With a file, only that file is checked. `check` exits non-zero on an error, prints `Warning` for things that will not work yet (an unset API key variable), and `Review` for settings to agree to first (a remote server, `auto_approve`).
 
 ## `wisp sessions [--search Q] [--limit N] | show ID`
 

@@ -4,7 +4,7 @@ use std::io::{self, IsTerminal};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{UiContext, style_bold, style_muted, style_ok, style_title, style_warn};
+use super::{UiContext, style_bold, style_err, style_muted, style_ok, style_title, style_warn};
 use crate::output::StatusTone;
 
 /// Terminal column threshold switching from stacked cards (`< 72`) to aligned tables (`>= 72`).
@@ -193,10 +193,11 @@ pub(super) fn status_lines(ui: &UiContext, tone: StatusTone, text: &str) -> Vec<
     let dot_style = match tone {
         StatusTone::Ok => style_ok(),
         StatusTone::Warn => style_warn(),
+        StatusTone::Error => style_err(),
         StatusTone::Muted => style_muted(),
     };
     let text_style = match tone {
-        StatusTone::Ok | StatusTone::Warn => style_bold(),
+        StatusTone::Ok | StatusTone::Warn | StatusTone::Error => style_bold(),
         StatusTone::Muted => style_muted(),
     };
     let dot_w = display_width(g.dot);

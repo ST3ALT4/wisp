@@ -461,7 +461,7 @@ impl Default for ModelsConfig {
     }
 }
 
-/// Hardware and OS resource safety overrides (`resources` in Lua).
+/// Hardware and OS resource safety overrides (`machine` in Lua).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourcePolicyConfig {
     /// Optional explicit physical core reserve for OS/editor/LSP (`None` = from active profile/mode).
@@ -595,7 +595,7 @@ pub struct RoleConfig {
     pub backend: Option<BackendConfig>,
     /// Served model name (`None` = main's).
     pub model: Option<String>,
-    /// What happens to an on-demand server after a turn (`None` = `roles` default).
+    /// What happens to an on-demand server after a turn (`None` = unload).
     pub lifeline: Option<ChildLifelinePolicy>,
     /// Keep the server per `lifeline` even after a failed turn (default: free it so the next
     /// task starts on a clean server and KV slot).
@@ -611,6 +611,12 @@ pub struct RoleConfig {
     /// Send thinking back within a run (`None` = yes).
     pub keep_thinking: Option<bool>,
 }
+
+/// Least RAM (MiB) a config may ask to keep free.
+pub const MIN_FREE_RAM_MIB: u64 = 256;
+
+/// Most steps one run (or one delegated task) may take.
+pub const MAX_RUN_STEPS: u32 = 24;
 
 /// Default step cap for a delegated task.
 pub const DEFAULT_WORKER_STEPS: u32 = 8;
@@ -635,8 +641,9 @@ pub struct AssistantConfig {
     pub reasoning: ReasoningEffort,
     /// Transcript token budget per consultation.
     pub context_tokens: u32,
-    /// What happens to a wisp-managed assistant server after each consultation. `None` keeps
-    /// it loaded from daemon start (the default); otherwise it starts on demand.
+    /// What happens to a wisp-managed assistant server after each consultation. `None` (the
+    /// default) keeps it loaded. It starts at its first call, or with the daemon when it is
+    /// preloaded and this is `None`.
     pub after: Option<ChildLifelinePolicy>,
     /// Keep the server per `after` even after a failed consultation (default: free it).
     pub keep_on_error: bool,
@@ -677,13 +684,9 @@ pub struct RoleKeys {
     pub assistant: Option<String>,
 }
 
-/// Custom roles and their on-demand server defaults, derived from `roles`.
-#[derive(Debug, Clone, PartialEq)]
+/// Custom roles, derived from `roles`.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RolesConfig {
-    /// Lifeline for on-demand role servers when a role sets none.
-    pub lifeline: ChildLifelinePolicy,
-    /// KV cache slot ID used for turns on a role's own server.
-    pub child_slot: i32,
     /// `roles.main.reasoning_effort`: default thinking level for main's turns (`None` = `low`,
     /// `high` after repeated failed repairs).
     pub main_reasoning_effort: Option<ReasoningEffort>,
@@ -693,19 +696,6 @@ pub struct RolesConfig {
     pub main_keep_thinking: Option<bool>,
     /// Custom roles by name (`main` and `assistant` live elsewhere).
     pub custom: BTreeMap<String, RoleConfig>,
-}
-
-impl Default for RolesConfig {
-    fn default() -> Self {
-        Self {
-            lifeline: ChildLifelinePolicy::FreeImmediately,
-            child_slot: 0,
-            main_reasoning_effort: None,
-            main_max_tokens: None,
-            main_keep_thinking: None,
-            custom: BTreeMap::new(),
-        }
-    }
 }
 
 /// Tool filtering and execution timeouts (configured via Lua `wisp.setup({ tools = ... })`).

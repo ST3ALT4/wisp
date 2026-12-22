@@ -257,17 +257,6 @@ pub fn ensure_default_config_bundle(
     Ok(ConfigBundleWriteReport { files })
 }
 
-/// First run: create `init.lua`, the default plugins and the LuaLS support files when
-/// `init.lua` is missing. Once `init.lua` exists nothing is rewritten, so a plugin the user
-/// deleted stays deleted. Returns `true` when `init.lua` was written.
-pub fn ensure_default_init_lua(path: &Path) -> Result<bool, ConfigError> {
-    if path.exists() {
-        return Ok(false);
-    }
-    ensure_default_config_bundle(path, false)?;
-    Ok(true)
-}
-
 /// Write the default plugins (`plugin/profiles.lua`, `plugin/ui.lua`) next to
 /// `init_path`: missing ones only, or all of them when `force` is `true`.
 pub fn write_default_plugins(
@@ -366,27 +355,33 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
         let lua_path = dir.path().join("init.lua");
-        assert!(ensure_default_init_lua(&lua_path)?);
-        assert!(!ensure_default_init_lua(&lua_path)?);
+        assert_eq!(
+            ensure_default_config_bundle(&lua_path, false)?.files[0].status,
+            "wrote"
+        );
+        assert_eq!(
+            ensure_default_config_bundle(&lua_path, false)?.files[0].status,
+            "exists"
+        );
 
         let content = fs::read_to_string(&lua_path)?;
         assert!(
             !content.contains("require("),
             "defaults and built-ins need no require"
         );
-        assert!(content.contains("machine = \"daily_driver\""));
+        assert!(
+            content.contains("machine = { preset = \"daily_driver\", idle_unload_secs = 1800 }")
+        );
         assert!(content.contains("backends = {"));
         assert!(content.contains("-- roles = {"));
         assert!(content.contains("-- laptop = { dirs = {"));
 
-        // The default plugins are real files the user owns: a deleted one stays deleted.
+        // The default plugins are real files the user owns.
         let exts = dir.path().join("plugin");
         let profiles = exts.join("profiles.lua");
         assert!(fs::read_to_string(&profiles)?.contains("wisp.register_mode(\"max\""));
         assert!(exts.join("ui.lua").is_file());
         fs::remove_file(&profiles)?;
-        assert!(!ensure_default_init_lua(&lua_path)?);
-        assert!(!profiles.exists());
         // `wisp config init` restores a missing one without touching init.lua.
         let report = ensure_default_config_bundle(&lua_path, false)?;
         assert!(profiles.is_file());

@@ -190,19 +190,21 @@ impl ToolExecutor {
         // Paths relative to the workspace and capped line width: every hit otherwise repeats
         // the absolute cwd, and one minified line can fill a small context window.
         let cwd_prefix = format!("{}/", self.cwd.display());
-        let mut lines: Vec<String> = output
+        let lines: Vec<String> = output
             .lines()
             .take(max_matches)
             .map(|l| shorten_grep_line(l.strip_prefix(&cwd_prefix).unwrap_or(l)))
             .collect();
-        if lines.is_empty() {
-            lines.push("[no matches]".to_string());
-        }
-        let joined = lines.join("\n");
+        let hits = lines.len();
+        let joined = if lines.is_empty() {
+            "[no matches]".to_string()
+        } else {
+            lines.join("\n")
+        };
         Ok(ToolExecutionOutcome {
             output: joined,
             truncated: false,
-            summary: format!("grep '{}' ({} hits)", args.pattern, lines.len()),
+            summary: format!("grep '{}' ({hits} hits)", args.pattern),
             edit_info: None,
         })
     }
@@ -273,7 +275,8 @@ impl ToolExecutor {
                 edit_info: Some((display_path.to_string(), hunk_count, false)),
             });
         }
-        if !self.auto_approve && self.approval_hook.is_some() {
+        // Asked even with auto-approve: a denial always counts.
+        if self.approval_hook.is_some() {
             let preview = super::approval::render_diff_preview(display_path, hunks);
             let summary = format!("{tool_name} {display_path} ({hunk_count} hunks)");
             match self
@@ -288,7 +291,7 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, false)),
                     });
                 }
-                Some(super::approval::HookDecision::Allow) => {
+                Some(super::approval::HookDecision::Allow) if !self.auto_approve => {
                     let before = write_file_atomic(abs_path, updated)?;
                     self.journal_write(
                         abs_path,
@@ -305,7 +308,8 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, true)),
                     });
                 }
-                None => {}
+                // Auto-approved changes still go through a connected editor below.
+                Some(super::approval::HookDecision::Allow) | None => {}
             }
         }
         if let Some(bridge) = ide {
@@ -466,7 +470,8 @@ impl ToolExecutor {
                 {
                     continue;
                 }
-                if p.is_dir() {
+                // Directory symlinks are not followed: they can loop or lead out of the workspace.
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
                     stack.push(p);
                 } else if p.is_file() {
                     let rel = p
@@ -530,9 +535,13 @@ fn simple_walk_grep(root: &Path, pattern: &str, max_matches: usize) -> Result<St
             {
                 continue;
             }
-            if p.is_dir() {
+            // Symlinks are skipped, as `rg` and `grep -r` do: they can loop or leave the workspace.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
                 stack.push(p);
-            } else if p.is_file()
+            } else if kind.is_file()
                 && let Ok(text) = fs::read_to_string(&p)
             {
                 for (idx, line) in text.lines().enumerate() {
