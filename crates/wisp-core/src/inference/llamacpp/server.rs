@@ -1,9 +1,11 @@
 //! Hardware-pinned `llama-server` and custom `backend.exec` command builders shared by `wispd` and `wisp server`.
 
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::process::Child;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStderr};
 use wisp_proto::{BackendKind, MachineProfile};
 
 use crate::config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list};
@@ -160,7 +162,7 @@ pub async fn start_managed_server(
     cmd.args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(ref cwd) = backend.exec.cwd {
         cmd.current_dir(cwd);
@@ -168,17 +170,22 @@ pub async fn start_managed_server(
     if !backend.exec.env.is_empty() {
         cmd.envs(&backend.exec.env);
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| CoreError::Inference(format!("cannot start `{}`: {e}", spec.program)))?;
+    let mut log = child.stderr.take().map(LogTail::follow);
     let pid = child.id();
     let mut server = ManagedServer { child, pid };
 
     let deadline = Instant::now() + ready_timeout(backend);
     while Instant::now() < deadline {
         if let Ok(Some(status)) = server.child.try_wait() {
+            let why = match log.take() {
+                Some(log) => log.finish().await,
+                None => String::new(),
+            };
             return Err(CoreError::Inference(format!(
-                "`{}` exited early with {status}",
+                "`{}` exited early with {status}{why}",
                 spec.program
             )));
         }
@@ -192,6 +199,48 @@ pub async fn start_managed_server(
         "timed out waiting for `{}` at {}",
         spec.program, spec.endpoint
     )))
+}
+
+/// Bytes of a server's stderr kept to explain a failed start.
+const LOG_TAIL_BYTES: usize = 4096;
+
+/// The end of a server's stderr. The pipe is read for as long as the server lives, so it never
+/// blocks on a full pipe.
+struct LogTail {
+    tail: Arc<Mutex<Vec<u8>>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl LogTail {
+    fn follow(mut stderr: ChildStderr) -> Self {
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&tail);
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+                if let Ok(mut kept) = kept.lock() {
+                    kept.extend_from_slice(&buf[..n]);
+                    let extra = kept.len().saturating_sub(LOG_TAIL_BYTES);
+                    kept.drain(..extra);
+                }
+            }
+        });
+        Self { tail, reader }
+    }
+
+    /// The last lines of an exited server, ready to append to an error (empty if it was silent).
+    async fn finish(self) -> String {
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.reader).await;
+        let bytes = self.tail.lock().map(|t| t.clone()).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let last = lines[lines.len().saturating_sub(5)..].join("\n  ");
+        if last.is_empty() {
+            last
+        } else {
+            format!(":\n  {last}")
+        }
+    }
 }
 
 /// A server killed without cleanup (e.g. by a daemon restart) leaves its unix socket file
@@ -486,6 +535,23 @@ mod tests {
         cfg.host = "/run/wisp-small.sock".to_string();
         cfg.cache_reuse = 256;
         cfg
+    }
+
+    #[tokio::test]
+    async fn a_server_that_exits_early_says_why() -> Result<(), Box<dyn std::error::Error>> {
+        let mut backend = BackendConfig::primary_default();
+        backend.exec.cmd = Some("sh".to_string());
+        backend.exec.args = vec![
+            "-c".to_string(),
+            "echo 'error loading model: bad magic' >&2; exit 3".to_string(),
+        ];
+        backend.url = Some("http://127.0.0.1:1".to_string());
+        let err = match start_managed_server(&WispConfig::baseline(), &backend).await {
+            Ok(_) => return Err("it cannot start".into()),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("bad magic"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]

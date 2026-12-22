@@ -119,6 +119,8 @@ impl InferenceProvider for OpenAiProvider {
                 }
                 Ok(profiles)
             }
+            // Nobody answered: the server is down, whatever the config says it serves.
+            Err(err @ CoreError::Http(_)) => Err(err),
             Err(err) => {
                 // Some OpenAI-compatible proxy gateways omit `/models`; synthesize a profile when `backend.model` is known.
                 if let Some(ref fallback) = self.opts.configured_model {
@@ -414,6 +416,40 @@ mod tests {
 
     use super::*;
     use crate::inference::collect_stream_events;
+
+    #[tokio::test]
+    async fn only_a_server_that_answers_counts_as_found() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let opts = || OpenAiProviderOptions {
+            configured_model: Some("m".to_string()),
+            ..OpenAiProviderOptions::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let answer = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await?;
+            sock.write_all(
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+        });
+        // No `/models` page: the configured model is used.
+        let found = OpenAiProvider::with_options(&url, opts())?
+            .discover_models()
+            .await?;
+        assert_eq!(found[0].name, "m");
+        answer.await??;
+        // Nothing listens there any more: that is an error, not a model.
+        assert!(
+            OpenAiProvider::with_options(&url, opts())?
+                .discover_models()
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn strict_openai_payload_omits_llama_extensions_by_default()
