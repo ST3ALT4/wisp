@@ -667,14 +667,24 @@ local function handle_request(req)
     if not list or #list == 0 then
       return { handled = false }
     end
-    local current = req.payload
+    -- Every callback sees the event with earlier answers merged in; only what callbacks return
+    -- goes back to Rust. A non-table answer ("allow", false) or a denial is final.
+    local event, answer = req.payload, nil
     for _, fn in ipairs(list) do
-      local out = run_with_quota(true, fn, current)
-      if out ~= nil then
-        current = out
+      local out = run_with_quota(true, fn, event)
+      if type(out) == "table" then
+        answer = answer or {}
+        for k, v in pairs(out) do
+          answer[k] = v
+          if type(event) == "table" then event[k] = v end
+        end
+        if out.action == "deny" then break end
+      elseif out ~= nil then
+        answer = out
+        break
       end
     end
-    return { handled = true, result = current }
+    return { handled = answer ~= nil, result = answer }
   elseif op == "call_tool" then
     local spec = state.tools[req.name]
     if not spec then

@@ -513,7 +513,7 @@ wisp.register_mode("gaming", function(sys)
 end)
 
 wisp.setup({
-  profile = "gaming",
+  machine = "gaming",
   backends = { laptop = { kind = "llama_cpp" } },
   models = {
     small = { file = "/m/3b.gguf", llama = { port = 8095, lazy_mode = true, extra_args = { "--jinja" } } },
@@ -929,6 +929,115 @@ return {
         });
         let state = worker.load_configured_scripts().await?;
         Ok(Some((worker, state)))
+    }
+
+    #[tokio::test]
+    async fn every_documented_hook_runs() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let script: String = HookEvent::ALL
+            .iter()
+            .map(|e| {
+                format!(
+                    "wisp.on(\"{0}\", function() return \"{0}\" end)\n",
+                    e.as_str()
+                )
+            })
+            .collect();
+        let Some((worker, _)) = worker_with(&dir, &script).await? else {
+            return Ok(());
+        };
+        for ev in HookEvent::ALL {
+            let out = worker
+                .call_hook(ev, serde_json::json!({}), &NoopSdkHandler)
+                .await?;
+            assert_eq!(out, Some(serde_json::json!(ev.as_str())));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hooks_on_one_event_share_it_and_only_answers_come_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let Some((worker, _)) = worker_with(
+            &dir,
+            r#"
+wisp.on("on_child_start", function(ev) end)
+wisp.on("on_route", function(ev) return { role = "fast" } end)
+wisp.on("on_route", function(ev) return { model = ev.prompt .. "/" .. ev.role } end)
+wisp.on("pre_tool_call", function() return { action = "deny", reason = "no" } end)
+wisp.on("pre_tool_call", function() return { action = "modify" } end)
+wisp.on("on_approval", function() return false end)
+wisp.on("on_approval", function() return "allow" end)
+"#,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let call = |ev, payload| worker.call_hook(ev, payload, &NoopSdkHandler);
+        // Observing only is not an answer.
+        let seen = serde_json::json!({ "after": "keep" });
+        assert_eq!(call(HookEvent::OnChildStart, seen).await?, None);
+        assert_eq!(
+            call(
+                HookEvent::OnRoute,
+                serde_json::json!({ "prompt": "p", "role": "main" })
+            )
+            .await?,
+            Some(serde_json::json!({ "role": "fast", "model": "p/fast" }))
+        );
+        let denied = call(HookEvent::PreToolCall, serde_json::json!({})).await?;
+        assert_eq!(denied.ok_or("no answer")?["action"], "deny");
+        assert_eq!(
+            call(HookEvent::OnApproval, serde_json::json!({})).await?,
+            Some(serde_json::json!(false))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn renamed_and_unknown_names_are_errors_that_name_the_fix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (script, want) in [
+            (
+                "wisp.setup({ profile = 'eco', resources = {} })",
+                vec![
+                    "`profile` is now `machine = ",
+                    "`resources` is now `machine = {",
+                ],
+            ),
+            (
+                "wisp.setup({ roles = { advisor = { model = 'm', on = { 'ask' } } } })",
+                vec![
+                    "`roles.advisor` is now `roles.assistant`",
+                    "`roles.advisor.on` is now",
+                ],
+            ),
+            (
+                "wisp.register_role('fast', { lifeline = 'idle_ttl', idle_ttl_secs = 5 })",
+                vec!["`roles.fast.after`", "`roles.fast.keep_warm_secs`"],
+            ),
+            (
+                "wisp.on('on_advice', function() end)",
+                vec!["renamed to \"on_assistant\""],
+            ),
+            (
+                "wisp.on('on_sesion_end', function() end)",
+                vec!["unknown hook", "on_session_end"],
+            ),
+        ] {
+            let dir = TempDir::new()?;
+            let err = match worker_with(&dir, script).await {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => return Err(format!("accepted: {script}").into()),
+                Err(e) => e.to_string(),
+            };
+            for w in want {
+                assert!(err.contains(w), "{script}: {err}");
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

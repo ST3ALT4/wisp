@@ -86,10 +86,13 @@ Either a preset name or a table that starts from a preset and overrides parts of
 | :--- | :--- |
 | `preset` | Preset to start from (or a name registered with `wisp.register_mode`) |
 | `reserve_cores` | Physical cores kept free for the OS, editor and LSP |
-| `keep_free_ram_mib` | RAM always left free |
+| `keep_free_ram_mib` | RAM always left free (at least 256) |
 | `max_ram_pct` | Largest share (10–95 %) of available RAM models may use |
 | `max_swap_used_mib` | Swap use above which wisp stops loading more models (default 512) |
+| `max_mem_stall_pct` | Memory stall share (PSI, percent) that counts as pressure (default 10; 0 disables) |
+| `idle_unload_secs` | Stop model servers after this long without a request (default 0 = never) |
 | `max_threads`, `max_ctx` | Upper bounds on inference threads and context |
+| `harness_cpus` | Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use) |
 
 The presets are written out in `~/.config/wisp/lua/profiles.lua` so you can read and change them.
 
@@ -223,24 +226,7 @@ The summarizer reads the digest plus the agent's last few messages (about 1-2k t
 ### Rules
 - With no `models` and no `roles`, wisp uses a default `llama_cpp` endpoint on `unix://$XDG_RUNTIME_DIR/wisp-llama.sock`.
 - wisp runs one `llama-server` per model it manages, on `unix://$XDG_RUNTIME_DIR/wisp-<model>.sock`, pinned to the right cores. Roles that name the same model share it.
-- Typos fail loudly and say what exists, e.g. `roles.main = "smal": no models.smal (have: big, small)` or ``roles.x.after: unknown `sleep` (use "unload" …)``.
-
-### Older names
-
-These still work, so existing configs keep running:
-
-| Older | Now |
-| :--- | :--- |
-| `profile = "eco"` | `machine = "eco"` |
-| `resources = { os_reserved_cores, min_avail_ram_mib, max_ram_pct, … }` | `machine = { reserve_cores, keep_free_ram_mib, max_ram_pct, … }` |
-| `modes = { eco = { max_ctx_cap = … } }` | `machine = { preset = "eco", max_ctx = … }` |
-| `lifeline = "free_immediately" / "idle_ttl" / "wait_for_user"` | `after = "unload" / "keep_warm" / "keep"` |
-| `idle_ttl_secs` | `keep_warm_secs` |
-| `roles.advisor = { … }` | `roles.assistant = { … }` (a thinker) |
-| advisor `on = { … }` | `when = { … }` |
-| `wisp.on("on_advice", …)` | `wisp.on("on_assistant", …)` |
-
-`machine` cannot be combined with `profile` or `resources`.
+- Typos, unknown names and out-of-range numbers fail loudly and say what is accepted, e.g. `roles.main = "smal": no models.smal (have: big, small)` or ``roles.x.after: unknown `sleep` (use "unload" …)``.
 
 ### Supported Backends & Transports
 - **`llama_cpp`**: Local or remote `llama-server`. Without `url`, wisp manages one hardware-pinned `llama-server` per model (`wisp server cmd|start|stop|bench [MODEL]`).
@@ -256,7 +242,7 @@ Models and backends are defined only in Lua. Environment variables cover machine
 
 | Variable | Description |
 | :--- | :--- |
-| `WISP_PROFILE` | Workload profile or custom mode (`daily_driver`, `pure_ai`, `eco`, …) |
+| `WISP_PROFILE` | Machine preset or custom mode (`daily_driver`, `pure_ai`, `eco`, …) |
 | `WISP_OS_CORES` | Physical cores reserved for the OS/editor (`auto` or a number) |
 | `WISP_MIN_AVAIL_RAM_MIB` | Minimum available RAM reserve (MiB, or `auto`) |
 | `WISP_MAX_SWAP_MIB` | Swap ceiling before pressure handling (MiB) |

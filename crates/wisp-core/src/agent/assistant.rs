@@ -1,6 +1,6 @@
-//! Advisor role: the main (small, fast) model consults a bigger model when it asks or gets stuck.
+//! Assistant role: the main (small, fast) model consults a bigger model when it asks or gets stuck.
 //!
-//! Prefill of a big model on CPU is the expensive part of a consultation, so the advisor
+//! Prefill of a big model on CPU is the expensive part of a consultation, so the assistant
 //! conversation is append-only: each consultation adds one user message (the transcript since
 //! the previous consultation plus the question) and is sent with `cache_prompt` on a fixed slot,
 //! letting `llama-server` reuse the KV cache for everything sent before.
@@ -10,14 +10,10 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use wisp_proto::{ChildLifelinePolicy, InferenceStats, SamplingParams, WorksAs};
 
-use crate::config::{AdvisorConfig, BackendConfig};
+use crate::config::{AssistantConfig, BackendConfig};
 use crate::context::budget::{DEFAULT_CHARS_PER_TOKEN, truncate_tool_output};
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
-
-/// Name of the tool exposed to the main model when `roles.advisor.on` includes `"ask"`.
-/// Older name of [`ASK_ASSISTANT_TOOL`], still accepted from models.
-pub(super) const ASK_ADVISOR_TOOL: &str = "ask_advisor";
 
 /// Tool a thinker assistant gives main: ask for advice.
 pub(super) const ASK_ASSISTANT_TOOL: &str = "ask_assistant";
@@ -30,16 +26,16 @@ You are a worker model. The main model handed you one task. Do exactly that task
 then stop calling tools and reply with a short report: what you changed (files), what you checked, \
 and anything left undone. Do not ask questions back.";
 
-const ADVISOR_SYSTEM_PROMPT: &str = "\
+const THINKER_SYSTEM_PROMPT: &str = "\
 You are a senior engineer advising a smaller coding model that is working on a task with tools. \
 You see its transcript. Reply with concrete next steps only: what to inspect or change (files, \
 functions, lines), what to verify, and what it got wrong, if anything. At most 12 short lines. \
 Do not write whole files and do not call tools.";
 
-/// Why the advisor is consulted.
+/// Why the assistant is consulted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AdviceTrigger {
-    /// The main model called `ask_advisor`.
+    /// The main model called `ask_assistant`.
     Ask,
     /// Repeated verification failures.
     Stuck,
@@ -58,15 +54,15 @@ impl AdviceTrigger {
 pub(super) struct AdviceOutcome {
     /// Advice text handed to the main model.
     pub(super) text: String,
-    /// Advisor inference stats, when a call was made and reported them.
+    /// Assistant inference stats, when a call was made and reported them.
     pub(super) stats: Option<InferenceStats>,
     /// `false` when the call budget was already spent and no request was made.
     pub(super) consulted: bool,
 }
 
-/// Per-session advisor state.
-pub(super) struct Advisor {
-    cfg: AdvisorConfig,
+/// Per-session assistant state.
+pub(super) struct Assistant {
+    cfg: AssistantConfig,
     provider: Arc<dyn InferenceProvider>,
     model: String,
     id_slot: Option<i32>,
@@ -76,10 +72,10 @@ pub(super) struct Advisor {
     seen: usize,
 }
 
-impl Advisor {
-    /// Build advisor state. `shares_main_server` avoids pinning a slot the main loop uses.
+impl Assistant {
+    /// Build assistant state. `shares_main_server` avoids pinning a slot the main loop uses.
     pub(super) fn new(
-        cfg: AdvisorConfig,
+        cfg: AssistantConfig,
         provider: Arc<dyn InferenceProvider>,
         shares_main_server: bool,
         num_thread: usize,
@@ -101,7 +97,7 @@ impl Advisor {
         }
     }
 
-    /// Advisor model identifier.
+    /// Assistant model identifier.
     pub(super) fn model(&self) -> &str {
         &self.model
     }
@@ -131,7 +127,7 @@ impl Advisor {
         self.provider = provider;
     }
 
-    /// Whether the `ask_advisor` tool is exposed.
+    /// Whether the `ask_assistant` tool is exposed.
     pub(super) const fn on_ask(&self) -> bool {
         self.cfg.on_ask
     }
@@ -203,11 +199,11 @@ impl Advisor {
         format!("{main_system}\n\n{WORKER_SYSTEM_PROMPT}")
     }
 
-    /// Append the next consultation turn (append-only so the advisor KV prefix stays valid).
+    /// Append the next consultation turn (append-only so the assistant KV prefix stays valid).
     fn push_consultation(&mut self, transcript: &[ChatMessage], question: &str) {
         if self.history.is_empty() {
             self.history
-                .push(ChatMessage::system(ADVISOR_SYSTEM_PROMPT));
+                .push(ChatMessage::system(THINKER_SYSTEM_PROMPT));
         }
         let start = self.seen.min(transcript.len());
         // Same chars-per-token assumption as the main context budget.
@@ -229,7 +225,7 @@ impl Advisor {
         self.history.push(ChatMessage::user(content));
     }
 
-    /// Ask the advisor. Serialized with main-model turns through `inference_semaphore`.
+    /// Ask the assistant. Serialized with main-model turns through `inference_semaphore`.
     pub(super) async fn consult(
         &mut self,
         question: &str,
@@ -309,7 +305,7 @@ impl Advisor {
     }
 }
 
-/// Render chat messages as plain text for the advisor, keeping the newest part within `budget_chars`.
+/// Render chat messages as plain text for the assistant, keeping the newest part within `budget_chars`.
 fn render_transcript(msgs: &[ChatMessage], budget_chars: usize) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(msgs.len());
     for m in msgs {
@@ -423,8 +419,8 @@ mod tests {
     use crate::inference::MockProvider;
     use wisp_proto::{ReasoningEffort, WorksAs};
 
-    fn cfg(max_calls: u32) -> AdvisorConfig {
-        AdvisorConfig {
+    fn cfg(max_calls: u32) -> AssistantConfig {
+        AssistantConfig {
             model_key: "big".to_string(),
             backend: BackendConfig::primary_default(),
             on_ask: true,
@@ -448,7 +444,7 @@ mod tests {
             c.backend.llama.model = file.map(str::to_string);
             c.backend.llama.auto_start = preload;
             let provider = Arc::new(MockProvider::new(Vec::new(), Vec::new()));
-            Advisor::new(c, provider, shared, 1)
+            Assistant::new(c, provider, shared, 1)
                 .on_demand()
                 .map(|(p, _)| p)
         };
@@ -469,7 +465,7 @@ mod tests {
             "check foo.rs".to_string(),
             "run cargo test".to_string(),
         ]));
-        let mut adv = Advisor::new(cfg(2), provider, false, 4);
+        let mut adv = Assistant::new(cfg(2), provider, false, 4);
         let sem = Semaphore::new(1);
         let mut transcript = vec![
             ChatMessage::system("main system"),

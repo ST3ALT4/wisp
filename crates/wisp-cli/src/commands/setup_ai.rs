@@ -378,8 +378,8 @@ fn build_report(cfg: &WispConfig, file: String) -> ConfigCheckReport {
     }
     let mut endpoints: Vec<&BackendConfig> = cfg.model_endpoints.values().collect();
     endpoints.push(&cfg.backend);
-    if let Some(advisor) = &cfg.advisor {
-        endpoints.push(&advisor.backend);
+    if let Some(assistant) = &cfg.assistant {
+        endpoints.push(&assistant.backend);
     }
     for endpoint in endpoints {
         if let Some(var) = &endpoint.api_key_env

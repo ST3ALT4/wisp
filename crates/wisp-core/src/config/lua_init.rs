@@ -504,7 +504,7 @@ mod tests {
                     .replace("<another model>", "ollama/big");
                 assert_ne!(with_assistant, text);
                 fs::write(&init, &with_assistant)?;
-                assert!(load(&init).await?.advisor.is_some());
+                assert!(load(&init).await?.assistant.is_some());
             }
         }
         Ok(())

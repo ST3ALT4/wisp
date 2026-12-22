@@ -18,18 +18,19 @@ pub use lua_init::{
 };
 pub use parsers::{
     apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind_strict,
-    parse_child_lifeline, parse_concurrency_gate_strict, parse_cpu_list,
-    parse_machine_profile_strict, parse_reasoning_effort, parse_warmup_mode,
+    parse_concurrency_gate_strict, parse_cpu_list, parse_machine_profile_strict,
+    parse_reasoning_effort,
 };
 pub use paths::{
     ConfigSupportPaths, default_config_dir, default_llama_unix_socket, default_lua_init_path,
     default_trust_path, support_paths_for_init,
 };
 pub use types::{
-    AdvisorConfig, AgentPolicyConfig, BackendCapabilitiesConfig, BackendConfig, BackendExecConfig,
-    BackendPathsConfig, DEFAULT_WORKER_STEPS, IdeConfig, LlamaServerConfig, ModeSpec, ModelsConfig,
-    PromptConfig, ResourcePolicyConfig, RoleConfig, RoleKeys, RolesConfig, SamplingOverride,
-    SamplingProfilesConfig, SandboxConfig, SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
+    AgentPolicyConfig, AssistantConfig, BackendCapabilitiesConfig, BackendConfig,
+    BackendExecConfig, BackendPathsConfig, DEFAULT_WORKER_STEPS, IdeConfig, LlamaServerConfig,
+    MAX_RUN_STEPS, ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig, RoleConfig,
+    RoleKeys, RolesConfig, SamplingOverride, SamplingProfilesConfig, SandboxConfig,
+    SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
 };
 
 use self::paths::{default_sessions_dir, default_socket_path};
@@ -68,14 +69,14 @@ pub struct WispConfig {
     pub resources: ResourcePolicyConfig,
     /// Multi-turn agent defaults (`max_steps`, `auto_approve`, compaction, default harness).
     pub agent: AgentPolicyConfig,
-    /// Custom roles and on-demand server lifelines, derived from `roles`.
+    /// Custom roles and their models, derived from `roles`.
     pub roles: RolesConfig,
     /// Every `models` entry resolved to an endpoint, by key.
     pub model_endpoints: BTreeMap<String, BackendConfig>,
-    /// `models` keys bound to `roles.main` / `roles.advisor`.
+    /// `models` keys bound to `roles.main` / `roles.assistant`.
     pub role_keys: RoleKeys,
-    /// Optional advisor role.
-    pub advisor: Option<AdvisorConfig>,
+    /// Optional assistant role.
+    pub assistant: Option<AssistantConfig>,
     /// Built-in tool filter and timeout policy.
     pub tools: ToolPolicyConfig,
     /// Post-edit verification pipeline settings.
@@ -115,7 +116,7 @@ impl WispConfig {
             roles: RolesConfig::default(),
             model_endpoints: BTreeMap::new(),
             role_keys: RoleKeys::default(),
-            advisor: None,
+            assistant: None,
             tools: ToolPolicyConfig::default(),
             verify: VerifyConfig::default(),
             ide: IdeConfig::default(),
@@ -383,7 +384,7 @@ impl WispConfig {
             .active_mode_spec()
             .and_then(|m| m.daemon_worker_threads)
         {
-            return n.clamp(1, 4);
+            return n;
         }
         match self.profile {
             MachineProfile::PureAi => 2,
@@ -395,11 +396,7 @@ impl WispConfig {
     #[must_use]
     pub fn effective_nice_level(&self) -> Option<i8> {
         if let Some(nice) = self.active_mode_spec().and_then(|m| m.nice_level) {
-            return if nice == 0 {
-                None
-            } else {
-                Some(nice.clamp(-20, 19))
-            };
+            return if nice == 0 { None } else { Some(nice) };
         }
         match self.profile {
             MachineProfile::PureAi => None,
@@ -480,7 +477,7 @@ impl WispConfig {
     pub fn role_model_key(&self, role: &str) -> Option<&str> {
         match role {
             "main" => self.role_keys.main.as_deref(),
-            _ => self.advisor.as_ref().map(|a| a.model_key.as_str()),
+            _ => self.assistant.as_ref().map(|a| a.model_key.as_str()),
         }
     }
 
@@ -508,14 +505,14 @@ impl WispConfig {
                 self.role_keys.main = Some(key.to_string());
             }
             "assistant" => {
-                match self.advisor.as_mut() {
+                match self.assistant.as_mut() {
                     Some(a) => {
                         a.backend = ep;
                         a.model_key = key.to_string();
                     }
-                    None => self.advisor = Some(AdvisorConfig::with_defaults(key, ep)),
+                    None => self.assistant = Some(AssistantConfig::with_defaults(key, ep)),
                 }
-                self.role_keys.advisor = Some(key.to_string());
+                self.role_keys.assistant = Some(key.to_string());
             }
             other => {
                 return Err(crate::error::CoreError::Config(format!(
@@ -563,7 +560,7 @@ mod tests {
             Some("http://127.0.0.1/qwen3.5-27b-q4")
         );
 
-        assert!(cfg.advisor.is_none());
+        assert!(cfg.assistant.is_none());
         cfg.bind_role_model("assistant", "qwen3.5-9b-q4")?;
         assert_eq!(cfg.role_model_key("assistant"), Some("qwen3.5-9b-q4"));
         assert!(cfg.bind_role_model("fast", "qwen3.5-9b-q4").is_err());

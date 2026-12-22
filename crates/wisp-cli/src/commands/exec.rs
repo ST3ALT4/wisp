@@ -57,15 +57,13 @@ pub(crate) fn cmd_run(config: &WispConfig, opts: RunArgs, out: &CliOutput) -> Re
         cwd,
         ide_socket: opts.ide_socket.or_else(|| config.ide.socket.clone()),
         model_override: opts.exec.model,
-        reasoning_override: None,
-        child_lifeline: None,
         // A script path is relative to here, not to wherever the daemon was started.
         harness: opts.harness.map(|h| match std::fs::canonicalize(&h) {
             Ok(path) if path.is_file() => path.display().to_string(),
             _ => h,
         }),
         auto_approve: opts.auto_approve,
-        max_steps: opts.max_steps.map_or(0, |v| v.clamp(1, 24)),
+        max_steps: opts.max_steps.unwrap_or(0),
         continue_session: opts.continue_session,
         compact: opts.compact,
         roles: opts.roles.into_iter().collect(),

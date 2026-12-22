@@ -77,7 +77,7 @@ impl ChatState {
                 cwd,
                 ide_socket: config.ide.socket.clone(),
                 auto_approve,
-                max_steps: max_steps.map_or(0, |v| v.clamp(1, 24)),
+                max_steps: max_steps.unwrap_or(0),
                 continue_session: self.session.clone(),
                 compact: self.compact_next && self.session.is_some(),
                 roles: self.roles.clone(),

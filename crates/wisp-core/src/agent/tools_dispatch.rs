@@ -9,7 +9,7 @@ use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
 use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, InferenceStats, WorksAs};
 
-use super::advisor::{ASK_ADVISOR_TOOL, ASK_ASSISTANT_TOOL, AdviceTrigger, Advisor, DELEGATE_TOOL};
+use super::assistant::{ASK_ASSISTANT_TOOL, AdviceTrigger, Assistant, DELEGATE_TOOL};
 use super::setup::PreparedSession;
 use super::step::{is_main, render_text_result};
 use super::verify::{
@@ -76,6 +76,7 @@ where
                 &mut active_call,
                 sess.sdk_bridge.as_ref(),
                 &mut SdkDrain {
+                    session_id: input.session_id,
                     rx: &mut sess.sdk_rx,
                     emit,
                     log_events: &mut sess.log_events,
@@ -89,13 +90,11 @@ where
         let (output_text, truncated, summary) = if let Some(reason) = denied_reason {
             let msg = format!("tool_denied: {reason}");
             (msg.clone(), false, msg)
-        } else if matches!(
-            active_call.name.as_str(),
-            ASK_ADVISOR_TOOL | ASK_ASSISTANT_TOOL
-        ) && sess
-            .advisor
-            .as_ref()
-            .is_some_and(|a| a.works_as() == WorksAs::Thinker)
+        } else if matches!(active_call.name.as_str(), ASK_ASSISTANT_TOOL)
+            && sess
+                .assistant
+                .as_ref()
+                .is_some_and(|a| a.works_as() == WorksAs::Thinker)
         {
             let question = serde_json::from_str::<Value>(&active_call.arguments)
                 .ok()
@@ -105,11 +104,12 @@ where
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| active_call.arguments.clone());
-            let advice = consult_advisor(&input, AdviceTrigger::Ask, &question, sess, emit).await?;
+            let advice =
+                consult_assistant(&input, AdviceTrigger::Ask, &question, sess, emit).await?;
             (advice, false, "assistant answered".to_string())
         } else if active_call.name == DELEGATE_TOOL
             && sess
-                .advisor
+                .assistant
                 .as_ref()
                 .is_some_and(|a| a.works_as() == WorksAs::Worker)
         {
@@ -200,6 +200,7 @@ where
                         serde_json::json!({ "file": file, "hunks": hunks }),
                         sess.sdk_bridge.as_ref(),
                         &mut SdkDrain {
+                            session_id: input.session_id,
                             rx: &mut sess.sdk_rx,
                             emit,
                             log_events: &mut sess.log_events,
@@ -259,6 +260,7 @@ where
                 sdk: sess.sdk_bridge.as_ref(),
             },
             &mut SdkDrain {
+                session_id: input.session_id,
                 rx: &mut sess.sdk_rx,
                 emit,
                 log_events: &mut sess.log_events,
@@ -291,17 +293,17 @@ where
     let wants_consult = consult_override.unwrap_or_else(|| {
         sess.verify_fail_streak >= REPAIRS_BEFORE_ESCALATION
             && sess
-                .advisor
+                .assistant
                 .as_ref()
-                .is_some_and(Advisor::consults_on_stuck)
+                .is_some_and(Assistant::consults_on_stuck)
     });
-    if wants_consult && sess.advisor.as_ref().is_some_and(Advisor::can_consult) {
+    if wants_consult && sess.assistant.as_ref().is_some_and(Assistant::can_consult) {
         sess.verify_fail_streak = 0;
         let question = consult_question.unwrap_or_else(|| match last_failure {
             Some(diag) => format!("My edits keep failing verification. Latest failure:\n{diag}"),
             None => "My edits keep failing verification. What am I missing?".to_string(),
         });
-        let advice = consult_advisor(&input, AdviceTrigger::Stuck, &question, sess, emit).await?;
+        let advice = consult_assistant(&input, AdviceTrigger::Stuck, &question, sess, emit).await?;
         sess.messages
             .push(ChatMessage::user(format!("[assistant] {advice}")));
     }
@@ -312,7 +314,7 @@ where
 /// Returns the lifeline to apply afterwards (`None` = it stays loaded as usual).
 async fn lease_assistant_server<F>(
     input: &ToolDispatchInput<'_>,
-    assistant: &mut Advisor,
+    assistant: &mut Assistant,
     sess: &mut PreparedSession,
     emit: &mut F,
 ) -> Result<Option<ChildLifelinePolicy>, CoreError>
@@ -409,8 +411,8 @@ where
     ))
 }
 
-/// Ask a thinker assistant, emit start/finish events, and let `on_advice` replace the advice.
-async fn consult_advisor<F>(
+/// Ask a thinker assistant, emit start/finish events, and let `on_assistant` replace the advice.
+async fn consult_assistant<F>(
     input: &ToolDispatchInput<'_>,
     trigger: AdviceTrigger,
     question: &str,
@@ -420,10 +422,10 @@ async fn consult_advisor<F>(
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
-    let Some(mut advisor) = sess.advisor.take() else {
+    let Some(mut assistant) = sess.assistant.take() else {
         return Ok("no assistant configured".to_string());
     };
-    let model = advisor.model().to_string();
+    let model = assistant.model().to_string();
     emit(AgentEvent::AssistantStarted {
         session_id: input.session_id.to_string(),
         works_as: WorksAs::Thinker,
@@ -431,18 +433,18 @@ where
         model: model.clone(),
     })?;
 
-    let lease = match lease_assistant_server(input, &mut advisor, sess, emit).await {
+    let lease = match lease_assistant_server(input, &mut assistant, sess, emit).await {
         Ok(lease) => lease,
         Err(e) => {
-            sess.advisor = Some(advisor);
+            sess.assistant = Some(assistant);
             return assistant_failed(input, &e, sess, emit);
         }
     };
-    let result = advisor
+    let result = assistant
         .consult(question, &sess.messages, input.inference_semaphore)
         .await;
-    let failed = result.is_err() && !advisor.keep_on_error();
-    sess.advisor = Some(advisor);
+    let failed = result.is_err() && !assistant.keep_on_error();
+    sess.assistant = Some(assistant);
     if let Some(policy) = lease {
         release_assistant_server(input, policy, failed, sess, emit).await?;
     }
@@ -454,10 +456,10 @@ where
 
     if outcome.consulted
         && let Some(worker) = input.lua_worker
-        && worker.has_hook(HookEvent::OnAdvice)
+        && worker.has_hook(HookEvent::OnAssistant)
         && let Ok(Some(patch)) = call_hook_draining(
             worker,
-            HookEvent::OnAdvice,
+            HookEvent::OnAssistant,
             serde_json::json!({
                 "works_as": "thinker",
                 "trigger": trigger.as_str(),
@@ -467,6 +469,7 @@ where
             }),
             sess.sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id: input.session_id,
                 rx: &mut sess.sdk_rx,
                 emit,
                 log_events: &mut sess.log_events,
@@ -512,14 +515,14 @@ async fn delegate_to_worker<F>(
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
-    let Some(mut worker) = sess.advisor.take() else {
+    let Some(mut worker) = sess.assistant.take() else {
         return Ok(WorkerReport {
             text: "no assistant configured".to_string(),
             edited_files: Vec::new(),
         });
     };
     if !worker.take_task() {
-        sess.advisor = Some(worker);
+        sess.assistant = Some(worker);
         return Ok(WorkerReport {
             text: "assistant budget used for this run; do the task yourself.".to_string(),
             edited_files: Vec::new(),
@@ -536,7 +539,7 @@ where
     let lease = match lease_assistant_server(input, &mut worker, sess, emit).await {
         Ok(lease) => lease,
         Err(e) => {
-            sess.advisor = Some(worker);
+            sess.assistant = Some(worker);
             return Ok(WorkerReport {
                 text: assistant_failed(input, &e, sess, emit)?,
                 edited_files: Vec::new(),
@@ -546,7 +549,7 @@ where
     let mut edited_files = Vec::new();
     let result = run_worker_turns(input, &worker, task, files, &mut edited_files, sess, emit).await;
     let failed = result.is_err() && !worker.keep_on_error();
-    sess.advisor = Some(worker);
+    sess.assistant = Some(worker);
     if let Some(policy) = lease {
         release_assistant_server(input, policy, failed, sess, emit).await?;
     }
@@ -574,7 +577,7 @@ where
 /// through the same approvals); its text is not streamed as main's answer.
 async fn run_worker_turns<F>(
     input: &ToolDispatchInput<'_>,
-    worker: &Advisor,
+    worker: &Assistant,
     task: &str,
     files: &[String],
     edited_files: &mut Vec<String>,
@@ -591,7 +594,7 @@ where
             .filter(|t| {
                 !matches!(
                     t["function"]["name"].as_str(),
-                    Some(ASK_ADVISOR_TOOL | ASK_ASSISTANT_TOOL | DELEGATE_TOOL)
+                    Some(ASK_ASSISTANT_TOOL | DELEGATE_TOOL)
                 )
             })
             // Lua tools run in main's hook context; the worker sticks to the built-in ones.
@@ -609,7 +612,7 @@ where
         brief.push_str(&files.join(", "));
     }
     let mut messages = vec![
-        ChatMessage::system(Advisor::worker_system_prompt(sess.prefix.system_prompt())),
+        ChatMessage::system(Assistant::worker_system_prompt(sess.prefix.system_prompt())),
         ChatMessage::user(brief),
     ];
     let mut stats = None;
@@ -658,6 +661,7 @@ where
                     &mut call,
                     sess.sdk_bridge.as_ref(),
                     &mut SdkDrain {
+                        session_id: input.session_id,
                         rx: &mut sess.sdk_rx,
                         emit,
                         log_events: &mut sess.log_events,
@@ -693,6 +697,7 @@ where
                         serde_json::json!({ "file": file, "hunks": hunks }),
                         sess.sdk_bridge.as_ref(),
                         &mut SdkDrain {
+                            session_id: input.session_id,
                             rx: &mut sess.sdk_rx,
                             emit,
                             log_events: &mut sess.log_events,

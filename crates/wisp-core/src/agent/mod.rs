@@ -1,6 +1,6 @@
 //! Multi-turn CPU-first agent loop wiring role routing, Lua hooks, prefix caching, tools, and IDE LSP.
 
-mod advisor;
+mod assistant;
 mod setup;
 mod step;
 mod tools_dispatch;
@@ -49,8 +49,8 @@ pub struct AgentLoopContext<'a> {
     pub main_provider: Arc<dyn InferenceProvider>,
     /// Model identifier of `roles.main`.
     pub main_model: String,
-    /// Provider for `roles.advisor` (`config.advisor` holds its settings).
-    pub advisor_provider: Option<Arc<dyn InferenceProvider>>,
+    /// Provider for `roles.assistant` (`config.assistant` holds its settings).
+    pub assistant_provider: Option<Arc<dyn InferenceProvider>>,
     /// Daemon-wide permits for main's cores and the reserved side core.
     pub gates: InferenceGates,
     /// Optional LuaJIT worker handling hooks, tools, and custom harnesses.
@@ -146,7 +146,7 @@ where
         harness_cpus,
         main_provider,
         main_model,
-        advisor_provider,
+        assistant_provider,
         gates,
         lua_worker,
         child_manager,
@@ -221,7 +221,7 @@ where
             profile,
             harness_cpus,
             roles,
-            advisor_provider,
+            assistant_provider,
             lua_worker: lua_worker.as_ref(),
             ide: Arc::clone(&ide),
             child_manager: Arc::clone(&child_mgr),
@@ -297,6 +297,7 @@ where
         }
         // Lua may rewrite the reply, e.g. turn tool calls written as plain text into real ones.
         let text_mode = apply_response_hook(
+            session_id,
             lua_worker.as_ref(),
             &role,
             step,
@@ -414,6 +415,7 @@ where
             }),
             sess.sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id,
                 rx: &mut sess.sdk_rx,
                 emit: &mut emit,
                 log_events: &mut sess.log_events,
@@ -506,8 +508,8 @@ mod tests {
     use super::*;
     use crate::inference::{MockProvider, MockTurn, ToolCall};
 
-    fn test_advisor_cfg(on_ask: bool) -> crate::config::AdvisorConfig {
-        crate::config::AdvisorConfig {
+    fn test_assistant_cfg(on_ask: bool) -> crate::config::AssistantConfig {
+        crate::config::AssistantConfig {
             model_key: "big".to_string(),
             backend: crate::config::BackendConfig::primary_default(),
             on_ask,
@@ -544,7 +546,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ask_advisor_tool_returns_advice_from_advisor_model()
+    async fn ask_assistant_tool_returns_advice_from_assistant_model()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let main = Arc::new(MockProvider::scripted(
@@ -553,7 +555,7 @@ mod tests {
                 MockTurn {
                     tool_calls: vec![ToolCall {
                         id: "call_a".to_string(),
-                        name: "ask_advisor".to_string(),
+                        name: "ask_assistant".to_string(),
                         arguments: r#"{"question":"which file holds the parser?"}"#.to_string(),
                     }],
                     ..MockTurn::default()
@@ -564,12 +566,12 @@ mod tests {
                 },
             ],
         ));
-        let advisor = Arc::new(MockProvider::sample(vec![
+        let assistant = Arc::new(MockProvider::sample(vec![
             "look in src/parse.rs".to_string(),
         ]));
 
         let cfg = WispConfig {
-            advisor: Some(test_advisor_cfg(true)),
+            assistant: Some(test_assistant_cfg(true)),
             ..WispConfig::default()
         };
         let req = RunRequest {
@@ -590,7 +592,7 @@ mod tests {
                 main_provider: main.clone(),
                 main_model: "small".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: Some(advisor.clone()),
+                assistant_provider: Some(assistant.clone()),
                 lua_worker: None,
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -630,8 +632,8 @@ mod tests {
                 .any(|m| m.role == "tool" && m.content.contains("src/parse.rs"))
         );
 
-        // The advisor got the transcript, not the main system prompt.
-        let adv_reqs = advisor.recorded_requests()?;
+        // The assistant got the transcript, not the main system prompt.
+        let adv_reqs = assistant.recorded_requests()?;
         assert_eq!(adv_reqs.len(), 1);
         assert!(adv_reqs[0].messages[1].content.contains("fix the parser"));
         assert!(adv_reqs[0].tools.is_empty());
@@ -639,8 +641,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_verify_failures_consult_the_advisor() -> Result<(), Box<dyn std::error::Error>>
-    {
+    async fn repeated_verify_failures_consult_the_assistant()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         fs::write(dir.path().join("a.txt"), "one\n")?;
         let edit = |id: &str, from: &str, to: &str| MockTurn {
@@ -664,12 +666,12 @@ mod tests {
                 },
             ],
         ));
-        let advisor = Arc::new(MockProvider::sample(vec![
+        let assistant = Arc::new(MockProvider::sample(vec![
             "revert and check b.txt".to_string(),
         ]));
 
         let mut cfg = WispConfig {
-            advisor: Some(test_advisor_cfg(false)),
+            assistant: Some(test_assistant_cfg(false)),
             ..WispConfig::default()
         };
         cfg.verify.auto_verify = true;
@@ -693,7 +695,7 @@ mod tests {
                 main_provider: main.clone(),
                 main_model: "small".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: Some(advisor.clone()),
+                assistant_provider: Some(assistant.clone()),
                 lua_worker: None,
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -708,7 +710,7 @@ mod tests {
             e,
             AgentEvent::AssistantDone { trigger, .. } if trigger == "stuck"
         )));
-        assert_eq!(advisor.recorded_requests()?.len(), 1);
+        assert_eq!(assistant.recorded_requests()?.len(), 1);
         let main_reqs = main.recorded_requests()?;
         assert!(
             !main_reqs[0]
@@ -775,12 +777,12 @@ mod tests {
                     },
                 ],
             ));
-            let advisor = Arc::new(MockProvider::sample(vec!["advice".to_string()]));
+            let assistant = Arc::new(MockProvider::sample(vec!["advice".to_string()]));
 
-            let mut advisor_cfg = test_advisor_cfg(false);
-            advisor_cfg.on_stuck = on_stuck;
+            let mut assistant_cfg = test_assistant_cfg(false);
+            assistant_cfg.on_stuck = on_stuck;
             let mut cfg = WispConfig {
-                advisor: Some(advisor_cfg),
+                assistant: Some(assistant_cfg),
                 ..WispConfig::default()
             };
             cfg.verify.auto_verify = true;
@@ -808,7 +810,7 @@ mod tests {
                     main_provider: main.clone(),
                     main_model: "small".to_string(),
                     gates: InferenceGates::default(),
-                    advisor_provider: Some(advisor.clone()),
+                    assistant_provider: Some(assistant.clone()),
                     lua_worker: Some(Arc::clone(&worker)),
                     child_manager: None,
                     prior_chat: Vec::new(),
@@ -819,10 +821,13 @@ mod tests {
             )
             .await?;
 
-            let adv_reqs = advisor.recorded_requests()?;
+            let adv_reqs = assistant.recorded_requests()?;
             assert_eq!(adv_reqs.len(), expected, "hook returned {ret}");
             if expected > 0 {
-                let asked = adv_reqs[0].messages.last().ok_or("empty advisor request")?;
+                let asked = adv_reqs[0]
+                    .messages
+                    .last()
+                    .ok_or("empty assistant request")?;
                 assert!(asked.content.contains("Is a.txt locked?"));
             }
         }
@@ -885,7 +890,7 @@ mod tests {
                 main_provider: provider.clone(),
                 main_model: "mock-think:4b".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: None,
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -990,7 +995,7 @@ wisp.register_harness("lua_editor", {
                 main_provider: provider.clone(),
                 main_model: "mock-think:4b".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: Some(worker),
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -1099,7 +1104,7 @@ wisp.register_harness("lua_editor", {
                 main_provider: provider.clone(),
                 main_model: "plain".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: Some(worker),
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -1209,7 +1214,7 @@ wisp.register_harness("writer", {
                     main_provider: Arc::new(MockProvider::sample(vec!["x".to_string()])),
                     main_model: "mock".to_string(),
                     gates: InferenceGates::default(),
-                    advisor_provider: None,
+                    assistant_provider: None,
                     lua_worker: Some(worker),
                     child_manager: None,
                     prior_chat: Vec::new(),
@@ -1258,7 +1263,7 @@ wisp.setup({
   models = { coder = { backend = "here", name = "coder" }, tiny = { backend = "there", name = "tiny" } },
   roles = {
     main = "coder",
-    fast = { model = "tiny", lifeline = "wait_for_user", reasoning_effort = "off" },
+    fast = { model = "tiny", after = "keep", reasoning_effort = "off" },
   },
 })
 
@@ -1301,7 +1306,7 @@ end)
                 main_provider: main,
                 main_model: "coder".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: Some(worker),
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -1426,6 +1431,91 @@ end)
     }
 
     #[tokio::test]
+    async fn a_broken_guard_hook_blocks_the_call_and_tells_the_user()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if !lua_on_path() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.on("pre_tool_call", function(ev) return ev.no_such.field end)
+wisp.on("on_approval", function(ev) return ev.no_such.field end)
+wisp.on("on_route", function(ev) return { role = "nobody", lifeline = "keep" } end)
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        let provider = Arc::new(MockProvider::scripted(
+            Vec::new(),
+            vec![
+                MockTurn {
+                    tool_calls: vec![ToolCall {
+                        id: "c".to_string(),
+                        name: "write_file".to_string(),
+                        arguments: r#"{"path":"a.txt","content":"x"}"#.to_string(),
+                    }],
+                    ..MockTurn::default()
+                },
+                MockTurn::default(),
+            ],
+        ));
+        let req = RunRequest {
+            prompt: "write".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 2,
+            ..RunRequest::default()
+        };
+        let profile = sample_profile();
+        let mut events = Vec::new();
+        let _ = run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-guard",
+                req: &req,
+                config: &cfg,
+                profile: &profile,
+                harness_cpus: &[],
+                main_provider: provider,
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                assistant_provider: None,
+                lua_worker: Some(Arc::clone(&worker)),
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |ev| {
+                events.push(ev);
+                Ok(())
+            },
+        )
+        .await?;
+        assert!(!dir.path().join("a.txt").exists());
+        let noticed = |part: &str| {
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains(part)))
+        };
+        assert!(noticed("Lua hook pre_tool_call failed"), "{events:?}");
+        assert!(noticed("no role `nobody`"), "{events:?}");
+        assert!(noticed("`lifeline` is now `after`"), "{events:?}");
+
+        // `--auto-approve` asks nobody, so a broken approval policy must refuse.
+        let decision = crate::tools::approval::ApprovalHook(worker)
+            .decide("shell", "ls", "ls")
+            .await;
+        assert!(
+            matches!(decision, Some(crate::tools::approval::HookDecision::Deny(ref r)) if r.contains("on_approval hook failed")),
+            "{decision:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn lua_on_compact_summary_replaces_the_deterministic_digest()
     -> Result<(), Box<dyn std::error::Error>> {
         if !lua_on_path() {
@@ -1502,7 +1592,7 @@ end)
                 main_provider: provider.clone(),
                 main_model: "coder".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: Some(worker),
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -1592,7 +1682,7 @@ end)
                 main_provider: provider.clone(),
                 main_model: "coder".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: worker,
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -1662,12 +1752,13 @@ wisp.setup({
   },
   models = { coder = { backend = "here", name = "coder" }, tiny = { backend = "there", name = "tiny" } },
   roles = { main = "coder", fast = "tiny" },
-  agent = { compaction_summarizer = "fast", compaction_trigger_tokens = 1 },
+  agent = { compaction_summarizer = "fast" },
 })
 "#,
         )?;
         let mut cfg = WispConfig::default();
         let worker = load_lua(&mut cfg, init_lua).await?;
+        cfg.agent.compaction_trigger_tokens = Some(1);
         let (events, last) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
         let by = compacted_by(&events);
         assert!(by.iter().any(|s| s == "llm:fast"), "{by:?}");
@@ -1741,7 +1832,7 @@ wisp.setup({{
   }},
   models = {{ coder = {{ backend = "here", name = "coder" }}, tiny = {{ backend = "slow", name = "tiny" }} }},
   roles = {{ main = "coder", fast = "tiny" }},
-  agent = {{ compaction_summarizer = "fast", compaction_trigger_tokens = 1 }},
+  agent = {{ compaction_summarizer = "fast" }},
 }})
 "#
             ),
@@ -1749,6 +1840,7 @@ wisp.setup({{
         let mut cfg = WispConfig::default();
         let worker = load_lua(&mut cfg, init_lua).await?;
         cfg.agent.compaction_timeout_secs = 1;
+        cfg.agent.compaction_trigger_tokens = Some(1);
         let started = std::time::Instant::now();
         let (events, _) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
         hold.abort();
@@ -1805,14 +1897,14 @@ wisp.setup({
   models = { coder = { backend = "here", name = "coder" }, tiny = { backend = "side", name = "tiny" } },
   roles = {
     main = "coder",
-    fast = { model = "tiny", lifeline = "wait_for_user" },
+    fast = { model = "tiny", after = "keep" },
   },
 })
 
 wisp.on("on_route", function() return { role = "fast" } end)
 wisp.on("on_child_done", function(ev)
   if ev.child_id == "role:fast" then
-    return { action = "free" }
+    return { after = "unload" }
   end
 end)
 "#
@@ -1840,7 +1932,7 @@ end)
                 main_provider: Arc::new(MockProvider::sample(vec!["coder".to_string()])),
                 main_model: "coder".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: Some(worker),
                 child_manager: Some(Arc::clone(&child_mgr)),
                 prior_chat: Vec::new(),
@@ -1922,7 +2014,7 @@ end)
                 main_provider: think,
                 main_model: "mock-think:4b".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: Some(worker),
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -2004,7 +2096,7 @@ end)
                 main_provider: provider.clone(),
                 main_model: "mock-think:4b".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: None,
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -2049,7 +2141,7 @@ end)
                 main_provider: provider.clone(),
                 main_model: "mock".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: None,
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -2122,7 +2214,7 @@ end)
                 main_provider: provider.clone(),
                 main_model: "coder".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: None,
+                assistant_provider: None,
                 lua_worker: None,
                 child_manager: None,
                 prior_chat: Vec::new(),
@@ -2210,7 +2302,7 @@ end)
                         main_provider: provider,
                         main_model: "coder".to_string(),
                         gates: InferenceGates::default(),
-                        advisor_provider: None,
+                        assistant_provider: None,
                         lua_worker: None,
                         child_manager: None,
                         prior_chat: prior,
@@ -2303,11 +2395,11 @@ end)
                 },
             ],
         ));
-        let mut assistant = test_advisor_cfg(true);
+        let mut assistant = test_assistant_cfg(true);
         assistant.works_as = wisp_proto::WorksAs::Worker;
         assistant.on_stuck = false;
         let cfg = WispConfig {
-            advisor: Some(assistant),
+            assistant: Some(assistant),
             ..WispConfig::default()
         };
         let req = RunRequest {
@@ -2329,7 +2421,7 @@ end)
                 main_provider: main.clone(),
                 main_model: "small".to_string(),
                 gates: InferenceGates::default(),
-                advisor_provider: Some(worker.clone()),
+                assistant_provider: Some(worker.clone()),
                 lua_worker: None,
                 child_manager: None,
                 prior_chat: Vec::new(),

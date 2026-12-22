@@ -316,7 +316,7 @@ impl UiContext {
             KvRow::plain("budget", budget),
             KvRow::plain("main", format_role_summary(&cfg.roles.main, g.bullet)),
         ];
-        if let Some(ref r) = cfg.roles.advisor {
+        if let Some(ref r) = cfg.roles.assistant {
             rows.push(KvRow::plain("assistant", format_role_summary(r, g.bullet)));
         }
         for (name, r) in &cfg.roles.custom {

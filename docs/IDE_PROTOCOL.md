@@ -62,7 +62,7 @@ Editors should write the lockfile when the socket is ready, rewrite it on direct
      - `{"type": "run_started", "session_id", "prompt"}` (prompt cut to 80 chars)
      - `{"type": "tool", "name"}`
      - `{"type": "edit", "file", "applied"}`
-     - `{"type": "advisor", "trigger": "ask"|"stuck", "model", "done"}`
+     - `{"type": "assistant", "works_as": "thinker"|"worker", "trigger": "ask"|"stuck"|"delegate", "model", "done"}`
      - `{"type": "inference", "model", "tok_s"}`
      - `{"type": "error", "message"}`
      - `{"type": "run_finished", "ok", "steps"?, "error"?}`

@@ -152,7 +152,7 @@ where
         session_id: session_id.to_string(),
         role: MAIN_ROLE.to_string(),
         model: roles.main().model.clone(),
-        reasoning: run_req.reasoning_override.unwrap_or(ReasoningEffort::Low),
+        reasoning: ReasoningEffort::Low,
         reason: format!("custom Lua harness '{harness_name}'"),
     };
     emit(ev_del.clone())?;

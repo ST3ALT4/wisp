@@ -266,9 +266,8 @@ pub(crate) struct ConfigRoleView {
 #[derive(Debug, Serialize)]
 pub(crate) struct ConfigRolesView {
     pub(crate) main: ConfigRoleView,
-    /// `roles.assistant` (older name `advisor`).
-    #[serde(rename = "assistant")]
-    pub(crate) advisor: Option<ConfigRoleView>,
+    /// `roles.assistant`.
+    pub(crate) assistant: Option<ConfigRoleView>,
     /// Lua-defined roles (`roles.<name>`), by name.
     pub(crate) custom: std::collections::BTreeMap<String, ConfigRoleView>,
 }
@@ -327,7 +326,6 @@ pub(crate) struct ConfigShowReport {
     pub(crate) auto_approve: bool,
     pub(crate) compaction_trigger_tokens: Option<u32>,
     pub(crate) default_harness: Option<String>,
-    pub(crate) child_lifeline: String,
     pub(crate) tools_max: Option<usize>,
     pub(crate) tools_enabled: Option<Vec<String>>,
     pub(crate) tools_disabled: Vec<String>,

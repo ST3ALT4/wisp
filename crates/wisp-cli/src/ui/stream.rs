@@ -1,6 +1,6 @@
 //! Minimal stderr rendering for streamed `ask` / `run` events.
 //!
-//! Rust prints only what a user needs to follow a run (tool calls, edits, advisor consults). Everything
+//! Rust prints only what a user needs to follow a run (tool calls, edits, assistant consults). Everything
 //! else (telemetry, routing, child workers) is rendered by Lua hooks via `wisp.notify`.
 
 use wisp_proto::AgentEvent;
@@ -17,7 +17,7 @@ impl UiContext {
         match ev {
             // The assistant gets its own line (below); a consult or a task can take a while.
             AgentEvent::ToolCallObserved { name, .. }
-                if matches!(name.as_str(), "ask_advisor" | "ask_assistant" | "delegate") =>
+                if matches!(name.as_str(), "ask_assistant" | "delegate") =>
             {
                 None
             }

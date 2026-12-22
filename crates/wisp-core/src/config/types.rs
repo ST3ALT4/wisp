@@ -448,7 +448,7 @@ impl Default for ModelsConfig {
     }
 }
 
-/// Hardware and OS resource safety overrides (`resources` in Lua).
+/// Hardware and OS resource safety overrides (`machine` in Lua).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourcePolicyConfig {
     /// Optional explicit physical core reserve for OS/editor/LSP (`None` = from active profile/mode).
@@ -569,7 +569,7 @@ pub struct RoleConfig {
     pub backend: Option<BackendConfig>,
     /// Served model name (`None` = main's).
     pub model: Option<String>,
-    /// What happens to an on-demand server after a turn (`None` = `roles` default).
+    /// What happens to an on-demand server after a turn (`None` = unload).
     pub lifeline: Option<ChildLifelinePolicy>,
     /// Keep the server per `lifeline` even after a failed turn (default: free it so the next
     /// task starts on a clean server and KV slot).
@@ -584,18 +584,21 @@ pub struct RoleConfig {
     pub temperature: Option<f32>,
 }
 
+/// Most steps one run (or one delegated task) may take.
+pub const MAX_RUN_STEPS: u32 = 24;
+
 /// Default step cap for a delegated task.
 pub const DEFAULT_WORKER_STEPS: u32 = 8;
 
-/// Assistant role (`roles.assistant`, older name `roles.advisor`): a second model next to main,
+/// Assistant role (`roles.assistant`): a second model next to main,
 /// as a thinker (main asks it) or a worker (main hands it tasks).
 #[derive(Debug, Clone, PartialEq)]
-pub struct AdvisorConfig {
-    /// `models` key of the advisor.
+pub struct AssistantConfig {
+    /// `models` key of the assistant.
     pub model_key: String,
-    /// Resolved endpoint of the advisor model.
+    /// Resolved endpoint of the assistant model.
     pub backend: BackendConfig,
-    /// Expose the `ask_advisor` tool to the main model.
+    /// Expose the `ask_assistant` tool to the main model.
     pub on_ask: bool,
     /// Consult automatically after repeated verify failures.
     pub on_stuck: bool,
@@ -603,11 +606,11 @@ pub struct AdvisorConfig {
     pub max_calls: u32,
     /// Advice length cap in tokens.
     pub max_tokens: u32,
-    /// Advisor reasoning effort.
+    /// Assistant reasoning effort.
     pub reasoning: ReasoningEffort,
     /// Transcript token budget per consultation.
     pub context_tokens: u32,
-    /// What happens to a wisp-managed advisor server after each consultation. `None` (the
+    /// What happens to a wisp-managed assistant server after each consultation. `None` (the
     /// default) keeps it loaded. It starts at its first call, or with the daemon when it is
     /// preloaded and this is `None`.
     pub after: Option<ChildLifelinePolicy>,
@@ -619,7 +622,7 @@ pub struct AdvisorConfig {
     pub max_steps: u32,
 }
 
-impl AdvisorConfig {
+impl AssistantConfig {
     /// An assistant on `backend` with the documented defaults (`when = { "ask", "stuck" }`,
     /// 3 calls, 512 tokens, high reasoning, 4096 context tokens, kept loaded).
     #[must_use]
@@ -646,29 +649,15 @@ impl AdvisorConfig {
 pub struct RoleKeys {
     /// Key of `roles.main`.
     pub main: Option<String>,
-    /// Key of `roles.advisor`.
-    pub advisor: Option<String>,
+    /// Key of `roles.assistant`.
+    pub assistant: Option<String>,
 }
 
-/// Custom roles and their on-demand server defaults, derived from `roles`.
-#[derive(Debug, Clone, PartialEq)]
+/// Custom roles, derived from `roles`.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RolesConfig {
-    /// Lifeline for on-demand role servers when a role sets none.
-    pub lifeline: ChildLifelinePolicy,
-    /// KV cache slot ID used for turns on a role's own server.
-    pub child_slot: i32,
-    /// Custom roles by name (`main` and `advisor` live elsewhere).
+    /// Custom roles by name (`main` and `assistant` live elsewhere).
     pub custom: BTreeMap<String, RoleConfig>,
-}
-
-impl Default for RolesConfig {
-    fn default() -> Self {
-        Self {
-            lifeline: ChildLifelinePolicy::FreeImmediately,
-            child_slot: 0,
-            custom: BTreeMap::new(),
-        }
-    }
 }
 
 /// Tool filtering and execution timeouts (configured via Lua `wisp.setup({ tools = ... })`).

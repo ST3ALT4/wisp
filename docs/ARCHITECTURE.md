@@ -41,7 +41,7 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 ## 3. Inference Transport (`hyper` `LocalHttpClient`), KV Cache & Tool Compaction
 
-- **Battle-Tested Lightweight HTTP/1.1, HTTPS & UDS:** `crates/wisp-core/src/inference/local_http.rs` wraps `hyper` (`1.x`) + `hyper-util` (`client-legacy`, `http1`, `tokio`) + `hyper-rustls` (`ring` + `webpki-roots`), keeping HTTP/2 compiled out while supporting `http://`, `https://` TLS, and `unix://` domain sockets (`UnixConnector`) with `TCP_NODELAY`, `30s` TCP keepalive, `60s` idle pool, and `5s`/`8s` timeouts. On Linux, managed `llama-server` defaults to `$XDG_RUNTIME_DIR/wisp-llama.sock`.
+- **Battle-Tested Lightweight HTTP/1.1, HTTPS & UDS:** `crates/wisp-core/src/inference/local_http.rs` wraps `hyper` (`1.x`) + `hyper-util` (`client-legacy`, `http1`, `tokio`) + `hyper-rustls` (`ring` + `webpki-roots`), keeping HTTP/2 compiled out while supporting `http://`, `https://` TLS, and `unix://` domain sockets (`UnixConnector`) with `TCP_NODELAY`, `30s` TCP keepalive, `60s` idle pool, and `5s`/`8s` timeouts. On Linux, each managed `llama-server` listens on `$XDG_RUNTIME_DIR/wisp-<model>.sock`.
 - **Unified Providers:** `LlamaCppProvider`, `OllamaProvider`, generic `OpenAiProvider` (for vLLM, LM Studio, OpenRouter, LiteLLM, SGLang, llamafile, etc.), and `MockProvider`.
 - **Retries & Stall Detection:** a streaming completion that fails *before any data arrives* (connection refused/reset, HTTP 429, 500, 502, 503, 504, e.g. `llama-server` still loading a model) is retried up to 3 times with 0.5 s, 1 s, 2 s backoff (or the server's `Retry-After`, capped at 30 s). Once tokens stream nothing is retried, so output is never duplicated. A stream that sends nothing for 15 min before its first chunk (CPU prompt processing can be slow) or 3 min between chunks fails with a clear "stalled" error instead of hanging. Other 4xx errors fail immediately.
 - **KV Prefix Caching:** `PrefixManager` separates the immutable prefix (`system` prompt + pre-serialized `tools_raw_json` + initial user message) pinned to `id_slot = 0` from dynamic git/LSP diagnostics suffixes injected on the newest turn.
@@ -51,12 +51,12 @@ At daemon startup and before each session turn, `wisp-core::sysprobe` computes a
 
 ## 4. Mechanisms in Rust, Policy in Lua
 
-wisp's defining feature is that the harness is programmable end to end. Rust supplies the mechanisms (providers, KV slots, CPU placement, on-demand servers, lifelines, compaction, the tool loop); Lua decides how to use them.
+wisp's defining feature is that the harness is programmable end to end. Rust supplies the mechanisms (providers, KV slots, CPU placement, on-demand servers, `after` policies, compaction, the tool loop); Lua decides how to use them.
 
-- **Roles (`routing.rs` `RoleRegistry`):** `main`, `advisor` and every custom role resolve to a provider built from *their own* model's backend. Roles on main's server share main's provider and inference semaphore; other servers get their own cached provider. There is no built-in "fast" tier: `fast` is just a custom role.
-- **Default route:** every turn runs on `main`. Reasoning effort is the explicit override, else the role's `reasoning_effort`, else `high` after two failed repairs, else `low`.
-- **`on_route`:** sees `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, ... }` and may return `{ role, model, reasoning_effort, sampling, lifeline }`. Keyword routing or model triage are a few lines of Lua; see [`examples/router.lua`](examples/router.lua).
-- **`on_verify_fail`:** the thinker assistant is consulted after two failed verifications in a row (`roles.assistant.on` with `"stuck"`); returning `{ consult = true|false, question? }` forces or skips that.
+- **Roles (`routing.rs` `RoleRegistry`):** `main`, `assistant` and every custom role resolve to a provider built from *their own* model's backend. Roles on main's server share main's provider and inference semaphore; other servers get their own cached provider. There is no built-in "fast" tier: `fast` is just a custom role.
+- **Default route:** every turn runs on `main`. Reasoning effort is the role's `reasoning_effort`, else `high` after two failed repairs, else `low`.
+- **`on_route`:** sees `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, ... }` and may return `{ role, model, reasoning_effort, sampling, after, keep_warm_secs }`. Keyword routing or model triage are a few lines of Lua; see [`examples/router.lua`](examples/router.lua).
+- **`on_verify_fail`:** the thinker assistant is consulted after two failed verifications in a row (`roles.assistant.when` with `"stuck"`); returning `{ consult = true|false, question? }` forces or skips that.
 - **`on_compact`:** history is folded into a structured deterministic digest (files, commands and exit codes, open problems, task carried verbatim; earlier digests are merged). `agent.compaction_summarizer` lets a role add notes on top (bounded prompt, timeout, digest fallback, never under memory pressure); a hook returning `{ summary = "..." }` overrides both.
 - **Harnesses:** `wisp.register_harness` replaces the whole agent loop; `wisp.infer`, `wisp.child.run`, `wisp.tool` and `wisp.verify` expose the same mechanisms.
 
@@ -67,7 +67,7 @@ wisp's defining feature is that the harness is programmable end to end. Rust sup
    - `wisp daemon reload` hot-reloads Lua config, modules, hooks, harnesses, and tools, clears caches, and rebuilds the main HTTP provider and releases role servers live when backend kind or endpoint URLs change.
 2. **On-demand role servers (`ChildLifecycleManager`):**
    - A role whose model is wisp-managed (`file = ...` or `exec.cmd`) and not preloaded is started on its first routed turn and tracked as `role:<name>`. `placement = "side"` puts it on a reserved core next to main.
-   - `on_child_start` can cancel or patch the start; `on_child_done` can change the lifeline afterwards. `ChildLifecycleManager` enforces `FreeImmediately` (unload/kill immediately after step), `IdleTtl` (keep warm up to `idle_ttl_secs`), or `WaitForUser` (`wisp status` / `wisp status --release` or RAM-pressure eviction).
+   - `on_child_start` can cancel or patch the start; `on_child_done` can change `after` for that turn. `ChildLifecycleManager` enforces it: `unload` stops the server after the step, `keep_warm` keeps it for `keep_warm_secs`, and `keep` holds it until `wisp status --release` or RAM pressure.
 
 ---
 

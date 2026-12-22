@@ -12,7 +12,7 @@ use super::setup::PreparedSession;
 use super::verify::{RouteHookInput, SdkDrain, apply_lua_route_hook, call_hook_draining};
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
-use crate::config::parsers::parse_child_lifeline;
+use crate::config::parsers::{after_from_lua, after_words};
 use crate::context::budget::{apply_compaction, split_for_compaction, work_digest};
 use crate::error::CoreError;
 use crate::inference::{ChatMessage, ChatRequest, CollectedTurn, collect_stream_events};
@@ -144,6 +144,7 @@ where
             payload,
             sess.sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id,
                 rx: &mut sess.sdk_rx,
                 emit,
                 log_events: &mut sess.log_events,
@@ -334,11 +335,7 @@ where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
     let roles = Arc::clone(&sess.roles);
-    let mut assignment = roles.assign(
-        roles.main(),
-        input.req.reasoning_override,
-        input.repair_attempt,
-    );
+    let mut assignment = roles.assign(roles.main(), None, input.repair_attempt);
     let mut lifeline = None;
     if let Some(worker) = input.lua_worker
         && worker.has_hook(HookEvent::OnRoute)
@@ -356,6 +353,7 @@ where
             },
             sess.sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id: input.session_id,
                 rx: &mut sess.sdk_rx,
                 emit,
                 log_events: &mut sess.log_events,
@@ -461,7 +459,7 @@ fn reclaim_history(history: Arc<Vec<ChatMessage>>) -> Vec<ChatMessage> {
 
 /// Start (or reuse) the routed role's own server when wisp manages it on demand.
 ///
-/// `on_child_start` may patch `model`/`lifeline`, or return `{ cancel = true }` to run the turn
+/// `on_child_start` may patch `model` and `after`, or return `{ cancel = true }` to run the turn
 /// on `main` instead.
 async fn maybe_acquire_role_server<F>(
     input: &TurnExecutionInput<'_>,
@@ -481,10 +479,9 @@ where
         return Ok(None);
     };
     let child_id = format!("role:{}", role.name);
-    let mut lifeline = route_lifeline
-        .or(sess.lifeline_override)
-        .unwrap_or(role.lifeline);
+    let mut lifeline = route_lifeline.unwrap_or(role.lifeline);
 
+    let (after, keep_warm_secs) = after_words(lifeline);
     if let Some(worker) = input.lua_worker
         && worker.has_hook(HookEvent::OnChildStart)
         && let Ok(Some(patch)) = call_hook_draining(
@@ -495,11 +492,13 @@ where
                 "role": role.name,
                 "model": assignment.model,
                 "prompt": input.req.prompt,
-                "lifeline": lifeline.to_string(),
+                "after": after,
+                "keep_warm_secs": keep_warm_secs,
                 "step": input.step,
             }),
             sess.sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id: input.session_id,
                 rx: &mut sess.sdk_rx,
                 emit,
                 log_events: &mut sess.log_events,
@@ -508,18 +507,11 @@ where
         .await
     {
         if patch.get("cancel").and_then(Value::as_bool) == Some(true) {
-            *assignment = roles.assign(
-                roles.main(),
-                input.req.reasoning_override,
-                input.repair_attempt,
-            );
+            *assignment = roles.assign(roles.main(), None, input.repair_attempt);
             assignment.reason = format!("on_child_start cancelled role {}", role.name);
             return Ok(None);
         }
-        if let Some(raw) = patch.get("lifeline").and_then(Value::as_str) {
-            let ttl = patch.get("idle_ttl_secs").and_then(Value::as_u64);
-            lifeline = parse_child_lifeline(raw, ttl);
-        }
+        lifeline = patched_after("on_child_start", &patch, lifeline, input, sess, emit);
         if let Some(model) = patch.get("model").and_then(Value::as_str) {
             assignment.model = model.to_string();
         }
@@ -559,6 +551,33 @@ where
     }))
 }
 
+/// The `after` a hook returned, or `current` when it returned none or an invalid one.
+fn patched_after<F>(
+    hook: &str,
+    patch: &Value,
+    current: ChildLifelinePolicy,
+    input: &TurnExecutionInput<'_>,
+    sess: &mut PreparedSession,
+    emit: &mut F,
+) -> ChildLifelinePolicy
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    match after_from_lua(patch) {
+        Ok(policy) => policy.unwrap_or(current),
+        Err(e) => {
+            SdkDrain {
+                session_id: input.session_id,
+                rx: &mut sess.sdk_rx,
+                emit,
+                log_events: &mut sess.log_events,
+            }
+            .notice(format!("{hook}: {e}; ignored"));
+            current
+        }
+    }
+}
+
 /// Apply the lifeline (possibly changed by `on_child_done`) once the turn finished.
 async fn finish_role_server<F>(
     input: &TurnExecutionInput<'_>,
@@ -578,6 +597,7 @@ where
         mut lifeline,
         keep_on_error,
     } = lease;
+    let (after, keep_warm_secs) = after_words(lifeline);
     if let Some(worker) = input.lua_worker
         && worker.has_hook(HookEvent::OnChildDone)
         && let Ok(Some(decision)) = call_hook_draining(
@@ -587,21 +607,21 @@ where
                 "child_id": child_id,
                 "model": model,
                 "duration_ms": u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "lifeline": lifeline.to_string(),
+                "after": after,
+                "keep_warm_secs": keep_warm_secs,
                 "output": output_text,
             }),
             sess.sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id: input.session_id,
                 rx: &mut sess.sdk_rx,
                 emit,
                 log_events: &mut sess.log_events,
             },
         )
         .await
-        && let Some(action) = decision.get("action").and_then(Value::as_str)
     {
-        let ttl = decision.get("ttl_secs").and_then(Value::as_u64);
-        lifeline = parse_child_lifeline(action, ttl);
+        lifeline = patched_after("on_child_done", &decision, lifeline, input, sess, emit);
     }
 
     let ev = match input
@@ -649,6 +669,7 @@ pub(super) const DEFAULT_TEXT_RESULT_TEMPLATE: &str =
 /// Returns the result template when the turn is in *text mode*: the hook supplied tool calls
 /// the model wrote as plain text (no native calls), so history must stay plain text too.
 pub(super) async fn apply_response_hook<F>(
+    session_id: &str,
     lua_worker: Option<&Arc<LuaWorker>>,
     role: &str,
     step: u32,
@@ -683,6 +704,7 @@ where
         payload,
         sess.sdk_bridge.as_ref(),
         &mut SdkDrain {
+            session_id,
             rx: &mut sess.sdk_rx,
             emit,
             log_events: &mut sess.log_events,

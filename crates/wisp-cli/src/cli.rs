@@ -46,7 +46,7 @@ pub(crate) struct TuiArgs {
     #[arg(long, requires = "tui")]
     pub(crate) auto_approve: bool,
     /// With -t: stop each reply after this many agent steps (1-24).
-    #[arg(long, requires = "tui")]
+    #[arg(long, requires = "tui", value_parser = max_steps_parser())]
     pub(crate) max_steps: Option<u32>,
 }
 
@@ -68,11 +68,11 @@ pub(crate) enum Commands {
         /// Connect to an editor over this Unix socket.
         #[arg(long)]
         ide_socket: Option<String>,
-        /// Apply every edit and run every shell command without asking (no command filtering).
+        /// Apply every edit and run every shell command without asking (`tools.deny_commands` still refuses).
         #[arg(long)]
         auto_approve: bool,
         /// Stop after this many agent steps (1-24).
-        #[arg(long)]
+        #[arg(long, value_parser = max_steps_parser())]
         max_steps: Option<u32>,
         /// Continue the chat of this session (its id is in `session_started` / `wisp sessions`).
         #[arg(long = "continue", value_name = "SESSION_ID")]
@@ -97,7 +97,7 @@ pub(crate) enum Commands {
         #[arg(long)]
         auto_approve: bool,
         /// Stop each reply after this many agent steps (1-24).
-        #[arg(long)]
+        #[arg(long, value_parser = max_steps_parser())]
         max_steps: Option<u32>,
         /// Run in-process without the daemon (Ctrl-C then quits instead of stopping a reply).
         #[arg(long)]
@@ -279,13 +279,18 @@ fn parse_works_as(raw: &str) -> Result<wisp_proto::WorksAs, String> {
         .ok_or_else(|| format!("expected thinker or worker, got `{raw}`"))
 }
 
+/// `--max-steps`: 1 to [`MAX_RUN_STEPS`](wisp_core::config::MAX_RUN_STEPS).
+fn max_steps_parser() -> clap::builder::RangedI64ValueParser<u32> {
+    clap::value_parser!(u32).range(1..=i64::from(wisp_core::config::MAX_RUN_STEPS))
+}
+
 /// Parse `--role main=<model>` / `--role assistant=<model>`.
 fn parse_role_model(raw: &str) -> Result<(String, String), String> {
     let (role, model) = raw
         .split_once('=')
         .ok_or_else(|| format!("expected ROLE=MODEL (e.g. main=27b), got `{raw}`"))?;
     let role = role.trim().to_ascii_lowercase();
-    if !matches!(role.as_str(), "main" | "assistant" | "advisor") {
+    if !matches!(role.as_str(), "main" | "assistant") {
         return Err(format!(
             "role `{role}` cannot be switched (use main or assistant)"
         ));
@@ -418,6 +423,8 @@ mod tests {
             vec!["wisp", "run", "--reasoning", "high", "x"],
             vec!["wisp", "ask", "--tier", "fast", "x"],
             vec!["wisp", "server-cmd"],
+            vec!["wisp", "run", "--max-steps", "99", "x"],
+            vec!["wisp", "run", "--role", "advisor=x", "y"],
         ] {
             assert!(
                 Cli::try_parse_from(removed.clone()).is_err(),

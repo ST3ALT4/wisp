@@ -140,7 +140,7 @@ pub(crate) fn build_config_show_report(
             (name.clone(), view)
         })
         .collect();
-    let advisor = cfg.advisor.as_ref().map(|a| ConfigRoleView {
+    let assistant = cfg.assistant.as_ref().map(|a| ConfigRoleView {
         model: Some(a.model_key.clone()),
         endpoint: ConfigBackendView::from_config(&a.backend),
     });
@@ -152,7 +152,7 @@ pub(crate) fn build_config_show_report(
             .or_default()
             .push("main".to_string());
     }
-    if let Some(ref a) = cfg.advisor {
+    if let Some(ref a) = cfg.assistant {
         users
             .entry(a.model_key.as_str())
             .or_default()
@@ -203,7 +203,7 @@ pub(crate) fn build_config_show_report(
         },
         roles: ConfigRolesView {
             main,
-            advisor,
+            assistant,
             custom,
         },
         models: cfg.model_endpoints.keys().cloned().collect(),
@@ -222,7 +222,6 @@ pub(crate) fn build_config_show_report(
         auto_approve: cfg.agent.auto_approve,
         compaction_trigger_tokens: cfg.agent.compaction_trigger_tokens,
         default_harness: cfg.agent.default_harness.clone(),
-        child_lifeline: cfg.roles.lifeline.to_string(),
         tools_max: cfg.tools.max_tools,
         tools_enabled: cfg.tools.enabled.clone(),
         tools_disabled: cfg.tools.disabled.clone(),

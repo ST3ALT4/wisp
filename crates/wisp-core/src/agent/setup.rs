@@ -8,11 +8,9 @@ use tokio::sync::{Mutex, mpsc};
 use wisp_ide::DynIdeBridge;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
-use wisp_proto::{
-    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, EditorSnapshot, HostCapabilities, RunRequest,
-};
+use wisp_proto::{AdaptiveProfile, AgentEvent, EditorSnapshot, HostCapabilities, RunRequest};
 
-use super::advisor::{Advisor, assistant_tool_schema};
+use super::assistant::{Assistant, assistant_tool_schema};
 use super::verify::{SdkDrain, build_suffix, call_hook_draining};
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
@@ -39,10 +37,8 @@ pub(super) struct PreparedSession {
     pub(super) roles: Arc<RoleRegistry>,
     pub(super) sdk_bridge: Arc<CoreSdkBridge>,
     pub(super) sdk_rx: mpsc::Receiver<AgentEvent>,
-    /// `RunRequest.child_lifeline`: overrides every role's lifeline for this run.
-    pub(super) lifeline_override: Option<ChildLifelinePolicy>,
     pub(super) max_steps: u32,
-    pub(super) advisor: Option<Advisor>,
+    pub(super) assistant: Option<Assistant>,
     pub(super) verify_fail_streak: u32,
     pub(super) initial_language_id: Option<String>,
     pub(super) log_events: Vec<AgentEvent>,
@@ -62,7 +58,7 @@ pub(super) struct PrepareSessionParams<'a> {
     pub(super) profile: &'a AdaptiveProfile,
     pub(super) harness_cpus: &'a [usize],
     pub(super) roles: Arc<RoleRegistry>,
-    pub(super) advisor_provider: Option<Arc<dyn InferenceProvider>>,
+    pub(super) assistant_provider: Option<Arc<dyn InferenceProvider>>,
     pub(super) lua_worker: Option<&'a Arc<LuaWorker>>,
     pub(super) ide: Arc<Mutex<Option<DynIdeBridge>>>,
     pub(super) child_manager: Arc<ChildLifecycleManager>,
@@ -90,7 +86,7 @@ where
         profile,
         harness_cpus,
         roles,
-        advisor_provider,
+        assistant_provider,
         lua_worker,
         ide,
         child_manager,
@@ -100,10 +96,10 @@ where
         edit_journal,
     } = params;
 
-    let advisor = match (config.advisor.as_ref(), advisor_provider) {
+    let assistant = match (config.assistant.as_ref(), assistant_provider) {
         (Some(acfg), Some(provider)) => {
             let shares_main = config.role_keys.main.as_deref() == Some(acfg.model_key.as_str());
-            Some(Advisor::new(
+            Some(Assistant::new(
                 acfg.clone(),
                 provider,
                 shares_main,
@@ -132,11 +128,11 @@ where
             _ => true,
         });
     }
-    if advisor.as_ref().is_some_and(Advisor::on_ask) {
+    if assistant.as_ref().is_some_and(Assistant::on_ask) {
         tools.push(assistant_tool_schema(
-            advisor
+            assistant
                 .as_ref()
-                .map_or(wisp_proto::WorksAs::Thinker, Advisor::works_as),
+                .map_or(wisp_proto::WorksAs::Thinker, Assistant::works_as),
         ));
     }
     let mut lua_tool_names = BTreeSet::new();
@@ -215,6 +211,7 @@ where
             }),
             sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id,
                 rx: &mut sdk_rx,
                 emit,
                 log_events: &mut log_events,
@@ -235,6 +232,7 @@ where
             }),
             sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id,
                 rx: &mut sdk_rx,
                 emit,
                 log_events: &mut log_events,
@@ -294,6 +292,7 @@ where
             serde_json::json!({ "prompt": full_prompt, "system": prefix.system_prompt() }),
             sdk_bridge.as_ref(),
             &mut SdkDrain {
+                session_id,
                 rx: &mut sdk_rx,
                 emit,
                 log_events: &mut log_events,
@@ -311,7 +310,7 @@ where
     } else {
         req.max_steps
     };
-    let max_steps = requested_steps.clamp(1, 24);
+    let max_steps = requested_steps.clamp(1, crate::config::MAX_RUN_STEPS);
 
     Ok(PreparedSession {
         has_lsp_diagnostics,
@@ -324,9 +323,8 @@ where
         roles,
         sdk_bridge,
         sdk_rx,
-        lifeline_override: req.child_lifeline,
         max_steps,
-        advisor,
+        assistant,
         verify_fail_streak: 0,
         initial_language_id,
         log_events,

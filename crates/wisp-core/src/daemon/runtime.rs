@@ -182,11 +182,11 @@ impl DaemonRuntime {
         let backend_launch_changed = prev.backend.llama != next.backend.llama
             || prev.backend.exec != next.backend.exec
             || prev
-                .advisor
+                .assistant
                 .as_ref()
                 .map(|a| (&a.backend.llama, &a.backend.exec))
                 != next
-                    .advisor
+                    .assistant
                     .as_ref()
                     .map(|a| (&a.backend.llama, &a.backend.exec))
             || prev.model_endpoints != next.model_endpoints;
@@ -368,7 +368,7 @@ impl DaemonRuntime {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
-    /// Stop the managed model servers once nothing has run for `resources.idle_unload_secs`.
+    /// Stop the managed model servers once nothing has run for `machine.idle_unload_secs`.
     ///
     /// Called by the watchdog. A run holds `swap_lock` shared for its whole length, so a held
     /// lock means work is in flight: that refreshes the idle clock instead of unloading.
@@ -561,15 +561,15 @@ impl DaemonRuntime {
     }
 
     /// Spawn managed model servers whose `preload` / `exec.auto_start` is set and that are not
-    /// already reachable: `roles.main`, a local `roles.advisor` without `after`, and the models
+    /// already reachable: `roles.main`, a local `roles.assistant` without `after`, and the models
     /// of custom roles (e.g. a side model another machine uses). Models no role uses never start.
     pub async fn ensure_primary_backend_started(&self) {
         let cfg = self.config.read().await.clone();
         Self::ensure_server_started(&cfg, &cfg.backend, &self.managed_primary).await;
-        let advisor_key = cfg.advisor.as_ref().map(|a| a.model_key.as_str());
-        if let Some(adv) = cfg.advisor.as_ref()
-            && cfg.role_keys.main.as_deref() != advisor_key
-            // With `after` set, the advisor's server starts per consultation instead.
+        let assistant_key = cfg.assistant.as_ref().map(|a| a.model_key.as_str());
+        if let Some(adv) = cfg.assistant.as_ref()
+            && cfg.role_keys.main.as_deref() != assistant_key
+            // With `after` set, the assistant's server starts per consultation instead.
             && adv.after.is_none()
         {
             Self::ensure_server_started(&cfg, &adv.backend, &self.managed_assistant).await;
@@ -582,7 +582,7 @@ impl DaemonRuntime {
             else {
                 continue; // shares main's server
             };
-            if Some(key) == advisor_key || !started.insert(key.to_string()) {
+            if Some(key) == assistant_key || !started.insert(key.to_string()) {
                 continue;
             }
             let slot = slots.entry(key.to_string()).or_default();

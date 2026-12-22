@@ -2,6 +2,7 @@
 
 mod config_mapper;
 mod harness;
+mod limits;
 mod roles;
 mod sdk;
 pub(crate) mod simple;

@@ -16,6 +16,9 @@ use crate::error::CoreError;
 use crate::inference::InferenceProvider;
 use crate::inference::sampling::sampling_for_effort;
 
+/// KV slot of a role's own server, which runs one role at a time.
+const ROLE_SERVER_SLOT: i32 = 0;
+
 /// Name of the role that runs every step unless Lua routes elsewhere.
 pub const MAIN_ROLE: &str = "main";
 
@@ -128,7 +131,7 @@ impl RoleRegistry {
             max_tokens: None,
             temperature: None,
             system_prompt: None,
-            lifeline: config.roles.lifeline,
+            lifeline: ChildLifelinePolicy::default(),
             keep_on_error: false,
             on_demand: None,
             on_main_server: true,
@@ -171,13 +174,7 @@ impl RoleRegistry {
                         (true, false) => Some(Arc::clone(&gates.main)),
                         (false, _) => None,
                     };
-                    (
-                        provider,
-                        threads.max(1),
-                        config.roles.child_slot,
-                        on_demand,
-                        gate,
-                    )
+                    (provider, threads.max(1), ROLE_SERVER_SLOT, on_demand, gate)
                 }
             };
             let model = spec
@@ -197,7 +194,7 @@ impl RoleRegistry {
                     max_tokens: spec.max_tokens,
                     temperature: spec.temperature,
                     system_prompt: spec.system_prompt.clone(),
-                    lifeline: spec.lifeline.unwrap_or(config.roles.lifeline),
+                    lifeline: spec.lifeline.unwrap_or_default(),
                     keep_on_error: spec.keep_on_error,
                     on_demand,
                     on_main_server: own.is_none(),

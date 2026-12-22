@@ -1,6 +1,6 @@
 -- ~/.config/wisp/lua/profiles.lua — Explicit machine profile presets for `wisp`
 -- Nothing about `daily_driver`, `pure_ai`, or `eco` is hidden: edit these rules or add your own
--- mode here (or via `wisp.register_mode(...)`), then select `profile = "<name>"` in `init.lua`.
+-- mode here (or via `wisp.register_mode(...)`), then select `machine = "<name>"` in `init.lua`.
 
 local function clamp(val, lo, hi)
   if val < lo then return lo end

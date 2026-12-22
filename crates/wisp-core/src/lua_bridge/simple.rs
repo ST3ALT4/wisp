@@ -36,34 +36,13 @@ struct Found {
 ///
 /// # Errors
 /// Returns [`CoreError::Config`] for unreadable folders, duplicate names, ambiguous references,
-/// `dirs` on a non-managed backend, or `machine` combined with `profile` / `resources`.
+/// or `dirs` on a non-managed backend.
 pub(crate) fn desugar(
     over: &LuaConfigOverrides,
     registered: &BTreeMap<String, LuaRoleSpec>,
 ) -> Result<(LuaConfigOverrides, BTreeMap<String, LuaRoleSpec>), CoreError> {
-    if over.machine.is_some() && over.profile.is_some() {
-        return Err(cfg_err(
-            "set `machine` or the older `profile`, not both".to_string(),
-        ));
-    }
-    if over.machine.is_some() && over.resources.is_some() {
-        return Err(cfg_err(
-            "set the limits inside `machine = { ... }` instead of the older `resources`"
-                .to_string(),
-        ));
-    }
-
     let mut out = over.clone();
     let mut registered = registered.clone();
-    // `advisor` is the older name of `assistant`.
-    if let Some(adv) = out.roles.remove("advisor") {
-        if out.roles.contains_key("assistant") {
-            return Err(cfg_err(
-                "set roles.assistant or the older roles.advisor, not both".to_string(),
-            ));
-        }
-        out.roles.insert("assistant".to_string(), adv);
-    }
     let found = scan_backend_dirs(&over.backends)?;
 
     // Full declarations first; tuning-only entries are applied once the found models exist.
@@ -437,7 +416,7 @@ mod tests {
         v["roles"] = json!({
             "main": "3b",
             "fast": { "model": "3b", "after": "keep_warm" },
-            "advisor": { "model": "14b", "when": ["stuck"] },
+            "assistant": { "model": "14b", "when": ["stuck"] },
             "tiny": "laptop/0.5b"
         });
         let out = run(v)?;
@@ -484,7 +463,7 @@ mod tests {
                 "tower": { "kind": "llama_cpp", "url": "http://100.64.0.12:8080" }
             },
             "models": { "tower/qwen-14b": { "ctx": 32768 } },
-            "roles": { "main": "ollama/qwen2.5-coder:7b", "advisor": { "model": "tower/qwen-14b" } }
+            "roles": { "main": "ollama/qwen2.5-coder:7b", "assistant": { "model": "tower/qwen-14b" } }
         }))?;
         assert_eq!(out.roles["main"], "ollama/qwen2.5-coder:7b");
         let m = &out.models["ollama/qwen2.5-coder:7b"];
@@ -520,12 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn machine_conflicts_with_older_keys() -> TestResult {
-        let e = run_err(json!({ "machine": "eco", "profile": "eco" }))?;
-        assert!(e.contains("not both"), "{e}");
-        let e =
-            run_err(json!({ "machine": { "preset": "eco" }, "resources": { "max_ram_pct": 50 } }))?;
-        assert!(e.contains("inside `machine"), "{e}");
+    fn a_typo_inside_machine_names_the_field() -> TestResult {
         let e = run_err(json!({ "machine": { "preset": "eco", "max_ram": 50 } }))
             .err()
             .map(|e| e.to_string())

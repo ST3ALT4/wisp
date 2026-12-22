@@ -14,7 +14,7 @@ use wisp_ide::IdeBridge;
 use wisp_proto::{AdaptiveProfile, ConcurrencyGate};
 
 pub use schemas::{tool_schemas, tool_schemas_filtered};
-pub use shell::run_bounded_shell;
+pub use shell::{MAX_COMMAND_TIMEOUT_SECS, run_bounded_shell};
 
 use crate::config::WispConfig;
 use crate::context::budget::{

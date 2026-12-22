@@ -94,7 +94,7 @@ pub struct LlamaOverrides {
     pub ubatch_size: Option<u32>,
     /// Enable `--lazy-mode on`.
     pub lazy_mode: Option<bool>,
-    /// Reuse KV chunks of at least this many tokens after edits (`--cache-reuse`, default 256, 0 = off).
+    /// Reuse KV chunks of at least this many tokens after edits (`--cache-reuse`, default off).
     pub cache_reuse: Option<u32>,
     /// Weight loading mode (`-lm`: `"auto"`, `"mmap"`, `"mlock"`, `"mmap+mlock"`, ...).
     pub load_mode: Option<String>,
@@ -200,27 +200,6 @@ pub struct LuaModelSpec {
     pub llama: Option<LlamaOverrides>,
 }
 
-/// Hardware and OS safety overrides layered over `profile` (`wisp.setup({ resources = ... })`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LuaResourcesOverrides {
-    /// Dedicated physical cores reserved for OS/editor/LSP.
-    pub os_reserved_cores: Option<usize>,
-    /// Minimum available RAM reserve (MiB).
-    pub min_avail_ram_mib: Option<u64>,
-    /// Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
-    pub max_ram_pct: Option<u64>,
-    /// Swap in use (MiB) that counts as pressure only when PSI is unavailable and RAM is thin.
-    pub max_swap_used_mib: Option<u64>,
-    /// Memory-stall share (PSI `some avg10`, percent, `0..=100`) that counts as pressure.
-    pub max_mem_stall_pct: Option<u8>,
-    /// Idle seconds before wisp stops its model servers to free RAM (`0` = never).
-    pub idle_unload_secs: Option<u64>,
-    /// Explicit logical CPU list pinned to `wispd` + tools.
-    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
-    pub harness_cpus: Option<Vec<usize>>,
-}
-
 /// Multi-turn agent execution defaults (`wisp.setup({ agent = ... })`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,11 +225,9 @@ pub struct LuaRoleSpec {
     /// Key of the `models` entry this role uses (default: `roles.main`).
     pub model: Option<String>,
     /// What happens when this role's turn finishes: `"unload"` (default), `"keep_warm"`, or
-    /// `"keep"`. Older spelling: `lifeline` (`"free_immediately"`, `"idle_ttl"`, `"wait_for_user"`).
-    #[serde(alias = "lifeline")]
+    /// `"keep"`.
     pub after: Option<String>,
-    /// Seconds to stay loaded when `after = "keep_warm"` (default 30). Older spelling: `idle_ttl_secs`.
-    #[serde(alias = "idle_ttl_secs")]
+    /// Seconds to stay loaded when `after = "keep_warm"` (default 30).
     pub keep_warm_secs: Option<u64>,
     /// What happens to its server when a turn fails: `"unload"` (default: free it so the next task
     /// starts clean) or `"keep"` (follow `after`).
@@ -265,17 +242,17 @@ pub struct LuaRoleSpec {
     pub temperature: Option<f32>,
 }
 
-/// Bigger model consulted by `roles.main` (`roles.advisor`).
+/// Second model next to main (`roles.assistant`): a thinker main asks or a worker it delegates to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LuaAdvisorRole {
+pub struct LuaAssistantRole {
     /// Key of the `models` entry.
     pub model: Option<String>,
     /// When to call it: `"ask"` (main gets an `ask_assistant` / `delegate` tool) and/or `"stuck"` (after
-    /// repeated failed fixes). Default both. Older spelling: `on`.
-    #[serde(default, alias = "on", deserialize_with = "deserialize_opt_lua_list")]
+    /// repeated failed fixes). Required.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub when: Option<Vec<String>>,
-    /// What happens to the advisor's model after each consultation: `"unload"`, `"keep_warm"`,
+    /// What happens to the assistant's model after each consultation: `"unload"`, `"keep_warm"`,
     /// or `"keep"`. Unset: starts at its first call and stays loaded.
     pub after: Option<String>,
     /// Seconds to stay loaded when `after = "keep_warm"` (default 30).
@@ -287,7 +264,7 @@ pub struct LuaAdvisorRole {
     pub max_calls: Option<u32>,
     /// Advice length cap in tokens (default 512).
     pub max_tokens: Option<u32>,
-    /// Advisor reasoning effort (`"off"`, `"low"`, `"high"`; default `"high"`).
+    /// Assistant reasoning effort (`"off"`, `"low"`, `"high"`; default `"high"`).
     pub reasoning: Option<String>,
     /// Transcript token budget sent per consultation (default 4096).
     pub context_tokens: Option<u32>,
@@ -562,10 +539,8 @@ pub struct LuaMachineSpec {
     /// Preset to start from (`"daily_driver"`, `"pure_ai"`, `"eco"`, or a `register_mode` name).
     pub preset: Option<String>,
     /// Physical cores kept free for the OS, editor and LSP.
-    #[serde(alias = "os_reserved_cores")]
     pub reserve_cores: Option<usize>,
     /// RAM (MiB) always left free for the OS and page cache.
-    #[serde(alias = "min_avail_ram_mib")]
     pub keep_free_ram_mib: Option<u64>,
     /// Largest share (`10..=95` %) of available RAM that models may use.
     pub max_ram_pct: Option<u64>,
@@ -579,28 +554,27 @@ pub struct LuaMachineSpec {
     pub max_threads: Option<usize>,
     /// Upper bound on any model's context window.
     pub max_ctx: Option<u32>,
+    /// Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use).
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub harness_cpus: Option<Vec<usize>>,
 }
 
 /// Streamlined, strict `wisp.setup({...})` declaration decoded from `init.lua`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaConfigOverrides {
-    /// What this machine is and how much of it wisp may use (preferred over `profile` + `resources`).
+    /// What this machine is and how much of it wisp may use.
     pub machine: Option<LuaMachine>,
-    /// Active machine profile preset (`"daily_driver"`, `"pure_ai"`, `"eco"`) or custom mode name.
-    pub profile: Option<String>,
     /// Where models run, by name.
     #[serde(default)]
     pub backends: BTreeMap<String, LuaBackendSpec>,
     /// What to load, by key. Kept raw so the mapper can give precise errors.
     #[serde(default)]
     pub models: BTreeMap<String, serde_json::Value>,
-    /// Who does what: `main` (required), `advisor`, and any custom roles.
+    /// Who does what: `main` (required), `assistant`, and any custom roles.
     /// Values are a model key string or a table; kept raw for precise errors.
     #[serde(default)]
     pub roles: BTreeMap<String, serde_json::Value>,
-    /// Hardware and OS safety overrides layered over `profile`.
-    pub resources: Option<LuaResourcesOverrides>,
     /// Multi-turn agent execution defaults (`max_steps`, `auto_approve`, compaction, default harness).
     pub agent: Option<LuaAgentOverrides>,
     /// Tool allowlist/denylist overrides.
@@ -697,10 +671,9 @@ mod tests {
     }
 
     #[test]
-    fn setup_config_decodes_backends_models_roles_and_rejects_old_keys()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn setup_config_decodes_backends_models_and_roles() -> Result<(), Box<dyn std::error::Error>> {
         let val = serde_json::json!({
-            "profile": "daily_driver",
+            "machine": { "preset": "daily_driver", "harness_cpus": {} },
             "backends": {
                 "laptop": { "kind": "llama_cpp" },
                 "openai": {
@@ -720,9 +693,8 @@ mod tests {
             },
             "roles": {
                 "main": "small",
-                "advisor": { "model": "big", "on": ["ask"] }
+                "assistant": { "model": "big", "when": ["ask"] }
             },
-            "resources": { "harness_cpus": {} },
             "tools": { "max_tools": 4, "disabled": {}, "find_ignore": [".git", "target"] },
             "prompt": { "system": "custom sys", "stop": {} }
         });

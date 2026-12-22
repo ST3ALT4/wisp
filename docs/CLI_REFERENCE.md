@@ -71,7 +71,7 @@ wisp run --auto-approve --max-steps 6 "Add unit tests for parse_config"
 wisp run --harness quick_ask "Summarize README.md"
 ```
 
-Models, roles (`main`, `advisor`, custom roles), routing and reasoning are configured in `init.lua`.
+Models, roles (`main`, `assistant`, custom roles), routing and reasoning are configured in `init.lua`.
 
 ---
 
