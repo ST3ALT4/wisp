@@ -31,7 +31,6 @@ use crate::config::WispConfig;
 use crate::context::instructions::{
     append_to_system_prompt, instructions_event, load_session_instructions,
 };
-use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
 use crate::inference::sampling::sampling_for_effort;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
@@ -175,6 +174,7 @@ async fn handle_ask(
     mut ask: AskRequest,
     framed: &mut Framed<UnixStream, LinesCodec>,
 ) -> Result<(), CoreError> {
+    rt.reload_if_config_changed().await?;
     let mut cfg = rt.config.read().await.clone();
     // Settle roles before taking the inference permit: a swap waits for running sessions,
     // and those may be waiting for this permit.
@@ -322,6 +322,7 @@ async fn handle_run(
     mut run_req: RunRequest,
     framed: &mut Framed<UnixStream, LinesCodec>,
 ) -> Result<(), CoreError> {
+    rt.reload_if_config_changed().await?;
     let mut cfg = rt.config.read().await.clone();
     let host = probe_host_for_config(&cfg);
     let harness_cpus = resolve_harness_cpus(&host, &cfg);
@@ -481,7 +482,6 @@ async fn begin_rpc_session(
     stored_prompt: &str,
     profile: &wisp_proto::AdaptiveProfile,
 ) -> Result<Vec<AgentEvent>, CoreError> {
-    let _ = DEFAULT_AGENT_SYSTEM_PROMPT;
     rt.store.create_session(summary, stored_prompt)?;
 
     let ev_started = AgentEvent::SessionStarted {
@@ -550,21 +550,28 @@ where
                     None => rx_open = false,
                 }
             }
-            // An interactive client answers approvals on this connection. Its EOF means the
-            // user quit (Ctrl-C): stop the run instead of waiting on an answer forever.
-            incoming = framed.next(), if approvals.is_some() => {
+            // The client answers approvals on this connection, and its EOF means the user quit
+            // (Ctrl-C): stop the run instead of generating for nobody.
+            incoming = framed.next() => {
                 let Some(Ok(line)) = incoming else {
                     return Err(CoreError::DaemonUnavailable(
                         "client disconnected during the run".to_string(),
                     ));
                 };
-                if let Ok(RpcRequest {
-                    call: RpcMethod::ApprovalReply { approval_id, decision },
-                    ..
-                }) = serde_json::from_str::<RpcRequest>(&line)
-                    && let Some(pending) = approvals
-                {
-                    pending.resolve(&approval_id, decision);
+                match (serde_json::from_str::<RpcRequest>(&line), approvals) {
+                    (
+                        Ok(RpcRequest { call: RpcMethod::ApprovalReply { approval_id, decision }, .. }),
+                        Some(pending),
+                    ) => {
+                        pending.resolve(&approval_id, decision);
+                    }
+                    (Ok(other), _) => {
+                        let err = CoreError::Config(
+                            "this connection is busy with a run; open another one".to_string(),
+                        );
+                        send_error(framed, &other.id, &err).await?;
+                    }
+                    (Err(_), _) => {}
                 }
             }
             res = &mut fut => {

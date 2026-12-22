@@ -106,18 +106,14 @@ impl Advisor {
         &self.model
     }
 
-    /// The retention policy and endpoint when wisp starts this advisor's server at its first
-    /// call: a wisp-managed model on its own server that is not loaded with the daemon.
-    /// Without `after`, the server then stays loaded.
+    /// The retention policy and endpoint when wisp runs this assistant's own server: it is
+    /// started at the first call unless `preload` already did (or again if it died since).
+    /// Without `after`, the server stays loaded.
     pub(super) fn on_demand(&self) -> Option<(ChildLifelinePolicy, &BackendConfig)> {
         let b = &self.cfg.backend;
         let own_server = self.id_slot.is_some();
-        let preloaded = b.llama.auto_start || b.exec.auto_start;
-        self.cfg
-            .after
-            .or((!preloaded).then_some(ChildLifelinePolicy::WaitForUser))
-            .filter(|_| b.is_wisp_managed() && own_server)
-            .map(|policy| (policy, b))
+        let after = self.cfg.after.unwrap_or(ChildLifelinePolicy::WaitForUser);
+        (b.is_wisp_managed() && own_server).then_some((after, b))
     }
 
     /// Whether a failed call leaves its on-demand server to `after` instead of freeing it.
@@ -251,6 +247,7 @@ impl Advisor {
             });
         }
         self.calls += 1;
+        let (seen, turns) = (self.seen, self.history.len());
         self.push_consultation(transcript, question);
 
         let req = ChatRequest {
@@ -282,9 +279,20 @@ impl Advisor {
             .acquire()
             .await
             .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?;
-        let rx = self.provider.stream_chat(req).await?;
-        let collected = collect_stream_events(rx, |_| Ok(())).await?;
+        let answered = match self.provider.stream_chat(req).await {
+            Ok(rx) => collect_stream_events(rx, |_| Ok(())).await,
+            Err(e) => Err(e),
+        };
         drop(permit);
+        let collected = match answered {
+            Ok(c) => c,
+            Err(e) => {
+                // Forget the unanswered question, so the next one sends this part again.
+                self.history.truncate(turns);
+                self.seen = seen;
+                return Err(e);
+            }
+        };
 
         let text = collected.text.trim().to_string();
         self.history
@@ -433,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn a_managed_advisor_starts_on_demand_unless_preloaded() {
+    fn a_managed_assistant_on_its_own_server_is_started_on_demand() {
         let policy = |after, preload, file: Option<&str>, shared| {
             let mut c = cfg(1);
             c.after = after;
@@ -449,7 +457,7 @@ mod tests {
         let free = ChildLifelinePolicy::FreeImmediately;
         assert_eq!(policy(None, false, gguf, false), Some(keep));
         assert_eq!(policy(Some(free), false, gguf, false), Some(free));
-        assert_eq!(policy(None, true, gguf, false), None);
+        assert_eq!(policy(None, true, gguf, false), Some(keep));
         assert_eq!(policy(None, false, gguf, true), None);
         assert_eq!(policy(None, false, None, false), None);
     }

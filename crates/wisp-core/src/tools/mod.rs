@@ -646,4 +646,29 @@ mod tests {
         assert!(lsp.output.contains("unavailable"));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn find_files_does_not_follow_symlinked_directories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let outside = TempDir::new()?;
+        fs::write(outside.path().join("secret.txt"), "x\n")?;
+        fs::write(dir.path().join("a.txt"), "x\n")?;
+        std::os::unix::fs::symlink(".", dir.path().join("loop"))?;
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out"))?;
+        let exec = ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            ConcurrencyGate::MutualExclusion,
+            true,
+        );
+        let found = exec.execute(&call("find_files", "{}"), None).await;
+        assert_eq!(found.output, "a.txt");
+        let none = exec
+            .execute(&call("grep_search", r#"{"pattern":"zzz_none"}"#), None)
+            .await;
+        assert!(none.summary.contains("0 hits"), "{}", none.summary);
+        Ok(())
+    }
 }

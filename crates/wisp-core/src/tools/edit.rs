@@ -40,31 +40,33 @@ pub fn apply_search_replace_text(
         }
 
         let (byte_start, byte_end) = find_unique_span(&current, &block.search, idx)?;
+        // Models see and write plain `\n`; keep a CRLF file CRLF.
+        let replace = if current.contains("\r\n") && !block.replace.contains("\r\n") {
+            block.replace.replace('\n', "\r\n")
+        } else {
+            block.replace.clone()
+        };
         let start_line = line_number_at_offset(&current, byte_start);
 
         let mut next =
-            String::with_capacity(current.len() - (byte_end - byte_start) + block.replace.len());
+            String::with_capacity(current.len() - (byte_end - byte_start) + replace.len());
         next.push_str(&current[..byte_start]);
-        next.push_str(&block.replace);
+        next.push_str(&replace);
         next.push_str(&current[byte_end..]);
 
         let line_start = current[..byte_start].rfind('\n').map_or(0, |p| p + 1);
         let (old_line_end, new_line_end) = if current[byte_start..byte_end].ends_with('\n')
-            && (block.replace.ends_with('\n') || block.replace.is_empty())
+            && (replace.ends_with('\n') || replace.is_empty())
         {
             (
                 byte_end - 1,
-                (byte_start + block.replace.len())
-                    .saturating_sub(usize::from(!block.replace.is_empty())),
+                (byte_start + replace.len()).saturating_sub(usize::from(!replace.is_empty())),
             )
         } else {
             let tail_nl = current[byte_end..]
                 .find('\n')
                 .unwrap_or(current.len() - byte_end);
-            (
-                byte_end + tail_nl,
-                byte_start + block.replace.len() + tail_nl,
-            )
+            (byte_end + tail_nl, byte_start + replace.len() + tail_nl)
         };
         let old_lines: Vec<String> = current[line_start..old_line_end]
             .lines()
@@ -107,8 +109,17 @@ pub fn write_file_atomic(path: &Path, contents: &str) -> Result<Option<Vec<u8>>,
         path.file_name().and_then(|n| n.to_str()).unwrap_or("edit")
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, contents.as_bytes())?;
-    fs::rename(&tmp_path, path)?;
+    let written = fs::write(&tmp_path, contents.as_bytes())
+        .and_then(|()| match fs::metadata(path) {
+            // The rename replaces the file, so carry its mode over (e.g. an executable script).
+            Ok(meta) => fs::set_permissions(&tmp_path, meta.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| fs::rename(&tmp_path, path));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(backup)
 }
 
@@ -151,7 +162,15 @@ fn find_unique_span(
         });
         if all_match {
             let byte_start = line_spans[start_idx].0;
-            let byte_end = line_spans[start_idx + window - 1].1;
+            // Spans exclude the line ending; take it too when the search text had one, or the
+            // replacement's own newline would add a blank line.
+            let byte_end = if needle.ends_with('\n') {
+                line_spans
+                    .get(start_idx + window)
+                    .map_or(haystack.len(), |next| next.0)
+            } else {
+                line_spans[start_idx + window - 1].1
+            };
             fuzzy_matches.push((byte_start, byte_end));
         }
     }
@@ -242,6 +261,36 @@ mod tests {
         let prior = write_file_atomic(&target, "fn main() {}\n")?;
         assert!(prior.is_none());
         assert_eq!(fs::read_to_string(&target)?, "fn main() {}\n");
+        Ok(())
+    }
+
+    #[test]
+    fn fuzzy_match_keeps_line_endings_exact() -> Result<(), Box<dyn std::error::Error>> {
+        // The search text has the wrong indentation, so only the fuzzy pass finds it.
+        let block = |search: &str, replace: &str| {
+            [SearchReplaceBlock {
+                search: search.to_string(),
+                replace: replace.to_string(),
+            }]
+        };
+        let (out, _) = apply_search_replace_text("a\n    b\nc\n", &block("\tb\n", "    x\n"), "f")?;
+        assert_eq!(out, "a\n    x\nc\n", "no extra blank line");
+        let (out, _) = apply_search_replace_text("a\n    b\nc\n", &block("\tb\n", ""), "f")?;
+        assert_eq!(out, "a\nc\n", "deleting a line removes its newline");
+        let (out, _) = apply_search_replace_text("a\r\n  b\r\nc\r\n", &block("b\n", "x\n"), "f")?;
+        assert_eq!(out, "a\r\nx\r\nc\r\n", "CRLF files stay CRLF");
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_keeps_the_file_mode() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new()?;
+        let script = dir.path().join("run.sh");
+        fs::write(&script, "#!/bin/sh\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o750))?;
+        write_file_atomic(&script, "#!/bin/sh\necho hi\n")?;
+        assert_eq!(fs::metadata(&script)?.permissions().mode() & 0o777, 0o750);
         Ok(())
     }
 }

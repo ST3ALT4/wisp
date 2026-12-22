@@ -14,7 +14,7 @@ use wisp_proto::{
 };
 
 use crate::build_provider;
-use crate::child_manager::ChildLifecycleManager;
+use crate::child_manager::{ASSISTANT_CHILD_ID, ChildLifecycleManager};
 use crate::config::WispConfig;
 use crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT;
 use crate::error::CoreError;
@@ -56,7 +56,7 @@ pub struct DaemonRuntime {
     pub(super) gates: InferenceGates,
     pub(super) active_model: Mutex<Option<String>>,
     managed_primary: Mutex<Option<ManagedServer>>,
-    managed_advisor: Mutex<Option<ManagedServer>>,
+    managed_assistant: Mutex<Option<ManagedServer>>,
     /// Preloaded servers of models used by custom roles, by `models` key.
     managed_roles: Mutex<HashMap<String, Mutex<Option<ManagedServer>>>>,
     /// `models` key loaded for `main` / `assistant` when a client switched it (absent = config).
@@ -66,7 +66,7 @@ pub struct DaemonRuntime {
     swap_lock: RwLock<()>,
     /// Milliseconds since `started_at` of the last run or ask (and of the last check that found one in flight).
     last_activity_ms: std::sync::atomic::AtomicU64,
-    /// Managed servers were stopped for being idle; the next request starts them again.
+    /// Managed servers were stopped for being idle and nothing ran since.
     idle_unloaded: std::sync::atomic::AtomicBool,
     /// Signalled by the `Shutdown` RPC to stop `serve_until_shutdown`.
     pub(super) shutdown_signal: tokio::sync::Notify,
@@ -99,7 +99,7 @@ impl DaemonRuntime {
             gates: InferenceGates::default(),
             active_model: Mutex::new(None),
             managed_primary: Mutex::new(None),
-            managed_advisor: Mutex::new(None),
+            managed_assistant: Mutex::new(None),
             managed_roles: Mutex::new(HashMap::new()),
             role_models: Mutex::new(HashMap::new()),
             swap_lock: RwLock::new(()),
@@ -131,6 +131,24 @@ impl DaemonRuntime {
     #[must_use]
     pub fn child_manager(&self) -> &Arc<ChildLifecycleManager> {
         &self.child_manager
+    }
+
+    /// Reload everything when `init.lua` (or a module next to it) changed on disk, so a run never
+    /// mixes new settings with connections built from the old ones.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] when the changed config is broken.
+    pub(super) async fn reload_if_config_changed(&self) -> Result<(), CoreError> {
+        let changed = self
+            .lua_worker
+            .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?
+            .1;
+        if changed {
+            tracing::info!("init.lua changed; reloading");
+            self.reload_lua().await?;
+        }
+        Ok(())
     }
 
     /// Load or hot-reload Lua scripts and environment configuration, clearing caches and updating providers.
@@ -181,6 +199,8 @@ impl DaemonRuntime {
                 .await;
         }
         if backend_launch_changed {
+            // Wait for in-flight runs instead of stopping a server under them.
+            let _exclusive = self.swap_lock.write().await;
             self.stop_managed_primary().await;
             self.ensure_primary_backend_started().await;
         }
@@ -202,7 +222,6 @@ impl DaemonRuntime {
         want: &[(&str, String)],
     ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, Vec<RoleSwitch>), CoreError> {
         self.touch();
-        self.resume_after_idle(cfg).await?;
         if self.pending_switches(cfg, want).await.is_empty()
             && self.main_to_start(cfg, want).await.is_none()
         {
@@ -277,7 +296,11 @@ impl DaemonRuntime {
         let slot = if switch.role == "main" {
             &self.managed_primary
         } else {
-            &self.managed_advisor
+            // Runs are excluded here, so a server kept from earlier calls is free to go.
+            self.child_manager
+                .release_child(Some(ASSISTANT_CHILD_ID), "model_switched")
+                .await;
+            &self.managed_assistant
         };
         let from = switch.from.as_str();
         let still_used = cfg
@@ -303,8 +326,9 @@ impl DaemonRuntime {
             .model_endpoints
             .get(&switch.to)
             .ok_or_else(|| CoreError::Config(format!("unknown model `{}`", switch.to)))?;
-        if ep.is_wisp_managed() && !backend_healthy(ep).await {
-            tracing::info!(role = %switch.role, model = %switch.to, "loading model");
+        // The assistant's server starts at its first call (see `ChildLifecycleManager`).
+        if switch.role == "main" && ep.is_wisp_managed() && !backend_healthy(ep).await {
+            tracing::info!(model = %switch.to, "loading main model");
             let server = start_managed_server(cfg, ep).await?;
             *slot.lock().await = Some(server);
         }
@@ -327,7 +351,7 @@ impl DaemonRuntime {
             .collect();
         for slot in roles
             .iter()
-            .chain([&self.managed_primary, &self.managed_advisor])
+            .chain([&self.managed_primary, &self.managed_assistant])
         {
             let mut guard = slot.lock().await;
             if let Some(existing) = guard.take() {
@@ -340,6 +364,8 @@ impl DaemonRuntime {
         let ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last_activity_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
+        self.idle_unloaded
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Stop the managed model servers once nothing has run for `resources.idle_unload_secs`.
@@ -364,40 +390,6 @@ impl DaemonRuntime {
         self.child_manager.release_child(None, "idle_unload").await;
         self.stop_managed_servers().await;
         self.idle_unloaded.store(true, Ordering::Release);
-    }
-
-    /// Start the servers again after an idle unload, honouring models a client switched to.
-    async fn resume_after_idle(&self, cfg: &WispConfig) -> Result<(), CoreError> {
-        use std::sync::atomic::Ordering;
-        if !self.idle_unloaded.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _exclusive = self.swap_lock.write().await;
-        if !self.idle_unloaded.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
-        tracing::info!("loading model servers after idle unload");
-        let switched = self.role_models.lock().await.clone();
-        let advisor_wanted = cfg.advisor.as_ref().is_some_and(|a| a.after.is_none());
-        for (role, slot) in [
-            ("main", &self.managed_primary),
-            ("assistant", &self.managed_advisor),
-        ] {
-            if let Some(key) = switched.get(role) {
-                let ep = cfg
-                    .model_endpoints
-                    .get(key)
-                    .ok_or_else(|| CoreError::Config(format!("unknown model `{key}`")))?;
-                if ep.is_wisp_managed() && !backend_healthy(ep).await {
-                    *slot.lock().await = Some(start_managed_server(cfg, ep).await?);
-                }
-            } else if role == "main" {
-                Self::ensure_server_started(cfg, &cfg.backend, slot).await;
-            } else if let (true, Some(adv)) = (advisor_wanted, cfg.advisor.as_ref()) {
-                Self::ensure_server_started(cfg, &adv.backend, slot).await;
-            }
-        }
-        Ok(())
     }
 
     pub(super) async fn discover_models_cached(
@@ -520,7 +512,12 @@ impl DaemonRuntime {
         let (messages, tools_vec) = match cfg.models.warmup {
             WarmupMode::Prefix => (
                 vec![
-                    ChatMessage::system(DEFAULT_AGENT_SYSTEM_PROMPT),
+                    ChatMessage::system(
+                        cfg.prompt
+                            .system
+                            .as_deref()
+                            .unwrap_or(DEFAULT_AGENT_SYSTEM_PROMPT),
+                    ),
                     ChatMessage::user("ready"),
                 ],
                 tool_schemas(profile.max_tools_exposed),
@@ -575,7 +572,7 @@ impl DaemonRuntime {
             // With `after` set, the advisor's server starts per consultation instead.
             && adv.after.is_none()
         {
-            Self::ensure_server_started(&cfg, &adv.backend, &self.managed_advisor).await;
+            Self::ensure_server_started(&cfg, &adv.backend, &self.managed_assistant).await;
         }
 
         let mut started = std::collections::BTreeSet::new();

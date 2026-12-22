@@ -1,12 +1,10 @@
 //! `luajit` child worker process spawning, bounded NDJSON I/O, and capability gating.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::{Capability, LuaRuntimeConfig, LuaRuntimeError};
@@ -17,19 +15,34 @@ const WISP_RUNTIME_LUA: &str = include_str!("../wisp_runtime.lua");
 /// Maximum NDJSON line size accepted from the Lua worker (1 MiB).
 const MAX_LUA_LINE_BYTES: usize = 1024 * 1024;
 
-static WORKER_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 pub(super) struct WorkerProcess {
     pub(super) _child: Child,
     pub(super) stdin: ChildStdin,
     pub(super) stdout: BufReader<ChildStdout>,
-    pub(super) bootstrap_path: PathBuf,
+}
+
+/// Lua one-liner that reads the runtime source from stdin and runs it, so no script file has to
+/// sit in a shared temp directory where another user could swap it.
+const BOOTSTRAP: &str = "local n = tonumber(io.read('*l')); \
+assert((loadstring or load)(io.read(n), '=wisp_runtime'))()";
+
+impl WorkerProcess {
+    /// Feed the embedded runtime to a freshly spawned worker.
+    pub(super) async fn send_runtime(&mut self) -> Result<(), LuaRuntimeError> {
+        let io = |e: std::io::Error| LuaRuntimeError::Io(format!("starting Lua runtime: {e}"));
+        let header = format!("{}\n", WISP_RUNTIME_LUA.len());
+        self.stdin.write_all(header.as_bytes()).await.map_err(io)?;
+        self.stdin
+            .write_all(WISP_RUNTIME_LUA.as_bytes())
+            .await
+            .map_err(io)?;
+        self.stdin.flush().await.map_err(io)
+    }
 }
 
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
         let _ = self._child.start_kill();
-        let _ = fs::remove_file(&self.bootstrap_path);
     }
 }
 
@@ -56,7 +69,9 @@ pub(super) async fn read_bounded_line(
     reader: &mut BufReader<ChildStdout>,
 ) -> Result<String, LuaRuntimeError> {
     let mut buf = Vec::new();
+    // One byte over the limit is enough to know the line is too long.
     let n = reader
+        .take(MAX_LUA_LINE_BYTES as u64 + 1)
         .read_until(b'\n', &mut buf)
         .await
         .map_err(|e| LuaRuntimeError::Io(e.to_string()))?;
@@ -83,14 +98,9 @@ pub(super) fn spawn_lua_worker(cfg: &LuaRuntimeConfig) -> Result<WorkerProcess, 
         )
     })?;
 
-    let seq = WORKER_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let bootstrap_path =
-        std::env::temp_dir().join(format!("wisp-runtime-{}-{seq}.lua", std::process::id()));
-    fs::write(&bootstrap_path, WISP_RUNTIME_LUA)
-        .map_err(|e| LuaRuntimeError::Io(format!("failed writing runtime bootstrap: {e}")))?;
-
     let mut cmd = build_lua_pinned_command(&lua_bin, &cfg.harness_cpus);
-    cmd.arg(&bootstrap_path)
+    cmd.arg("-e")
+        .arg(BOOTSTRAP)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -111,7 +121,6 @@ pub(super) fn spawn_lua_worker(cfg: &LuaRuntimeConfig) -> Result<WorkerProcess, 
         _child: child,
         stdin,
         stdout: BufReader::new(stdout),
-        bootstrap_path,
     })
 }
 

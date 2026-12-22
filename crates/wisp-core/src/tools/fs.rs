@@ -162,15 +162,17 @@ impl ToolExecutor {
             },
         };
 
-        let mut lines: Vec<&str> = output.lines().take(max_matches).collect();
-        if lines.is_empty() {
-            lines.push("[no matches]");
-        }
-        let joined = lines.join("\n");
+        let lines: Vec<&str> = output.lines().take(max_matches).collect();
+        let hits = lines.len();
+        let joined = if lines.is_empty() {
+            "[no matches]".to_string()
+        } else {
+            lines.join("\n")
+        };
         Ok(ToolExecutionOutcome {
             output: joined,
             truncated: false,
-            summary: format!("grep '{}' ({} hits)", args.pattern, lines.len()),
+            summary: format!("grep '{}' ({hits} hits)", args.pattern),
             edit_info: None,
         })
     }
@@ -434,7 +436,8 @@ impl ToolExecutor {
                 {
                     continue;
                 }
-                if p.is_dir() {
+                // Directory symlinks are not followed: they can loop or lead out of the workspace.
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
                     stack.push(p);
                 } else if p.is_file() {
                     let rel = p
@@ -490,9 +493,13 @@ fn simple_walk_grep(root: &Path, pattern: &str, max_matches: usize) -> Result<St
             {
                 continue;
             }
-            if p.is_dir() {
+            // Symlinks are skipped, as `rg` and `grep -r` do: they can loop or leave the workspace.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
                 stack.push(p);
-            } else if p.is_file()
+            } else if kind.is_file()
                 && let Ok(text) = fs::read_to_string(&p)
             {
                 for (idx, line) in text.lines().enumerate() {

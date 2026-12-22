@@ -512,8 +512,6 @@ impl WispConfig {
                     Some(a) => {
                         a.backend = ep;
                         a.model_key = key.to_string();
-                        // The daemon keeps the switched model loaded; no per-call start/stop.
-                        a.after = None;
                     }
                     None => self.advisor = Some(AdvisorConfig::with_defaults(key, ep)),
                 }

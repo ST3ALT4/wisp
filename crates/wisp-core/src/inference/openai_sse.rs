@@ -72,10 +72,15 @@ struct OpenAiSseChunk {
     usage: Option<OpenAiUsage>,
     #[serde(default)]
     timings: Option<LlamaTimings>,
+    /// Sent mid-stream when generation fails after the response already started.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenAiSseChoice {
+    #[serde(default)]
+    finish_reason: Option<String>,
     #[serde(default)]
     delta: Option<OpenAiSseDelta>,
 }
@@ -145,6 +150,8 @@ pub enum SseOutcome {
     },
     /// Completion timing and token statistics.
     Stats(InferenceStats),
+    /// The server gave a finish reason: the answer is complete even without `[DONE]`.
+    Finished,
     /// Terminal `[DONE]` marker.
     DoneMarker,
 }
@@ -171,6 +178,15 @@ pub fn parse_sse_line(
     }
 
     let chunk: OpenAiSseChunk = serde_json::from_str(payload)?;
+    if let Some(err) = chunk.error.filter(|e| !e.is_null()) {
+        let text = err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| err.to_string(), ToString::to_string);
+        return Err(CoreError::Inference(format!(
+            "the model server reported an error: {text}"
+        )));
+    }
     let mut outcomes = Vec::new();
 
     if let Some(choice) = chunk.choices.first()
@@ -211,6 +227,14 @@ pub fn parse_sse_line(
                 arguments_delta: fn_args.unwrap_or_default().to_string(),
             });
         }
+    }
+
+    if chunk
+        .choices
+        .first()
+        .is_some_and(|c| c.finish_reason.is_some())
+    {
+        outcomes.push(SseOutcome::Finished);
     }
 
     if chunk.timings.is_some() || chunk.usage.is_some() {
@@ -259,6 +283,7 @@ pub fn spawn_openai_sse_stream(
         let mut final_stats: Option<InferenceStats> = None;
         let mut tool_acc = ToolCallAccumulator::default();
         let mut done = false;
+        let mut finished = false;
 
         while let Some(chunk_res) = stream.recv().await {
             let bytes = match chunk_res {
@@ -303,6 +328,7 @@ pub fn spawn_openai_sse_stream(
                             });
                         }
                         SseOutcome::Stats(stats) => final_stats = Some(stats),
+                        SseOutcome::Finished => finished = true,
                         SseOutcome::DoneMarker => {
                             done = true;
                         }
@@ -347,6 +373,15 @@ pub fn spawn_openai_sse_stream(
             }
         }
 
+        if !finished {
+            // The server died or dropped the connection: half an answer is not an answer.
+            let _ = tx
+                .send(Err(CoreError::Inference(
+                    "the model server's reply ended early".to_string(),
+                )))
+                .await;
+            return;
+        }
         let assembled = tool_acc.take_all();
         if !assembled.is_empty() {
             let _ = tx.send(Ok(StreamEvent::ToolCallsReady(assembled))).await;
@@ -356,4 +391,41 @@ pub fn spawn_openai_sse_stream(
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn collect(chunks: &[&str]) -> Result<crate::inference::CollectedTurn, CoreError> {
+        let (tx, rx) = mpsc::channel(8);
+        for c in chunks {
+            let _ = tx.send(Ok(Bytes::from((*c).to_string()))).await;
+        }
+        drop(tx);
+        let events = spawn_openai_sse_stream(rx, "m".to_string(), BackendKind::OpenAi);
+        crate::inference::collect_stream_events(events, |_| Ok(())).await
+    }
+
+    #[tokio::test]
+    async fn an_error_event_or_a_cut_stream_fails_the_turn() -> Result<(), CoreError> {
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let err = collect(&[
+            text,
+            "data: {\"error\":{\"code\":500,\"message\":\"kv full\"}}\n\n",
+        ])
+        .await
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(err.contains("kv full"), "{err}");
+
+        let err = collect(&[text]).await.err().map(|e| e.to_string());
+        assert!(err.unwrap_or_default().contains("ended early"));
+
+        // Some servers skip `[DONE]`; a finish reason is enough.
+        let fin = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(collect(&[text, fin]).await?.text, "hi");
+        Ok(())
+    }
 }

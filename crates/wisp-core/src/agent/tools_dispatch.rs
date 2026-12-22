@@ -15,7 +15,9 @@ use super::step::{is_main, render_text_result};
 use super::verify::{
     SdkDrain, VerifyContext, apply_pre_tool_hook, call_hook_draining, verify_after_edits,
 };
-use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
+use crate::child_manager::{
+    ASSISTANT_CHILD_ID, ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager,
+};
 use crate::config::WispConfig;
 use crate::context::budget::{
     DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, truncate_tool_output,
@@ -306,9 +308,6 @@ where
     Ok(())
 }
 
-/// Child id of an assistant server started per call (`roles.assistant.after`).
-const ASSISTANT_CHILD_ID: &str = "role:assistant";
-
 /// Start the assistant's own server for this call when `after` asks for on-demand loading.
 /// Returns the lifeline to apply afterwards (`None` = it stays loaded as usual).
 async fn lease_assistant_server<F>(
@@ -388,6 +387,28 @@ where
     Ok(())
 }
 
+/// An assistant that cannot start or answer must not end main's run: tell the user, and tell
+/// main to carry on without it.
+fn assistant_failed<F>(
+    input: &ToolDispatchInput<'_>,
+    err: &CoreError,
+    sess: &mut PreparedSession,
+    emit: &mut F,
+) -> Result<String, CoreError>
+where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    let ev = AgentEvent::Notice {
+        session_id: input.session_id.to_string(),
+        text: format!("assistant failed: {err}"),
+    };
+    emit(ev.clone())?;
+    sess.log_events.push(ev);
+    Ok(format!(
+        "the assistant is unavailable ({err}); continue on your own."
+    ))
+}
+
 /// Ask a thinker assistant, emit start/finish events, and let `on_advice` replace the advice.
 async fn consult_advisor<F>(
     input: &ToolDispatchInput<'_>,
@@ -414,7 +435,7 @@ where
         Ok(lease) => lease,
         Err(e) => {
             sess.advisor = Some(advisor);
-            return Err(e);
+            return assistant_failed(input, &e, sess, emit);
         }
     };
     let result = advisor
@@ -425,7 +446,10 @@ where
     if let Some(policy) = lease {
         release_assistant_server(input, policy, failed, sess, emit).await?;
     }
-    let outcome = result?;
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(e) => return assistant_failed(input, &e, sess, emit),
+    };
     let mut advice = outcome.text;
 
     if outcome.consulted
@@ -513,16 +537,24 @@ where
         Ok(lease) => lease,
         Err(e) => {
             sess.advisor = Some(worker);
-            return Err(e);
+            return Ok(WorkerReport {
+                text: assistant_failed(input, &e, sess, emit)?,
+                edited_files: Vec::new(),
+            });
         }
     };
-    let result = run_worker_turns(input, &worker, task, files, sess, emit).await;
+    let mut edited_files = Vec::new();
+    let result = run_worker_turns(input, &worker, task, files, &mut edited_files, sess, emit).await;
     let failed = result.is_err() && !worker.keep_on_error();
     sess.advisor = Some(worker);
     if let Some(policy) = lease {
         release_assistant_server(input, policy, failed, sess, emit).await?;
     }
-    let (report, stats) = result?;
+    let (text, stats) = match result {
+        Ok(done) => done,
+        Err(e) => (assistant_failed(input, &e, sess, emit)?, None),
+    };
+    let report = WorkerReport { text, edited_files };
 
     let ev = AgentEvent::AssistantDone {
         session_id: input.session_id.to_string(),
@@ -545,9 +577,10 @@ async fn run_worker_turns<F>(
     worker: &Advisor,
     task: &str,
     files: &[String],
+    edited_files: &mut Vec<String>,
     sess: &mut PreparedSession,
     emit: &mut F,
-) -> Result<(WorkerReport, Option<InferenceStats>), CoreError>
+) -> Result<(String, Option<InferenceStats>), CoreError>
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
@@ -579,7 +612,6 @@ where
         ChatMessage::system(Advisor::worker_system_prompt(sess.prefix.system_prompt())),
         ChatMessage::user(brief),
     ];
-    let mut edited_files: Vec<String> = Vec::new();
     let mut stats = None;
     let mut final_text = None;
 
@@ -703,5 +735,5 @@ where
         text.push_str("\n\nFiles changed: ");
         text.push_str(&edited_files.join(", "));
     }
-    Ok((WorkerReport { text, edited_files }, stats))
+    Ok((text, stats))
 }

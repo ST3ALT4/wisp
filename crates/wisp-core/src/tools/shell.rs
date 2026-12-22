@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::timeout;
 use wisp_ide::IdeBridge;
 use wisp_proto::ConcurrencyGate;
@@ -198,6 +199,61 @@ impl ToolExecutor {
     }
 }
 
+/// Kills a command's whole process group when dropped, unless disarmed with `None`.
+struct GroupKill(Option<u32>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = std::process::Command::new("kill")
+                .arg("-KILL")
+                .arg("--")
+                .arg(format!("-{pid}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Output kept from each end of a stream; the middle of anything longer is dropped.
+const KEEP_OUTPUT_BYTES: usize = 512 * 1024;
+
+/// Read `pipe` to its end, keeping only the first and last [`KEEP_OUTPUT_BYTES`], so a command
+/// that prints without end cannot exhaust memory.
+async fn read_capped(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<String> {
+    let Some(mut pipe) = pipe else {
+        return Ok(String::new());
+    };
+    let mut head = Vec::new();
+    let mut tail: Vec<u8> = Vec::new();
+    let mut dropped = 0usize;
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let to_head = n.min(KEEP_OUTPUT_BYTES - head.len());
+        head.extend_from_slice(&buf[..to_head]);
+        tail.extend_from_slice(&buf[to_head..n]);
+        if tail.len() > 2 * KEEP_OUTPUT_BYTES {
+            let cut = tail.len() - KEEP_OUTPUT_BYTES;
+            tail.drain(..cut);
+            dropped += cut;
+        }
+    }
+    if dropped == 0 {
+        head.append(&mut tail);
+        return Ok(String::from_utf8_lossy(&head).into_owned());
+    }
+    Ok(format!(
+        "{}\n[... {dropped} bytes of output dropped ...]\n{}",
+        String::from_utf8_lossy(&head),
+        String::from_utf8_lossy(&tail)
+    ))
+}
+
 /// Run a bounded shell command pinned to `harness_cpus` with `nice` and parallel job caps.
 pub async fn run_bounded_shell(
     cwd: &Path,
@@ -232,33 +288,24 @@ pub async fn run_bounded_shell(
 
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
-    let child = cmd.spawn()?;
-    let pid = child.id();
+    let mut child = cmd.spawn()?;
+    // Fires on timeout and when this future is dropped (the client went away).
+    let mut group = GroupKill(child.id());
     let secs = timeout_secs.clamp(1, MAX_COMMAND_TIMEOUT_SECS);
-    let out = match timeout(Duration::from_secs(secs), child.wait_with_output()).await {
-        Ok(res) => res?,
-        Err(_) => {
-            // The dropped future already killed the direct child (`kill_on_drop`); also
-            // kill the group so background grandchildren don't outlive the timeout.
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                let _ = std::process::Command::new("kill")
-                    .arg("-KILL")
-                    .arg("--")
-                    .arg(format!("-{pid}"))
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            return Err(CoreError::Inference(format!(
-                "command timed out after {secs}s and was killed"
-            )));
-        }
+    let (out_pipe, err_pipe) = (child.stdout.take(), child.stderr.take());
+    let finished = timeout(Duration::from_secs(secs), async {
+        let (stdout, stderr) = tokio::try_join!(read_capped(out_pipe), read_capped(err_pipe))?;
+        Ok::<_, std::io::Error>((child.wait().await?, stdout, stderr))
+    })
+    .await;
+    let Ok(finished) = finished else {
+        return Err(CoreError::Inference(format!(
+            "command timed out after {secs}s and was killed"
+        )));
     };
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let code = out.status.code().unwrap_or(-1);
+    let (status, stdout, stderr) = finished?;
+    group.0 = None;
+    let code = status.code().unwrap_or(-1);
     let combined = if stderr.trim().is_empty() {
         format!("exit={code}\n{stdout}")
     } else {
@@ -343,6 +390,30 @@ mod tests {
             run_bounded_shell(dir.path(), "echo hi; exit 3", &[], None, 1, 5, &[]).await?;
         assert_eq!(code, 3);
         assert!(out.contains("hi"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn endless_output_is_cut_and_not_buffered() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let cmd = "head -c 20000000 /dev/zero | tr '\\0' 'a'; echo; echo THE_END";
+        let (code, out) = run_bounded_shell(dir.path(), cmd, &[], None, 1, 20, &[]).await?;
+        assert_eq!(code, 0);
+        assert!(out.len() < 3 * 1024 * 1024, "kept {} bytes", out.len());
+        assert!(out.trim_end().ends_with("THE_END"), "the tail must survive");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_command_kills_its_children() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let marker = dir.path().join("survived");
+        let cmd = format!("(sleep 1 && touch {}) & sleep 30", marker.display());
+        // Dropping the future is what happens when the client goes away (Ctrl-C).
+        let run = run_bounded_shell(dir.path(), &cmd, &[], None, 1, 30, &[]);
+        assert!(timeout(Duration::from_millis(300), run).await.is_err());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "a child outlived the cancelled command");
         Ok(())
     }
 }

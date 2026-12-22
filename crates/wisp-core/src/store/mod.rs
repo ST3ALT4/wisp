@@ -2,6 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,6 +28,8 @@ impl EventStore {
     pub fn open(dir: &Path) -> Result<Self, CoreError> {
         let root_dir = dir.to_path_buf();
         fs::create_dir_all(&root_dir)?;
+        // Transcripts hold prompts and undo journals hold file contents: owner only.
+        fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700))?;
         Ok(Self {
             root_dir,
             write_lock: Arc::new(Mutex::new(())),
@@ -596,6 +599,18 @@ mod tests {
         store.save_chat("s1", &turns)?;
         assert_eq!(store.load_chat("s1")?, turns);
         assert!(matches!(store.load_chat("nope"), Err(CoreError::Config(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn the_session_directory_is_private() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("sessions");
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+        EventStore::open(&root)?;
+        // Undo journals hold copies of file contents and transcripts hold prompts.
+        assert_eq!(fs::metadata(&root)?.permissions().mode() & 0o777, 0o700);
         Ok(())
     }
 }

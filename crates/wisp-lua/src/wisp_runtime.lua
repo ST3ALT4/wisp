@@ -686,14 +686,21 @@ local function handle_request(req)
     local target = req.harness
     local harness = state.harnesses[target]
     if not harness and req.script_path then
-      -- Standalone script file returning { run = fn } or registering itself
+      -- Standalone script file returning { run = fn } or registering one harness itself.
+      -- `req.source` is the text the host trust-checked, so the file is not read again.
+      if req.source then state.sources[req.script_path] = req.source end
+      local before = copy_table(state.harnesses)
       local ret = load_file_sandboxed(req.script_path)()
       if type(ret) == "table" and type(ret.run) == "function" then
         harness = ret
-      elseif state.harnesses[target] then
-        harness = state.harnesses[target]
       else
-        for _, h in pairs(state.harnesses) do harness = h; break end
+        for name, h in pairs(state.harnesses) do
+          if before[name] ~= h then harness = h; break end
+        end
+      end
+      state.harnesses = before
+      if not harness then
+        error(target .. " must return { run = function(ctx) ... end } or call wisp.register_harness", 0)
       end
     end
     if not harness then
