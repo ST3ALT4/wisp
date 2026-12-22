@@ -85,6 +85,23 @@ impl InferenceProvider for OpenAiProvider {
         &self.base_url
     }
 
+    async fn served_models(&self) -> Result<Option<Vec<String>>, CoreError> {
+        match self
+            .client
+            .get_bytes(&self.opts.models_path, Duration::from_secs(8))
+            .await
+        {
+            Ok(body) => {
+                let parsed: OpenAiModelsResponse = serde_json::from_slice(&body)?;
+                let names: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
+                Ok((!names.is_empty()).then_some(names))
+            }
+            Err(err @ CoreError::Http(_)) => Err(err),
+            // It answered, but not with a list.
+            Err(_) => Ok(None),
+        }
+    }
+
     async fn discover_models(&self) -> Result<Vec<ModelProfile>, CoreError> {
         let supports_tools = self.opts.capabilities.supports_tools;
         match self
@@ -436,11 +453,12 @@ mod tests {
             .await
         });
         // No `/models` page: the configured model is used.
-        let found = OpenAiProvider::with_options(&url, opts())?
-            .discover_models()
-            .await?;
+        let provider = OpenAiProvider::with_options(&url, opts())?;
+        let found = provider.discover_models().await?;
         assert_eq!(found[0].name, "m");
         answer.await??;
+        // Without a list, any name may be right.
+        assert!(provider.unload_model("m").await.is_err(), "no unload API");
         // Nothing listens there any more: that is an error, not a model.
         assert!(
             OpenAiProvider::with_options(&url, opts())?

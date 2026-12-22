@@ -39,7 +39,7 @@ Single-turn answer. Piped stdin (up to 256 KiB) is added as context.
 
 | Flag | Description |
 | :--- | :--- |
-| `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run |
+| `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run. An unknown name is an error that lists what exists |
 | `--no-stdin` | Ignore piped stdin |
 | `--no-daemon` | Run in-process without the daemon |
 
@@ -56,10 +56,10 @@ Multi-step coding agent with tools, KV prefix caching, and verification.
 
 | Flag | Description |
 | :--- | :--- |
-| `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run |
+| `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run. An unknown name is an error that lists what exists |
 | `--harness <NAME\|PATH>` | Run a Lua harness (`wisp.register_harness`) or a standalone `.lua` script (allow a script once with `wisp trust <path>`) |
 | `--ide-socket <PATH>` | Connect to an editor bridge ([IDE_PROTOCOL.md](IDE_PROTOCOL.md)) |
-| `--auto-approve` | Apply every edit and run every shell command without asking. Commands are **not** filtered, so use it only in a disposable or version-controlled workspace |
+| `--auto-approve` | Apply every edit and run every shell command without asking. `tools.deny_commands` and a denial from `on_approval` still refuse. Other commands are **not** filtered, so use it only in a disposable or version-controlled workspace |
 | `--max-steps <1..24>` | Stop after this many agent steps |
 | `--plan` | Plan mode: read and explain only. Edit tools are hidden and refused; only `tools.allow_commands` may run |
 | `--no-stdin` | Ignore piped stdin |
@@ -131,7 +131,7 @@ wisp.on("on_approval", function(ev)  -- ev = { kind = "edit"|"shell", summary, d
 end)
 ```
 
-With `--auto-approve` nothing is asked, so this hook does not run. To check every action whatever the flags, use `pre_tool_call`.
+With `--auto-approve` the hook still runs: a denial blocks the action, and anything else goes ahead without asking you. It is skipped for commands in `tools.allow_commands`, and for tools that your own Lua tools and harnesses call.
 
 Clients other than the CLI can opt in too: set `interactive_approval: true` in the `run` request, answer each `approval_requested` event (`{ approval_id, kind, summary, detail }`) with `{"id":…,"version":…,"method":"approval_reply","params":{"approval_id":…,"decision":"allow"|"allow_always"|"deny"}}` on the same connection.
 
@@ -209,13 +209,14 @@ wisp config init --defaults # write defaults without prompts (--force to overwri
 wisp config show            # active profile, backend(s), init.lua path
 wisp --json config show     # every resolved setting
 wisp config prompt          # a prompt that lets your cloud AI write init.lua
+wisp config check           # validate this project's .wisp/init.lua and the installed init.lua
 wisp config check reply.lua # validate a file without installing it (- = stdin)
 wisp config path            # config, Lua, trust, sessions, and socket paths
 ```
 
 `init` writes `init.lua`, `lua/profiles.lua`, `lua/ui.lua`, `lua/wisp_meta.lua`, and `.luarc.json` under `$XDG_CONFIG_HOME/wisp/`.
 
-`prompt` only prints; wisp contacts no AI service ([AI_SETUP.md](AI_SETUP.md)). `check` defaults to the installed `init.lua`. It exits non-zero on an error, prints `Warning` for things that will not work yet (an unset API key variable), and `Review` for settings to agree to first (a remote server, `auto_approve`).
+`prompt` only prints; wisp contacts no AI service ([AI_SETUP.md](AI_SETUP.md)). `check` without a file covers what a run here would load: `.wisp/init.lua` in the current directory, then the installed `init.lua`. A project file is not run until you `wisp trust` it. With a file, only that file is checked. `check` exits non-zero on an error, prints `Warning` for things that will not work yet (an unset API key variable), and `Review` for settings to agree to first (a remote server, `auto_approve`).
 
 ---
 

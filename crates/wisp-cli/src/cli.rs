@@ -212,9 +212,10 @@ pub(crate) enum ConfigAction {
     Path,
     /// Print a prompt that lets your own cloud AI write init.lua (nothing is sent).
     Prompt,
-    /// Validate an init.lua without installing it.
+    /// Validate the config, or one init.lua before installing it.
     Check {
-        /// File to check, or `-` for stdin (default: the installed init.lua).
+        /// File to check, or `-` for stdin (default: this project's .wisp/init.lua and the
+        /// installed init.lua, whichever exist).
         file: Option<PathBuf>,
     },
 }

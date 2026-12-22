@@ -64,7 +64,7 @@
 ---| "post_edit"
 ---| "on_verify"
 ---| "on_verify_fail" # After a failed verification: `{ diagnostics, failures, fail_streak }`; return `{ consult = true|false, question? }` to force or skip asking the thinker assistant (default: ask after 2 failures in a row when `roles.assistant.when` has `"stuck"`).
----| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `"allow"`, `"deny"`, a boolean, or `{ action, reason }`; `nil` asks the user as usual. SDK calls are unavailable here.
+---| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `"allow"`, `"deny"`, a boolean, or `{ action, reason }`; `nil` asks the user as usual. Runs with `--auto-approve` too: a denial counts, anything else goes ahead. SDK calls are unavailable here.
 ---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary = "..." }` to replace the deterministic digest.
 ---| "on_assistant" # After a thinker assistant answers: `{ works_as, trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.
 ---| "on_response" # After each model turn, before its tools run: `{ text, tool_calls, native_tool_calls, role, step }`; return `{ tool_calls?, text?, text_mode?, result_template? }` (see docs/examples/text_tools.lua).
@@ -368,7 +368,7 @@
 
 ---@class WispModelsApi
 ---@field list fun(): table[] Discover available models from active backends.
----@field unload fun(model?: string): { unloaded: string } Best-effort unload of an inactive model.
+---@field unload fun(model?: string): { unloaded: string } Unload a model from main's server. Raises an error when the server cannot (OpenAI-compatible, or a plain `llama-server`).
 
 ---@class WispVerifyApi
 ---@field run fun(opts?: { command?: string, timeout_secs?: integer }): { ok: boolean, exit_code: integer, output: string } Run bounded verification shell command.

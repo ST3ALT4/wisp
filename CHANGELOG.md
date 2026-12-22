@@ -6,7 +6,7 @@ First public release. Linux only; macOS is untested.
 
 ### Added
 - `wisp config prompt` prints a prompt with your hardware and models, so your own cloud AI can write `init.lua`. wisp sends nothing itself.
-- `wisp config check [FILE]` validates an `init.lua` without installing it.
+- `wisp config check` validates the project's `.wisp/init.lua` and the installed `init.lua`. `wisp config check FILE` validates one file without installing it.
 - `wisp -t` opens a full-screen terminal UI for chatting with the agent.
 - The setup wizard offers the cloud-AI route first.
 
@@ -28,12 +28,15 @@ First public release. Linux only; macOS is untested.
   - A command that times out is killed with everything it started.
   - `tools.deny_commands` also matches commands inside a chain: `git push*` stops `cd app && git push`.
   - Session logs are readable only by you.
+  - An `on_approval` hook also runs with `--auto-approve`, where its denials used to be skipped.
 - Lua:
   - The `on_assistant` hook runs. It never did before.
   - A hook that returns nothing no longer changes anything, and several hooks on one event each see the event.
   - Errors in hooks are shown. A failing `pre_tool_call` or `on_approval` refuses the action.
   - A role's `system_prompt` is used when `on_route` picks that role.
   - Text returned by a harness is shown even if the harness streamed something first.
+- `--model` with a name that neither `init.lua` nor the server knows is an error. Before, some servers answered with another model.
+- `wisp.models.unload` in Lua raises an error when the server did not unload the model.
 - `wisp sessions show` and `wisp status --release` fail on an unknown id.
 
 ### Changed

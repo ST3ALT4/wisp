@@ -200,12 +200,13 @@ impl InferenceProvider for LlamaCppProvider {
 
     async fn unload_model(&self, model: &str) -> Result<(), CoreError> {
         let body = serde_json::to_vec(&serde_json::json!({ "model": model }))?;
-        let _ = self
+        // Only a router-mode server can unload; clearing the slot at least frees its cache.
+        let unloaded = self
             .client
             .post_json_bytes("/models/unload", &body, Duration::from_secs(5))
             .await;
         let _ = self.erase_slot(0).await;
-        Ok(())
+        unloaded.map(drop)
     }
 }
 

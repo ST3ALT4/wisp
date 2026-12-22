@@ -697,6 +697,51 @@ struct RoleSetup<'a> {
     models: Vec<ModelProfile>,
 }
 
+/// Refuse a `--model` name that main's server does not serve: some servers would answer with
+/// whatever model they have loaded. Names in the config and servers without a list are trusted.
+async fn check_served_model(
+    cfg: &WispConfig,
+    provider: &dyn InferenceProvider,
+    name: &str,
+) -> Result<(), CoreError> {
+    let configured = std::iter::once(&cfg.backend)
+        .chain(cfg.model_endpoints.values())
+        .filter(|ep| ep.same_server(&cfg.backend))
+        .any(|ep| ep.model.as_deref() == Some(name));
+    if configured {
+        return Ok(());
+    }
+    let Some(served) = provider.served_models().await? else {
+        return Ok(());
+    };
+    // Ollama lists `name:latest` for a model pulled as `name`.
+    if served
+        .iter()
+        .any(|s| s == name || s.strip_suffix(":latest") == Some(name))
+    {
+        return Ok(());
+    }
+    const SHOWN: usize = 20;
+    let mut list = served
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if served.len() > SHOWN {
+        list.push_str(&format!(", and {} more", served.len() - SHOWN));
+    }
+    let keys: Vec<&str> = cfg.model_endpoints.keys().map(String::as_str).collect();
+    let keys = if keys.is_empty() {
+        "none".to_string()
+    } else {
+        keys.join(", ")
+    };
+    Err(CoreError::Config(format!(
+        "--model {name}: no such model (in init.lua: {keys}; on main's server: {list})"
+    )))
+}
+
 /// Settle which model fills `main` and `assistant` for this run and bind `cfg` to them.
 ///
 /// `roles` (and a `--model` that names a `models` key) pick the models; a role not named runs
@@ -766,6 +811,9 @@ async fn setup_roles<'a>(
         let models = provider.discover_models().await?;
         (provider, models)
     };
+    if let Some(name) = model_override.as_deref() {
+        check_served_model(cfg, main_provider.as_ref(), name).await?;
+    }
     Ok(RoleSetup {
         _swap: swap,
         switches,

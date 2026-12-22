@@ -243,7 +243,8 @@ impl ToolExecutor {
                 edit_info: Some((display_path.to_string(), hunk_count, false)),
             });
         }
-        if !self.auto_approve && self.approval_hook.is_some() {
+        // Asked even with auto-approve: a denial always counts.
+        if self.approval_hook.is_some() {
             let preview = super::approval::render_diff_preview(display_path, hunks);
             let summary = format!("{tool_name} {display_path} ({hunk_count} hunks)");
             match self
@@ -258,7 +259,7 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, false)),
                     });
                 }
-                Some(super::approval::HookDecision::Allow) => {
+                Some(super::approval::HookDecision::Allow) if !self.auto_approve => {
                     let before = write_file_atomic(abs_path, updated)?;
                     self.journal_write(
                         abs_path,
@@ -275,7 +276,8 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, true)),
                     });
                 }
-                None => {}
+                // Auto-approved changes still go through a connected editor below.
+                Some(super::approval::HookDecision::Allow) | None => {}
             }
         }
         if let Some(bridge) = ide {

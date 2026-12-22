@@ -2,6 +2,7 @@
 
 use std::io::{self, IsTerminal, Read};
 use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,7 +56,12 @@ pub(crate) async fn apply_user_lua_setup_async(config: &mut WispConfig) {
 
 /// Load `init.lua` into `config`, or return why it cannot be used (`config` is then unchanged).
 async fn try_user_lua_setup(config: &mut WispConfig) -> Result<()> {
-    let worker = LuaWorker::new(build_lua_runtime_config(config, None, &[], false));
+    try_lua_setup_in(config, None).await
+}
+
+/// Like [`try_user_lua_setup`], plus the trusted `.wisp/init.lua` of `project` on top.
+async fn try_lua_setup_in(config: &mut WispConfig, project: Option<&Path>) -> Result<()> {
+    let worker = LuaWorker::new(build_lua_runtime_config(config, project, &[], false));
     let state = worker
         .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))
         .await?;
@@ -67,6 +73,13 @@ async fn try_user_lua_setup(config: &mut WispConfig) -> Result<()> {
 pub(crate) fn resolve_user_config(config: &WispConfig) -> Result<WispConfig> {
     let mut effective = config.clone();
     build_tokio_runtime(1)?.block_on(try_user_lua_setup(&mut effective))?;
+    Ok(effective)
+}
+
+/// Resolve the config a run in `project` would get: `init.lua`, then its `.wisp/init.lua`.
+pub(crate) fn resolve_project_config(config: &WispConfig, project: &Path) -> Result<WispConfig> {
+    let mut effective = config.clone();
+    build_tokio_runtime(1)?.block_on(try_lua_setup_in(&mut effective, Some(project)))?;
     Ok(effective)
 }
 

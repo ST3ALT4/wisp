@@ -1503,6 +1503,57 @@ end)
     }
 
     #[tokio::test]
+    async fn lua_on_approval_denies_even_with_auto_approve()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if !lua_on_path() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.on("on_approval", function(ev)
+  if ev.summary:match("secret") or ev.detail:match("sudo") then
+    return { action = "deny", reason = "POLICY" }
+  end
+end)
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        let exec = crate::tools::ToolExecutor::new(
+            dir.path(),
+            Vec::new(),
+            1,
+            wisp_proto::ConcurrencyGate::MutualExclusion,
+            true,
+        )
+        .with_approval_hook(Some(crate::tools::approval::ApprovalHook(worker)));
+        let mut outputs = Vec::new();
+        for (name, args) in [
+            ("write_file", r#"{"path":"secret.txt","content":"x"}"#),
+            ("run_command", r#"{"command":"sudo true"}"#),
+            ("write_file", r#"{"path":"ok.txt","content":"x"}"#),
+            ("run_command", r#"{"command":"echo fine"}"#),
+        ] {
+            let call = ToolCall {
+                id: "c".to_string(),
+                name: name.to_string(),
+                arguments: args.to_string(),
+            };
+            outputs.push(exec.execute(&call, None).await.output);
+        }
+        assert!(outputs[0].contains("POLICY"), "{}", outputs[0]);
+        assert!(!dir.path().join("secret.txt").exists());
+        assert!(outputs[1].contains("POLICY"), "{}", outputs[1]);
+        // No opinion: `--auto-approve` still means nobody is asked.
+        assert!(dir.path().join("ok.txt").exists(), "{}", outputs[2]);
+        assert!(outputs[3].contains("fine"), "{}", outputs[3]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_broken_guard_hook_blocks_the_call_and_tells_the_user()
     -> Result<(), Box<dyn std::error::Error>> {
         if !lua_on_path() {

@@ -93,6 +93,24 @@ mod tests {
             other => return Err(format!("unexpected doctor payload: {other:?}").into()),
         }
 
+        // A model the server does not list is refused, not answered by another model.
+        let stream = UnixStream::connect(&sock_path).await?;
+        let typo = call_unix_stream(
+            stream,
+            &RpcRequest::new(
+                "2b",
+                RpcMethod::Ask(AskRequest {
+                    prompt: "hi".to_string(),
+                    stdin_context: None,
+                    model_override: Some("no-such-model".to_string()),
+                    cwd: "/tmp/repo".to_string(),
+                }),
+            ),
+            |_| Ok(()),
+        )
+        .await;
+        assert!(typo.is_err_and(|e| e.to_string().contains("no-such-model")));
+
         // 3. Streaming Ask + Plain-Text Transcript Persistence
         let stream = UnixStream::connect(&sock_path).await?;
         let mut streamed_text = String::new();

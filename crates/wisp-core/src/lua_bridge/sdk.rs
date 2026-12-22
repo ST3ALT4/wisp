@@ -671,7 +671,10 @@ impl CoreSdkBridge {
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or(&main.model);
-        let _ = main.provider.unload_model(model).await;
+        main.provider
+            .unload_model(model)
+            .await
+            .map_err(|e| LuaRuntimeError::Runtime(format!("wisp.models.unload: {e}")))?;
         Ok(serde_json::json!({ "unloaded": model }))
     }
 

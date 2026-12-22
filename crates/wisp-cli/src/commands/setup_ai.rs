@@ -19,8 +19,10 @@ use wisp_core::config::{
 use wisp_core::sysprobe::probe_host_for_config;
 use wisp_proto::{BackendKind, HostCapabilities};
 
-use crate::client::{build_tokio_runtime, has_no_model, resolve_user_config};
-use crate::output::{CliOutput, ConfigCheckReport};
+use crate::client::{
+    build_tokio_runtime, has_no_model, resolve_project_config, resolve_user_config,
+};
+use crate::output::{CliOutput, ConfigCheckReport, ConfigFileCheck};
 
 const PROMPT_TEMPLATE: &str = include_str!("../../../../docs/ai_prompt.md");
 /// Largest `init.lua` that `config check` reads.
@@ -280,34 +282,88 @@ fn private_path(path: &Path, home: Option<&Path>) -> String {
         .to_string()
 }
 
-/// Validate `file` (`-` = stdin, none = the installed `init.lua`) without installing it.
+/// Validate `file` (`-` = stdin) without installing it. Without `file`, validate what a run here
+/// would load: the project's `.wisp/init.lua` and the installed `init.lua`, whichever exist.
 pub(crate) fn cmd_check(config: &WispConfig, file: Option<&Path>, out: &CliOutput) -> Result<()> {
     let installed = config
         .sandbox
         .init_path
         .clone()
         .unwrap_or_else(default_lua_init_path);
-    let path = file.unwrap_or(&installed);
+    let files = match file {
+        Some(path) => vec![check_file(config, path, &installed)],
+        None => check_active(config, &std::env::current_dir()?, &installed)?,
+    };
+    let report = ConfigCheckReport {
+        ok: files.iter().all(|f| f.error.is_none()),
+        files,
+    };
+    out.emit(&report)?;
+    if report.ok {
+        return Ok(());
+    }
+    if file.is_some() {
+        bail!(
+            "the config was rejected. If an AI wrote this file, paste the message above back to it."
+        );
+    }
+    bail!("the config was rejected")
+}
+
+fn check_file(config: &WispConfig, path: &Path, installed: &Path) -> ConfigFileCheck {
     let label = if path == Path::new("-") {
         "stdin".to_string()
     } else {
         path.display().to_string()
     };
-    let text = read_config_text(path).with_context(|| format!("cannot read {label}"))?;
-    match check_text(config, path, &installed, &text) {
-        Ok(effective) => out.emit(&build_report(&effective, label)),
-        Err(err) => {
-            if out.as_json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "ok": false, "file": label, "error": err.to_string() })
-                );
-            }
-            bail!(
-                "`wisp config check` rejected {label}:\n{err}\n\nIf an AI wrote this file, paste this message back to it."
-            )
-        }
+    let checked =
+        read_config_text(path).and_then(|text| check_text(config, path, installed, &text));
+    match checked {
+        Ok(effective) => describe_config(&effective, label),
+        Err(err) => ConfigFileCheck::rejected(label, &err),
     }
+}
+
+/// Check the configs a run in `project` loads, the project's own first.
+fn check_active(
+    config: &WispConfig,
+    project: &Path,
+    installed: &Path,
+) -> Result<Vec<ConfigFileCheck>> {
+    let local = project.join(".wisp").join("init.lua");
+    let global = installed
+        .is_file()
+        .then(|| check_file(config, installed, installed));
+    if !local.is_file() {
+        return match global {
+            Some(global) => Ok(vec![global]),
+            None => bail!(
+                "no config found: there is no .wisp/init.lua here and no {}. Run `wisp config init` to create one",
+                installed.display()
+            ),
+        };
+    }
+    let label = local.display().to_string();
+    let checked = if global.as_ref().is_some_and(|g| g.error.is_some()) {
+        // It is loaded on top of the installed one, whose error would come up again.
+        Err(anyhow::anyhow!(
+            "not checked: fix {} first",
+            installed.display()
+        ))
+    } else {
+        resolve_project_config(config, project)
+            .and_then(|effective| check_model_files(&effective).map(|()| effective))
+    };
+    let mut local = match checked {
+        Ok(effective) => describe_config(&effective, label),
+        Err(err) => ConfigFileCheck::rejected(label, &err),
+    };
+    // Only what the project adds: the rest is listed under the installed file.
+    if let Some(global) = &global {
+        local.warnings.retain(|w| !global.warnings.contains(w));
+        local.review.retain(|r| !global.review.contains(r));
+    }
+    Ok(std::iter::once(local).chain(global).collect())
 }
 
 fn read_config_text(path: &Path) -> Result<String> {
@@ -359,6 +415,12 @@ fn check_text(
                 .replace(&copy.display().to_string(), "init.lua")
         )
     })?;
+    check_model_files(&effective)?;
+    Ok(effective)
+}
+
+/// Fail on a local model whose GGUF file is missing.
+fn check_model_files(effective: &WispConfig) -> Result<()> {
     for (key, endpoint) in &effective.model_endpoints {
         if let Some(file) = &endpoint.llama.model
             && endpoint.url.is_none()
@@ -367,10 +429,10 @@ fn check_text(
             bail!("models.{key}: no such file: {file}");
         }
     }
-    Ok(effective)
+    Ok(())
 }
 
-fn build_report(cfg: &WispConfig, file: String) -> ConfigCheckReport {
+fn describe_config(cfg: &WispConfig, file: String) -> ConfigFileCheck {
     let mut warnings = Vec::new();
     let mut review = Vec::new();
     if has_no_model(cfg) {
@@ -422,9 +484,9 @@ fn build_report(cfg: &WispConfig, file: String) -> ConfigCheckReport {
         let mut seen = BTreeSet::new();
         list.retain(|line| seen.insert(line.clone()));
     }
-    ConfigCheckReport {
-        ok: true,
+    ConfigFileCheck {
         file,
+        error: None,
         main: cfg.role_keys.main.clone(),
         warnings,
         review,
@@ -460,7 +522,7 @@ mod tests {
         on_path("luajit") || on_path("lua")
     }
 
-    fn check(text: &str) -> Result<ConfigCheckReport> {
+    fn check(text: &str) -> Result<ConfigFileCheck> {
         let dir = tempfile::TempDir::new()?;
         let installed = dir.path().join("init.lua");
         let cfg = check_text(
@@ -470,7 +532,7 @@ mod tests {
             text,
         )?;
         assert!(!installed.exists(), "check must not install the file");
-        Ok(build_report(&cfg, "reply.lua".to_string()))
+        Ok(describe_config(&cfg, "reply.lua".to_string()))
     }
 
     #[test]
@@ -554,6 +616,59 @@ mod tests {
         );
         assert!(report.review.iter().any(|r| r.contains("api.example.com")));
         assert!(report.review.iter().any(|r| r.contains("auto_approve")));
+        Ok(())
+    }
+
+    #[test]
+    fn check_without_a_file_covers_the_project_and_the_installed_config() -> Result<()> {
+        if !has_lua() {
+            return Ok(());
+        }
+        let dir = tempfile::TempDir::new()?;
+        let installed = dir.path().join("init.lua");
+        let project = dir.path().join("project");
+        fs::create_dir_all(project.join(".wisp"))?;
+        let mut cfg = WispConfig::baseline();
+        cfg.sandbox.init_path = Some(installed.clone());
+
+        let Err(none) = check_active(&cfg, &project, &installed) else {
+            bail!("no config must be an error");
+        };
+        assert!(none.to_string().contains("no config found"));
+
+        let good = "wisp.setup({ backends = { a = { kind = 'openai', url = 'http://127.0.0.1:1/v1' } }, roles = { main = 'a/m' } })";
+        fs::write(&installed, good)?;
+        let only_global = check_active(&cfg, &project, &installed)?;
+        assert_eq!(only_global.len(), 1);
+        assert_eq!(only_global[0].error, None);
+
+        // The project's file comes first, and is not run before the user trusts it.
+        fs::write(project.join(".wisp/init.lua"), "error('ran')")?;
+        let both = check_active(&cfg, &project, &installed)?;
+        assert_eq!(both.len(), 2);
+        assert!(both[0].file.ends_with(".wisp/init.lua"));
+        assert!(
+            both[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("wisp trust"))
+        );
+        assert_eq!(both[1].error, None);
+
+        fs::write(&installed, "wisp.setup({ machne = 'eco' })")?;
+        let broken = check_active(&cfg, &project, &installed)?;
+        assert!(
+            broken[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("not checked"))
+        );
+        assert!(
+            broken[1]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("machne"))
+        );
         Ok(())
     }
 

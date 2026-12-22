@@ -124,7 +124,8 @@ impl ToolExecutor {
                     .to_string(),
             ));
         }
-        let policy = if !self.auto_approve && !allow_listed {
+        // Asked even with auto-approve: a denial always counts.
+        let policy = if !allow_listed {
             self.hook_decision(
                 super::approval::APPROVAL_KIND_SHELL,
                 &args.command,
