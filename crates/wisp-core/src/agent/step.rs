@@ -377,6 +377,18 @@ where
         sess.log_events.push(ev_del);
     }
 
+    // A role's own rules go after the shared system prompt, for this turn only: the text before
+    // them stays cached, and other roles never see them.
+    let shared_system_len = sess.messages.first().map_or(0, |m| m.content.len());
+    if let Some(rules) = roles
+        .get(&assignment.role)
+        .and_then(|r| r.system_prompt.as_deref())
+        && let Some(system) = sess.messages.first_mut().filter(|m| m.role == "system")
+    {
+        system.content.push_str("\n\n");
+        system.content.push_str(rules.trim());
+    }
+
     // Lend the history to the request instead of copying it every step; it comes back below.
     let history = Arc::new(std::mem::take(&mut sess.messages));
     let chat_req = ChatRequest {
@@ -409,7 +421,7 @@ where
                         finish_role_server(&input, lease, &assignment.model, "", true, sess, emit)
                             .await;
                 }
-                sess.messages = reclaim_history(history);
+                sess.messages = reclaim_history(history, shared_system_len);
                 return Err(CoreError::Internal(
                     "inference semaphore closed".to_string(),
                 ));
@@ -423,7 +435,7 @@ where
         Err(e) => Err(e),
     };
     drop(permit);
-    sess.messages = reclaim_history(history);
+    sess.messages = reclaim_history(history, shared_system_len);
     let collected = match streamed {
         Ok(c) => c,
         Err(e) => {
@@ -452,9 +464,14 @@ where
     Ok((assignment.role, collected))
 }
 
-/// Take the history back from a finished request; copies only if a provider task still holds it.
-fn reclaim_history(history: Arc<Vec<ChatMessage>>) -> Vec<ChatMessage> {
-    Arc::try_unwrap(history).unwrap_or_else(|shared| (*shared).clone())
+/// Take the history back from a finished request, without the role rules added for that turn;
+/// copies only if a provider task still holds it.
+fn reclaim_history(history: Arc<Vec<ChatMessage>>, shared_system_len: usize) -> Vec<ChatMessage> {
+    let mut messages = Arc::try_unwrap(history).unwrap_or_else(|shared| (*shared).clone());
+    if let Some(system) = messages.first_mut() {
+        system.content.truncate(shared_system_len);
+    }
+    messages
 }
 
 /// Start (or reuse) the routed role's own server when wisp manages it on demand.

@@ -18,7 +18,7 @@ pub use lua_init::{
 };
 pub use parsers::{
     apply_profile_or_mode, format_cpu_list, normalize_http_url, parse_backend_kind_strict,
-    parse_concurrency_gate_strict, parse_cpu_list, parse_machine_profile_strict,
+    parse_concurrency_gate_strict, parse_cpu_list, parse_ide_adapter, parse_machine_profile_strict,
     parse_reasoning_effort,
 };
 pub use paths::{
@@ -28,8 +28,8 @@ pub use paths::{
 pub use types::{
     AgentPolicyConfig, AssistantConfig, BackendCapabilitiesConfig, BackendConfig,
     BackendExecConfig, BackendPathsConfig, DEFAULT_WORKER_STEPS, IdeConfig, LlamaServerConfig,
-    MAX_RUN_STEPS, ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig, RoleConfig,
-    RoleKeys, RolesConfig, SamplingOverride, SamplingProfilesConfig, SandboxConfig,
+    MAX_RUN_STEPS, MIN_FREE_RAM_MIB, ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig,
+    RoleConfig, RoleKeys, RolesConfig, SamplingOverride, SamplingProfilesConfig, SandboxConfig,
     SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
 };
 
@@ -93,6 +93,8 @@ pub struct WispConfig {
     pub socket_path: PathBuf,
     /// Directory for plain-text session index (`index.tsv`) and `<id>.log` transcripts.
     pub db_path: PathBuf,
+    /// `WISP_*` variables that hold no usable value; reported when the config is applied.
+    pub env_errors: Vec<String>,
 }
 
 impl Default for WispConfig {
@@ -125,6 +127,7 @@ impl WispConfig {
             sandbox: SandboxConfig::default(),
             socket_path: default_socket_path(),
             db_path: default_sessions_dir(),
+            env_errors: Vec::new(),
         }
     }
 

@@ -232,7 +232,7 @@ pub struct LuaRoleSpec {
     /// What happens to its server when a turn fails: `"unload"` (default: free it so the next task
     /// starts clean) or `"keep"` (follow `after`).
     pub on_error: Option<String>,
-    /// Optional role-specific system prompt.
+    /// Extra system prompt text for this role, added after the shared one.
     pub system_prompt: Option<String>,
     /// Reasoning effort (`"off"`, `"low"`, `"high"`).
     pub reasoning_effort: Option<String>,

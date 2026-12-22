@@ -136,11 +136,21 @@ pub(super) async fn handle_connection(
                 send_result(&mut framed, req_id, RpcPayload::Children(list)).await?;
             }
             RpcMethod::ReleaseChild { child_id } => {
-                let _ = rt
+                let released = rt
                     .child_manager
                     .release_child(child_id.as_deref(), "user_released")
                     .await;
                 let remaining = rt.child_manager.list_children().await;
+                if let Some(id) = child_id.filter(|_| released.is_empty()) {
+                    let why = if remaining.iter().any(|c| c.child_id == id) {
+                        "is busy with a run"
+                    } else {
+                        "is not loaded (`wisp status` lists child models)"
+                    };
+                    let err = CoreError::Config(format!("`{id}` {why}"));
+                    send_error(&mut framed, &req_id, &err).await?;
+                    continue;
+                }
                 send_result(&mut framed, req_id, RpcPayload::Children(remaining)).await?;
             }
             RpcMethod::Shutdown => {

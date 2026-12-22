@@ -237,14 +237,6 @@ impl UiContext {
     pub fn render_session_transcript(&self, session_id: &str, lines_in: &[String]) -> String {
         let short_id = &session_id[..session_id.len().min(12)];
         let mut out = vec![section_banner(self, &format!("wisp session {short_id}"))];
-        if lines_in.is_empty() {
-            out.extend(status_lines(
-                self,
-                StatusTone::Muted,
-                &format!("no transcript found for '{session_id}'"),
-            ));
-            return out.join("\n");
-        }
         let wrap_w = self.layout_width().saturating_sub(2);
         for raw in lines_in {
             if raw.trim().is_empty() {

@@ -144,7 +144,7 @@ Optional. An entry with only tuning fields (no `file`, `name` or `backend`) tune
 | :--- | :--- |
 | `main` | A model reference, or `{ model }`. Runs every step with all compute threads and KV slot 0. Optional when exactly one model exists. |
 | `assistant` | `model`, `works_as` (`"thinker"`), `when`, `after`, `keep_warm_secs`, `max_calls` (3), `max_steps` (8, worker), `max_tokens` (512), `reasoning` (`"high"`), `context_tokens` (4096) |
-| any other | `model`, `after`, `keep_warm_secs`, `system_prompt`, `reasoning_effort`, `max_tokens`, `temperature` (same as `wisp.register_role`) |
+| any other | `model`, `after`, `keep_warm_secs`, `system_prompt` (added after the shared one), `reasoning_effort`, `max_tokens`, `temperature` (same as `wisp.register_role`) |
 
 **`after`**: what happens to the role's model when it finishes:
 
@@ -238,7 +238,7 @@ The summarizer reads the digest plus the agent's last few messages (about 1-2k t
 
 ## Environment Variables (`WISP_*`)
 
-Models and backends are defined only in Lua. Environment variables cover machine policy and paths:
+Models and backends are defined only in Lua. Environment variables cover machine policy and paths. A value wisp cannot use is an error, as in `init.lua`:
 
 | Variable | Description |
 | :--- | :--- |

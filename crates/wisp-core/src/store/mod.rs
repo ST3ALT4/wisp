@@ -169,7 +169,9 @@ impl EventStore {
     pub fn load_session_lines(&self, session_id: &str) -> Result<Vec<String>, CoreError> {
         let log_path = self.session_log_path(session_id);
         if !log_path.exists() {
-            return Ok(Vec::new());
+            return Err(CoreError::Config(format!(
+                "no session `{session_id}` (`wisp sessions` lists them)"
+            )));
         }
         let file = fs::File::open(log_path)?;
         let reader = BufReader::new(file);
@@ -565,6 +567,7 @@ mod tests {
         ];
         store.append_events("sess-1", &events)?;
 
+        assert!(store.load_session_lines("sess-none").is_err());
         let lines = store.load_session_lines("sess-1")?;
         assert!(lines.len() >= 6);
         assert!(lines.iter().any(|l| l.contains("chore: clean lockfile")));

@@ -143,6 +143,21 @@ pub const fn after_words(policy: ChildLifelinePolicy) -> (&'static str, Option<u
     }
 }
 
+/// Parse an IDE adapter name.
+///
+/// # Errors
+/// Returns the reason when `raw` is not `auto`, `socket` or `none`.
+pub fn parse_ide_adapter(raw: &str) -> Result<String, String> {
+    let adapter = raw.trim().to_ascii_lowercase();
+    if matches!(adapter.as_str(), "auto" | "socket" | "none") {
+        Ok(adapter)
+    } else {
+        Err(format!(
+            "unknown `{adapter}` (use \"auto\", \"socket\" or \"none\")"
+        ))
+    }
+}
+
 /// Parse comma- and dash-separated CPU lists such as `"6-10"` or `"6,7,8,9,10"`.
 #[must_use]
 pub fn parse_cpu_list(raw: &str) -> Vec<usize> {

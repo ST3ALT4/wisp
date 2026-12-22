@@ -1001,6 +1001,15 @@ wisp.register_harness("lua_editor", {
         .await?;
 
         assert!(fs::read_to_string(&target)?.contains("let v = 99;"));
+        // The returned text is shown even though `wisp.infer` already streamed something else.
+        let shown: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TokenDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(shown.starts_with("lua-ok\nlua-ok | "), "{shown}");
         // `wisp.infer` sampling overrides reach the request, and `estimate_tokens` is the same
         // estimate compaction uses.
         let infer_req = provider
@@ -1225,6 +1234,78 @@ wisp.register_harness("writer", {
         let entries = crate::store::journal::read_journal(&dir.path().join("j.undo.jsonl"))?;
         assert_eq!(entries.len(), 1, "only the approved write is journaled");
         assert!(!entries[0].existed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_role_system_prompt_is_added_only_for_that_role()
+    -> Result<(), Box<dyn std::error::Error>> {
+        if !lua_on_path() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let mut cfg = WispConfig::baseline();
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.setup({
+  backends = { here = { kind = "mock", url = "http://127.0.0.1:1" } },
+  models = { coder = { backend = "here", name = "coder" } },
+  roles = { main = "coder", review = { system_prompt = "ROLE RULES" } },
+})
+wisp.on("on_route", function(ev)
+  if ev.prompt:match("review") then return { role = "review" } end
+end)
+"#,
+        )?;
+        cfg.sandbox.init_path = Some(init_lua);
+        let worker = Arc::new(LuaWorker::new(crate::lua_bridge::build_lua_runtime_config(
+            &cfg,
+            None,
+            &[],
+            true,
+        )));
+        let state = worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
+        crate::lua_bridge::apply_lua_state(&mut cfg, &state)?;
+
+        let mut systems = Vec::new();
+        for prompt in ["review it", "write it"] {
+            let main = Arc::new(MockProvider::sample(vec!["ok".to_string()]));
+            let req = RunRequest {
+                prompt: prompt.to_string(),
+                cwd: dir.path().display().to_string(),
+                max_steps: 1,
+                ..RunRequest::default()
+            };
+            run_agent_loop(
+                AgentLoopContext {
+                    session_id: "sess-role-prompt",
+                    req: &req,
+                    config: &cfg,
+                    profile: &sample_profile(),
+                    harness_cpus: &[],
+                    main_provider: main.clone(),
+                    main_model: "coder".to_string(),
+                    gates: InferenceGates::default(),
+                    assistant_provider: None,
+                    lua_worker: Some(Arc::clone(&worker)),
+                    child_manager: None,
+                    prior_chat: Vec::new(),
+                    approver: None,
+                    edit_journal: None,
+                },
+                |_| Ok(()),
+            )
+            .await?;
+            let reqs = main.recorded_requests()?;
+            systems.push(reqs[0].messages[0].content.clone());
+        }
+        assert!(systems[0].ends_with("\n\nROLE RULES"), "{}", systems[0]);
+        assert!(!systems[1].contains("ROLE RULES"));
+        assert!(systems[0].starts_with(&systems[1]), "main's prefix is kept");
         Ok(())
     }
 

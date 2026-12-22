@@ -584,6 +584,9 @@ pub struct RoleConfig {
     pub temperature: Option<f32>,
 }
 
+/// Least RAM (MiB) a config may ask to keep free.
+pub const MIN_FREE_RAM_MIB: u64 = 256;
+
 /// Most steps one run (or one delegated task) may take.
 pub const MAX_RUN_STEPS: u32 = 24;
 

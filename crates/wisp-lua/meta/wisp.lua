@@ -154,7 +154,7 @@
 ---@field after? WispAfter What happens to its server after the role's turn (default `"unload"`).
 ---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`; setting it alone implies `"keep_warm"`).
 ---@field on_error? "unload"|"keep" What happens to its server when a turn fails (default `"unload"`: free it and its KV slot, so the next task starts on a clean server). `"keep"` follows `after` instead.
----@field system_prompt? string Optional role-specific system prompt.
+---@field system_prompt? string Extra system prompt text for this role, added after the shared one.
 ---@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
 ---@field max_tokens? integer Maximum generated tokens.
 ---@field temperature? number Sampling temperature.
@@ -310,7 +310,7 @@
 
 ---@class WispHarnessSpec
 ---@field description? string Short description shown in diagnostics/help.
----@field run fun(ctx: WispHarnessContext): { text?: string }|table Custom harness entrypoint.
+---@field run fun(ctx: WispHarnessContext): { text?: string }|table Custom harness entrypoint. The returned `text` is shown unless it is what was just streamed.
 
 ---@class WispChatMessage
 ---@field role "system"|"user"|"assistant"|"tool"

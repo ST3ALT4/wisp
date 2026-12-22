@@ -11,19 +11,18 @@ use wisp_lua::{
 };
 
 use crate::config::parsers::{
-    apply_profile_or_mode, parse_concurrency_gate_strict, parse_machine_profile_strict,
+    apply_profile_or_mode, parse_concurrency_gate_strict, parse_ide_adapter,
+    parse_machine_profile_strict,
 };
 use crate::config::{
-    MAX_RUN_STEPS, ModeSpec, WispConfig, default_lua_init_path, default_trust_path,
+    MAX_RUN_STEPS, MIN_FREE_RAM_MIB, ModeSpec, WispConfig, default_lua_init_path,
+    default_trust_path,
 };
 use crate::error::CoreError;
 use crate::lua_bridge::limits::{at_least, in_range};
 use crate::lua_bridge::roles::resolve_roles;
 use crate::lua_bridge::simple::desugar;
 use crate::tools::{MAX_COMMAND_TIMEOUT_SECS, tool_schemas_filtered};
-
-/// Least RAM (MiB) a config may ask to keep free.
-const MIN_FREE_RAM_MIB: u64 = 256;
 
 /// Build a [`LuaRuntimeConfig`] from [`WispConfig`], optional `cwd`, and pinned harness CPUs.
 #[must_use]
@@ -159,6 +158,9 @@ fn check_tool_names(
 /// The active mode and the granted capabilities may come from Lua or from `WISP_*` variables;
 /// check the names once both are in.
 fn check_names(cfg: &WispConfig) -> Result<(), CoreError> {
+    if !cfg.env_errors.is_empty() {
+        return Err(cfg_err(cfg.env_errors.join("; ")));
+    }
     if let Some(ref mode) = cfg.active_mode
         && !cfg.modes.contains_key(mode)
     {
@@ -378,13 +380,8 @@ fn apply_ide_overrides(
     ide: &wisp_lua::LuaIdeOverrides,
 ) -> Result<(), CoreError> {
     if let Some(ref adapter) = ide.adapter {
-        let adapter = adapter.trim().to_ascii_lowercase();
-        if !matches!(adapter.as_str(), "auto" | "socket" | "none") {
-            return Err(cfg_err(format!(
-                "ide.adapter: unknown `{adapter}` (use \"auto\", \"socket\" or \"none\")"
-            )));
-        }
-        cfg.ide.adapter = adapter;
+        cfg.ide.adapter =
+            parse_ide_adapter(adapter).map_err(|e| cfg_err(format!("ide.adapter: {e}")))?;
     }
     if let Some(ref sock) = ide.socket {
         cfg.ide.socket = Some(sock.clone());

@@ -1,6 +1,6 @@
 # `wisp` CLI Reference
 
-The CLI is deliberately small. Each command prints a short human view; `--json` prints every field. Anything beyond that, such as telemetry footers, routing notes, or child-model chatter, is rendered by your Lua config (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)). Behaviour such as roles, the advisor, reasoning effort, and child lifelines is set in `init.lua`, not with flags.
+The CLI is deliberately small. Each command prints a short human view; `--json` prints every field. Anything beyond that, such as telemetry footers, routing notes, or child-model chatter, is rendered by your Lua config (see [LUA_GUIDE.md](LUA_GUIDE.md#cli-output-is-yours-lua-ui)). Behaviour such as roles, the assistant, reasoning effort, and how long child models stay loaded is set in `init.lua`.
 
 ```
 wisp -t        Open the full-screen terminal UI
@@ -57,7 +57,7 @@ Multi-step coding agent with tools, KV prefix caching, and verification.
 | Flag | Description |
 | :--- | :--- |
 | `--model <KEY>` | Use this `models` key (or a model name main's backend serves) as main for this run |
-| `--harness <NAME\|PATH>` | Run a Lua harness (`wisp.register_harness`) or a standalone `.lua` script |
+| `--harness <NAME\|PATH>` | Run a Lua harness (`wisp.register_harness`) or a standalone `.lua` script (allow a script once with `wisp trust <path>`) |
 | `--ide-socket <PATH>` | Connect to an editor bridge ([IDE_PROTOCOL.md](IDE_PROTOCOL.md)) |
 | `--auto-approve` | Apply every edit and run every shell command without asking. Commands are **not** filtered, so use it only in a disposable or version-controlled workspace |
 | `--max-steps <1..24>` | Stop after this many agent steps |
