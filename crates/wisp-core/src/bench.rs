@@ -432,7 +432,8 @@ async fn run_spec_trial(
     key: &str,
     opts: BenchOptions,
 ) -> Result<SpecResult, CoreError> {
-    let sock = std::env::temp_dir().join(format!("wisp-bench-{}-{key}.sock", std::process::id()));
+    let sock = crate::config::default_socket_path()
+        .with_file_name(format!("wisp-bench-{}-{key}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock);
     let mut cfg = llama.clone();
     cfg.host = sock.display().to_string();

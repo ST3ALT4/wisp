@@ -56,6 +56,15 @@ fn command_glob(pattern: &str, command: &str) -> bool {
     p[pi..].iter().all(|&c| c == b'*')
 }
 
+/// Whether a deny `pattern` matches the whole command or any command chained inside it, so
+/// `git push*` also stops `cd app && git push`.
+fn denies(pattern: &str, command: &str) -> bool {
+    command_glob(pattern, command)
+        || command
+            .split([';', '&', '|', '`', '(', ')', '\n', '\r'])
+            .any(|part| command_glob(pattern, part.trim()))
+}
+
 /// Whether an environment variable name looks like it holds a credential.
 #[must_use]
 pub fn looks_secret(name: &str) -> bool {
@@ -101,7 +110,7 @@ impl ToolExecutor {
             summary: format!("refused: sh '{command}'"),
             edit_info: None,
         };
-        if let Some(rule) = self.deny_commands.iter().find(|p| command_glob(p, command)) {
+        if let Some(rule) = self.deny_commands.iter().find(|p| denies(p, command)) {
             return Ok(refuse(format!(
                 "it matches the denied pattern `{rule}`. Do not retry it."
             )));

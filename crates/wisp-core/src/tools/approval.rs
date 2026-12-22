@@ -112,7 +112,7 @@ impl ApprovalHook {
             Ok(Some(v)) => parse_hook_decision(&v),
             Ok(None) => None,
             Err(e) => {
-                // With `--auto-approve` nobody is asked, so a broken policy must refuse.
+                // A policy that cannot answer must not let the action through.
                 Some(HookDecision::Deny(format!(
                     "the on_approval hook failed: {e}"
                 )))

@@ -35,6 +35,10 @@ pub enum CoreError {
     #[error("daemon unavailable: {0}")]
     DaemonUnavailable(String),
 
+    /// An error the daemon already described in full.
+    #[error("{0}")]
+    Remote(String),
+
     /// Internal synchronization lock or bounded channel closed unexpectedly.
     #[error("internal channel or lock error: {0}")]
     Internal(String),
@@ -60,6 +64,7 @@ impl CoreError {
             Self::Json(_) => "json_error",
             Self::Io(_) => "io_error",
             Self::DaemonUnavailable(_) => "daemon_unavailable",
+            Self::Remote(_) => "remote_error",
             Self::Internal(_) => "internal_error",
             Self::Lua(_) => "lua_error",
             Self::Ide(_) => "ide_error",

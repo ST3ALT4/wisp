@@ -444,7 +444,7 @@ mod tests {
             None,
             ToolPolicy {
                 allow_commands: vec!["echo ok*".to_string()],
-                deny_commands: vec!["rm *".to_string(), "*git push*".to_string()],
+                deny_commands: vec!["rm *".to_string(), "git push*".to_string()],
                 ..ToolPolicy::default()
             },
         )
@@ -470,8 +470,16 @@ mod tests {
             "{}",
             out.output
         );
-        let out = auto.execute(&cmd("cd x && git push origin"), None).await;
-        assert!(out.output.contains("denied pattern"), "{}", out.output);
+        // A denied command is found inside a chain, a pipe or a subshell too.
+        for chained in [
+            "cd x && git push origin",
+            "true; git push",
+            "(cd x\ngit push)",
+            "echo $(git push)",
+        ] {
+            let out = auto.execute(&cmd(chained), None).await;
+            assert!(out.output.contains("denied pattern"), "{}", out.output);
+        }
 
         // Allow-listed commands run without any approver or IDE.
         let asking = ruled_executor(dir.path(), false, false);

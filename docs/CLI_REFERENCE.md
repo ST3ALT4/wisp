@@ -116,7 +116,7 @@ wisp.setup({
 
 - `*` matches anything. Deny is checked first.
 - An allow rule only applies to a **simple** command. Anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks, so `cargo test; rm -rf ~` can't ride on `cargo test*`.
-- Deny rules are best effort (a command can be rephrased); approvals remain the real guard.
+- A deny rule also matches a command inside a chain: `git push*` stops `cd app && git push`. Deny rules are still best effort (a command can be rephrased); approvals remain the real guard.
 - Shell commands never see secret-looking environment variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, `*_PASSWORD`, ...) from wisp's environment. List any your commands need in `tools.keep_env`.
 
 For decisions that need logic, a Lua `on_approval` hook is asked before you are, for both edits and commands:
@@ -130,6 +130,8 @@ wisp.on("on_approval", function(ev)  -- ev = { kind = "edit"|"shell", summary, d
   -- return nil to ask as usual
 end)
 ```
+
+With `--auto-approve` nothing is asked, so this hook does not run. To check every action whatever the flags, use `pre_tool_call`.
 
 Clients other than the CLI can opt in too: set `interactive_approval: true` in the `run` request, answer each `approval_requested` event (`{ approval_id, kind, summary, detail }`) with `{"id":…,"version":…,"method":"approval_reply","params":{"approval_id":…,"decision":"allow"|"allow_always"|"deny"}}` on the same connection.
 

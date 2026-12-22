@@ -63,7 +63,7 @@ pub fn default_trust_path() -> PathBuf {
 
 /// Default Unix Domain Socket path for `wispd`.
 #[must_use]
-pub(super) fn default_socket_path() -> PathBuf {
+pub(crate) fn default_socket_path() -> PathBuf {
     default_runtime_socket_path("wisp.sock", "wisp")
 }
 

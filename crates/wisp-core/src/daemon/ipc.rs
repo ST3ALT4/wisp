@@ -66,8 +66,8 @@ where
                 }
             }
             RpcResponse::Result { payload, .. } => return Ok(payload),
-            RpcResponse::Error { code, message, .. } => {
-                return Err(CoreError::Inference(format!("{code}: {message}")));
+            RpcResponse::Error { message, .. } => {
+                return Err(CoreError::Remote(message));
             }
         }
     }
@@ -128,8 +128,8 @@ where
                 }
             }
             RpcResponse::Result { payload, .. } => return Ok(payload),
-            RpcResponse::Error { code, message, .. } => {
-                return Err(CoreError::Inference(format!("{code}: {message}")));
+            RpcResponse::Error { message, .. } => {
+                return Err(CoreError::Remote(message));
             }
         }
     }

@@ -33,7 +33,8 @@ pub use types::{
     SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
 };
 
-use self::paths::{default_sessions_dir, default_socket_path};
+use self::paths::default_sessions_dir;
+pub(crate) use self::paths::default_socket_path;
 
 /// Default Ollama HTTP endpoint.
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
