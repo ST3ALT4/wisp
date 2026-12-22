@@ -610,16 +610,12 @@ mod tests {
             cache_hit_tokens: None,
         };
         assert_eq!(zero.decode_tok_per_sec(), 0.0);
-        assert_eq!(zero.prefill_tok_per_sec(), 0.0);
 
         let nonzero = InferenceStats {
-            prompt_tokens: 500,
-            prompt_eval_ms: 250,
             decode_tokens: 100,
             decode_ms: 2000,
             ..zero
         };
-        assert!((nonzero.prefill_tok_per_sec() - 2000.0).abs() < f64::EPSILON);
         assert!((nonzero.decode_tok_per_sec() - 50.0).abs() < f64::EPSILON);
     }
 

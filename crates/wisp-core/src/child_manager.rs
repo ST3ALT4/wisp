@@ -219,6 +219,7 @@ impl ChildLifecycleManager {
     }
 
     /// Complete one lease for `child_id` and apply `effective_lifeline` (`free_immediately`, `idle_ttl`, `wait_for_user`).
+    #[cfg(test)]
     pub async fn finish_child(
         &self,
         child_id: &str,

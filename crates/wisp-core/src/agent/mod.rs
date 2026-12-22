@@ -501,9 +501,7 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
-    use wisp_proto::{
-        BackendKind, ChildLifelinePolicy, ConcurrencyGate, ModelClass, ModelProfile, TokenBudget,
-    };
+    use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ModelClass, ModelProfile};
 
     use super::*;
     use crate::inference::{MockProvider, MockTurn, ToolCall};
@@ -533,13 +531,6 @@ mod tests {
             max_num_ctx: 8192,
             max_tools_exposed: 4,
             concurrency_gate: ConcurrencyGate::ThrottledConcurrent,
-            token_budget: TokenBudget {
-                system: 500,
-                repo_map: 1000,
-                target_ast: 2000,
-                diagnostics: 800,
-                history: 2000,
-            },
             selected_model: Some("mock-think:4b".to_string()),
             notes: Vec::new(),
         }

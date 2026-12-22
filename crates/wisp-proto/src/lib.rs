@@ -1,6 +1,5 @@
 //! Shared wire protocol, hardware telemetry, and adaptive profile types for `wisp`.
 
-pub mod error;
 pub mod hardware;
 pub mod ide;
 pub mod policy;
@@ -12,9 +11,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum NDJSON line size accepted over the daemon socket (1 MiB).
 pub const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 
-pub use error::ProtoError;
 pub use hardware::{
-    AdaptiveProfile, HostCapabilities, InferenceStats, MemorySnapshot, ModelProfile, TokenBudget,
+    AdaptiveProfile, HostCapabilities, InferenceStats, MemorySnapshot, ModelProfile,
 };
 pub use ide::{
     DiffHunk, EditorDiagnostic, EditorDiagnosticSeverity, EditorSelection, EditorSnapshot,

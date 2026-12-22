@@ -288,7 +288,7 @@ mod tests {
     use super::*;
     use crate::config::RoleConfig;
     use crate::inference::MockProvider;
-    use wisp_proto::{BackendKind, ConcurrencyGate, TokenBudget};
+    use wisp_proto::{BackendKind, ConcurrencyGate};
 
     fn profile() -> AdaptiveProfile {
         AdaptiveProfile {
@@ -298,13 +298,6 @@ mod tests {
             max_num_ctx: 8192,
             max_tools_exposed: 8,
             concurrency_gate: ConcurrencyGate::MutualExclusion,
-            token_budget: TokenBudget {
-                system: 1,
-                repo_map: 1,
-                target_ast: 1,
-                diagnostics: 1,
-                history: 1,
-            },
             selected_model: None,
             notes: Vec::new(),
         }

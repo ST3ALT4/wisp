@@ -91,7 +91,7 @@ Either a preset name or a table that starts from a preset and overrides parts of
 | `max_swap_used_mib` | Swap use above which wisp stops loading more models (default 512) |
 | `max_mem_stall_pct` | Memory stall share (PSI, percent) that counts as pressure (default 10; 0 disables) |
 | `idle_unload_secs` | Stop model servers after this long without a request (default 0 = never) |
-| `max_threads`, `max_ctx` | Upper bounds on inference threads and context |
+| `max_threads`, `max_ctx` | Upper bounds on the threads and context wisp picks; a model's own `threads` / `ctx` win |
 | `harness_cpus` | Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use) |
 
 The presets are written out in `~/.config/wisp/lua/profiles.lua` so you can read and change them.

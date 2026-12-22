@@ -184,17 +184,6 @@ fn check_names(cfg: &WispConfig) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Apply `wisp.setup({...})` overrides loaded from Lua onto [`WispConfig`].
-///
-/// # Errors
-/// Returns [`CoreError::Config`] when `backends` / `models` / `roles` are inconsistent.
-pub fn apply_lua_overrides(
-    cfg: &mut WispConfig,
-    over: &LuaConfigOverrides,
-) -> Result<(), CoreError> {
-    apply_overrides(cfg, over, &BTreeMap::new())
-}
-
 fn apply_overrides(
     cfg: &mut WispConfig,
     over: &LuaConfigOverrides,

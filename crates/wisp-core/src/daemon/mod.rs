@@ -6,10 +6,9 @@ mod ipc;
 mod runtime;
 mod server;
 
-pub use ipc::{
-    call_unix_stream, call_unix_stream_replying, call_unix_stream_sync,
-    call_unix_stream_sync_replying,
-};
+#[cfg(test)]
+use ipc::call_unix_stream;
+pub use ipc::{call_unix_stream_replying, call_unix_stream_sync, call_unix_stream_sync_replying};
 pub use runtime::{DaemonRuntime, current_process_rss_mib};
 pub use server::{bind_unix_socket, serve_single_stream, serve_until_shutdown};
 

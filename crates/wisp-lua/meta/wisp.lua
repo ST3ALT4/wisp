@@ -175,8 +175,8 @@
 ---@field max_swap_used_mib? integer Swap in use (MiB) that counts as memory pressure, only when PSI (`/proc/pressure/memory`) is unavailable and available RAM is under twice the floor (default `512`; `0` disables this fallback). Occupied swap alone never triggers anything.
 ---@field max_mem_stall_pct? integer Memory-stall share (PSI `some avg10`, percent) that counts as pressure (default `10`; `0` disables PSI).
 ---@field idle_unload_secs? integer Seconds without any run or ask after which wisp stops its model servers to free RAM (default `0` = never). The next request starts them again.
----@field max_threads? integer Upper bound on inference threads.
----@field max_ctx? integer Upper bound on any model's context window.
+---@field max_threads? integer Upper bound on the inference threads wisp picks (a model's own `threads` wins).
+---@field max_ctx? integer Upper bound on the context wisp picks (a model's own `ctx` wins).
 ---@field harness_cpus? integer[] Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use).
 
 ---@class WispAgentConfig

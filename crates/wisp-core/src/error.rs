@@ -3,7 +3,6 @@
 use thiserror::Error;
 use wisp_ide::IdeError;
 use wisp_lua::LuaRuntimeError;
-use wisp_proto::ProtoError;
 
 /// Unified error type returned by `wisp-core` subsystems.
 #[derive(Debug, Error)]
@@ -23,10 +22,6 @@ pub enum CoreError {
     /// HTTP or local socket transport failure communicating with a local backend.
     #[error("backend transport error: {0}")]
     Http(String),
-
-    /// Wire protocol serialization or framing error.
-    #[error("protocol error: {0}")]
-    Protocol(#[from] ProtoError),
 
     /// JSON encoding/decoding error.
     #[error("json error: {0}")]
@@ -62,7 +57,6 @@ impl CoreError {
             Self::Inference(_) => "inference_error",
             Self::NoModelsAvailable => "no_models_available",
             Self::Http(_) => "backend_http_error",
-            Self::Protocol(_) => "protocol_error",
             Self::Json(_) => "json_error",
             Self::Io(_) => "io_error",
             Self::DaemonUnavailable(_) => "daemon_unavailable",

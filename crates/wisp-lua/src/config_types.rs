@@ -550,9 +550,9 @@ pub struct LuaMachineSpec {
     pub max_mem_stall_pct: Option<u8>,
     /// Idle seconds before wisp stops its model servers to free RAM (`0` = never).
     pub idle_unload_secs: Option<u64>,
-    /// Upper bound on inference threads.
+    /// Upper bound on the inference threads wisp picks (a model's own `threads` wins).
     pub max_threads: Option<usize>,
-    /// Upper bound on any model's context window.
+    /// Upper bound on the context wisp picks (a model's own `ctx` wins).
     pub max_ctx: Option<u32>,
     /// Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use).
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]

@@ -86,15 +86,6 @@ impl LlamaCppProvider {
         })
     }
 
-    /// Probe `/health` on `llama-server` to check readiness during managed launch.
-    pub async fn health_check(&self) -> Result<bool, CoreError> {
-        Ok(self
-            .client
-            .get_bytes(&self.opts.health_path, Duration::from_secs(2))
-            .await
-            .is_ok())
-    }
-
     async fn fetch_props(&self) -> Option<LlamaPropsResponse> {
         let bytes = self
             .client

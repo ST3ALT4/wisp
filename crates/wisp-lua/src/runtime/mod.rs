@@ -184,11 +184,6 @@ impl LuaWorker {
         )
     }
 
-    /// Reload scripts only when their filesystem paths or modification times changed.
-    pub async fn reload_if_changed(&self) -> Result<(LoadedLuaState, bool), LuaRuntimeError> {
-        self.reload_if_changed_with_sys(None).await
-    }
-
     /// Reload scripts when changed, passing a fresh [`LuaSysInfo`] snapshot if reloaded.
     pub async fn reload_if_changed_with_sys(
         &self,
@@ -602,7 +597,7 @@ wisp.register_harness("mini_custom", {
         assert_eq!(gaming.nice_level, Some(15));
         assert_eq!(gaming.concurrency_gate.as_deref(), Some("mutual_exclusion"));
 
-        let (_, changed) = worker.reload_if_changed().await?;
+        let (_, changed) = worker.reload_if_changed_with_sys(None).await?;
         assert!(!changed);
 
         let sdk = MockSdk;
@@ -891,7 +886,7 @@ return {
 }
 "#,
         )?;
-        let (reloaded, changed) = worker.reload_if_changed().await?;
+        let (reloaded, changed) = worker.reload_if_changed_with_sys(None).await?;
         assert!(changed);
         assert_eq!(
             reloaded

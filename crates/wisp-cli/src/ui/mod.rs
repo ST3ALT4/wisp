@@ -161,7 +161,7 @@ mod tests {
     use wisp_proto::{
         AdaptiveProfile, BackendKind, ChildLifelinePolicy, ChildStatus, ConcurrencyGate,
         DaemonStatus, DoctorReport, HostCapabilities, ModelClass, ModelProfile, PROTOCOL_VERSION,
-        SessionSummary, TokenBudget,
+        SessionSummary,
     };
 
     use super::*;
@@ -221,13 +221,6 @@ mod tests {
             max_num_ctx: 4096,
             max_tools_exposed: 5,
             concurrency_gate: ConcurrencyGate::MutualExclusion,
-            token_budget: TokenBudget {
-                system: 500,
-                repo_map: 900,
-                target_ast: 900,
-                diagnostics: 370,
-                history: 400,
-            },
             selected_model: Some("qwen3-4b-thinking-q4_k_m".to_string()),
             notes: vec![
                 "Long adaptive note explaining why this model was picked for available system RAM on this machine."

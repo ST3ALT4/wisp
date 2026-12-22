@@ -73,15 +73,6 @@ impl OpenAiProvider {
             opts,
         })
     }
-
-    /// Probe the configured health endpoint for readiness.
-    pub async fn health_check(&self) -> Result<bool, CoreError> {
-        Ok(self
-            .client
-            .get_bytes(&self.opts.health_path, Duration::from_secs(2))
-            .await
-            .is_ok())
-    }
 }
 
 #[async_trait]

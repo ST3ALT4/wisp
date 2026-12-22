@@ -277,15 +277,6 @@ pub fn ensure_default_config_bundle(
     Ok(ConfigBundleWriteReport { files })
 }
 
-/// Create `init.lua` and companion LuaLS/`profiles.lua` support files if missing; returns `true` when `init.lua` was written.
-pub fn ensure_default_init_lua(path: &Path) -> Result<bool, CoreError> {
-    let report = ensure_default_config_bundle(path, false)?;
-    Ok(report
-        .files
-        .first()
-        .is_some_and(|entry| entry.status == "wrote"))
-}
-
 /// Write missing LuaLS + `profiles.lua` companion files alongside a custom-rendered `init.lua`.
 pub fn ensure_support_files_for_init(
     init_path: &Path,
@@ -356,8 +347,14 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
         let lua_path = dir.path().join("init.lua");
-        assert!(ensure_default_init_lua(&lua_path)?);
-        assert!(!ensure_default_init_lua(&lua_path)?);
+        assert_eq!(
+            ensure_default_config_bundle(&lua_path, false)?.files[0].status,
+            "wrote"
+        );
+        assert_eq!(
+            ensure_default_config_bundle(&lua_path, false)?.files[0].status,
+            "exists"
+        );
 
         let content = fs::read_to_string(&lua_path)?;
         assert!(content.contains("require(\"profiles\")"));

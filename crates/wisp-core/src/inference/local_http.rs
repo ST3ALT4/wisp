@@ -306,6 +306,7 @@ impl LocalHttpClient {
 
     /// Replace the retry and stall rules used by [`Self::post_json_stream`].
     #[must_use]
+    #[cfg(test)]
     pub const fn with_stream_policy(mut self, policy: StreamPolicy) -> Self {
         self.stream_policy = policy;
         self
