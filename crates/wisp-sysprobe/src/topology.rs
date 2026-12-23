@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use wisp_proto::HostCapabilities;
 
 #[cfg(any(target_os = "linux", test))]
-use super::memory::parse_proc_meminfo_snapshot;
+use super::memory::probe_memory_snapshot;
 use wisp_config::{WispConfig, format_cpu_list, parse_cpu_list};
 
 #[derive(Debug, Clone)]
@@ -40,40 +40,19 @@ pub(super) struct CpuLimits {
 #[cfg(target_os = "linux")]
 impl CpuLimits {
     pub(super) fn read(self_cgroup: &Path, root: &Path) -> Self {
-        let mut limits = Self::default();
-        let raw = fs::read_to_string(self_cgroup).unwrap_or_default();
-        for line in raw.lines() {
-            // `0::/path` (v2) or `4:cpu,cpuacct:/path` (v1, one directory per controller).
-            let mut parts = line.splitn(3, ':').skip(1);
-            let (Some(controllers), Some(path)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let has =
-                |name: &str| controllers.is_empty() || controllers.split(',').any(|c| c == name);
-            let base = if controllers.is_empty() {
-                root.to_path_buf()
-            } else {
-                root.join(controllers)
-            };
-            // Limits apply from every level above. Inside a container the path may not exist;
-            // the root is then the container's own group.
-            let own = base.join(path.trim_start_matches('/'));
-            for dir in own.ancestors().take_while(|d| d.starts_with(&base)) {
-                if has("cpuset") && limits.cpus.is_none() {
-                    limits.cpus = ["cpuset.cpus.effective", "cpuset.effective_cpus"]
-                        .iter()
-                        .find_map(|f| fs::read_to_string(dir.join(f)).ok())
-                        .map(|list| parse_cpu_list(&list))
-                        .filter(|cpus| !cpus.is_empty());
-                }
-                if has("cpu")
-                    && let Some(cores) = quota_cores(dir)
-                {
-                    limits.threads = Some(limits.threads.map_or(cores, |t| t.min(cores)));
-                }
-            }
-        }
-        limits
+        let cpus = cgroup_dirs(self_cgroup, root, "cpuset")
+            .iter()
+            .find_map(|dir| {
+                let list = ["cpuset.cpus.effective", "cpuset.effective_cpus"]
+                    .iter()
+                    .find_map(|f| fs::read_to_string(dir.join(f)).ok())?;
+                Some(parse_cpu_list(&list)).filter(|cpus| !cpus.is_empty())
+            });
+        let threads = cgroup_dirs(self_cgroup, root, "cpu")
+            .iter()
+            .filter_map(|dir| quota_cores(dir))
+            .min();
+        Self { cpus, threads }
     }
 
     fn usable(&self, samples: Vec<CpuTopologySample>) -> Vec<CpuTopologySample> {
@@ -85,6 +64,37 @@ impl CpuLimits {
             .partition(|s| cpus.contains(&s.logical_id));
         if allowed.is_empty() { rest } else { allowed }
     }
+}
+
+/// Directories with the limits of `controller` for this process, its own group first. Limits
+/// apply from every level above.
+#[cfg(target_os = "linux")]
+pub(super) fn cgroup_dirs(self_cgroup: &Path, root: &Path, controller: &str) -> Vec<PathBuf> {
+    let raw = fs::read_to_string(self_cgroup).unwrap_or_default();
+    let mut dirs = Vec::new();
+    for line in raw.lines() {
+        // `0::/path` (v2) or `4:cpu,cpuacct:/path` (v1, one directory per controller).
+        let mut parts = line.splitn(3, ':').skip(1);
+        let (Some(controllers), Some(path)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !controllers.is_empty() && !controllers.split(',').any(|c| c == controller) {
+            continue;
+        }
+        let base = if controllers.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(controllers)
+        };
+        // Inside a container the path may not exist; the root is then the container's own group.
+        let own = base.join(path.trim_start_matches('/'));
+        dirs.extend(
+            own.ancestors()
+                .take_while(|d| d.starts_with(&base))
+                .map(Path::to_path_buf),
+        );
+    }
+    dirs
 }
 
 /// CPU quota of one cgroup directory in whole cores, rounded up.
@@ -131,9 +141,7 @@ fn init_static_topology() -> StaticHostTopology {
     let linux_samples: Option<Vec<CpuTopologySample>> = None;
 
     #[cfg(target_os = "linux")]
-    let proc_mem = fs::read_to_string("/proc/meminfo")
-        .ok()
-        .map(|raw| parse_proc_meminfo_snapshot(&raw));
+    let proc_mem = Some(probe_memory_snapshot());
     #[cfg(not(target_os = "linux"))]
     let proc_mem: Option<wisp_proto::MemorySnapshot> = None;
 

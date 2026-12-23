@@ -39,7 +39,11 @@ pub fn collect_lua_sys_info() -> wisp_lua::LuaSysInfo {
         physical_cores: topo.physical_cores,
         preferred_cores,
         logical_cpus: topo.logical_cpus,
-        total_ram_mib: mem.total_mib.max(topo.total_ram_mib),
+        total_ram_mib: if mem.total_mib > 0 {
+            mem.total_mib
+        } else {
+            topo.total_ram_mib
+        },
         available_ram_mib: mem.available_mib,
         swap_used_mib: mem.swap_used_mib,
         load_avg_1m: fast_load_avg_1m(),
@@ -92,7 +96,11 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
         harness_cpu_ids,
         os_cpu_ids,
         efficiency_cpu_ids: efficiency_cpu_ids(&topo.cpu_samples),
-        total_ram_mib: mem.total_mib.max(topo.total_ram_mib),
+        total_ram_mib: if mem.total_mib > 0 {
+            mem.total_mib
+        } else {
+            topo.total_ram_mib
+        },
         available_ram_mib: mem.available_mib,
         load_avg_1m,
         simd_features: topo.simd_features.clone(),

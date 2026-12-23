@@ -37,7 +37,7 @@ First public release. Linux only; macOS is untested.
 - A model stuck in a loop no longer writes the same text until its context is full: wisp stops it and says so. `agent.stop_repeats = false` turns that off.
 - `wisp doctor` and the next run say when a model needs more RAM than is free.
 - A missing or damaged model file is named directly, instead of `taskset` exiting early.
-- wisp respects the CPU set and CPU limit of a container, and model servers start where `taskset` is missing.
+- wisp respects the CPU set, CPU limit and memory limit of a container, and model servers start where `taskset` is missing.
 - On ARM chips with several core clusters, cores of different clusters are no longer taken for one core.
 - The generated starter config was rejected by wisp and silently replaced with defaults.
 - A README example with an `assistant` role was missing the required `when`.
