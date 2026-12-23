@@ -12,6 +12,7 @@ use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, InferenceStat
 use super::assistant::{
     ASK_ASSISTANT_TOOL, AdviceTrigger, Assistant, AssistantOutcome, AssistantTask, DELEGATE_TOOL,
 };
+use super::repeat_calls::RepeatedCalls;
 use super::setup::PreparedSession;
 use super::step::{is_main, reclaim_history, render_text_result};
 use super::verify::{
@@ -87,7 +88,8 @@ where
             None
         };
 
-        let (output_text, truncated, summary) = if let Some(reason) = denied_reason {
+        let edits_before = edited_files.len();
+        let (mut output_text, truncated, summary) = if let Some(reason) = denied_reason {
             let msg = format!("tool_denied: {reason}");
             (msg.clone(), false, msg)
         } else if matches!(
@@ -229,6 +231,13 @@ where
         };
         emit(ev_res.clone())?;
         sess.log_events.push(ev_res);
+
+        if edited_files.len() > edits_before {
+            sess.repeated.edited();
+        } else {
+            let (name, args) = (&active_call.name, &active_call.arguments);
+            sess.repeated.note(name, args, &mut output_text);
+        }
 
         match input.text_results {
             Some(template) => text_batch.push(render_text_result(
@@ -619,6 +628,7 @@ where
     let mut stats = None;
     let mut final_text = None;
     let gate = worker.gate();
+    let mut repeated = RepeatedCalls::new(input.config.agent.stop_repeats);
 
     let max_steps = worker.max_steps().or(sess.max_steps).unwrap_or(u32::MAX);
     for _ in 0..max_steps {
@@ -683,7 +693,7 @@ where
             } else {
                 None
             };
-            let outcome = if let Some(reason) = denied {
+            let mut outcome = if let Some(reason) = denied {
                 let msg = format!("tool_denied: {reason}");
                 crate::tools::ToolExecutionOutcome {
                     output: msg.clone(),
@@ -695,6 +705,11 @@ where
                 let mut ide_guard = input.ide.lock().await;
                 sess.executor.execute(&call, ide_guard.as_deref_mut()).await
             };
+            if outcome.edit_info.as_ref().is_some_and(|(.., done)| *done) {
+                repeated.edited();
+            } else {
+                repeated.note(&call.name, &call.arguments, &mut outcome.output);
+            }
             if let Some((file, hunks, applied)) = outcome.edit_info {
                 if applied && !edited_files.contains(&file) {
                     edited_files.push(file.clone());
@@ -741,6 +756,10 @@ where
             emit(ev.clone())?;
             sess.log_events.push(ev);
             PrefixManager::push_tool_result(&mut messages, call.id.clone(), outcome.output, None);
+        }
+        if let Some(why) = repeated.stop_reason() {
+            final_text = Some(format!("(the worker was {why})"));
+            break;
         }
     }
 

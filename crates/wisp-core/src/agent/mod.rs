@@ -1,6 +1,7 @@
 //! Multi-turn CPU-first agent loop wiring role routing, Lua hooks, prefix caching, tools, and IDE LSP.
 
 mod assistant;
+mod repeat_calls;
 mod setup;
 pub(crate) use setup::{
     PrefixInputs, assistant_tool_for, build_main_prefix, effective_max_steps, prefix_key,
@@ -472,6 +473,16 @@ where
             &mut emit,
         )
         .await?;
+        if let Some(why) = sess.repeated.stop_reason() {
+            let notice = AgentEvent::Notice {
+                session_id: session_id.to_string(),
+                text: why,
+            };
+            emit(notice.clone())?;
+            sess.log_events.push(notice);
+            finished = Some(false);
+            break;
+        }
     }
 
     if finished.is_none() {
@@ -2797,6 +2808,38 @@ end)
         assert!(!res.complete);
         assert_eq!(provider.recorded_requests()?.len(), 2);
         assert_eq!(notices.last().map(String::as_str), Some(CUT_OFF_NOTICE));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_model_that_repeats_a_failing_call_is_stopped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let turns = (0..30)
+            .map(|i| MockTurn {
+                tool_calls: vec![ToolCall {
+                    id: format!("c{i}"),
+                    name: "read_file".to_string(),
+                    arguments: format!(r#"{{"path":"missing{}.rs"}}"#, i % 2),
+                }],
+                ..MockTurn::default()
+            })
+            .collect();
+        let (res, notices, provider) = run_turns(turns).await?;
+        assert!(!res.complete);
+        assert_eq!(res.steps, 15, "the first of the two calls for the 8th time");
+        assert!(
+            notices
+                .last()
+                .is_some_and(|n| n.contains("same `read_file` call"))
+        );
+        let sent = provider.recorded_requests()?;
+        let warned = |at: usize| {
+            sent[at]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Do not repeat it"))
+        };
+        assert!(!warned(4) && warned(5));
         Ok(())
     }
 

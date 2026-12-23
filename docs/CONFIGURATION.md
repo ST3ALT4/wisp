@@ -240,7 +240,7 @@ Only one model per role is loaded: the role's previous model is unloaded (unless
 
 | Section | Fields |
 | :--- | :--- |
-| `agent` | `max_steps` (no limit), `auto_approve` (`false`; apply edits and run commands without asking), `stop_repeats` (`true`; stop an answer once the model only repeats the same text), `compaction` (`{ trigger_tokens, summarizer, timeout_secs (120) }`), `default_harness` |
+| `agent` | `max_steps` (no limit), `auto_approve` (`false`; apply edits and run commands without asking), `stop_repeats` (`true`; stop an answer once the model only repeats the same text, and a run once the same tool call gave the same result 8 times), `compaction` (`{ trigger_tokens, summarizer, timeout_secs (120) }`), `default_harness` |
 | `tools` | `enabled`, `disabled`, `max_tools`, `command_timeout_secs` (30), `find_ignore`, `git_diff_context` (3), `allow_outside_workspace` (`false`), `allow_commands`, `deny_commands`, `keep_env`, `sandbox` (`"auto"`, or `{ mode, network, write, hide }`) |
 | `verify` | `auto_verify` (`true`), `lsp_diagnostics` (`true`), `command` (e.g. `"cargo check --quiet"`), `timeout_secs` (30) |
 | `prompt` | `system` (replace), `append`, `user_prefix`, `user_suffix`, `chat_template_kwargs`, `stop`, `instruction_files`, `instructions_max_bytes` (32768) |

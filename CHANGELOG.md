@@ -25,6 +25,7 @@ First public release. Linux only; macOS is untested.
 - `read_file` left out the middle of anything over 65 lines. It now returns whole lines without a gap, as many as fit an eighth of the context window, and says where to continue.
 - `grep_search` showed 5 matches per file and did not say there were more. It now says how many are left out and in which files.
 - An answer cut off at the context or output token limit counted as finished. The history is now shortened and the model continues once; if that is cut off too, the run says so and ends with `complete: false` in `session_finished`.
+- A model that repeats the same tool call with the same result is told after 3 times and stopped after 8 (`agent.stop_repeats`).
 - A command that times out returns what it had printed.
 - The agent could write files inside `.git`, such as a hook that git later runs outside the sandbox. You are now asked about every such edit, whatever is approved by default.
 - After a crash of the daemon, its model servers kept their memory and nothing stopped them. The next daemon stops them; servers you started yourself are left alone.

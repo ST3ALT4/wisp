@@ -29,6 +29,8 @@ use crate::routing::{RoleRegistry, threads_for};
 use crate::store::ChatTurn;
 use crate::tools::{ToolExecutor, build_tool_executor, tool_schemas_filtered};
 
+use super::repeat_calls::RepeatedCalls;
+
 pub(super) struct PreparedSession {
     pub(super) has_lsp_diagnostics: bool,
     pub(super) nice_level: Option<i8>,
@@ -56,6 +58,8 @@ pub(super) struct PreparedSession {
     pub(super) last_diagnostics: Option<String>,
     /// The "summarizer shares main's server" notice was already shown this session.
     pub(super) summarizer_skip_noticed: bool,
+    /// Tool calls the model repeats without getting anywhere.
+    pub(super) repeated: RepeatedCalls,
 }
 
 pub(super) struct PrepareSessionParams<'a> {
@@ -323,6 +327,7 @@ where
         mem_latch: crate::sysprobe::PressureLatch::default(),
         last_diagnostics: suffix.diagnostics,
         summarizer_skip_noticed: false,
+        repeated: RepeatedCalls::new(config.agent.stop_repeats),
     })
 }
 

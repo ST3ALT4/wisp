@@ -196,7 +196,7 @@
 ---@class WispAgentConfig
 ---@field max_steps? integer Stop a run after this many steps (`nil` = no limit). `--max-steps` overrides it.
 ---@field auto_approve? boolean Apply edits and run commands without asking (default `false`). Edits inside `.git` are always asked about.
----@field stop_repeats? boolean Stop an answer when the model only repeats itself (default `true`).
+---@field stop_repeats? boolean Stop an answer when the model only repeats itself, and a run when it makes the same tool call with the same result 8 times (default `true`).
 ---@field compaction? WispCompactionConfig When and how older history is folded into a digest.
 ---@field default_harness? string Default custom Lua harness name or standalone `.lua` script path.
 
