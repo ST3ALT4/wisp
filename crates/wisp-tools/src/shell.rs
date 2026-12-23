@@ -230,39 +230,74 @@ impl Drop for GroupKill {
 /// Output kept from each end of a stream; the middle of anything longer is dropped.
 const KEEP_OUTPUT_BYTES: usize = 512 * 1024;
 
-/// Read `pipe` to its end, keeping only the first and last [`KEEP_OUTPUT_BYTES`], so a command
+/// What a command printed on one stream: the first and last [`KEEP_OUTPUT_BYTES`], so a command
 /// that prints without end cannot exhaust memory.
-async fn read_capped(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<String> {
+#[derive(Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    dropped: usize,
+}
+
+impl Capture {
+    fn push(&mut self, bytes: &[u8]) {
+        let to_head = bytes.len().min(KEEP_OUTPUT_BYTES - self.head.len());
+        self.head.extend_from_slice(&bytes[..to_head]);
+        self.tail.extend_from_slice(&bytes[to_head..]);
+        if self.tail.len() > 2 * KEEP_OUTPUT_BYTES {
+            let cut = self.tail.len() - KEEP_OUTPUT_BYTES;
+            self.tail.drain(..cut);
+            self.dropped += cut;
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.dropped == 0 {
+            return String::from_utf8_lossy(&[&self.head[..], &self.tail].concat()).into_owned();
+        }
+        format!(
+            "{}\n[... {} bytes of output dropped ...]\n{}",
+            String::from_utf8_lossy(&self.head),
+            self.dropped,
+            String::from_utf8_lossy(&self.tail)
+        )
+    }
+}
+
+type SharedCapture = std::sync::Mutex<Capture>;
+
+fn captured(from: &SharedCapture) -> String {
+    from.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .text()
+}
+
+/// Read `pipe` to its end into `into`, which keeps what came so far if this is dropped.
+async fn read_capped(
+    pipe: Option<impl AsyncRead + Unpin>,
+    into: &SharedCapture,
+) -> std::io::Result<()> {
     let Some(mut pipe) = pipe else {
-        return Ok(String::new());
+        return Ok(());
     };
-    let mut head = Vec::new();
-    let mut tail: Vec<u8> = Vec::new();
-    let mut dropped = 0usize;
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let n = pipe.read(&mut buf).await?;
         if n == 0 {
-            break;
+            return Ok(());
         }
-        let to_head = n.min(KEEP_OUTPUT_BYTES - head.len());
-        head.extend_from_slice(&buf[..to_head]);
-        tail.extend_from_slice(&buf[to_head..n]);
-        if tail.len() > 2 * KEEP_OUTPUT_BYTES {
-            let cut = tail.len() - KEEP_OUTPUT_BYTES;
-            tail.drain(..cut);
-            dropped += cut;
-        }
+        into.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(&buf[..n]);
     }
-    if dropped == 0 {
-        head.append(&mut tail);
-        return Ok(String::from_utf8_lossy(&head).into_owned());
+}
+
+fn with_stderr(stdout: &str, stderr: &str) -> String {
+    if stderr.trim().is_empty() {
+        stdout.to_string()
+    } else {
+        format!("{stdout}\n--- stderr ---\n{stderr}")
     }
-    Ok(format!(
-        "{}\n[... {dropped} bytes of output dropped ...]\n{}",
-        String::from_utf8_lossy(&head),
-        String::from_utf8_lossy(&tail)
-    ))
 }
 
 /// Run a bounded shell command pinned to `harness_cpus` with `nice` and parallel job caps.
@@ -302,24 +337,30 @@ pub async fn run_bounded_shell(
     let mut group = GroupKill(child.id());
     let secs = timeout_secs.clamp(1, MAX_COMMAND_TIMEOUT_SECS);
     let (out_pipe, err_pipe) = (child.stdout.take(), child.stderr.take());
+    let (stdout, stderr) = (SharedCapture::default(), SharedCapture::default());
     let finished = timeout(Duration::from_secs(secs), async {
-        let (stdout, stderr) = tokio::try_join!(read_capped(out_pipe), read_capped(err_pipe))?;
-        Ok::<_, std::io::Error>((child.wait().await?, stdout, stderr))
+        tokio::try_join!(
+            read_capped(out_pipe, &stdout),
+            read_capped(err_pipe, &stderr)
+        )?;
+        child.wait().await
     })
     .await;
+    let printed = with_stderr(&captured(&stdout), &captured(&stderr));
     let Ok(finished) = finished else {
-        return Err(ToolError::Failed(format!(
-            "command timed out after {secs}s and was killed"
-        )));
+        return Err(ToolError::TimedOut {
+            secs,
+            output: if printed.trim().is_empty() {
+                "(nothing)".to_string()
+            } else {
+                printed
+            },
+        });
     };
-    let (status, stdout, stderr) = finished?;
+    let status = finished?;
     group.0 = None;
     let code = status.code().unwrap_or(-1);
-    let mut combined = if stderr.trim().is_empty() {
-        format!("exit={code}\n{stdout}")
-    } else {
-        format!("exit={code}\n{stdout}\n--- stderr ---\n{stderr}")
-    };
+    let mut combined = format!("exit={code}\n{printed}");
     if code != 0
         && sandboxed
         && let Some(hint) = failure_hint(&combined, policy)
@@ -339,10 +380,15 @@ mod tests {
         let dir = tempfile::TempDir::new()?;
         let marker = dir.path().join("survived");
         // A background grandchild that would write the marker after the timeout fires.
-        let cmd = format!("(sleep 2 && touch {}) & sleep 30", marker.display());
+        let cmd = format!(
+            "echo started; echo why >&2; (sleep 2 && touch {}) & sleep 30",
+            marker.display()
+        );
         let res =
             run_bounded_shell(dir.path(), &cmd, &[], None, 1, 1, &ShellPolicy::default()).await;
-        assert!(res.is_err(), "expected a timeout error");
+        let why = res.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(why.contains("timed out after 1s"), "{why}");
+        assert!(why.contains("started") && why.contains("why"), "{why}");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!marker.exists(), "grandchild outlived the timeout");
         Ok(())

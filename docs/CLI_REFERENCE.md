@@ -198,11 +198,11 @@ Records the SHA-256 of a project `.wisp/*.lua` file so it may run. Changing the 
 
 | Tool | |
 | :--- | :--- |
-| `read_file` | Up to 120 lines as `N\|text`. Longer files need a range; without one it returns the line count. |
+| `read_file` | A file, or a line range of it, as `N\|text`. One call returns up to an eighth of the context window, in whole lines, and says where to continue. |
 | `edit_file` | `SEARCH/REPLACE` blocks, reviewed in the editor when one is attached |
 | `write_file` | Create or atomically overwrite a file |
-| `grep_search` | Bounded regex search (ripgrep, else `grep -E`) |
+| `grep_search` | Regex search (ripgrep, else `grep -E`). Shows 40 matches (`max_matches`, up to 100) and says how many are left out and in which files |
 | `find_files` | Sorted file list by glob or substring, skipping `tools.find_ignore` |
 | `lsp_query` | `diagnostics`, `definition`, `references`, `hover`, `symbols` through the editor's LSP |
 | `git_status`, `git_diff` | Compact git views |
-| `run_command` | Shell command pinned to harness CPUs; process group killed on timeout; output cut head+tail to 8 KiB |
+| `run_command` | Shell command pinned to harness CPUs; process group killed on timeout, with the output so far returned; output cut head+tail to 8 KiB |

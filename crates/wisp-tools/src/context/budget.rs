@@ -29,6 +29,18 @@ pub fn tool_output_cap_for(max_num_ctx: u32) -> usize {
     bytes.clamp(MIN_TOOL_BYTES, DEFAULT_MAX_TOOL_BYTES)
 }
 
+/// Largest single `read_file` result, however big the window is.
+const MAX_READ_BYTES: usize = 48 * 1024;
+
+/// Byte cap for one `read_file` result: the same `1/8` share as [`tool_output_cap_for`], but it
+/// keeps growing with the window, so a model with a big context reads files in fewer calls.
+#[must_use]
+pub fn read_cap_for(max_num_ctx: u32) -> usize {
+    let eighth_tokens = f64::from(max_num_ctx) / 8.0;
+    let bytes = (eighth_tokens * DEFAULT_CHARS_PER_TOKEN) as usize;
+    bytes.clamp(MIN_TOOL_BYTES, MAX_READ_BYTES)
+}
+
 /// Slice verbose tool output in a single pass without trial allocations, preserving `head_lines` + `tail_lines`.
 #[must_use]
 pub fn truncate_tool_output(

@@ -43,7 +43,7 @@ pub fn tool_schemas_filtered(
             "type": "function",
             "function": {
                 "name": "grep_search",
-                "description": "Search workspace files for a substring or pattern.",
+                "description": "Search workspace files for a regular expression. Says how many matches were left out, if any.",
                 "parameters": {
                     "type": "object",
                     "required": ["pattern"],
@@ -59,7 +59,7 @@ pub fn tool_schemas_filtered(
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read lines of a file (max 120 per call). Files over 120 lines need start_line/end_line: grep_search first to find them. Do not page through files.",
+                "description": "Read a file, or the lines start_line..end_line of it. A long result stops at a whole line and says where to continue; in long files, grep_search first and read only the range you need.",
                 "parameters": {
                     "type": "object",
                     "required": ["path"],

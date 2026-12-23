@@ -21,7 +21,8 @@ pub use schemas::{tool_schemas, tool_schemas_filtered};
 pub use shell::{MAX_COMMAND_TIMEOUT_SECS, run_bounded_shell};
 
 use crate::context::budget::{
-    DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, truncate_tool_output,
+    DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, read_cap_for,
+    tool_output_cap_for, truncate_tool_output,
 };
 pub use error::ToolError;
 use wisp_config::{ShellPolicy, WispConfig};
@@ -138,14 +139,17 @@ pub struct ToolExecutor {
     approval_hook: Option<approval::ApprovalHook>,
     journal: Option<wisp_store::journal::EditJournal>,
     max_output_bytes: usize,
+    max_read_bytes: usize,
 }
 
 impl ToolExecutor {
-    /// Cap one tool result at `bytes` (head + tail kept); see
-    /// [`crate::context::budget::tool_output_cap_for`] for the window-scaled value.
+    /// Size tool results for a context window of `max_num_ctx` tokens; see
+    /// [`crate::context::budget::tool_output_cap_for`] and
+    /// [`crate::context::budget::read_cap_for`].
     #[must_use]
-    pub const fn with_max_output_bytes(mut self, bytes: usize) -> Self {
-        self.max_output_bytes = bytes;
+    pub fn with_context_window(mut self, max_num_ctx: u32) -> Self {
+        self.max_output_bytes = tool_output_cap_for(max_num_ctx);
+        self.max_read_bytes = read_cap_for(max_num_ctx);
         self
     }
 
@@ -273,6 +277,7 @@ impl ToolExecutor {
             approval_hook: None,
             journal: None,
             max_output_bytes: DEFAULT_MAX_TOOL_BYTES,
+            max_read_bytes: DEFAULT_MAX_TOOL_BYTES,
         }
     }
 
@@ -337,27 +342,60 @@ impl ToolExecutor {
             other => Err(ToolError::Failed(format!("unknown tool '{other}'"))),
         };
 
+        let bounded = |text: &str| {
+            truncate_tool_output(
+                text,
+                DEFAULT_HEAD_LINES,
+                DEFAULT_TAIL_LINES,
+                self.max_output_bytes,
+            )
+        };
         match result {
+            // These fit whole lines into their cap themselves and say what is missing; cutting
+            // the middle out would leave a hole the model does not expect.
+            Ok(outcome)
+                if matches!(
+                    call.name.as_str(),
+                    "read_file" | "grep_search" | "find_files"
+                ) =>
+            {
+                outcome
+            }
             Ok(mut outcome) => {
-                let (sliced, truncated) = truncate_tool_output(
-                    &outcome.output,
-                    DEFAULT_HEAD_LINES,
-                    DEFAULT_TAIL_LINES,
-                    self.max_output_bytes,
-                );
+                let (sliced, truncated) = bounded(&outcome.output);
                 outcome.output = sliced;
                 // Keep a tool's own truncation flag (e.g. read_file stopping early).
                 outcome.truncated = outcome.truncated || truncated;
                 outcome
             }
-            Err(err) => ToolExecutionOutcome {
-                output: format!("tool_error: {err}"),
-                truncated: false,
-                summary: format!("{} failed: {err}", call.name),
-                edit_info: None,
-            },
+            Err(err) => {
+                let text = err.to_string();
+                let (output, truncated) = bounded(&format!("tool_error: {text}"));
+                ToolExecutionOutcome {
+                    output,
+                    truncated,
+                    summary: format!(
+                        "{} failed: {}",
+                        call.name,
+                        text.lines().next().unwrap_or_default()
+                    ),
+                    edit_info: None,
+                }
+            }
         }
     }
+}
+
+/// How many of `lines`, from the start, fit in `cap` bytes with their line ends.
+fn lines_that_fit<S: AsRef<str>>(lines: &[S], cap: usize) -> usize {
+    let mut used = 0usize;
+    lines
+        .iter()
+        .take_while(|l| {
+            used += l.as_ref().len() + 1;
+            used <= cap
+        })
+        .count()
 }
 
 /// Whether `path` is or lies in a `.git`, links followed.
@@ -457,54 +495,105 @@ mod tests {
         Ok(())
     }
 
+    fn plain_executor(dir: &Path) -> ToolExecutor {
+        ToolExecutor::new(dir, Vec::new(), 1, ConcurrencyGate::MutualExclusion, true)
+    }
+
     #[tokio::test]
-    async fn read_file_needs_a_range_for_long_files_and_never_invites_paging()
+    async fn read_file_returns_whole_lines_without_a_hole_and_scales_with_the_context()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
-        let long: String = (1..=200).map(|n| format!("line{n}\n")).collect();
-        fs::write(dir.path().join("long.rs"), &long)?;
-        fs::write(dir.path().join("short.rs"), "a\nb\nc\n")?;
-        let exec = ToolExecutor::new(
-            dir.path(),
-            Vec::new(),
-            1,
-            ConcurrencyGate::MutualExclusion,
-            true,
+        let numbered = |n: usize| -> String { (1..=n).map(|i| format!("line{i}\n")).collect() };
+        fs::write(dir.path().join("long.rs"), numbered(5000))?;
+        fs::write(dir.path().join("mid.rs"), numbered(100))?;
+        fs::write(dir.path().join("wide.js"), "é".repeat(100_000))?;
+        let read = async |ctx: u32, args: &str| {
+            plain_executor(dir.path())
+                .with_context_window(ctx)
+                .execute(&call("read_file", args), None)
+                .await
+        };
+        // The line numbers returned, which must follow each other.
+        let lines = |out: &str| -> Vec<usize> {
+            out.lines()
+                .filter_map(|l| l.split_once('|')?.0.parse().ok())
+                .collect()
+        };
+
+        let mid = read(4096, r#"{"path":"mid.rs"}"#).await;
+        assert_eq!(lines(&mid.output), (1..=100).collect::<Vec<_>>());
+        assert!(
+            !mid.truncated && !mid.output.contains('['),
+            "{}",
+            mid.output
         );
 
-        let blind = exec
-            .execute(&call("read_file", r#"{"path":"long.rs"}"#), None)
-            .await;
-        assert!(blind.output.contains("200 lines"), "{}", blind.output);
-        assert!(blind.output.contains("grep_search"));
-        assert!(!blind.output.contains("line1"), "no lines without a range");
+        let mut last = 0;
+        for ctx in [4096, 32768, 131_072] {
+            let got = read(ctx, r#"{"path":"long.rs"}"#).await;
+            let seen = lines(&got.output);
+            assert_eq!(seen, (1..=seen.len()).collect::<Vec<_>>());
+            assert!(seen.len() > last, "a bigger window reads more");
+            last = seen.len();
+            let next = format!("start_line={}", last + 1);
+            assert!(got.truncated && got.output.contains(&next), "{next}");
+        }
 
-        let short = exec
-            .execute(&call("read_file", r#"{"path":"short.rs"}"#), None)
-            .await;
-        assert_eq!(short.output, "1|a\n2|b\n3|c\n");
+        let ranged = read(
+            4096,
+            r#"{"path":"long.rs","start_line":149,"end_line":150}"#,
+        )
+        .await;
+        assert_eq!(
+            ranged.output,
+            "149|line149\n150|line150\n[lines 149-150 of 5000]\n"
+        );
+        let past = read(4096, r#"{"path":"mid.rs","start_line":101}"#).await;
+        assert!(past.output.contains("EOF after line 100"));
+        let backwards = read(4096, r#"{"path":"mid.rs","start_line":5,"end_line":2}"#).await;
+        assert_eq!(lines(&backwards.output), [5]);
 
-        let ranged = exec
-            .execute(
-                &call(
-                    "read_file",
-                    r#"{"path":"long.rs","start_line":149,"end_line":150}"#,
-                ),
-                None,
-            )
-            .await;
-        assert!(ranged.output.starts_with("149|line149\n150|line150\n"));
-        assert!(ranged.output.contains("of 200"));
-        assert!(!ranged.output.contains("start_line="), "{}", ranged.output);
+        let wide = read(4096, r#"{"path":"wide.js"}"#).await;
+        assert!(wide.output.contains("line 1 is cut"));
+        assert!(wide.output.len() < 3000, "{}", wide.output.len());
+        Ok(())
+    }
 
-        let open_ended = exec
-            .execute(
-                &call("read_file", r#"{"path":"long.rs","start_line":10}"#),
-                None,
-            )
-            .await;
-        assert!(open_ended.output.contains("69|line69\n"));
-        assert!(!open_ended.output.contains("70|"));
+    #[tokio::test]
+    async fn grep_never_hides_matches_silently() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let many = |n: usize| "needle\n".repeat(n);
+        fs::write(dir.path().join("a.rs"), many(8))?;
+        fs::write(dir.path().join("b.rs"), many(300))?;
+        fs::write(dir.path().join("c.rs"), many(2))?;
+        let exec = plain_executor(dir.path());
+        let grep = async |args: &str| exec.execute(&call("grep_search", args), None).await;
+
+        let few = grep(r#"{"pattern":"needle","path":"a.rs"}"#).await;
+        assert_eq!(few.output.lines().count(), 8, "{}", few.output);
+        assert!(few.output.starts_with("a.rs:1:needle\n"), "{}", few.output);
+        assert!(!few.truncated);
+
+        for (args, shown) in [
+            (r#"{"pattern":"needle"}"#, 40),
+            (r#"{"pattern":"needle","max_matches":100}"#, 100),
+        ] {
+            let all = grep(args).await;
+            let hits = all.output.lines().filter(|l| !l.starts_with('[')).count();
+            assert_eq!(hits, shown, "{}", all.output);
+            let rest = 308 - shown;
+            for part in [
+                format!("showing {shown} of 310 matches"),
+                format!("b.rs ({rest})"),
+                "c.rs (2)".to_string(),
+            ] {
+                assert!(all.output.contains(&part), "{part}: {}", all.output);
+            }
+            assert!(all.truncated);
+        }
+
+        let broken = grep(r#"{"pattern":"needle("}"#).await;
+        assert!(broken.output.contains("exact text"), "{}", broken.output);
         Ok(())
     }
 

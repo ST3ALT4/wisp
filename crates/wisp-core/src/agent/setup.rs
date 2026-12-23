@@ -173,9 +173,7 @@ where
     )
     .with_journal(edit_journal)
     .with_read_only(req.read_only)
-    .with_max_output_bytes(crate::context::budget::tool_output_cap_for(
-        profile.max_num_ctx,
-    ));
+    .with_context_window(profile.max_num_ctx);
 
     let (sdk_tx, mut sdk_rx) = mpsc::channel::<AgentEvent>(64);
     let sdk_bridge = Arc::new(CoreSdkBridge {

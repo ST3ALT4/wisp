@@ -22,6 +22,9 @@ First public release. Linux only; macOS is untested.
 - `wisp-eval` (in the repository) measures how many of 30 coding tasks the agent solves.
 
 ### Fixed
+- `read_file` left out the middle of anything over 65 lines. It now returns whole lines without a gap, as many as fit an eighth of the context window, and says where to continue.
+- `grep_search` showed 5 matches per file and did not say there were more. It now says how many are left out and in which files.
+- A command that times out returns what it had printed.
 - The agent could write files inside `.git`, such as a hook that git later runs outside the sandbox. You are now asked about every such edit, whatever is approved by default.
 - After a crash of the daemon, its model servers kept their memory and nothing stopped them. The next daemon stops them; servers you started yourself are left alone.
 - A split model (`name-00001-of-00003.gguf`) counts with all its files when wisp decides where it fits.

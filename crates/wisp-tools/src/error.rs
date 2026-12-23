@@ -10,8 +10,17 @@ pub enum ToolError {
     Config(String),
 
     /// Tool call failed (reported to clients with the `inference_error` code).
-    #[error("inference error: {0}")]
+    #[error("{0}")]
     Failed(String),
+
+    /// A command ran into its time limit and was killed.
+    #[error("command timed out after {secs}s and was killed; output so far:\n{output}")]
+    TimedOut {
+        /// The limit that was hit.
+        secs: u64,
+        /// What the command had printed by then.
+        output: String,
+    },
 
     /// JSON encoding/decoding error.
     #[error("json error: {0}")]
