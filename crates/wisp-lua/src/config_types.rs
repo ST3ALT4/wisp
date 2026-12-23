@@ -523,7 +523,7 @@ pub struct LuaModeSpec {
     pub max_threads: Option<usize>,
     /// Maximum context window (`num_ctx`) cap for this mode.
     pub max_ctx: Option<u32>,
-    /// Context window floor for this mode (raises the host/model-class ceilings, never above the model's trained context).
+    /// Smallest context window wisp picks in this mode, even if memory looks too small for it.
     pub min_ctx: Option<u32>,
     /// Let llama-server prefill also use efficiency cores (hybrid CPUs).
     pub prefill_e_cores: Option<bool>,

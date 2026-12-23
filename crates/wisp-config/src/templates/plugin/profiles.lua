@@ -52,13 +52,11 @@ wisp.register_mode("max", function(sys)
   end
 
   return {
-    description = "Dedicated inference host: allocates all preferred physical cores (0 OS reserved), keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, boosts context >=16384 on >10 GiB RAM hosts, runs tools at normal priority (nice 0), and uses 2 daemon workers.",
+    description = "Dedicated inference host: allocates all preferred physical cores (0 OS reserved), keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, runs tools at normal priority (nice 0), and uses 2 daemon workers.",
     reserve_cores = 0,
     keep_free_ram_mib = 1024,
     max_ram_pct = 80,
     max_threads = 16,
-    -- Context floor on hosts with more than 10 GiB free (medium/large models; never above trained ctx).
-    min_ctx = avail_ram > 10240 and 16384 or nil,
     -- Prefill (prompt processing) also uses efficiency cores on hybrid CPUs.
     prefill_e_cores = true,
     nice_level = 0,

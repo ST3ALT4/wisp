@@ -579,9 +579,10 @@ pub struct ModeSpec {
     pub max_ram_pct: Option<u64>,
     /// Maximum inference threads cap for this mode.
     pub max_threads: Option<usize>,
-    /// Maximum context window (`num_ctx`) cap for this mode.
+    /// Largest context window (`num_ctx`) wisp picks in this mode (32768 when unset).
     pub max_ctx: Option<u32>,
-    /// Context window floor for this mode (raises the host/model-class ceilings, never above the model's trained context).
+    /// Smallest context window wisp picks in this mode, even if memory looks too small for it
+    /// (never above `max_ctx` or the model's trained context).
     pub min_ctx: Option<u32>,
     /// Let llama-server prefill also use efficiency cores (hybrid CPUs).
     pub prefill_e_cores: Option<bool>,

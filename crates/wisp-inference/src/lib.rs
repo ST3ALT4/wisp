@@ -403,17 +403,24 @@ pub fn parse_param_billions(raw: &str) -> Option<f32> {
     None
 }
 
-/// Estimate parameter count in billions from a model name tag or fallback weight size in bytes.
+/// Parameter count in billions from a model name, else from the size of its weights. `None` when
+/// neither tells, as with most cloud models.
 #[must_use]
-pub fn estimate_params_billions(name: &str, size_bytes: u64) -> f32 {
-    for part in name.split(&[':', '-', '_', '/'][..]) {
-        if let Some(b) = parse_param_billions(part) {
-            return b;
-        }
-    }
+pub fn estimate_params_billions(name: &str, size_bytes: u64) -> Option<f32> {
+    let named = name
+        .split(&[':', '-', '_', '/'][..])
+        .find_map(parse_param_billions);
     // Q4 weights occupy roughly ~650-750 MiB per billion parameters.
-    let size_mib = (size_bytes / (1024 * 1024)).max(256) as f32;
-    (size_mib / 700.0).max(0.5)
+    named.or_else(|| {
+        let size_mib = (size_bytes > 0).then(|| (size_bytes / (1024 * 1024)).max(256) as f32)?;
+        Some((size_mib / 700.0).max(0.5))
+    })
+}
+
+/// Size class of a model. One of unknown size is taken for a capable one: small local models are
+/// recognized by their file, so it is most likely in the cloud.
+fn class_of(params: Option<f32>) -> ModelClass {
+    params.map_or(ModelClass::Large, ModelClass::from_params_billions)
 }
 
 /// Scan complete `\n`-terminated UTF-8 lines in-place without allocating per-line buffers,
@@ -540,6 +547,8 @@ impl MockProvider {
                 size_mib: 480,
                 max_ctx_trained: Some(32768),
                 served_ctx: None,
+                ctx_mib_per_1k: None,
+                fits_ctx: None,
                 class: ModelClass::Micro,
                 supports_tools: true,
             },
@@ -551,6 +560,8 @@ impl MockProvider {
                 size_mib: 3200,
                 max_ctx_trained: Some(32768),
                 served_ctx: None,
+                ctx_mib_per_1k: None,
+                fits_ctx: None,
                 class: ModelClass::Small,
                 supports_tools: true,
             },
@@ -689,8 +700,13 @@ mod tests {
         assert_eq!(parse_param_billions("500M"), Some(0.5));
         assert_eq!(parse_param_billions("unknown"), None);
 
-        assert!((estimate_params_billions("qwen3.5:4b-q4_K_M", 0) - 4.0).abs() < 0.01);
-        assert!((estimate_params_billions("custom-model", 1_400 * 1024 * 1024) - 2.0).abs() < 0.01);
+        assert_eq!(estimate_params_billions("qwen3.5:4b-q4_K_M", 0), Some(4.0));
+        let by_size = estimate_params_billions("custom-model", 1_400 * 1024 * 1024);
+        assert_eq!(by_size, Some(2.0));
+        for name in ["gpt-5", "claude-sonnet-5-6", "deepseek-chat"] {
+            assert_eq!(estimate_params_billions(name, 0), None);
+            assert_eq!(class_of(None), ModelClass::Large);
+        }
     }
 
     #[test]

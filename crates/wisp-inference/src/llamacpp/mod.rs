@@ -1,7 +1,7 @@
 //! `llama.cpp` HTTP/UDS server (`llama-server`) streaming, KV slot management, and model discovery adapter.
 
 mod devices;
-mod gguf;
+pub(crate) mod gguf;
 mod running;
 mod server;
 mod wire;
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
-use wisp_proto::{BackendKind, ModelClass, ModelProfile};
+use wisp_proto::{BackendKind, ModelProfile};
 
 pub use devices::{
     ComputeUse, DevicePlan, GpuDevice, GpuOffload, draft_trial_device, known_devices,
@@ -28,7 +28,7 @@ use wire::{LlamaModelsResponse, build_llama_payload};
 
 use super::local_http::LocalHttpClient;
 use super::openai_sse::spawn_openai_sse_stream;
-use super::{ChatRequest, InferenceProvider, StreamEvent, estimate_params_billions};
+use super::{ChatRequest, InferenceProvider, StreamEvent, class_of, estimate_params_billions};
 use crate::InferenceError;
 use wisp_config::BackendCapabilitiesConfig;
 
@@ -124,7 +124,7 @@ impl InferenceProvider for LlamaCppProvider {
                 #[allow(clippy::cast_precision_loss)]
                 let params = meta.and_then(|m| m.n_params).map_or_else(
                     || estimate_params_billions(&entry.id, size_bytes),
-                    |n| n as f32 / 1e9,
+                    |n| Some(n as f32 / 1e9),
                 );
                 // `n_ctx_train`, not the running server's `n_ctx`: wisp picked that `-c` itself,
                 // so reading it back would pin the context at whatever it first chose.
@@ -132,12 +132,14 @@ impl InferenceProvider for LlamaCppProvider {
                 ModelProfile {
                     name: entry.id,
                     backend: BackendKind::LlamaCpp,
-                    param_billions: params,
+                    param_billions: params.unwrap_or_default(),
                     quantization: None,
                     size_mib: size_bytes / (1024 * 1024),
                     max_ctx_trained: n_ctx_trained,
                     served_ctx: meta.and_then(|m| m.n_ctx),
-                    class: ModelClass::from_params_billions(params),
+                    ctx_mib_per_1k: None,
+                    fits_ctx: None,
+                    class: class_of(params),
                     supports_tools,
                 }
             })
@@ -150,12 +152,14 @@ impl InferenceProvider for LlamaCppProvider {
             profiles.push(ModelProfile {
                 name: model.clone(),
                 backend: BackendKind::LlamaCpp,
-                param_billions: params,
+                param_billions: params.unwrap_or_default(),
                 quantization: None,
                 size_mib: 0,
                 max_ctx_trained: None,
                 served_ctx: None,
-                class: ModelClass::from_params_billions(params),
+                ctx_mib_per_1k: None,
+                fits_ctx: None,
+                class: class_of(params),
                 supports_tools,
             });
         }
@@ -221,7 +225,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use wisp_proto::{ReasoningEffort, SamplingParams};
+    use wisp_proto::{ModelClass, ReasoningEffort, SamplingParams};
 
     use super::wire::parse_llama_sse_line;
     use super::*;

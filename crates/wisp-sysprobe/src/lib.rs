@@ -8,7 +8,10 @@ use wisp_proto::HostCapabilities;
 
 use wisp_config::WispConfig;
 
-pub use governor::compute_adaptive_profile;
+pub use governor::{
+    DEFAULT_MAX_CTX, assumed_context_notice, bounded_context, compute_adaptive_profile,
+    context_ceiling, context_steps, model_ram_budget_mib,
+};
 pub use memory::{
     PressureLatch, PressureLevel, PressurePolicy, classify_pressure, fast_available_ram_mib,
     parse_memlock_soft_bytes, parse_proc_meminfo_snapshot, parse_psi_some_avg10,
@@ -125,6 +128,8 @@ mod tests {
             size_mib,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::from_params_billions(params_b),
             supports_tools: true,
         }
@@ -161,7 +166,7 @@ mod tests {
 
         assert_eq!(profile.selected_model.as_deref(), Some("tiny:1.5b"));
         assert_eq!(profile.concurrency_gate, ConcurrencyGate::MutualExclusion);
-        assert!(profile.max_num_ctx <= 2048);
+        assert_eq!(profile.max_num_ctx, 4096);
         assert_eq!(profile.max_tools_exposed, 4);
     }
 
@@ -196,12 +201,64 @@ mod tests {
 
         assert_eq!(profile.selected_model.as_deref(), Some("coder:14b"));
         assert_eq!(profile.concurrency_gate, ConcurrencyGate::ParallelBudgeted);
-        assert_eq!(profile.max_num_ctx, 16384);
+        assert_eq!(profile.max_num_ctx, 32768, "not less for a smaller model");
         assert_eq!(profile.max_tools_exposed, 8);
 
         cfg.tools.max_tools = Some(6);
         let profile = compute_adaptive_profile(&h, &models, &cfg, None);
         assert_eq!(profile.max_tools_exposed, 6, "tools.max_tools wins");
+    }
+
+    #[test]
+    fn a_cloud_model_is_not_limited_by_this_machine() {
+        // A small laptop in a mode that keeps local contexts short.
+        let h = host(4, 4, 3000, 0.5);
+        let mut cfg = WispConfig {
+            mode: Some("eco".to_string()),
+            ..Default::default()
+        };
+        let eco = wisp_config::ModeSpec {
+            max_ctx: Some(4096),
+            ..Default::default()
+        };
+        cfg.modes.insert("eco".to_string(), eco);
+        let mut m = sample_model("gpt-5", 0.0, 0);
+        m.backend = BackendKind::OpenAi;
+        m.class = ModelClass::Large;
+        m.max_ctx_trained = None;
+        let ctx = |m: &ModelProfile, cfg: &WispConfig| {
+            let profile = compute_adaptive_profile(&h, std::slice::from_ref(m), cfg, None);
+            let said = assumed_context_notice(std::slice::from_ref(m), cfg, "gpt-5").is_some();
+            (profile.max_num_ctx, profile.max_tools_exposed, said)
+        };
+        assert_eq!(ctx(&m, &cfg), (32768, 12, true));
+        cfg.models.num_ctx = Some(200_000);
+        assert_eq!(ctx(&m, &cfg), (200_000, 12, false));
+        cfg.models.num_ctx = None;
+        m.served_ctx = Some(400_000);
+        assert_eq!(ctx(&m, &cfg), (400_000, 12, false));
+    }
+
+    #[test]
+    fn a_model_gets_the_context_its_memory_cost_allows() {
+        let mut m = sample_model("m:7b", 7.0, 4000);
+        m.ctx_mib_per_1k = Some(128.0);
+        m.max_ctx_trained = Some(262_144);
+        let ctx = |m: &ModelProfile, free: u64| {
+            let h = host(8, 8, free, 0.2);
+            compute_adaptive_profile(&h, std::slice::from_ref(m), &WispConfig::default(), None)
+                .max_num_ctx
+        };
+        assert_eq!(ctx(&m, 40_000), 32768);
+        assert_eq!(ctx(&m, 10_000), 16384);
+        assert_eq!(ctx(&m, 6000), 4096);
+        // Ollama has it loaded, so its memory is already taken.
+        m.fits_ctx = Some(16384);
+        assert_eq!(ctx(&m, 6000), 16384);
+        // The steps go down evenly and end.
+        let steps: Vec<u32> = context_steps(40_000).collect();
+        let expected = [40_000, 32768, 24576, 16384, 12288, 8192, 6144, 4096];
+        assert_eq!(steps, expected);
     }
 
     #[test]
@@ -224,13 +281,22 @@ mod tests {
 
         // Before the server runs (launch sizing): plenty of RAM free.
         let launch = compute_adaptive_profile(&host(6, 6, 29_800, 0.2), &[m.clone()], &cfg, None);
-        assert_eq!(launch.max_num_ctx, 16384);
+        assert_eq!(launch.max_num_ctx, 32768);
 
         // Once it runs, the weights are resident and little RAM is left; the server's own
         // context still holds.
         m.served_ctx = Some(16384);
-        let running = compute_adaptive_profile(&host(6, 6, 6_300, 0.2), &[m], &cfg, None);
+        let running = compute_adaptive_profile(&host(6, 6, 6_300, 0.2), &[m.clone()], &cfg, None);
         assert_eq!(running.max_num_ctx, 16384);
+        cfg.models.num_ctx = Some(200_000);
+        let more = compute_adaptive_profile(&host(6, 6, 6_300, 0.2), &[m.clone()], &cfg, None);
+        assert_eq!(
+            more.max_num_ctx, 16384,
+            "a server cannot use more than it has"
+        );
+        cfg.models.num_ctx = Some(8192);
+        let less = compute_adaptive_profile(&host(6, 6, 6_300, 0.2), &[m], &cfg, None);
+        assert_eq!(less.max_num_ctx, 8192);
     }
 
     #[test]

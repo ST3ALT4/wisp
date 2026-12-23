@@ -1,8 +1,10 @@
 //! Hardware- and model-adaptive execution governor computing [`AdaptiveProfile`].
 
-use wisp_proto::{AdaptiveProfile, ConcurrencyGate, HostCapabilities, ModelClass, ModelProfile};
+use wisp_proto::{
+    AdaptiveProfile, BackendKind, ConcurrencyGate, HostCapabilities, ModelClass, ModelProfile,
+};
 
-use wisp_config::WispConfig;
+use wisp_config::{ModeSpec, WispConfig};
 
 /// Compute a deterministic, hardware-, model-, and `profile`-adaptive execution policy.
 #[must_use]
@@ -28,10 +30,7 @@ pub fn compute_adaptive_profile(
         host.available_ram_mib,
     );
     let reserve_mib = config.effective_keep_free_ram_mib(host.total_ram_mib);
-    let pct_cap = config.effective_max_ram_pct();
-    let pct_budget = (host.available_ram_mib * pct_cap) / 100;
-    let abs_budget = host.available_ram_mib.saturating_sub(reserve_mib);
-    let safe_model_budget_mib = pct_budget.min(abs_budget).max(512);
+    let safe_model_budget_mib = model_ram_budget_mib(host, config);
 
     let selected = select_model(
         &sorted_models,
@@ -79,37 +78,38 @@ pub fn compute_adaptive_profile(
         host.available_ram_mib, reserve_mib, host.load_avg_1m
     ));
 
-    let (class_tools, mut base_ctx_cap) = limits_for_model_class(model_class);
-    let max_tools_exposed = config.tools.max_tools.unwrap_or(class_tools);
-    let mut host_ctx_cap = host_context_cap(host.available_ram_mib);
-    // A mode's `min_ctx` lifts the host ceiling, and the model-class one for medium/large models
-    // (micro/small models keep their class cap; the trained context still bounds everything).
-    if let Some(floor) = mode_spec.min_ctx {
-        host_ctx_cap = host_ctx_cap.max(floor);
-        if matches!(model_class, ModelClass::Medium | ModelClass::Large) {
-            base_ctx_cap = base_ctx_cap.max(floor);
+    let max_tools_exposed = config
+        .tools
+        .max_tools
+        .unwrap_or_else(|| tools_for_model_class(model_class));
+    let trained = active_model.and_then(|m| m.max_ctx_trained);
+    let served = active_model.and_then(|m| m.served_ctx).filter(|c| *c > 0);
+    let max_num_ctx = match (config.models.num_ctx, served) {
+        // A running server holds its context already; more than that it cannot use.
+        (own, Some(served)) => {
+            notes.push(format!("the server's context is {served}"));
+            own.map_or(served, |c| c.min(served))
         }
-    }
-    let mode_ctx_cap = mode_spec.max_ctx.map_or(u32::MAX, |c| c.max(256));
-    let trained_ctx_cap = active_model
-        .and_then(|m| m.max_ctx_trained)
-        .unwrap_or(u32::MAX);
-    let mut max_num_ctx = base_ctx_cap
-        .min(host_ctx_cap)
-        .min(mode_ctx_cap)
-        .min(trained_ctx_cap);
-    if let Some(ctx_override) = config.models.num_ctx {
-        max_num_ctx = ctx_override.min(trained_ctx_cap);
-        notes.push(format!("max_num_ctx overridden to {max_num_ctx}"));
-    }
-    // A running server already holds its context: that, not a guess from the RAM left after
-    // its weights loaded, is what a request can use.
-    if let Some(served) = active_model.and_then(|m| m.served_ctx).filter(|c| *c > 0) {
-        max_num_ctx = served;
-        notes.push(format!(
-            "max_num_ctx = {served} (the running server's context)"
-        ));
-    }
+        (Some(own), None) => {
+            let ctx = own.min(trained.unwrap_or(u32::MAX));
+            notes.push(format!("max_num_ctx overridden to {ctx}"));
+            ctx
+        }
+        (None, None) if is_remote(active_model) => {
+            notes.push(format!(
+                "the server does not tell its context: {DEFAULT_MAX_CTX} assumed"
+            ));
+            DEFAULT_MAX_CTX
+        }
+        (None, None) => {
+            let ceiling = context_ceiling(&mode_spec, trained);
+            let fits = active_model
+                .and_then(|m| context_in_ram(m, safe_model_budget_mib))
+                .unwrap_or_else(|| host_context_cap(host.available_ram_mib))
+                .max(active_model.and_then(|m| m.fits_ctx).unwrap_or(0));
+            bounded_context(fits, ceiling, &mode_spec)
+        }
+    };
 
     notes.push(format!(
         "model_class={model_class}, max_num_ctx={max_num_ctx}, max_tools={max_tools_exposed}"
@@ -191,20 +191,105 @@ fn compute_concurrency_gate(
     }
 }
 
-/// Tools offered to, and context for, a model of this size.
-const fn limits_for_model_class(class: ModelClass) -> (usize, u32) {
+/// Tools offered to a model of this size.
+const fn tools_for_model_class(class: ModelClass) -> usize {
     match class {
-        ModelClass::Micro => (4, 3072),
-        ModelClass::Small => (5, 4096),
-        ModelClass::Medium => (8, 8192),
-        ModelClass::Large => (12, 16384),
+        ModelClass::Micro => 4,
+        ModelClass::Small => 5,
+        ModelClass::Medium => 8,
+        ModelClass::Large => 12,
     }
 }
 
+/// Largest context wisp picks by itself, unless the mode's `max_ctx` says otherwise.
+pub const DEFAULT_MAX_CTX: u32 = 32768;
+/// Smallest one: the system prompt, the tools and a few steps need this much.
+const MIN_CTX: u32 = 4096;
+/// Compute buffers of a model on top of its weights and context.
+const BUFFERS_MIB: u64 = 128;
+
+/// Whether the model runs on somebody else's server, which this machine's memory does not limit.
+fn is_remote(model: Option<&ModelProfile>) -> bool {
+    model.is_some_and(|m| m.backend == BackendKind::OpenAi)
+}
+
+/// What to tell the user when the context of the model in use is only assumed.
+#[must_use]
+pub fn assumed_context_notice(
+    models: &[ModelProfile],
+    config: &WispConfig,
+    model: &str,
+) -> Option<String> {
+    let found = models.iter().find(|m| m.name == model);
+    (is_remote(found)
+        && config.models.num_ctx.is_none()
+        && found.is_some_and(|m| m.served_ctx.is_none()))
+    .then(|| {
+        format!(
+            "the server does not tell how long the context of {model} is; assuming \
+             {DEFAULT_MAX_CTX} tokens. Set `ctx` on the model in init.lua if it is different"
+        )
+    })
+}
+
+/// Upper bound on the context wisp picks for a model on this machine.
+#[must_use]
+pub fn context_ceiling(mode: &ModeSpec, trained: Option<u32>) -> u32 {
+    mode.max_ctx
+        .unwrap_or(DEFAULT_MAX_CTX)
+        .max(256)
+        .min(trained.unwrap_or(u32::MAX))
+}
+
+/// `fits` within the limits of the mode, and never too small to work with.
+#[must_use]
+pub fn bounded_context(fits: u32, ceiling: u32, mode: &ModeSpec) -> u32 {
+    fits.max(MIN_CTX)
+        .max(mode.min_ctx.unwrap_or(0))
+        .min(ceiling)
+}
+
+/// Context sizes to try, largest first: `ceiling`, then powers of two and the steps halfway.
+pub fn context_steps(ceiling: u32) -> impl Iterator<Item = u32> {
+    let mut next = Some(ceiling);
+    std::iter::from_fn(move || {
+        let now = next?;
+        let power = 1u32 << (31 - now.max(2).leading_zeros());
+        let half = power / 2;
+        let below = [power + half, power, power - half / 2];
+        next = below.into_iter().find(|c| *c < now && *c >= MIN_CTX);
+        Some(now)
+    })
+}
+
+/// RAM (MiB) that models may take now.
+#[must_use]
+pub fn model_ram_budget_mib(host: &HostCapabilities, config: &WispConfig) -> u64 {
+    let reserve = config.effective_keep_free_ram_mib(host.total_ram_mib);
+    let share = (host.available_ram_mib * config.effective_max_ram_pct()) / 100;
+    share
+        .min(host.available_ram_mib.saturating_sub(reserve))
+        .max(512)
+}
+
+/// Largest context `model` can have in `budget_mib` of RAM; `None` if its cost is not known.
+fn context_in_ram(model: &ModelProfile, budget_mib: u64) -> Option<u32> {
+    // The buffers grow by about 1 MiB per 1024 tokens as well.
+    let per_1k = f64::from(model.ctx_mib_per_1k?) + 1.0;
+    let left = budget_mib.saturating_sub(model.size_mib + BUFFERS_MIB);
+    #[allow(clippy::cast_precision_loss)]
+    let tokens = left as f64 / per_1k * 1024.0;
+    // Round down to a step: the size must not change with every MiB that is free.
+    Some(
+        context_steps(1 << 24)
+            .find(|c| f64::from(*c) <= tokens)
+            .unwrap_or(0),
+    )
+}
+
+/// Context by free RAM alone, for a model whose own cost is not known.
 const fn host_context_cap(available_ram_mib: u64) -> u32 {
-    if available_ram_mib <= 6144 {
-        2048
-    } else if available_ram_mib <= 10240 {
+    if available_ram_mib <= 10240 {
         4096
     } else if available_ram_mib <= 20480 {
         8192

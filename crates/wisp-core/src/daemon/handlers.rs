@@ -38,7 +38,9 @@ use crate::inference::sampling::sampling_for_effort;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
 use crate::routing::{MAIN_ROLE, default_effort};
 use crate::store::{ChatTurn, unix_epoch_secs};
-use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config, resolve_harness_cpus};
+use crate::sysprobe::{
+    assumed_context_notice, compute_adaptive_profile, probe_host_for_config, resolve_harness_cpus,
+};
 
 pub(super) async fn handle_connection(
     stream: UnixStream,
@@ -430,7 +432,8 @@ async fn handle_run(
         &mut log_events,
     )
     .await?;
-    for text in take_start_notices() {
+    let assumed = assumed_context_notice(&models, &cfg, &summary.model);
+    for text in take_start_notices().into_iter().chain(assumed) {
         let ev = AgentEvent::Notice {
             session_id: session_id.clone(),
             text,

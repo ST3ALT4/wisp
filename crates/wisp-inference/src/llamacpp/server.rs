@@ -6,23 +6,25 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tokio::process::Child;
-use wisp_proto::{BackendKind, ModelClass, ModelProfile};
+use wisp_proto::{BackendKind, HostCapabilities, ModelProfile};
 
 use super::devices::{
     Claims, DevicePlan, GpuDevice, GpuOffload, OffloadReport, hardware_key, is_auto, moves_layers,
     parse_offload_report, plan_devices, refresh_devices,
 };
+use super::gguf::{context_mib_per_1k, read_numbers};
 use super::running::{Registration, RunsOn, notice, register, runs_on};
 use crate::leftovers::{Note, note};
 use crate::local_http::LocalHttpClient;
-use crate::{InferenceError, estimate_params_billions};
+use crate::{InferenceError, class_of, estimate_params_billions};
 use wisp_config::paths::model_stem;
 use wisp_config::{
     BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list, model_bytes, model_files,
     server_log_path,
 };
 use wisp_sysprobe::{
-    can_pin, compute_adaptive_profile, probe_host_for_config, probe_memlock_soft_bytes,
+    bounded_context, can_pin, compute_adaptive_profile, context_ceiling, context_steps,
+    model_ram_budget_mib, probe_host_for_config, probe_memlock_soft_bytes,
 };
 
 /// Resolved launch specification (`program`, `args`, `endpoint`) for a managed backend process.
@@ -216,12 +218,72 @@ struct Retry {
     count_layers: bool,
 }
 
-/// `cfg` with the context size its server gets, which decides how much memory it needs.
-fn with_context(config: &WispConfig, cfg: &LlamaServerConfig) -> LlamaServerConfig {
-    LlamaServerConfig {
-        ctx_size: Some(cpu_placement(config, cfg).ctx),
+/// Smallest context for which a model stays on a dedicated GPU instead of getting a larger one
+/// that needs slower memory.
+const GPU_CTX: u32 = 8192;
+
+/// Decides where a server with this config would run.
+type Planner<'a> = &'a dyn Fn(&LlamaServerConfig) -> Result<DevicePlan, InferenceError>;
+
+/// `cfg` with the context size its server gets: the configured one, else the largest that fits
+/// where `plan` puts the model.
+fn with_context(
+    config: &WispConfig,
+    cfg: &LlamaServerConfig,
+    devices: &[GpuDevice],
+    plan: Planner<'_>,
+) -> Result<LlamaServerConfig, InferenceError> {
+    let with = |ctx: u32| LlamaServerConfig {
+        ctx_size: Some(ctx),
         ..cfg.clone()
+    };
+    let by_ram = cpu_placement(config, cfg).ctx;
+    let known = gguf_model_profile(cfg).filter(|m| m.ctx_mib_per_1k.is_some());
+    let own_size = cfg.ctx_size.is_some() || cfg.side || config.models.num_ctx.is_some();
+    let Some(model) = known.filter(|_| !own_size) else {
+        return Ok(with(by_ram));
+    };
+    let host = probe_host_for_config(config);
+    Ok(with(fitting_context(
+        config,
+        &host,
+        model.max_ctx_trained,
+        devices,
+        &with,
+        plan,
+    )?))
+}
+
+/// Largest context for which a server `sized` for it fits where `plan` puts it.
+fn fitting_context(
+    config: &WispConfig,
+    host: &HostCapabilities,
+    trained: Option<u32>,
+    devices: &[GpuDevice],
+    sized: &dyn Fn(u32) -> LlamaServerConfig,
+    plan: Planner<'_>,
+) -> Result<u32, InferenceError> {
+    let mode = config.resolved_active_mode_spec(
+        host.preferred_inference_cores,
+        host.physical_cores,
+        host.total_ram_mib,
+        host.available_ram_mib,
+    );
+    let ceiling = context_ceiling(&mode, trained);
+    let budget = model_ram_budget_mib(host, config);
+    let mut fits = None;
+    for ctx in context_steps(ceiling) {
+        let cfg = sized(ctx);
+        let plan = plan(&cfg)?;
+        if ctx >= GPU_CTX.min(ceiling) && plan.on_dedicated(devices) {
+            fits = Some(ctx);
+            break;
+        }
+        if fits.is_none() && plan.ram_mib(&cfg, devices) <= budget {
+            fits = Some(ctx);
+        }
     }
+    Ok(bounded_context(fits.unwrap_or(0), ceiling, &mode))
 }
 
 /// GPU memory to keep free for main, which gets first pick, while its server is not running.
@@ -235,9 +297,11 @@ fn room_for_main(config: &WispConfig, backend: &BackendConfig) -> Claims {
         return Claims::new();
     }
     let devices = devices_of(main);
-    let llama = with_context(config, &main.llama);
-    match plan_devices(&llama, &devices, true, &[]) {
-        Ok(plan) => plan.claims(&llama, &devices),
+    let plan = |cfg: &LlamaServerConfig| plan_devices(cfg, &devices, true, &[]);
+    let planned = with_context(config, &main.llama, &devices, &plan)
+        .and_then(|llama| Ok((plan(&llama)?, llama)));
+    match planned {
+        Ok((plan, llama)) => plan.claims(&llama, &devices),
         Err(e) => {
             // Main's own start reports it.
             tracing::debug!("cannot tell which GPU main needs: {e}");
@@ -302,25 +366,31 @@ fn launch_spec_with(
         )));
     }
 
-    let mut server_cfg = with_context(config, &backend_cfg.llama);
+    let mut server_cfg = backend_cfg.llama.clone();
     if retry.no_draft {
         server_cfg.speculative = None;
     }
-    let plan = if retry.cpu_only {
-        DevicePlan::default()
-    } else {
-        let mut claimed = room_for_main(config, backend_cfg);
+    let mut claimed = Claims::new();
+    if !retry.cpu_only {
+        claimed = room_for_main(config, backend_cfg);
         claimed.extend(retry.full.iter().cloned());
-        let main = backend_cfg.same_server(&config.backend);
-        let mut plan = plan_devices(&server_cfg, devices, main, &claimed)?;
+    }
+    let main = backend_cfg.same_server(&config.backend);
+    let plan_for = |cfg: &LlamaServerConfig| {
+        if retry.cpu_only {
+            return Ok(DevicePlan::default());
+        }
+        let mut plan = plan_devices(cfg, devices, main, &claimed)?;
         if let Some(gpu) = plan.gpu.as_mut() {
             if retry.count_layers && gpu.whole {
                 gpu.layers = Some(ALL_LAYERS);
             }
             gpu.whole &= !retry.split;
         }
-        plan
+        Ok(plan)
     };
+    let server_cfg = with_context(config, &server_cfg, devices, &plan_for)?;
+    let plan = plan_for(&server_cfg)?;
     let placement = resolve_placement(config, &server_cfg, &plan, !devices.is_empty());
     let host = probe_host_for_config(config);
     let ram_warning = ram_warning(
@@ -747,16 +817,27 @@ fn gguf_model_profile(server_cfg: &LlamaServerConfig) -> Option<ModelProfile> {
     let path = Path::new(server_cfg.model.as_deref()?);
     let size = model_bytes(path)?;
     let name = model_stem(path)?;
+    let header = read_numbers(path);
+    let trained = header
+        .as_ref()
+        .and_then(|h| h.get("context_length")?.first().copied())
+        .and_then(|n| u32::try_from(n).ok());
+    let (ctk, ctv) = (
+        server_cfg.cache_type_k.as_deref(),
+        server_cfg.cache_type_v.as_deref(),
+    );
     let params = estimate_params_billions(&name, size);
     Some(ModelProfile {
         name,
         backend: BackendKind::LlamaCpp,
-        param_billions: params,
+        param_billions: params.unwrap_or_default(),
         quantization: None,
         size_mib: size / (1024 * 1024),
-        max_ctx_trained: None,
+        max_ctx_trained: trained,
         served_ctx: None,
-        class: ModelClass::from_params_billions(params),
+        ctx_mib_per_1k: header.and_then(|h| context_mib_per_1k(&h, ctk, ctv)),
+        fits_ctx: None,
+        class: class_of(params),
         supports_tools: true,
     })
 }
@@ -1110,6 +1191,7 @@ fn shell_quote(s: &str) -> String {
 mod tests {
     use super::*;
     use wisp_config::SpeculativeConfig;
+    use wisp_proto::ModelClass;
 
     fn base_cfg() -> LlamaServerConfig {
         let mut cfg = LlamaServerConfig::primary_default();
@@ -1258,6 +1340,89 @@ mod tests {
         let (_, args) = build_llama_server_argv(&base_cfg(), &same)?;
         assert!(flag(&args, "-tb").is_none());
         assert!(flag(&args, "-C").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_context_is_the_largest_that_fits() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let path = dir.path().join("m.gguf");
+        // 4000 MiB of weights; 128 MiB for 1024 tokens of context, so 4096 MiB for 32768.
+        let shape = |trained: u32| {
+            [
+                ("block_count", 32),
+                ("embedding_length", 4096),
+                ("attention.head_count", 32),
+                ("attention.head_count_kv", 8),
+                ("context_length", trained),
+            ]
+        };
+        let host = |free: u64| HostCapabilities {
+            total_ram_mib: 64_000,
+            available_ram_mib: free,
+            physical_cores: 8,
+            ..probe_host_for_config(&WispConfig::default())
+        };
+        let config = |min: Option<u32>, max: Option<u32>| {
+            let mode = wisp_config::ModeSpec {
+                keep_free_ram_mib: Some(1000),
+                max_ram_pct: Some(95),
+                min_ctx: min,
+                max_ctx: max,
+                ..Default::default()
+            };
+            let mut cfg = WispConfig {
+                mode: Some("t".to_string()),
+                ..WispConfig::default()
+            };
+            cfg.modes.insert("t".to_string(), mode);
+            cfg
+        };
+        let gpu = |free: u32| format!("  CUDA0: Card (24000 MiB, {free} MiB free)");
+        let shared = "ggml_vulkan: 0 = iGPU | uma: 1 | int dot: 1 |\n  Vulkan0: iGPU (60000 MiB, 60000 MiB free)";
+        let long = 262_144;
+        for (list, free, trained, limits, ctx) in [
+            // The CPU: 32768 needs 8256 MiB, 16384 needs 6192.
+            (String::new(), 60_000, long, (None, None), 32_768),
+            (String::new(), 8000, long, (None, None), 16_384),
+            (String::new(), 2000, long, (None, None), 4096),
+            (shared.to_string(), 8000, long, (None, None), 16_384),
+            // Whole on the GPU goes before a larger one with a part on the CPU.
+            (gpu(24_000), 2000, long, (None, None), 32_768),
+            (gpu(7000), 60_000, long, (None, None), 12_288),
+            // Less than 8192 there is not worth it.
+            (gpu(5600), 60_000, long, (None, None), 32_768),
+            // Limits of the model and of the user.
+            (String::new(), 60_000, 10_000, (None, None), 10_000),
+            (String::new(), 60_000, long, (None, Some(131_072)), 131_072),
+            (gpu(24_000), 60_000, long, (None, Some(6000)), 6000),
+            (String::new(), 2000, long, (Some(12_288), None), 12_288),
+        ] {
+            super::super::gguf::tests::write_model(&path, &shape(trained), 4000 * 1024 * 1024)?;
+            let cfg = LlamaServerConfig {
+                model: Some(path.display().to_string()),
+                speculative: None,
+                cache_type_k: None,
+                cache_type_v: None,
+                ..base_cfg()
+            };
+            let model = gguf_model_profile(&cfg).ok_or("no profile")?;
+            assert_eq!(model.max_ctx_trained, Some(trained));
+            assert_eq!(model.ctx_mib_per_1k, Some(128.0));
+            let devices = super::super::devices::parse_list_devices(&list);
+            let picked = fitting_context(
+                &config(limits.0, limits.1),
+                &host(free),
+                model.max_ctx_trained,
+                &devices,
+                &|ctx| LlamaServerConfig {
+                    ctx_size: Some(ctx),
+                    ..cfg.clone()
+                },
+                &|c| plan_devices(c, &devices, true, &[]),
+            )?;
+            assert_eq!(picked, ctx, "{list:?}, {free} free, {limits:?}");
+        }
         Ok(())
     }
 

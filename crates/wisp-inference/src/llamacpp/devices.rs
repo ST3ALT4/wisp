@@ -503,6 +503,16 @@ impl DevicePlan {
         ComputeUse { cpu, devices: keys }
     }
 
+    /// Whether dedicated GPUs hold the whole model.
+    pub(super) fn on_dedicated(&self, devices: &[GpuDevice]) -> bool {
+        self.gpu.as_ref().is_some_and(|g| {
+            g.whole
+                && g.devices
+                    .iter()
+                    .all(|id| devices.iter().any(|d| d.id == *id && !d.shared_memory))
+        })
+    }
+
     /// RAM (MiB) the model and its draft take under this plan: what no dedicated GPU holds.
     pub(super) fn ram_mib(&self, cfg: &LlamaServerConfig, devices: &[GpuDevice]) -> u64 {
         let dedicated = |id: &String| devices.iter().find(|d| d.id == *id && !d.shared_memory);

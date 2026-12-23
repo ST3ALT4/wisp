@@ -1040,6 +1040,8 @@ mod tests {
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -1254,6 +1256,8 @@ wisp.register_harness("lua_editor", {
             size_mib: 1200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: false,
         };
@@ -1972,6 +1976,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2064,6 +2070,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2605,6 +2613,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2907,6 +2917,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -3025,6 +3037,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -3098,6 +3112,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };

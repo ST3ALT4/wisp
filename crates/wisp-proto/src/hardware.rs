@@ -77,6 +77,12 @@ pub struct ModelProfile {
     /// This is what a request can actually use, whatever the host could fit.
     #[serde(default)]
     pub served_ctx: Option<u32>,
+    /// Memory (MiB) that 1024 tokens of context take, if the model file tells.
+    #[serde(default)]
+    pub ctx_mib_per_1k: Option<f32>,
+    /// A context the backend already runs this model with, so it fits.
+    #[serde(default)]
+    pub fits_ctx: Option<u32>,
     /// Coarse capability bucket used for prompt and tool budgeting.
     pub class: ModelClass,
     /// Whether the model template advertises native tool calling.

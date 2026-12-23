@@ -7,7 +7,7 @@
 --- (written by `wisp config init`); delete one there to remove it. With no `machine` set and no
 --- mode registered, wisp uses one built-in fallback (the `daily_driver` numbers).
 ---| "daily_driver" # Balanced desktop/laptop default: reserves 1 physical core (+SMT) on >=6-core hosts, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, uses 1 daemon worker, and throttles concurrent builds.
----| "max" # Dedicated inference host, uses everything: reserves 0 OS cores, keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, boosts context >=16384 on >10 GiB RAM hosts, runs tools at nice 0, uses 2 daemon workers, and lets prefill use efficiency cores.
+---| "max" # Dedicated inference host, uses everything: reserves 0 OS cores, keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, runs tools at nice 0, uses 2 daemon workers, and lets prefill use efficiency cores.
 ---| "eco" # Battery & cool-and-quiet mode: reserves up to 2 OS cores (>=6c) or 1 core (>=4c), keeps >=2048-6144 MiB RAM free, caps model RAM at 55% and context at 4096 tokens, runs tools at nice 10, and forces mutual exclusion between builds and inference.
 ---| string # Your own mode, registered via `wisp.register_mode(name, spec_or_fn)` or `wisp.setup({ modes = ... })`.
 
@@ -130,7 +130,7 @@
 ---@field backend? string Name of a `backends` entry (optional when only one backend exists).
 ---@field file? string GGUF path wisp loads into a managed `llama-server` (managed `llama_cpp` backends only).
 ---@field name? string Model name served by the backend (remote llama-server, Ollama, OpenAI).
----@field ctx? integer Context window (`nil` = from profile and RAM).
+---@field ctx? integer Context window. `nil`: the largest that fits the GPU or RAM, up to `max_ctx`; for a cloud model what its server reports, else 32768.
 ---@field device? "auto"|"cpu"|string Where a wisp-managed model runs: `"auto"` (default: the first that holds the whole model: a dedicated GPU, an integrated one, the CPU; `roles.main` picks first and may be split), `"cpu"`, or a device id from `llama-server --list-devices` (e.g. `"Vulkan0"`). Models on different devices can answer at the same time.
 ---@field gpu_layers? integer Layers to put on the GPU (`nil` = as many as fit in its memory; the rest run on the CPU).
 ---@field threads? integer Decode threads `-t` (`nil` = from profile and sysprobe).
@@ -190,7 +190,7 @@
 ---@field max_mem_stall_pct? integer Memory-stall share (PSI `some avg10`, percent) that counts as pressure (default `10`; `0` disables PSI).
 ---@field idle_unload_secs? integer Seconds without any run or ask after which wisp stops its model servers to free RAM (default `0` = never). The next request starts them again.
 ---@field max_threads? integer Upper bound on the inference threads wisp picks (a model's own `threads` wins).
----@field max_ctx? integer Upper bound on the context wisp picks (a model's own `ctx` wins).
+---@field max_ctx? integer Largest context wisp picks for models on this machine (default 32768; a model's own `ctx` wins).
 ---@field harness_cpus? integer[] Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use).
 
 ---@class WispAgentConfig
@@ -271,8 +271,8 @@
 ---@field keep_free_ram_mib? integer Minimum available RAM floor (MiB) protecting OS and page cache.
 ---@field max_ram_pct? integer Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
 ---@field max_threads? integer Maximum inference thread cap for this mode.
----@field max_ctx? integer Maximum context window (`num_ctx`) cap for this mode.
----@field min_ctx? integer Context window floor: lifts the host ceiling (and the model-size ceiling for medium/large models); never above the model's trained context.
+---@field max_ctx? integer Largest context (`num_ctx`) wisp picks in this mode for models on this machine (default 32768).
+---@field min_ctx? integer Smallest context wisp picks in this mode, even if memory looks too small for it; never above `max_ctx` or the model's trained context.
 ---@field prefill_e_cores? boolean Let llama-server prompt processing (prefill) also use efficiency cores on hybrid CPUs (default `false`).
 ---@field nice_level? integer OS `nice` priority applied to tool/build child processes (`-20..=19`).
 ---@field daemon_worker_threads? integer Tokio daemon worker thread count (`1..=4`).

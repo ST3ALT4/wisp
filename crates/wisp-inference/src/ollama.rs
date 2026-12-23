@@ -7,14 +7,15 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::mpsc;
-use wisp_proto::{BackendKind, InferenceStats, ModelClass, ModelProfile, ReasoningEffort};
+use wisp_proto::{BackendKind, InferenceStats, ModelProfile, ReasoningEffort};
 
 use super::local_http::LocalHttpClient;
 use super::{
     ChatMessage, ChatRequest, InferenceProvider, MAX_STREAM_LINE_BYTES, StreamEvent, ToolCall,
-    estimate_params_billions, for_each_complete_line, parse_param_billions,
+    class_of, estimate_params_billions, for_each_complete_line, parse_param_billions,
 };
 use crate::InferenceError;
+use crate::llamacpp::gguf::{Numbers, context_mib_per_1k};
 
 /// Optional path, header, and capability overrides for [`OllamaProvider`].
 #[derive(Debug, Clone)]
@@ -69,6 +70,22 @@ impl OllamaProvider {
         })
     }
 
+    /// Context of each loaded model. Older versions do not tell; then none is known.
+    async fn loaded_contexts(&self) -> BTreeMap<String, u32> {
+        let reply = self
+            .client
+            .get_bytes("/api/ps", Duration::from_secs(8))
+            .await;
+        let parsed = reply
+            .ok()
+            .and_then(|b| serde_json::from_slice::<OllamaPsResponse>(&b).ok());
+        parsed
+            .into_iter()
+            .flat_map(|p| p.models)
+            .filter_map(|m| Some((m.name, m.context_length?)))
+            .collect()
+    }
+
     async fn fetch_show_metadata(&self, model: &str) -> Option<OllamaShowResponse> {
         let body = serde_json::to_vec(&serde_json::json!({ "model": model })).ok()?;
         let bytes = self
@@ -96,10 +113,14 @@ impl InferenceProvider for OllamaProvider {
             .get_bytes(&self.opts.models_path, Duration::from_secs(8))
             .await?;
         let tags: OllamaTagsResponse = serde_json::from_slice(&bytes)?;
+        let loaded = self.loaded_contexts().await;
         let mut profiles = Vec::with_capacity(tags.models.len());
         for entry in tags.models {
             let show = self.fetch_show_metadata(&entry.name).await;
             let mut profile = build_model_profile(&entry, show.as_ref());
+            // Its memory is not free now, so without this a loaded model would get a smaller
+            // context, and Ollama would load it again.
+            profile.fits_ctx = loaded.get(&entry.name).copied();
             if let Some(st) = self.opts.supports_tools_override {
                 profile.supports_tools = st;
             }
@@ -255,6 +276,19 @@ struct OllamaShowResponse {
     capabilities: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct OllamaPsResponse {
+    #[serde(default)]
+    models: Vec<OllamaLoadedModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaLoadedModel {
+    name: String,
+    #[serde(default)]
+    context_length: Option<u32>,
+}
+
 #[derive(Debug, Serialize)]
 struct OllamaChatRequest<'a> {
     model: &'a str,
@@ -374,6 +408,21 @@ struct OllamaChunkMessage {
     tool_calls: Vec<OllamaToolCall>,
 }
 
+/// The numbers of the GGUF header, which Ollama passes on.
+fn header_numbers(show: &OllamaShowResponse) -> Numbers {
+    let known = show.model_info.iter().filter_map(|(key, value)| {
+        let (_, name) = key.split_once('.')?;
+        let list = match value {
+            serde_json::Value::Array(items) => items.iter().filter_map(|v| v.as_u64()).collect(),
+            one => vec![one.as_u64()?],
+        };
+        Some((name.to_string(), list))
+    });
+    known
+        .filter(|(_, list): &(_, Vec<u64>)| !list.is_empty())
+        .collect()
+}
+
 fn build_model_profile(entry: &OllamaTagEntry, show: Option<&OllamaShowResponse>) -> ModelProfile {
     let details = show
         .and_then(|s| s.details.as_ref())
@@ -382,7 +431,7 @@ fn build_model_profile(entry: &OllamaTagEntry, show: Option<&OllamaShowResponse>
     let param_billions = details
         .and_then(|d| d.parameter_size.as_deref())
         .and_then(parse_param_billions)
-        .unwrap_or_else(|| estimate_params_billions(&entry.name, entry.size));
+        .or_else(|| estimate_params_billions(&entry.name, entry.size));
 
     let quantization = details.and_then(|d| d.quantization_level.clone());
 
@@ -401,12 +450,14 @@ fn build_model_profile(entry: &OllamaTagEntry, show: Option<&OllamaShowResponse>
     ModelProfile {
         name: entry.name.clone(),
         backend: BackendKind::Ollama,
-        param_billions,
+        param_billions: param_billions.unwrap_or_default(),
         quantization,
         size_mib: entry.size / (1024 * 1024),
         max_ctx_trained,
         served_ctx: None,
-        class: ModelClass::from_params_billions(param_billions),
+        ctx_mib_per_1k: show.and_then(|s| context_mib_per_1k(&header_numbers(s), None, None)),
+        fits_ctx: None,
+        class: class_of(param_billions),
         supports_tools,
     }
 }
@@ -476,6 +527,7 @@ fn parse_ollama_chat_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wisp_proto::ModelClass;
 
     #[test]
     fn parses_ollama_tags_and_show_metadata() -> Result<(), Box<dyn std::error::Error>> {
@@ -490,7 +542,14 @@ mod tests {
         }"#;
         let show_json = r#"{
             "details": { "parameter_size": "4.0B", "quantization_level": "Q4_K_M" },
-            "model_info": { "qwen2.context_length": 32768 },
+            "model_info": {
+                "general.architecture": "qwen2",
+                "qwen2.context_length": 32768,
+                "qwen2.block_count": 28,
+                "qwen2.embedding_length": 1536,
+                "qwen2.attention.head_count": 12,
+                "qwen2.attention.head_count_kv": [2]
+            },
             "capabilities": ["completion", "tools"]
         }"#;
         let tags: OllamaTagsResponse = serde_json::from_str(tags_json)?;
@@ -501,6 +560,7 @@ mod tests {
         assert_eq!(profile.class, ModelClass::Small);
         assert_eq!(profile.size_mib, 3300);
         assert_eq!(profile.max_ctx_trained, Some(32768));
+        assert_eq!(profile.ctx_mib_per_1k, Some(28.0), "896 MiB for 32768");
         assert!(profile.supports_tools);
         Ok(())
     }

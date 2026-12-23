@@ -21,7 +21,29 @@ pub(super) fn context_mib(
     type_k: Option<&str>,
     type_v: Option<&str>,
 ) -> Option<u64> {
-    let meta = read_numbers(path)?;
+    context_mib_of(&read_numbers(path)?, ctx, type_k, type_v)
+}
+
+/// Memory (MiB) of 1024 tokens in a long context, from the same header values.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn context_mib_per_1k(
+    meta: &Numbers,
+    type_k: Option<&str>,
+    type_v: Option<&str>,
+) -> Option<f32> {
+    let mib = context_mib_of(meta, 32768, type_k, type_v)?;
+    Some(mib as f32 / 32.0)
+}
+
+/// Whole numbers by key, without the architecture in front.
+pub(crate) type Numbers = HashMap<String, Vec<u64>>;
+
+fn context_mib_of(
+    meta: &Numbers,
+    ctx: u32,
+    type_k: Option<&str>,
+    type_v: Option<&str>,
+) -> Option<u64> {
     let one = |key: &str| meta.get(key).and_then(|v| v.first().copied());
     let layers = one("block_count")?;
     let heads = one("attention.head_count")?.max(1);
@@ -69,8 +91,8 @@ fn type_bits_x2(cache_type: Option<&str>) -> u64 {
     }
 }
 
-/// Whole numbers in the header by key, without the architecture in front.
-fn read_numbers(path: &Path) -> Option<HashMap<String, Vec<u64>>> {
+/// Whole numbers in the header of the model at `path`.
+pub(super) fn read_numbers(path: &Path) -> Option<Numbers> {
     let mut file = BufReader::new(File::open(path).ok()?);
     if read::<4>(&mut file)? != *b"GGUF" || u32::from_le_bytes(read(&mut file)?) < 2 {
         return None;

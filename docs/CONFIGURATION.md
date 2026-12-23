@@ -72,7 +72,7 @@ Modes exist only when Lua defines them. `wisp config init` writes `plugin/profil
 | `max_swap_used_mib` | Swap use above which wisp stops loading models (default 512) |
 | `max_mem_stall_pct` | Memory-stall share (PSI) that counts as pressure (default 10, `0` = off) |
 | `idle_unload_secs` | Stop managed model servers after this long without a request (default `0` = never) |
-| `max_threads`, `max_ctx` | Upper bounds on the threads and context wisp picks; a model's own `threads` / `ctx` win |
+| `max_threads`, `max_ctx` | Upper bounds on the threads and context (default 32768) wisp picks for models on this machine; a model's own `threads` / `ctx` win |
 | `harness_cpus` | Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use) |
 
 ---
@@ -124,7 +124,7 @@ Optional. An entry with only tuning fields tunes the model its key refers to; an
 
 | Field | Meaning |
 | :--- | :--- |
-| `ctx`, `threads`, `threads_batch` | `-c`, `-t` (decode), `-tb` (prefill). Defaults come from the machine. `wisp server bench` measures the best values. |
+| `ctx`, `threads`, `threads_batch` | `-c`, `-t` (decode), `-tb` (prefill). Defaults come from the machine: `ctx` is the largest that fits the memory where the model runs, up to `max_ctx`. It stays on a dedicated GPU if 8192 tokens or more fit there. For a cloud model it is what the server reports; if it reports nothing, wisp assumes 32768 and says so. `wisp server bench` measures the best thread counts. |
 | `device` | Where it runs: `"auto"` (default), `"cpu"`, or a device id ([GPU](#gpu)) |
 | `gpu_layers` | Layers to put on the GPU (default: as many as fit) |
 | `speculative` | `{ type, draft, max, min, p_min, threads, device }`. `type`: `ngram-mod`, `ngram-simple`, `ngram-cache` (no extra RAM) or `draft-simple` (needs `draft`). `device`: where the draft runs. `"auto"` (default) = where its model runs, `"cpu"`, or a device id. |

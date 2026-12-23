@@ -22,6 +22,8 @@ First public release. Linux only; macOS is untested.
 - `wisp-eval` (in the repository) measures how many of 30 coding tasks the agent solves.
 
 ### Fixed
+- Cloud models without a size in their name (`gpt-5`, `deepseek-chat`) were taken for tiny ones and got 3072 tokens of context and 5 tools. They now get the context the server reports, or 32768 with a notice, and all tools.
+- A local model's context followed from free RAM and the model's size class, at most 4096 tokens for small models. It is now the largest that fits where the model runs, by the model's own cost per token, up to 32768 (`max_ctx`).
 - `tools.max_tools` was read but had no effect.
 - A sandboxed command could leave a git hook in a new, nested or replaced repository, which then ran outside the sandbox on your next git command. Such hooks and settings are now disabled, and wisp tells you.
 - `git commit` failed in the sandbox when the workspace is a subfolder of the repository, a linked worktree or a submodule.
