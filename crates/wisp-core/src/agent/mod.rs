@@ -38,6 +38,7 @@ use crate::lua_bridge::{CustomHarnessRequest, run_custom_lua_harness};
 use crate::routing::RoleRegistry;
 use crate::store::ChatTurn;
 use crate::sysprobe::probe_host_for_config;
+use crate::tools::take_sandbox_notices;
 
 /// Dependencies and runtime configuration passed to [`run_agent_loop`].
 pub struct AgentLoopContext<'a> {
@@ -473,6 +474,14 @@ where
             &mut emit,
         )
         .await?;
+        for text in take_sandbox_notices(std::path::Path::new(&req.cwd)) {
+            let notice = AgentEvent::Notice {
+                session_id: session_id.to_string(),
+                text,
+            };
+            emit(notice.clone())?;
+            sess.log_events.push(notice);
+        }
         if let Some(why) = sess.repeated.stop_reason() {
             let notice = AgentEvent::Notice {
                 session_id: session_id.to_string(),

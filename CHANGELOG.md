@@ -22,6 +22,8 @@ First public release. Linux only; macOS is untested.
 - `wisp-eval` (in the repository) measures how many of 30 coding tasks the agent solves.
 
 ### Fixed
+- A sandboxed command could leave a git hook in a new, nested or replaced repository, which then ran outside the sandbox on your next git command. Such hooks and settings are now disabled, and wisp tells you.
+- `git commit` failed in the sandbox when the workspace is a subfolder of the repository, a linked worktree or a submodule.
 - `read_file` left out the middle of anything over 65 lines. It now returns whole lines without a gap, as many as fit an eighth of the context window, and says where to continue.
 - `grep_search` showed 5 matches per file and did not say there were more. It now says how many are left out and in which files.
 - An answer cut off at the context or output token limit counted as finished. The history is now shortened and the model continues once; if that is cut off too, the run says so and ends with `complete: false` in `session_finished`.

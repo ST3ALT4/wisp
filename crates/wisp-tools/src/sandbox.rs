@@ -13,6 +13,7 @@ use wisp_config::{SandboxMode, ShellPolicy};
 use wisp_sysprobe::build_pinned_command_with_nice;
 
 use crate::ToolError;
+use crate::git_guard::{PROTECTED, repo_dirs};
 
 /// Credentials and private data under `$HOME` that no command gets to read.
 const HIDDEN_IN_HOME: &[&str] = &[
@@ -160,6 +161,23 @@ pub(crate) fn build_command(
     Ok((cmd, true))
 }
 
+/// Folders a sandboxed command in `cwd` can write to for good.
+pub(crate) fn writable_roots(cwd: &Path, policy: &ShellPolicy) -> Vec<PathBuf> {
+    let home = dirs::home_dir();
+    let mut roots = repo_dirs(cwd);
+    roots.push(cwd.to_path_buf());
+    roots.extend(
+        policy
+            .sandbox_write
+            .iter()
+            .filter_map(|p| real(&expand_home(p, home.as_deref()))),
+    );
+    roots.sort();
+    // A folder inside another one would be looked at twice.
+    roots.dedup_by(|b, a| b.starts_with(a));
+    roots
+}
+
 /// Mounts are applied in order, so later entries win over earlier ones.
 fn bwrap_args(
     cwd: &Path,
@@ -196,16 +214,13 @@ fn bwrap_args(
     }
     add(&[flag("--bind"), cwd.as_os_str(), cwd.as_os_str()]);
 
-    // Git runs these on the user's next git command, outside the sandbox.
-    for name in ["hooks", "config"] {
-        if let Some(path) = real(&cwd.join(".git").join(name)) {
+    // Commits write to the repository, also when it is outside the workspace. As a mount point
+    // the folder cannot be moved away and replaced either.
+    for dir in repo_dirs(cwd) {
+        add(&[flag("--bind"), dir.as_os_str(), dir.as_os_str()]);
+        for path in PROTECTED.iter().filter_map(|name| real(&dir.join(name))) {
             add(&[flag("--ro-bind"), path.as_os_str(), path.as_os_str()]);
         }
-    }
-    // A command could create a missing hooks folder, so it gets a throwaway one.
-    let hooks = cwd.join(".git/hooks");
-    if cwd.join(".git").is_dir() && hooks.symlink_metadata().is_err() {
-        add(&[flag("--tmpfs"), hooks.as_os_str()]);
     }
 
     let mut hidden: Vec<PathBuf> = HIDDEN_SOCKETS
@@ -229,7 +244,7 @@ fn bwrap_args(
 }
 
 /// The path without symlinks, or `None` if it does not exist: bwrap cannot mount onto a link.
-fn real(path: &Path) -> Option<PathBuf> {
+pub(crate) fn real(path: &Path) -> Option<PathBuf> {
     path.canonicalize().ok()
 }
 
@@ -392,7 +407,9 @@ mod tests {
             return Ok(());
         }
         let ws = TempDir::new()?;
-        fs::create_dir_all(ws.path().join(".git/hooks"))?;
+        for dir in ["hooks", "objects", "refs"] {
+            fs::create_dir_all(ws.path().join(".git").join(dir))?;
+        }
         fs::write(ws.path().join(".git/config"), "[core]\n")?;
         let cmd = "echo x > .git/hooks/pre-commit; echo x >> .git/config; touch .git/index";
         sh(ws.path(), cmd, &required()).await?;

@@ -13,7 +13,8 @@ use wisp_proto::ConcurrencyGate;
 
 use super::{ToolExecutionOutcome, ToolExecutor};
 use crate::ToolError;
-use crate::sandbox::{build_command, failure_hint};
+use crate::git_guard::GitGuard;
+use crate::sandbox::{build_command, failure_hint, writable_roots};
 
 /// Remove every secret-looking variable in `names` from `cmd`, except those in `keep`.
 fn scrub_secret_env(
@@ -227,6 +228,14 @@ impl Drop for GroupKill {
     }
 }
 
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ToolError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| ToolError::Failed(format!("the git check of the sandbox failed: {e}")))
+}
+
 /// Output kept from each end of a stream; the middle of anything longer is dropped.
 const KEEP_OUTPUT_BYTES: usize = 512 * 1024;
 
@@ -330,6 +339,14 @@ pub async fn run_bounded_shell(
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
 
+    // Declared before the process, so an aborted command is dead when this looks at its work.
+    let guard = if sandboxed {
+        let (cwd, policy) = (cwd.canonicalize()?, policy.clone());
+        let roots = writable_roots(&cwd, &policy);
+        Some(blocking(move || GitGuard::new(cwd, roots, policy)).await?)
+    } else {
+        None
+    };
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
@@ -347,6 +364,18 @@ pub async fn run_bounded_shell(
     })
     .await;
     let printed = with_stderr(&captured(&stdout), &captured(&stderr));
+    if finished.is_err() {
+        // Kill it now: nothing may write any more when the guard looks.
+        drop(std::mem::replace(&mut group, GroupKill(None)));
+        child.wait().await?;
+    }
+    let disabled = match guard {
+        Some(guard) => blocking(move || guard.finish()).await?,
+        None => Vec::new(),
+    };
+    let printed = disabled.iter().fold(printed, |all, text| {
+        format!("{}\n[wisp sandbox: {text}]", all.trim_end())
+    });
     let Ok(finished) = finished else {
         return Err(ToolError::TimedOut {
             secs,

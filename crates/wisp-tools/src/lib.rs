@@ -6,6 +6,7 @@ pub mod edit;
 pub mod error;
 mod fs;
 mod git;
+mod git_guard;
 mod lsp;
 mod sandbox;
 mod schemas;
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use wisp_ide::IdeBridge;
 use wisp_proto::{AdaptiveProfile, ConcurrencyGate};
 
+pub use git_guard::take_sandbox_notices;
 pub use sandbox::{sandbox_available, sandbox_warning};
 pub use schemas::{tool_schemas, tool_schemas_filtered};
 pub use shell::{MAX_COMMAND_TIMEOUT_SECS, run_bounded_shell};

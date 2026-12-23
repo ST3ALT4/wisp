@@ -254,7 +254,8 @@ Approval rules (`allow_commands`, `deny_commands`) are described in the [CLI ref
 
 On Linux with [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) installed, every command wisp runs in the workspace is sandboxed: `run_command`, the git tools and `verify.command`, approved or not.
 
-- **Writes:** only the workspace and a private `/tmp` that is emptied after each command. `.git/hooks` and `.git/config` are read-only. Writes to `~/.cache` and `~/.cargo` go to a throwaway layer (bwrap 0.11 or newer; older versions keep them read-only).
+- **Writes:** only the workspace and a private `/tmp` that is emptied after each command. Writes to `~/.cache` and `~/.cargo` go to a throwaway layer (bwrap 0.11 or newer; older versions keep them read-only).
+- **Git:** commits work, also from a subfolder, a linked worktree or a submodule, whose git folder is outside the workspace. Hooks and config are read-only, and `.git` cannot be replaced. Hooks and settings that could run a program are disabled when a command leaves them in a new or nested repository: they are renamed to `*.disabled-by-wisp`, and wisp tells you.
 - **Reads:** the rest of the system, except credentials and private data such as `~/.ssh`, `~/.aws`, `~/.config/gh`, browser profiles and wisp's own config and sessions.
 - **No network,** and no access to D-Bus, Docker, other processes or the wisp daemon.
 
@@ -273,7 +274,7 @@ wisp.setup({
 
 With `"auto"`, commands run unsandboxed where `bwrap` does not work; `wisp doctor` and runs with `agent.auto_approve` say so. `"required"` refuses them instead. Ubuntu 24.04 blocks `bwrap` until its AppArmor profile allows user namespaces.
 
-What it does not cover: a command can still change any file in the workspace, including build scripts you run yourself later. What a command prints goes to the model, so a cloud backend sees it. File tools do not use the sandbox; they have their own check that paths stay in the workspace. Your Lua code and the model servers are not sandboxed.
+What it does not cover: a command can still change any file in the workspace, including build scripts you run yourself later, and hook scripts or config files in the workspace that your git config already points to (`core.hooksPath`, `include.path`). What a command prints goes to the model, so a cloud backend sees it. File tools do not use the sandbox; they have their own check that paths stay in the workspace. Your Lua code and the model servers are not sandboxed.
 
 ### Project instructions
 
