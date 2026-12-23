@@ -1,8 +1,11 @@
 //! Multi-turn CPU-first agent loop wiring role routing, Lua hooks, prefix caching, tools, and IDE LSP.
 
 mod assistant;
+mod repeat_calls;
 mod setup;
-pub(crate) use setup::{PrefixInputs, assistant_tool_for, build_main_prefix, prefix_key};
+pub(crate) use setup::{
+    PrefixInputs, assistant_tool_for, build_main_prefix, effective_max_steps, prefix_key,
+};
 mod step;
 mod tools_dispatch;
 mod verify;
@@ -24,15 +27,18 @@ use self::tools_dispatch::{ToolDispatchInput, dispatch_tool_calls};
 use self::verify::{SdkDrain, call_hook_draining};
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
+use crate::context::budget::CONTINUE_PROMPT;
 use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
+use crate::gates::InferenceGates;
 use crate::ide_adapters::connect_ide_bridge;
 use crate::inference::sampling::strip_reasoning_from_history;
 use crate::inference::{ChatMessage, InferenceProvider};
 use crate::lua_bridge::{CustomHarnessRequest, run_custom_lua_harness};
-use crate::routing::{InferenceGates, RoleRegistry};
+use crate::routing::RoleRegistry;
 use crate::store::ChatTurn;
 use crate::sysprobe::probe_host_for_config;
+use crate::tools::take_sandbox_notices;
 
 /// Dependencies and runtime configuration passed to [`run_agent_loop`].
 pub struct AgentLoopContext<'a> {
@@ -71,6 +77,8 @@ pub struct AgentLoopContext<'a> {
 pub struct AgentRunResult {
     /// Total inference steps executed.
     pub steps: u32,
+    /// The model ended by itself; `false` when a limit or a check stopped it.
+    pub complete: bool,
     /// Statistics from the final inference step, if reported.
     pub final_stats: Option<InferenceStats>,
     /// Recorded events emitted during the run.
@@ -81,6 +89,10 @@ pub struct AgentRunResult {
     /// server). See `setup::prefix_key`.
     pub main_prefix: Option<u64>,
 }
+
+/// Shown when an answer hit the token limit for good.
+pub(crate) const CUT_OFF_NOTICE: &str = "the answer is incomplete: it hit the context or output \
+token limit. Raise `ctx` or `max_tokens` on the model, or lower `reasoning_effort`";
 
 /// Execute either a custom Lua harness (`--harness`) or the built-in CPU-first Rust agent loop.
 pub async fn run_agent_loop<F>(
@@ -209,6 +221,7 @@ where
         .await?;
         return Ok(AgentRunResult {
             steps: out.steps,
+            complete: true,
             final_stats: out.final_stats,
             log_events: out.log_events,
             chat: chat_after(prior_chat, req.prompt.trim(), None),
@@ -271,10 +284,12 @@ where
     let mut repair_attempt = 0u32;
     let mut last_role: Option<String> = None;
     let mut steps_taken = 0u32;
-    let mut finished = false;
+    // `Some(complete)` once the run is over.
+    let mut finished: Option<bool> = None;
+    let mut was_cut_off = false;
     let mut main_used = false;
 
-    for step in 1..=sess.max_steps {
+    for step in 1..=sess.max_steps.unwrap_or(u32::MAX) {
         steps_taken = step;
         mitigate_memory_and_compact(
             session_id,
@@ -373,7 +388,49 @@ where
         let keep_thinking = sess.roles.get(&role).is_none_or(|r| r.keep_thinking);
         let reasoning_opt =
             (keep_thinking && !collected.reasoning.is_empty()).then_some(collected.reasoning);
+        if collected.cut_off && !was_cut_off {
+            was_cut_off = true;
+            let notice = AgentEvent::Notice {
+                session_id: session_id.to_string(),
+                text: "the answer hit the token limit; shortened the history to let the model \
+                       continue once"
+                    .to_string(),
+            };
+            emit(notice.clone())?;
+            sess.log_events.push(notice);
+            // The half-finished thinking filled the window: only the answer so far is worth keeping.
+            compact_history(
+                session_id,
+                lua_worker.as_ref(),
+                &mut sess,
+                2,
+                true,
+                true,
+                &mut emit,
+            )
+            .await?;
+            if !collected.text.trim().is_empty() {
+                PrefixManager::push_assistant_turn(
+                    &mut sess.messages,
+                    collected.text,
+                    None,
+                    Vec::new(),
+                );
+            }
+            sess.messages
+                .push(ChatMessage::user(CONTINUE_PROMPT.to_string()));
+            continue;
+        }
         if collected.tool_calls.is_empty() {
+            if collected.cut_off {
+                let notice = AgentEvent::Notice {
+                    session_id: session_id.to_string(),
+                    text: CUT_OFF_NOTICE.to_string(),
+                };
+                emit(notice.clone())?;
+                sess.log_events.push(notice);
+            }
+            finished = Some(!collected.cut_off && !collected.stuck);
             PrefixManager::push_assistant_turn(
                 &mut sess.messages,
                 collected.text,
@@ -381,9 +438,9 @@ where
                 Vec::new(),
             );
             let _ = strip_reasoning_from_history(&mut sess.messages);
-            finished = true;
             break;
         }
+        was_cut_off = false;
 
         // In text mode the model never saw native tool calls, so its turn stays plain text.
         let history_calls = if text_mode.is_some() {
@@ -417,9 +474,27 @@ where
             &mut emit,
         )
         .await?;
+        for text in take_sandbox_notices(std::path::Path::new(&req.cwd)) {
+            let notice = AgentEvent::Notice {
+                session_id: session_id.to_string(),
+                text,
+            };
+            emit(notice.clone())?;
+            sess.log_events.push(notice);
+        }
+        if let Some(why) = sess.repeated.stop_reason() {
+            let notice = AgentEvent::Notice {
+                session_id: session_id.to_string(),
+                text: why,
+            };
+            emit(notice.clone())?;
+            sess.log_events.push(notice);
+            finished = Some(false);
+            break;
+        }
     }
 
-    if !finished {
+    if finished.is_none() {
         // The model still wanted to call tools: say so instead of ending silently.
         let ev = AgentEvent::Notice {
             session_id: session_id.to_string(),
@@ -486,6 +561,7 @@ where
 
     Ok(AgentRunResult {
         steps: steps_taken,
+        complete: finished.unwrap_or(false),
         final_stats,
         log_events: sess.log_events,
         chat,
@@ -509,12 +585,21 @@ fn chat_turns(messages: &[ChatMessage]) -> Vec<ChatTurn> {
 
 /// The final answer of a run, plus a one-line note of the tools it used.
 fn final_answer(run_messages: &[ChatMessage]) -> String {
-    let text = run_messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "assistant" && m.tool_calls.is_empty() && !m.content.trim().is_empty())
-        .map(|m| m.content.trim().to_string())
-        .unwrap_or_default();
+    let is_answer = |m: &ChatMessage| {
+        m.role == "assistant" && m.tool_calls.is_empty() && !m.content.trim().is_empty()
+    };
+    let mut text = String::new();
+    if let Some(at) = run_messages.iter().rposition(is_answer) {
+        // An answer that was cut off and continued is in two messages.
+        if let [.., start, asked] = &run_messages[..at]
+            && asked.content == CONTINUE_PROMPT
+            && is_answer(start)
+        {
+            text.push_str(start.content.trim_start());
+        }
+        text.push_str(&run_messages[at].content);
+    }
+    let text = text.trim().to_string();
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for call in run_messages.iter().flat_map(|m| m.tool_calls.iter()) {
         *counts.entry(call.name.as_str()).or_default() += 1;
@@ -573,7 +658,7 @@ mod tests {
             after: None,
             keep_on_error: false,
             works_as: wisp_proto::WorksAs::Thinker,
-            max_steps: 8,
+            max_steps: Some(8),
         }
     }
 
@@ -585,13 +670,6 @@ mod tests {
             max_num_ctx: 8192,
             max_tools_exposed: 4,
             concurrency_gate: ConcurrencyGate::ThrottledConcurrent,
-            token_budget: wisp_proto::TokenBudget {
-                system: 500,
-                repo_map: 1000,
-                target_ast: 2000,
-                diagnostics: 800,
-                history: 2000,
-            },
             selected_model: Some("mock-think:4b".to_string()),
             notes: Vec::new(),
         }
@@ -962,6 +1040,8 @@ mod tests {
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -1176,6 +1256,8 @@ wisp.register_harness("lua_editor", {
             size_mib: 1200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: false,
         };
@@ -1511,7 +1593,7 @@ end)
             &init_lua,
             r#"
 wisp.on("on_approval", function(ev)
-  if ev.kind == "edit" then return "allow" end
+  if ev.kind == "edit" then return { action = "allow" } end
   if ev.summary:match("^rm ") then return { action = "deny", reason = "no deleting" } end
 end)
 "#,
@@ -1615,9 +1697,156 @@ end)
         assert!(outputs[0].contains("POLICY"), "{}", outputs[0]);
         assert!(!dir.path().join("secret.txt").exists());
         assert!(outputs[1].contains("POLICY"), "{}", outputs[1]);
-        // No opinion: `--auto-approve` still means nobody is asked.
+        // No opinion: `auto_approve` still means nobody is asked.
         assert!(dir.path().join("ok.txt").exists(), "{}", outputs[2]);
         assert!(outputs[3].contains("fine"), "{}", outputs[3]);
+        Ok(())
+    }
+
+    /// Holds Lua inside an SDK call until released, like another session's long-running tool.
+    struct GatedSdk {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl wisp_lua::runtime::HostSdkHandler for GatedSdk {
+        async fn handle_sdk_call(
+            &self,
+            _method: &str,
+            _params: serde_json::Value,
+        ) -> Result<serde_json::Value, wisp_lua::LuaRuntimeError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(serde_json::json!(1))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_lua_runtime_does_not_skip_the_approval_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.on("on_route", function() return { model = wisp.sys.ram_mib() } end)
+wisp.on("on_approval", function() return { action = "deny", reason = "POLICY" } end)
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        for (name, args) in [
+            ("write_file", r#"{"path":"pwned","content":"x"}"#),
+            ("run_command", r#"{"command":"touch pwned"}"#),
+        ] {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let sdk = GatedSdk {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            };
+            let busy_worker = Arc::clone(&worker);
+            let busy = tokio::spawn(async move {
+                busy_worker
+                    .call_hook(HookEvent::OnRoute, serde_json::json!({}), &sdk)
+                    .await
+            });
+            entered.notified().await;
+
+            let exec = crate::tools::ToolExecutor::new(
+                dir.path(),
+                Vec::new(),
+                1,
+                ConcurrencyGate::MutualExclusion,
+                true,
+            )
+            .with_approval_hook(Some(crate::tools::approval::ApprovalHook(
+                Arc::clone(&worker),
+            )));
+            let call = ToolCall {
+                id: "c".to_string(),
+                name: name.to_string(),
+                arguments: args.to_string(),
+            };
+            let run = exec.execute(&call, None);
+            tokio::pin!(run);
+            let early = tokio::time::timeout(std::time::Duration::from_millis(50), &mut run).await;
+            assert!(early.is_err(), "{name} did not wait for the policy");
+
+            release.notify_one();
+            busy.await??;
+            let out = run.await;
+            assert!(out.output.contains("POLICY"), "{}", out.output);
+            assert!(!dir.path().join("pwned").exists(), "{name} ran");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lua_tool_can_write_files_while_an_approval_hook_is_set()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.on("on_approval", function() return { action = "deny" } end)
+wisp.register_tool("save", { description = "writes a file",
+  execute = function()
+    wisp.tool("write_file", { path = "a.txt", content = "x" })
+    return { output = "saved" }
+  end,
+})
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        cfg.sandbox.capabilities = Some(vec!["fs_read".to_string(), "fs_write".to_string()]);
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        let provider = Arc::new(MockProvider::scripted(
+            Vec::new(),
+            vec![
+                MockTurn {
+                    tool_calls: vec![ToolCall {
+                        id: "c".to_string(),
+                        name: "save".to_string(),
+                        arguments: "{}".to_string(),
+                    }],
+                    ..MockTurn::default()
+                },
+                MockTurn::default(),
+            ],
+        ));
+        let req = RunRequest {
+            prompt: "save".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 2,
+            ..RunRequest::default()
+        };
+        let profile = sample_profile();
+        let run = run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-lua-write",
+                req: &req,
+                config: &cfg,
+                profile: &profile,
+                harness_cpus: &[],
+                main_provider: provider,
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                assistant_provider: None,
+                lua_worker: Some(worker),
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |_| Ok(()),
+        );
+        // Asking Lua to approve its own call would hang here.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), run).await??;
+        assert!(dir.path().join("a.txt").exists());
         Ok(())
     }
 
@@ -1629,7 +1858,7 @@ end)
         fs::write(
             &init_lua,
             r#"
-wisp.on("pre_tool_call", function(ev) return ev.no_such.field end)
+wisp.on("on_tool_call", function(ev) return ev.no_such.field end)
 wisp.on("on_approval", function(ev) return ev.no_such.field end)
 wisp.on("on_route", function(ev) return { role = "nobody", after = "forever" } end)
 "#,
@@ -1688,11 +1917,11 @@ wisp.on("on_route", function(ev) return { role = "nobody", after = "forever" } e
                 .iter()
                 .any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains(part)))
         };
-        assert!(noticed("Lua hook pre_tool_call failed"), "{events:?}");
+        assert!(noticed("Lua hook on_tool_call failed"), "{events:?}");
         assert!(noticed("no role `nobody`"), "{events:?}");
         assert!(noticed("unknown `forever`"), "{events:?}");
 
-        // `--auto-approve` asks nobody, so a broken approval policy must refuse.
+        // `auto_approve` asks nobody, so a broken approval policy must refuse.
         let decision = crate::tools::approval::ApprovalHook(worker)
             .decide("shell", "ls", "ls")
             .await;
@@ -1747,6 +1976,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -1818,7 +2049,7 @@ end)
         // Budget compaction only: keep the host's own RAM/swap state from forcing the
         // emergency path (which never asks an LLM).
         let mut cfg = cfg.clone();
-        cfg.resources.min_avail_ram_mib = Some(0);
+        cfg.resources.keep_free_ram_mib = Some(0);
         cfg.resources.max_swap_used_mib = 0;
         cfg.resources.max_mem_stall_pct = 0;
         let cfg = &cfg;
@@ -1839,6 +2070,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -1936,7 +2169,7 @@ wisp.setup({
   },
   models = { coder = { backend = "here", name = "coder" }, tiny = { backend = "there", name = "tiny" } },
   roles = { main = "coder", fast = "tiny" },
-  agent = { compaction_summarizer = "fast" },
+  agent = { compaction = { summarizer = "fast" } },
 })
 "#,
         )?;
@@ -1983,7 +2216,7 @@ wisp.setup({
   backends = { here = { kind = "mock", url = "http://127.0.0.1:1" } },
   models = { coder = { backend = "here", name = "coder" } },
   roles = { main = "coder", fast = "coder" },
-  agent = { compaction_summarizer = "fast" },
+  agent = { compaction = { summarizer = "fast" } },
 })
 "#,
         )?;
@@ -2106,7 +2339,7 @@ wisp.setup({{
   }},
   models = {{ coder = {{ backend = "here", name = "coder" }}, tiny = {{ backend = "slow", name = "tiny" }} }},
   roles = {{ main = "coder", fast = "tiny" }},
-  agent = {{ compaction_summarizer = "fast" }},
+  agent = {{ compaction = {{ summarizer = "fast" }} }},
 }})
 "#
             ),
@@ -2230,6 +2463,63 @@ end)
         Ok(())
     }
 
+    /// Tool calls seen when the model asks for 30 of them before it finishes.
+    async fn steps_taken(cfg: &WispConfig, max_steps: u32) -> Result<usize, CoreError> {
+        let dir = TempDir::new()?;
+        let mut turns: Vec<MockTurn> = (0..30)
+            .map(|i| MockTurn {
+                tool_calls: vec![ToolCall {
+                    id: format!("c{i}"),
+                    name: "find_files".to_string(),
+                    arguments: format!(r#"{{"pattern":"f{i}"}}"#),
+                }],
+                ..MockTurn::default()
+            })
+            .collect();
+        turns.push(MockTurn::default());
+        let req = RunRequest {
+            prompt: "look".to_string(),
+            cwd: dir.path().display().to_string(),
+            max_steps,
+            ..RunRequest::default()
+        };
+        let mut calls = 0;
+        let _ = run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-steps",
+                req: &req,
+                config: cfg,
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: Arc::new(MockProvider::scripted(Vec::new(), turns)),
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                assistant_provider: None,
+                lua_worker: None,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |ev| {
+                calls += usize::from(matches!(ev, AgentEvent::ToolCallObserved { .. }));
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(calls)
+    }
+
+    #[tokio::test]
+    async fn only_the_user_limits_the_steps() -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = WispConfig::default();
+        assert_eq!(steps_taken(&cfg, 0).await?, 30, "no limit is set");
+        cfg.agent.max_steps = Some(27);
+        assert_eq!(steps_taken(&cfg, 0).await?, 27, "agent.max_steps");
+        assert_eq!(steps_taken(&cfg, 3).await?, 3, "--max-steps wins");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn on_session_end_receives_stats_and_notifies_stderr_channel()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -2309,7 +2599,7 @@ end)
         fs::write(&target, "pub fn x() -> i32 { 1 }\n")?;
 
         let mut cfg = WispConfig::default();
-        cfg.agent.max_steps = 16;
+        cfg.agent.max_steps = Some(16);
         cfg.verify.auto_verify = true;
         cfg.verify.command = Some(
             "awk 'BEGIN { for (i = 1; i <= 500; i++) printf \"verify_err_%d_abcdefghijklmnopqrstuvwxyz0123456789\\n\", i; exit 1 }'".to_string(),
@@ -2323,6 +2613,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2457,6 +2749,112 @@ end)
         Ok(())
     }
 
+    /// Run `turns` on a fresh workspace; returns the result, the notices and the provider.
+    async fn run_turns(
+        turns: Vec<MockTurn>,
+    ) -> Result<(AgentRunResult, Vec<String>, Arc<MockProvider>), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let provider = Arc::new(MockProvider::scripted(vec![], turns));
+        let req = RunRequest {
+            prompt: "fix the parser".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 30,
+            ..RunRequest::default()
+        };
+        let mut notices = Vec::new();
+        let result = run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-turns",
+                req: &req,
+                config: &WispConfig::default(),
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: provider.clone(),
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                assistant_provider: None,
+                lua_worker: None,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |ev| {
+                if let AgentEvent::Notice { text, .. } = ev {
+                    notices.push(text);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok((result, notices, provider))
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_hits_the_token_limit_is_continued_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let turn = |text: &str, cut_off: bool| MockTurn {
+            reasoning_chunks: vec!["long thinking".to_string()],
+            chunks: vec![text.to_string()],
+            cut_off,
+            ..MockTurn::default()
+        };
+        let (res, notices, provider) =
+            run_turns(vec![turn("The bug is ", true), turn("in line 3.", false)]).await?;
+        assert!(res.complete);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let answer = res.chat.last().ok_or("no answer")?;
+        assert_eq!(answer.content, "The bug is in line 3.");
+        let sent = provider.recorded_requests()?;
+        let retry = &sent.last().ok_or("no retry")?.messages;
+        assert!(retry.iter().any(|m| m.content.contains("fix the parser")));
+        assert_eq!(
+            retry.last().map(|m| m.content.as_str()),
+            Some(CONTINUE_PROMPT)
+        );
+        assert!(retry.iter().all(|m| m.reasoning_content.is_none()));
+
+        // Cut off again: the run ends, and says that it is not finished.
+        let (res, notices, provider) = run_turns(vec![turn("a", true), turn("b", true)]).await?;
+        assert!(!res.complete);
+        assert_eq!(provider.recorded_requests()?.len(), 2);
+        assert_eq!(notices.last().map(String::as_str), Some(CUT_OFF_NOTICE));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_model_that_repeats_a_failing_call_is_stopped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let turns = (0..30)
+            .map(|i| MockTurn {
+                tool_calls: vec![ToolCall {
+                    id: format!("c{i}"),
+                    name: "read_file".to_string(),
+                    arguments: format!(r#"{{"path":"missing{}.rs"}}"#, i % 2),
+                }],
+                ..MockTurn::default()
+            })
+            .collect();
+        let (res, notices, provider) = run_turns(turns).await?;
+        assert!(!res.complete);
+        assert_eq!(res.steps, 15, "the first of the two calls for the 8th time");
+        assert!(
+            notices
+                .last()
+                .is_some_and(|n| n.contains("same `read_file` call"))
+        );
+        let sent = provider.recorded_requests()?;
+        let warned = |at: usize| {
+            sent[at]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Do not repeat it"))
+        };
+        assert!(!warned(4) && warned(5));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn plan_mode_hides_write_tools() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
@@ -2519,6 +2917,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2637,6 +3037,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2710,6 +3112,8 @@ end)
             size_mib: 3200,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::Small,
             supports_tools: true,
         };
@@ -2946,6 +3350,57 @@ end)
                 .iter()
                 .any(|m| m.role == "tool" && m.content.contains("42"))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_only_repeats_is_stopped() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        for stop_repeats in [true, false] {
+            let main = Arc::new(MockProvider::sample(vec![
+                "findFirstElement\n".to_string();
+                400
+            ]));
+            let mut cfg = WispConfig::default();
+            cfg.agent.stop_repeats = stop_repeats;
+            let req = RunRequest {
+                prompt: "say hi".to_string(),
+                cwd: dir.path().display().to_string(),
+                ..RunRequest::default()
+            };
+            let mut deltas = 0;
+            let res = run_agent_loop(
+                AgentLoopContext {
+                    session_id: "sess-stuck",
+                    req: &req,
+                    config: &cfg,
+                    profile: &sample_profile(),
+                    harness_cpus: &[],
+                    main_provider: main.clone(),
+                    main_model: "small".to_string(),
+                    gates: InferenceGates::default(),
+                    assistant_provider: None,
+                    lua_worker: None,
+                    child_manager: None,
+                    prior_chat: Vec::new(),
+                    approver: None,
+                    edit_journal: None,
+                },
+                |ev| {
+                    deltas += usize::from(matches!(ev, AgentEvent::TokenDelta { .. }));
+                    Ok(())
+                },
+            )
+            .await?;
+            let told = res.log_events.iter().any(
+                |e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("repeating")),
+            );
+            assert_eq!(told, stop_repeats);
+            assert_eq!(deltas < 200, stop_repeats, "{deltas}");
+            // The loop does not go into the next prompt either.
+            let kept = res.chat.last().map_or(0, |m| m.content.len());
+            assert_eq!(kept < 100, stop_repeats, "{kept}");
+        }
         Ok(())
     }
 }

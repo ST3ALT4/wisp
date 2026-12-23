@@ -8,13 +8,13 @@
 
 use std::sync::Arc;
 
-use tokio::sync::{Semaphore, SemaphorePermit};
 use wisp_proto::{ChildLifelinePolicy, InferenceStats, SamplingParams, WorksAs};
 
 use super::step::reclaim_history;
 use crate::config::{AssistantConfig, BackendConfig};
 use crate::context::budget::{DEFAULT_CHARS_PER_TOKEN, truncate_tool_output};
 use crate::error::CoreError;
+use crate::gates::{Gate, GatePermit};
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
 
 /// Tool a thinker assistant gives main: ask for advice.
@@ -126,8 +126,10 @@ pub(super) struct Assistant {
     model: String,
     id_slot: Option<i32>,
     num_thread: usize,
-    /// Local-core permit for this model's server (`None` = remote, nothing to wait for).
-    gate: Option<Arc<Semaphore>>,
+    /// Local hardware this model's server runs on (`None` = remote, nothing to wait for).
+    gate: Option<Gate>,
+    /// End an answer that only repeats itself (`agent.stop_repeats`).
+    stop_repeats: bool,
     history: Vec<ChatMessage>,
     calls: u32,
     seen: usize,
@@ -135,13 +137,14 @@ pub(super) struct Assistant {
 
 impl Assistant {
     /// Build assistant state. `shares_main_server` avoids pinning a slot the main loop uses;
-    /// `gate` is the permit of the cores its server runs on (see `routing::gate_for`).
+    /// `gate` is the hardware its server runs on (see `InferenceGates::for_endpoint`).
     pub(super) fn new(
         cfg: AssistantConfig,
         provider: Arc<dyn InferenceProvider>,
         shares_main_server: bool,
         num_thread: usize,
-        gate: Option<Arc<Semaphore>>,
+        gate: Option<Gate>,
+        stop_repeats: bool,
     ) -> Self {
         let model = cfg
             .backend
@@ -155,6 +158,7 @@ impl Assistant {
             id_slot: (!shares_main_server).then_some(0),
             num_thread: num_thread.max(1),
             gate,
+            stop_repeats,
             history: Vec::new(),
             calls: 0,
             seen: 0,
@@ -212,7 +216,7 @@ impl Assistant {
     }
 
     /// Step cap for one delegated task.
-    pub(super) const fn max_steps(&self) -> u32 {
+    pub(super) const fn max_steps(&self) -> Option<u32> {
         self.cfg.max_steps
     }
 
@@ -229,22 +233,16 @@ impl Assistant {
         Ok(())
     }
 
-    /// Wait for the cores this assistant's server runs on (no wait for a remote server).
-    pub(super) async fn acquire(
-        gate: Option<&Semaphore>,
-    ) -> Result<Option<SemaphorePermit<'_>>, CoreError> {
+    /// Wait for the hardware this assistant's server runs on (no wait for a remote server).
+    pub(super) async fn acquire(gate: Option<&Gate>) -> Option<GatePermit> {
         match gate {
-            Some(g) => g
-                .acquire()
-                .await
-                .map(Some)
-                .map_err(|_| CoreError::Internal("inference semaphore closed".to_string())),
-            None => Ok(None),
+            Some(g) => Some(g.acquire().await),
+            None => None,
         }
     }
 
-    /// The local-core permit (see [`Assistant::acquire`]).
-    pub(super) fn gate(&self) -> Option<Arc<Semaphore>> {
+    /// The hardware it runs on (see [`Assistant::acquire`]).
+    pub(super) fn gate(&self) -> Option<Gate> {
         self.gate.clone()
     }
 
@@ -352,18 +350,14 @@ impl Assistant {
         );
 
         let gate = self.gate.clone();
-        let permit = Self::acquire(gate.as_deref()).await;
-        let collected = match permit {
-            Ok(permit) => {
-                let res = match self.provider.stream_chat(req).await {
-                    Ok(rx) => collect_stream_events(rx, |_| Ok::<(), CoreError>(())).await,
-                    Err(e) => Err(e.into()),
-                };
-                drop(permit);
-                res
+        let permit = Self::acquire(gate.as_ref()).await;
+        let collected = match self.provider.stream_chat(req).await {
+            Ok(rx) => {
+                collect_stream_events(rx, self.stop_repeats, |_| Ok::<(), CoreError>(())).await
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         };
+        drop(permit);
         self.history = reclaim_history(history);
         let collected = match collected {
             Ok(c) => c,
@@ -375,7 +369,7 @@ impl Assistant {
             }
         };
 
-        let text = collected.text.trim().to_string();
+        let text = collected.answer();
         self.history
             .push(ChatMessage::assistant(text.clone(), None, Vec::new()));
         let text = if text.is_empty() {
@@ -497,7 +491,8 @@ fn ask_assistant_schema() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::BackendConfig;
+    use crate::config::{BackendConfig, WispConfig};
+    use crate::gates::InferenceGates;
     use crate::inference::MockProvider;
     use wisp_proto::{ReasoningEffort, WorksAs};
 
@@ -514,7 +509,7 @@ mod tests {
             after: None,
             keep_on_error: false,
             works_as: WorksAs::Thinker,
-            max_steps: 8,
+            max_steps: Some(8),
         }
     }
 
@@ -526,7 +521,7 @@ mod tests {
             c.backend.llama.model = file.map(str::to_string);
             c.backend.llama.auto_start = preload;
             let provider = Arc::new(MockProvider::new(Vec::new(), Vec::new()));
-            Assistant::new(c, provider, shared, 1, None)
+            Assistant::new(c, provider, shared, 1, None, true)
                 .on_demand()
                 .map(|(p, _)| p)
         };
@@ -547,8 +542,8 @@ mod tests {
             "check foo.rs".to_string(),
             "run cargo test".to_string(),
         ]));
-        let gate = Arc::new(Semaphore::new(1));
-        let mut adv = Assistant::new(cfg(2), provider, false, 4, Some(gate));
+        let gate = InferenceGates::default().for_main(&WispConfig::baseline());
+        let mut adv = Assistant::new(cfg(2), provider, false, 4, Some(gate), true);
         let mut transcript = vec![
             ChatMessage::system("main system"),
             ChatMessage::user("fix the bug"),
@@ -580,12 +575,12 @@ mod tests {
     #[tokio::test]
     async fn advice_waits_on_its_own_gate_only() -> Result<(), Box<dyn std::error::Error>> {
         let provider = Arc::new(MockProvider::sample(vec!["a".to_string(), "b".to_string()]));
-        let gate = Arc::new(Semaphore::new(1));
-        let mut adv = Assistant::new(cfg(4), provider, false, 4, Some(Arc::clone(&gate)));
+        let gate = InferenceGates::default().for_main(&WispConfig::baseline());
+        let mut adv = Assistant::new(cfg(4), provider, false, 4, Some(gate.clone()), true);
         let transcript = vec![ChatMessage::user("fix the bug")];
 
         // Its cores are busy: the call waits.
-        let held = gate.acquire().await?;
+        let held = gate.acquire().await;
         let waited = tokio::time::timeout(
             std::time::Duration::from_millis(50),
             adv.advise("where?", &transcript),
@@ -597,8 +592,8 @@ mod tests {
 
         // A remote assistant (no gate) never waits on local cores.
         let provider = Arc::new(MockProvider::sample(vec!["c".to_string()]));
-        let mut remote = Assistant::new(cfg(4), provider, false, 4, None);
-        let _busy = gate.acquire().await?;
+        let mut remote = Assistant::new(cfg(4), provider, false, 4, None, true);
+        let _busy = gate.acquire().await;
         remote.advise("where?", &transcript).await?;
         Ok(())
     }
@@ -611,12 +606,12 @@ mod tests {
         let msgs = Arc::new(vec![ChatMessage::user("do it")]);
         let tools = Arc::new(Vec::new());
 
-        let main_ctx = Assistant::new(c.clone(), provider.clone(), false, 2, None);
+        let main_ctx = Assistant::new(c.clone(), provider.clone(), false, 2, None, true);
         let req = main_ctx.worker_request(Arc::clone(&msgs), Arc::clone(&tools), 16384);
         assert_eq!(req.num_ctx, 16384, "no own ctx: main's");
 
         c.backend.llama.ctx_size = Some(4096);
-        let own_ctx = Assistant::new(c, provider, false, 2, None);
+        let own_ctx = Assistant::new(c, provider, false, 2, None, true);
         let req = own_ctx.worker_request(msgs, tools, 16384);
         assert_eq!(req.num_ctx, 4096);
     }

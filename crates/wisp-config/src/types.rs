@@ -26,9 +26,9 @@ pub struct SpeculativeConfig {
     pub p_min: Option<f32>,
     /// Draft model threads (`-td`).
     pub threads: Option<usize>,
-    /// Draft placement: `None`/`"auto"` = a detected GPU it fits on (else CPU), `"off"` = CPU,
+    /// Draft placement: `None`/`"auto"` = where its model runs, `"cpu"`,
     /// or a device id from `llama-server --list-devices`.
-    pub gpu: Option<String>,
+    pub device: Option<String>,
 }
 
 /// Default KV cache quantization for wisp-run servers (`-ctk`/`-ctv`; needs flash attention).
@@ -85,6 +85,11 @@ pub struct LlamaServerConfig {
     pub auto_start: bool,
     /// Run on the reserved side cores (`placement = "side"`) instead of the main compute cores.
     pub side: bool,
+    /// Where this model runs: `None`/`"auto"` = the first that holds it: dedicated GPU, integrated GPU, CPU,
+    /// `"cpu"` = the CPU, anything else = that device id.
+    pub device: Option<String>,
+    /// Layers to put on the GPU (`-ngl`); `None` = as many as fit.
+    pub gpu_layers: Option<u32>,
 }
 
 impl LlamaServerConfig {
@@ -139,6 +144,8 @@ impl LlamaServerConfig {
             extra_args: Vec::new(),
             auto_start: false,
             side: false,
+            device: None,
+            gpu_layers: None,
         }
     }
 }
@@ -465,9 +472,9 @@ impl Default for ModelsConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourcePolicyConfig {
     /// Optional explicit physical core reserve for OS/editor/LSP (`None` = from active profile/mode).
-    pub os_reserved_cores: Option<usize>,
+    pub reserve_cores: Option<usize>,
     /// Optional explicit minimum available RAM floor (MiB) (`None` = from active profile/mode).
-    pub min_avail_ram_mib: Option<u64>,
+    pub keep_free_ram_mib: Option<u64>,
     /// Optional explicit percentage cap (`10..=95`) of available RAM for model budgets.
     pub max_ram_pct: Option<u64>,
     /// Optional inference thread cap on top of the active mode (`machine.max_threads`).
@@ -488,8 +495,8 @@ pub struct ResourcePolicyConfig {
 impl Default for ResourcePolicyConfig {
     fn default() -> Self {
         Self {
-            os_reserved_cores: None,
-            min_avail_ram_mib: None,
+            reserve_cores: None,
+            keep_free_ram_mib: None,
             max_ram_pct: None,
             max_threads: None,
             max_ctx: None,
@@ -504,10 +511,12 @@ impl Default for ResourcePolicyConfig {
 /// Multi-turn agent execution defaults (`agent` in Lua).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPolicyConfig {
-    /// Default max steps for `wisp run`.
-    pub max_steps: u32,
-    /// Default auto-approval setting when `--auto-approve` is omitted.
+    /// Steps after which a run stops (`None` = no limit).
+    pub max_steps: Option<u32>,
+    /// Apply edits and run commands without asking (edits inside `.git` are always asked about).
     pub auto_approve: bool,
+    /// Stop an answer when the model only repeats itself.
+    pub stop_repeats: bool,
     /// Optional token threshold triggering rolling history compaction (`WISP_COMPACT_AT_TOKENS`).
     pub compaction_trigger_tokens: Option<u32>,
     /// Role whose model adds short notes (decisions, plan) to the deterministic compaction
@@ -522,8 +531,9 @@ pub struct AgentPolicyConfig {
 impl Default for AgentPolicyConfig {
     fn default() -> Self {
         Self {
-            max_steps: 8,
+            max_steps: None,
             auto_approve: false,
+            stop_repeats: true,
             compaction_trigger_tokens: None,
             compaction_summarizer: None,
             compaction_timeout_secs: 120,
@@ -532,12 +542,12 @@ impl Default for AgentPolicyConfig {
     }
 }
 
-/// LuaJIT sandbox script paths, permissions, and quotas (`sandbox` in Lua).
+/// LuaJIT sandbox script paths, permissions, and quotas (`lua` in Lua).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxConfig {
     /// Optional explicit path to user `init.lua` (`WISP_LUA_INIT`).
     pub init_path: Option<PathBuf>,
-    /// Optional explicit capability list granted to Lua scripts (`sandbox.capabilities` or `WISP_LUA_CAPS`).
+    /// Optional explicit capability list granted to Lua scripts (`lua.capabilities` or `WISP_LUA_CAPS`).
     pub capabilities: Option<Vec<String>>,
     /// Maximum Lua VM instructions allowed per hook/tool execution.
     pub max_instructions_per_hook: u32,
@@ -562,20 +572,18 @@ pub struct ModeSpec {
     /// Human-readable description of what this mode configures and protects.
     pub description: Option<String>,
     /// Physical cores reserved for OS/desktop/editor.
-    pub os_reserved_cores: Option<usize>,
+    pub reserve_cores: Option<usize>,
     /// Minimum available RAM reserve (MiB) protecting OS and page cache.
-    pub min_avail_ram_mib: Option<u64>,
+    pub keep_free_ram_mib: Option<u64>,
     /// Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
     pub max_ram_pct: Option<u64>,
     /// Maximum inference threads cap for this mode.
     pub max_threads: Option<usize>,
-    /// Maximum context window (`num_ctx`) cap for this mode.
-    pub max_ctx_cap: Option<u32>,
-    /// Context window floor for this mode (raises the host/model-class ceilings, never above the model's trained context).
+    /// Largest context window (`num_ctx`) wisp picks in this mode (32768 when unset).
+    pub max_ctx: Option<u32>,
+    /// Smallest context window wisp picks in this mode, even if memory looks too small for it
+    /// (never above `max_ctx` or the model's trained context).
     pub min_ctx: Option<u32>,
-    /// Cap on the packed prompt (system prompt, repo map, file context, diagnostics, history), in
-    /// tokens, independent of the context window: on CPU every prompt token costs prefill time.
-    pub max_prompt_tokens: Option<u32>,
     /// Let llama-server prefill also use efficiency cores (hybrid CPUs).
     pub prefill_e_cores: Option<bool>,
     /// OS `nice` priority applied to tool/build child processes (`-20..=19`).
@@ -615,12 +623,6 @@ pub struct RoleConfig {
 /// Least RAM (MiB) a config may ask to keep free.
 pub const MIN_FREE_RAM_MIB: u64 = 256;
 
-/// Most steps one run (or one delegated task) may take.
-pub const MAX_RUN_STEPS: u32 = 24;
-
-/// Default step cap for a delegated task.
-pub const DEFAULT_WORKER_STEPS: u32 = 8;
-
 /// Assistant role (`roles.assistant`): a second model next to main,
 /// as a thinker (main asks it) or a worker (main hands it tasks).
 #[derive(Debug, Clone, PartialEq)]
@@ -649,8 +651,8 @@ pub struct AssistantConfig {
     pub keep_on_error: bool,
     /// `thinker` (main asks it) or `worker` (main hands it tasks).
     pub works_as: WorksAs,
-    /// Step cap for one delegated task (`worker` only).
-    pub max_steps: u32,
+    /// Step cap for one delegated task (`worker` only; `None` = the run's own limit).
+    pub max_steps: Option<u32>,
 }
 
 impl AssistantConfig {
@@ -670,7 +672,7 @@ impl AssistantConfig {
             after: None,
             keep_on_error: false,
             works_as: WorksAs::Thinker,
-            max_steps: DEFAULT_WORKER_STEPS,
+            max_steps: None,
         }
     }
 }
@@ -698,6 +700,33 @@ pub struct RolesConfig {
     pub custom: BTreeMap<String, RoleConfig>,
 }
 
+/// When shell commands run in the OS sandbox (`tools.sandbox` in Lua).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxMode {
+    /// Sandbox when `bwrap` works here, otherwise run without one.
+    #[default]
+    Auto,
+    /// Refuse to run commands when they cannot be sandboxed.
+    Required,
+    /// Never sandbox.
+    Off,
+}
+
+/// Environment and sandbox limits for every command wisp runs in the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShellPolicy {
+    /// Secret-looking environment variables still passed to shell commands (e.g. `GITHUB_TOKEN`).
+    pub keep_env: Vec<String>,
+    /// When commands are sandboxed.
+    pub sandbox: SandboxMode,
+    /// Let sandboxed commands use the network.
+    pub sandbox_network: bool,
+    /// Paths outside the workspace sandboxed commands may write (absolute or `~/...`).
+    pub sandbox_write: Vec<String>,
+    /// More paths sandboxed commands cannot read (absolute or `~/...`).
+    pub sandbox_hide: Vec<String>,
+}
+
 /// Tool filtering and execution timeouts (configured via Lua `wisp.setup({ tools = ... })`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPolicyConfig {
@@ -715,8 +744,8 @@ pub struct ToolPolicyConfig {
     pub git_diff_context: u32,
     /// Let file tools reach paths outside the workspace (absolute paths, `..`, symlinks out).
     pub allow_outside_workspace: bool,
-    /// Secret-looking environment variables still passed to shell commands (e.g. `GITHUB_TOKEN`).
-    pub keep_env: Vec<String>,
+    /// What shell commands may see and touch.
+    pub shell: ShellPolicy,
     /// Command globs that run without asking (simple commands only: no `;`, `|`, `&`, `>`, ...).
     pub allow_commands: Vec<String>,
     /// Command globs that are always refused, even with auto-approve.
@@ -733,7 +762,7 @@ impl Default for ToolPolicyConfig {
             find_ignore: Vec::new(),
             git_diff_context: 3,
             allow_outside_workspace: false,
-            keep_env: Vec::new(),
+            shell: ShellPolicy::default(),
             allow_commands: Vec::new(),
             deny_commands: Vec::new(),
         }
@@ -779,8 +808,8 @@ pub struct PromptConfig {
     pub chat_template_kwargs: BTreeMap<String, serde_json::Value>,
     /// Default stop sequences passed to inference backends.
     pub stop: Vec<String>,
-    /// Project instruction file names tried per directory (`None` = `AGENTS.md` only;
-    /// empty = disabled).
+    /// Project instruction file names tried per directory (`None` or
+    /// empty = off).
     pub instruction_files: Option<Vec<String>>,
     /// Byte cap for project instructions in the system prompt (`None` = 32 KiB).
     pub instructions_max_bytes: Option<usize>,

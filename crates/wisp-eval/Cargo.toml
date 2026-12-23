@@ -1,0 +1,23 @@
+[package]
+name = "wisp-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Task-success evaluation of the wisp agent: runs coding tasks and grades them with hidden checks"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+wisp-config.workspace = true
+wisp-proto.workspace = true
+wisp-tools.workspace = true

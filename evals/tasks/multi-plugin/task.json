@@ -1,0 +1,5 @@
+{
+  "category": "multi_file",
+  "prompt": "Add a \"yaml-lite\" exporter next to the existing ones: one line `key: value` per entry, in the order given. Register it the same way as the others so that `export(\"yaml\", data)` works.",
+  "check": "python3 check_task.py"
+}

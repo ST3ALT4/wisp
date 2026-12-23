@@ -1,0 +1,5 @@
+{
+  "category": "bugfix",
+  "prompt": "`retry(fn, attempts=3)` calls the function too many times, and when all attempts fail it returns None instead of raising the last error. Fix both.",
+  "check": "python3 check_task.py"
+}

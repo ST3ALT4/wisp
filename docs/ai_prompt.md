@@ -20,7 +20,7 @@ After I answer, reply with only the complete `init.lua`, in one Lua code block. 
 - A model needs roughly its file size in RAM, plus 1-2 GiB for context. Keep it under `max_ram_pct` of the free RAM.
 - On a CPU, a smaller model is much faster. Prefer one that answers quickly as `main`.
 - Never write an API key in the file or ask me for one. Use `api_key_env` with the name of an environment variable.
-- Do not set `agent.auto_approve`, `sandbox` or `exec`; I decide those myself.
+- Do not set `agent.auto_approve`, `lua`, `tools.sandbox` or `exec`; I decide those myself.
 - Leave out anything that does not need changing. wisp computes threads and context from the hardware.
 
 ## Fields
@@ -31,12 +31,12 @@ After I answer, reply with only the complete `init.lua`, in one Lua code block. 
   - `{ kind = "ollama", url = "http://127.0.0.1:11434" }`
   - `{ kind = "llama_cpp", url = "http://HOST:8080" }`: a `llama-server` that is already running.
   - `{ kind = "openai", url = "https://HOST/v1", api_key_env = "NAME" }`: any OpenAI-compatible server.
-- `models.<key>`: optional tuning, `{ ctx, threads, preload }`. To declare a GGUF that is deeper than one level below a `dirs` folder, use `{ backend = "<name>", file = "<path>" }` with a backend `{ kind = "llama_cpp" }`.
+- `models.<key>`: optional tuning, `{ ctx, threads, preload, device }`. To declare a GGUF that is deeper than one level below a `dirs` folder, use `{ backend = "<name>", file = "<path>" }` with a backend `{ kind = "llama_cpp" }`.
 - `roles.main`: the model that does the work. Name it by its lowercase file name without `.gguf`, by a unique part of that name, by `"<backend>/<model>"` for a server, or by a `models` key.
 - `roles.assistant`: optional second model, `{ model, works_as, when, after }`. `works_as = "thinker"` is a bigger model that `main` asks for advice, with `when = { "ask", "stuck" }`. `works_as = "worker"` is a smaller model that `main` gives tasks to, with `when = { "ask" }`. `when` is required. `after = "unload"` frees its RAM after each use; `"keep"` keeps it loaded.
 - `tools`: `{ find_ignore, allow_commands, deny_commands }`, each a list of strings. Commands matching `allow_commands` run without asking, so list only harmless ones.
 - `prompt`: `{ instruction_files = { "AGENTS.md" } }` reads project instructions.
-- `agent`: `{ max_steps }`, from 1 to 24.
+- `agent`: `{ max_steps }` stops a run after that many steps. Without it there is no limit.
 
 ## Examples
 

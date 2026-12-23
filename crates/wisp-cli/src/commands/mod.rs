@@ -72,7 +72,6 @@ pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<
             exec,
             harness,
             ide_socket,
-            auto_approve,
             max_steps,
             continue_session,
             compact,
@@ -85,7 +84,6 @@ pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<
                 exec,
                 harness,
                 ide_socket,
-                auto_approve,
                 max_steps,
                 continue_session,
                 compact,
@@ -109,7 +107,6 @@ pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<
         }
         Commands::Trust { path } => trust::cmd_trust(&path, out),
         Commands::Chat {
-            auto_approve,
             max_steps,
             no_daemon,
             continue_session,
@@ -117,7 +114,6 @@ pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<
         } => chat::cmd_chat(
             &config,
             chat::ChatArgs {
-                auto_approve,
                 max_steps,
                 no_daemon,
                 continue_session,

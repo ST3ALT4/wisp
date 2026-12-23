@@ -77,33 +77,16 @@ pub struct ModelProfile {
     /// This is what a request can actually use, whatever the host could fit.
     #[serde(default)]
     pub served_ctx: Option<u32>,
+    /// Memory (MiB) that 1024 tokens of context take, if the model file tells.
+    #[serde(default)]
+    pub ctx_mib_per_1k: Option<f32>,
+    /// A context the backend already runs this model with, so it fits.
+    #[serde(default)]
+    pub fits_ctx: Option<u32>,
     /// Coarse capability bucket used for prompt and tool budgeting.
     pub class: ModelClass,
     /// Whether the model template advertises native tool calling.
     pub supports_tools: bool,
-}
-
-/// Token budget split enforced by the context packer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenBudget {
-    /// Fixed prefix budget for system prompt and tool schemas.
-    pub system: u32,
-    /// Structural `tree-sitter` repository outline budget.
-    pub repo_map: u32,
-    /// Focused AST subtree and source span budget.
-    pub target_ast: u32,
-    /// LSP / compiler diagnostics and diff context budget.
-    pub diagnostics: u32,
-    /// Rolling turn history budget.
-    pub history: u32,
-}
-
-impl TokenBudget {
-    /// Total active prompt token ceiling across all sections.
-    #[must_use]
-    pub const fn total(&self) -> u32 {
-        self.system + self.repo_map + self.target_ast + self.diagnostics + self.history
-    }
 }
 
 /// Hardware- and model-adaptive execution profile computed by `wisp`.
@@ -122,8 +105,6 @@ pub struct AdaptiveProfile {
     pub max_tools_exposed: usize,
     /// Build-vs-inference concurrency gate.
     pub concurrency_gate: ConcurrencyGate,
-    /// Active prompt section token budget.
-    pub token_budget: TokenBudget,
     /// Model the governor sized the profile for (smallest that fits, or the configured one).
     pub selected_model: Option<String>,
     /// Human-readable rationale lines surfaced by `wisp doctor`.

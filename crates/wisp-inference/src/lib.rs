@@ -3,11 +3,13 @@
 pub mod child_manager;
 pub mod error;
 mod factory;
+mod leftovers;
 pub mod llamacpp;
 pub mod local_http;
 pub mod ollama;
 pub mod openai;
 pub mod openai_sse;
+mod repeats;
 pub mod sampling;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -23,6 +25,9 @@ use wisp_proto::{
 
 pub use error::InferenceError;
 pub use factory::{build_provider, build_provider_for_backend};
+pub use leftovers::stop_leftover_servers;
+pub use repeats::REPEAT_NOTICE;
+use repeats::Repeats;
 
 /// Maximum buffered line length allowed while parsing streaming HTTP responses (1 MiB).
 pub const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
@@ -177,6 +182,8 @@ pub enum StreamEvent {
     },
     /// Complete assembled tool calls emitted when generation finishes tool-calling.
     ToolCallsReady(Vec<ToolCall>),
+    /// The answer stopped at the context or output token limit, not at its end.
+    CutOff,
     /// Terminal completion telemetry emitted once generation ends.
     Done(InferenceStats),
 }
@@ -192,6 +199,29 @@ pub struct CollectedTurn {
     pub tool_calls: Vec<ToolCall>,
     /// Completion telemetry if reported by the backend.
     pub stats: Option<InferenceStats>,
+    /// The model kept repeating itself, so the answer was stopped. The repeated copies are not in
+    /// `text` or `reasoning`, and there are no tool calls and no telemetry.
+    pub stuck: bool,
+    /// The answer hit the context or output token limit. A tool call may be only half there, so
+    /// `tool_calls` is empty.
+    pub cut_off: bool,
+}
+
+/// What a reader without notices is told about an answer that hit a token limit.
+const CUT_OFF_NOTE: &str = "the answer was cut off at the context or output token limit";
+
+impl CollectedTurn {
+    /// The trimmed answer, saying so when it was stopped: for readers that see no notices.
+    #[must_use]
+    pub fn answer(&self) -> String {
+        let text = self.text.trim();
+        let note = match (self.stuck, self.cut_off) {
+            (true, _) => REPEAT_NOTICE,
+            (_, true) => CUT_OFF_NOTE,
+            _ => return text.to_string(),
+        };
+        format!("{text}\n({note})").trim_start().to_string()
+    }
 }
 
 /// Incremental text chunk forwarded to callers by [`collect_stream_events`].
@@ -216,8 +246,12 @@ impl CollectedDelta {
 }
 
 /// Drain an inference stream, invoking a callback for deltas while assembling [`CollectedTurn`].
+///
+/// With `stop_repeats` it ends the stream, and so the generation, when the model is stuck
+/// repeating itself (see [`CollectedTurn::stuck`]).
 pub async fn collect_stream_events<F, E>(
     mut rx: mpsc::Receiver<Result<StreamEvent, InferenceError>>,
+    stop_repeats: bool,
     mut on_delta: F,
 ) -> Result<CollectedTurn, E>
 where
@@ -225,24 +259,54 @@ where
     E: From<InferenceError>,
 {
     let mut out = CollectedTurn::default();
+    let (mut in_reasoning, mut in_text) = (Repeats::in_text(), Repeats::in_text());
+    let (mut in_call, mut call) = (Repeats::in_arguments(), 0);
     while let Some(item) = rx.recv().await {
         match item? {
             StreamEvent::ReasoningDelta(r) => {
                 out.reasoning.push_str(&r);
+                let found = stop_repeats.then(|| in_reasoning.push(&r)).flatten();
                 on_delta(CollectedDelta::Reasoning(r))?;
+                if let Some(found) = found {
+                    found.cut(&mut out.reasoning);
+                    out.stuck = true;
+                    break;
+                }
             }
             StreamEvent::Delta(t) => {
                 out.text.push_str(&t);
+                let found = stop_repeats.then(|| in_text.push(&t)).flatten();
                 on_delta(CollectedDelta::Token(t))?;
+                if let Some(found) = found {
+                    found.cut(&mut out.text);
+                    out.stuck = true;
+                    break;
+                }
             }
-            StreamEvent::ToolCallDelta { .. } => {}
+            StreamEvent::ToolCallDelta {
+                index,
+                arguments_delta,
+                ..
+            } => {
+                if index != call {
+                    (in_call, call) = (Repeats::in_arguments(), index);
+                }
+                if stop_repeats && in_call.push(&arguments_delta).is_some() {
+                    out.stuck = true;
+                    break;
+                }
+            }
             StreamEvent::ToolCallsReady(calls) => {
                 out.tool_calls = calls;
             }
+            StreamEvent::CutOff => out.cut_off = true,
             StreamEvent::Done(stats) => {
                 out.stats = Some(stats);
             }
         }
+    }
+    if out.cut_off {
+        out.tool_calls.clear();
     }
     Ok(out)
 }
@@ -339,17 +403,24 @@ pub fn parse_param_billions(raw: &str) -> Option<f32> {
     None
 }
 
-/// Estimate parameter count in billions from a model name tag or fallback weight size in bytes.
+/// Parameter count in billions from a model name, else from the size of its weights. `None` when
+/// neither tells, as with most cloud models.
 #[must_use]
-pub fn estimate_params_billions(name: &str, size_bytes: u64) -> f32 {
-    for part in name.split(&[':', '-', '_', '/'][..]) {
-        if let Some(b) = parse_param_billions(part) {
-            return b;
-        }
-    }
+pub fn estimate_params_billions(name: &str, size_bytes: u64) -> Option<f32> {
+    let named = name
+        .split(&[':', '-', '_', '/'][..])
+        .find_map(parse_param_billions);
     // Q4 weights occupy roughly ~650-750 MiB per billion parameters.
-    let size_mib = (size_bytes / (1024 * 1024)).max(256) as f32;
-    (size_mib / 700.0).max(0.5)
+    named.or_else(|| {
+        let size_mib = (size_bytes > 0).then(|| (size_bytes / (1024 * 1024)).max(256) as f32)?;
+        Some((size_mib / 700.0).max(0.5))
+    })
+}
+
+/// Size class of a model. One of unknown size is taken for a capable one: small local models are
+/// recognized by their file, so it is most likely in the cloud.
+fn class_of(params: Option<f32>) -> ModelClass {
+    params.map_or(ModelClass::Large, ModelClass::from_params_billions)
 }
 
 /// Scan complete `\n`-terminated UTF-8 lines in-place without allocating per-line buffers,
@@ -409,6 +480,8 @@ pub struct MockTurn {
     pub prompt_tokens: u32,
     /// Reported cached prefix token count.
     pub cache_hit_tokens: Option<u32>,
+    /// The answer ends at a token limit.
+    pub cut_off: bool,
     /// When set, the request fails with this inference error instead of streaming.
     pub error: Option<String>,
 }
@@ -421,6 +494,7 @@ impl Default for MockTurn {
             tool_calls: Vec::new(),
             prompt_tokens: 64,
             cache_hit_tokens: Some(48),
+            cut_off: false,
             error: None,
         }
     }
@@ -473,6 +547,8 @@ impl MockProvider {
                 size_mib: 480,
                 max_ctx_trained: Some(32768),
                 served_ctx: None,
+                ctx_mib_per_1k: None,
+                fits_ctx: None,
                 class: ModelClass::Micro,
                 supports_tools: true,
             },
@@ -484,6 +560,8 @@ impl MockProvider {
                 size_mib: 3200,
                 max_ctx_trained: Some(32768),
                 served_ctx: None,
+                ctx_mib_per_1k: None,
+                fits_ctx: None,
                 class: ModelClass::Small,
                 supports_tools: true,
             },
@@ -591,6 +669,9 @@ impl InferenceProvider for MockProvider {
                     return;
                 }
             }
+            if turn.cut_off {
+                let _ = tx.send(Ok(StreamEvent::CutOff)).await;
+            }
             let stats = InferenceStats {
                 model,
                 backend: BackendKind::Mock,
@@ -619,8 +700,13 @@ mod tests {
         assert_eq!(parse_param_billions("500M"), Some(0.5));
         assert_eq!(parse_param_billions("unknown"), None);
 
-        assert!((estimate_params_billions("qwen3.5:4b-q4_K_M", 0) - 4.0).abs() < 0.01);
-        assert!((estimate_params_billions("custom-model", 1_400 * 1024 * 1024) - 2.0).abs() < 0.01);
+        assert_eq!(estimate_params_billions("qwen3.5:4b-q4_K_M", 0), Some(4.0));
+        let by_size = estimate_params_billions("custom-model", 1_400 * 1024 * 1024);
+        assert_eq!(by_size, Some(2.0));
+        for name in ["gpt-5", "claude-sonnet-5-6", "deepseek-chat"] {
+            assert_eq!(estimate_params_billions(name, 0), None);
+            assert_eq!(class_of(None), ModelClass::Large);
+        }
     }
 
     #[test]

@@ -8,14 +8,17 @@ use wisp_proto::HostCapabilities;
 
 use wisp_config::WispConfig;
 
-pub use governor::compute_adaptive_profile;
+pub use governor::{
+    DEFAULT_MAX_CTX, assumed_context_notice, bounded_context, compute_adaptive_profile,
+    context_ceiling, context_steps, model_ram_budget_mib,
+};
 pub use memory::{
     PressureLatch, PressureLevel, PressurePolicy, classify_pressure, fast_available_ram_mib,
     parse_memlock_soft_bytes, parse_proc_meminfo_snapshot, parse_psi_some_avg10,
     probe_memlock_soft_bytes, probe_memory_psi, probe_memory_snapshot,
 };
 pub use topology::{
-    build_pinned_command, build_pinned_command_with_nice, current_cpu_affinity_matches,
+    build_pinned_command, build_pinned_command_with_nice, can_pin, current_cpu_affinity_matches,
     parse_cpus_allowed_list, resolve_harness_cpus,
 };
 
@@ -39,7 +42,11 @@ pub fn collect_lua_sys_info() -> wisp_lua::LuaSysInfo {
         physical_cores: topo.physical_cores,
         preferred_cores,
         logical_cpus: topo.logical_cpus,
-        total_ram_mib: mem.total_mib.max(topo.total_ram_mib),
+        total_ram_mib: if mem.total_mib > 0 {
+            mem.total_mib
+        } else {
+            topo.total_ram_mib
+        },
         available_ram_mib: mem.available_mib,
         swap_used_mib: mem.swap_used_mib,
         load_avg_1m: fast_load_avg_1m(),
@@ -61,10 +68,10 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
     } else {
         count_preferred_cores(&topo.cpu_samples)
     };
-    let os_reserved = config.effective_os_reserved_cores(preferred_raw);
+    let os_reserved = config.effective_reserve_cores(preferred_raw);
     let reserve_side = config.has_side_models();
 
-    let (preferred_inference_cores, compute_cpu_ids, side_cpu_ids, harness_cpu_ids, os_cpu_ids) =
+    let (preferred_inference_cores, mut compute_cpu_ids, side_cpu_ids, harness_cpu_ids, os_cpu_ids) =
         if topo.cpu_samples.is_empty() {
             partition_uniform_fallback(
                 topo.logical_cpus,
@@ -75,6 +82,11 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
         } else {
             partition_cpu_samples(&topo.cpu_samples, os_reserved, reserve_side)
         };
+
+    if let Some(max) = topo.max_threads {
+        // More threads than the container's CPU time would only be stopped in turns.
+        compute_cpu_ids.truncate(max);
+    }
 
     HostCapabilities {
         os: topo.os.clone(),
@@ -87,7 +99,11 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
         harness_cpu_ids,
         os_cpu_ids,
         efficiency_cpu_ids: efficiency_cpu_ids(&topo.cpu_samples),
-        total_ram_mib: mem.total_mib.max(topo.total_ram_mib),
+        total_ram_mib: if mem.total_mib > 0 {
+            mem.total_mib
+        } else {
+            topo.total_ram_mib
+        },
         available_ram_mib: mem.available_mib,
         load_avg_1m,
         simd_features: topo.simd_features.clone(),
@@ -112,6 +128,8 @@ mod tests {
             size_mib,
             max_ctx_trained: Some(32768),
             served_ctx: None,
+            ctx_mib_per_1k: None,
+            fits_ctx: None,
             class: ModelClass::from_params_billions(params_b),
             supports_tools: true,
         }
@@ -148,7 +166,7 @@ mod tests {
 
         assert_eq!(profile.selected_model.as_deref(), Some("tiny:1.5b"));
         assert_eq!(profile.concurrency_gate, ConcurrencyGate::MutualExclusion);
-        assert!(profile.max_num_ctx <= 2048);
+        assert_eq!(profile.max_num_ctx, 4096);
         assert_eq!(profile.max_tools_exposed, 4);
     }
 
@@ -167,8 +185,8 @@ mod tests {
         cfg.modes.insert(
             "max".to_string(),
             wisp_config::ModeSpec {
-                os_reserved_cores: Some(0),
-                min_avail_ram_mib: Some(1024),
+                reserve_cores: Some(0),
+                keep_free_ram_mib: Some(1024),
                 max_ram_pct: Some(80),
                 max_threads: Some(16),
                 min_ctx: Some(16384),
@@ -183,13 +201,69 @@ mod tests {
 
         assert_eq!(profile.selected_model.as_deref(), Some("coder:14b"));
         assert_eq!(profile.concurrency_gate, ConcurrencyGate::ParallelBudgeted);
-        assert_eq!(profile.max_num_ctx, 16384);
+        assert_eq!(profile.max_num_ctx, 32768, "not less for a smaller model");
         assert_eq!(profile.max_tools_exposed, 8);
+
+        cfg.tools.max_tools = Some(6);
+        let profile = compute_adaptive_profile(&h, &models, &cfg, None);
+        assert_eq!(profile.max_tools_exposed, 6, "tools.max_tools wins");
     }
 
     #[test]
-    fn big_context_keeps_the_prompt_budget_and_follows_the_running_server() {
-        // A 35B-A3B on a 6-core, 31 GiB box in `max` with a CPU prompt cap.
+    fn a_cloud_model_is_not_limited_by_this_machine() {
+        // A small laptop in a mode that keeps local contexts short.
+        let h = host(4, 4, 3000, 0.5);
+        let mut cfg = WispConfig {
+            mode: Some("eco".to_string()),
+            ..Default::default()
+        };
+        let eco = wisp_config::ModeSpec {
+            max_ctx: Some(4096),
+            ..Default::default()
+        };
+        cfg.modes.insert("eco".to_string(), eco);
+        let mut m = sample_model("gpt-5", 0.0, 0);
+        m.backend = BackendKind::OpenAi;
+        m.class = ModelClass::Large;
+        m.max_ctx_trained = None;
+        let ctx = |m: &ModelProfile, cfg: &WispConfig| {
+            let profile = compute_adaptive_profile(&h, std::slice::from_ref(m), cfg, None);
+            let said = assumed_context_notice(std::slice::from_ref(m), cfg, "gpt-5").is_some();
+            (profile.max_num_ctx, profile.max_tools_exposed, said)
+        };
+        assert_eq!(ctx(&m, &cfg), (32768, 12, true));
+        cfg.models.num_ctx = Some(200_000);
+        assert_eq!(ctx(&m, &cfg), (200_000, 12, false));
+        cfg.models.num_ctx = None;
+        m.served_ctx = Some(400_000);
+        assert_eq!(ctx(&m, &cfg), (400_000, 12, false));
+    }
+
+    #[test]
+    fn a_model_gets_the_context_its_memory_cost_allows() {
+        let mut m = sample_model("m:7b", 7.0, 4000);
+        m.ctx_mib_per_1k = Some(128.0);
+        m.max_ctx_trained = Some(262_144);
+        let ctx = |m: &ModelProfile, free: u64| {
+            let h = host(8, 8, free, 0.2);
+            compute_adaptive_profile(&h, std::slice::from_ref(m), &WispConfig::default(), None)
+                .max_num_ctx
+        };
+        assert_eq!(ctx(&m, 40_000), 32768);
+        assert_eq!(ctx(&m, 10_000), 16384);
+        assert_eq!(ctx(&m, 6000), 4096);
+        // Ollama has it loaded, so its memory is already taken.
+        m.fits_ctx = Some(16384);
+        assert_eq!(ctx(&m, 6000), 16384);
+        // The steps go down evenly and end.
+        let steps: Vec<u32> = context_steps(40_000).collect();
+        let expected = [40_000, 32768, 24576, 16384, 12288, 8192, 6144, 4096];
+        assert_eq!(steps, expected);
+    }
+
+    #[test]
+    fn context_follows_the_running_server() {
+        // A 35B-A3B on a 6-core, 31 GiB box in `max`.
         let mut cfg = WispConfig {
             mode: Some("max".to_string()),
             ..Default::default()
@@ -199,7 +273,6 @@ mod tests {
             wisp_config::ModeSpec {
                 max_ram_pct: Some(80),
                 min_ctx: Some(16384),
-                max_prompt_tokens: Some(3072),
                 ..Default::default()
             },
         );
@@ -208,19 +281,22 @@ mod tests {
 
         // Before the server runs (launch sizing): plenty of RAM free.
         let launch = compute_adaptive_profile(&host(6, 6, 29_800, 0.2), &[m.clone()], &cfg, None);
-        assert_eq!(launch.max_num_ctx, 16384);
-        assert!(
-            launch.token_budget.total() <= 3072,
-            "{:?}",
-            launch.token_budget
-        );
+        assert_eq!(launch.max_num_ctx, 32768);
 
         // Once it runs, the weights are resident and little RAM is left; the server's own
-        // context still holds, and so does the prompt budget (same prefix, same KV cache).
+        // context still holds.
         m.served_ctx = Some(16384);
-        let running = compute_adaptive_profile(&host(6, 6, 6_300, 0.2), &[m], &cfg, None);
+        let running = compute_adaptive_profile(&host(6, 6, 6_300, 0.2), &[m.clone()], &cfg, None);
         assert_eq!(running.max_num_ctx, 16384);
-        assert_eq!(running.token_budget, launch.token_budget);
+        cfg.models.num_ctx = Some(200_000);
+        let more = compute_adaptive_profile(&host(6, 6, 6_300, 0.2), &[m.clone()], &cfg, None);
+        assert_eq!(
+            more.max_num_ctx, 16384,
+            "a server cannot use more than it has"
+        );
+        cfg.models.num_ctx = Some(8192);
+        let less = compute_adaptive_profile(&host(6, 6, 6_300, 0.2), &[m], &cfg, None);
+        assert_eq!(less.max_num_ctx, 8192);
     }
 
     #[test]
@@ -314,6 +390,43 @@ mod tests {
         assert_eq!(pref, 6);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_cpu_limits_are_read_from_every_level() -> Result<(), std::io::Error> {
+        use super::topology::CpuLimits;
+        let dir = tempfile::TempDir::new()?;
+        let (own, root) = (dir.path().join("self"), dir.path().join("cgroup"));
+        std::fs::create_dir_all(root.join("a/b"))?;
+        std::fs::write(&own, "0::/a/b\n")?;
+        assert_eq!(CpuLimits::read(&own, &root), CpuLimits::default());
+        std::fs::write(root.join("a/b/cpu.max"), "max 100000\n")?;
+        std::fs::write(root.join("a/cpu.max"), "250000 100000\n")?;
+        std::fs::write(root.join("cpuset.cpus.effective"), "0-3,8\n")?;
+        let limits = CpuLimits::read(&own, &root);
+        assert_eq!(limits.cpus, Some(vec![0, 1, 2, 3, 8]));
+        assert_eq!(limits.threads, Some(3));
+
+        // cgroup v1, seen from inside a container: the path does not exist there.
+        for (name, file, text) in [
+            ("cpuset", "cpuset.effective_cpus", "4-5"),
+            ("cpu,cpuacct", "cpu.cfs_quota_us", "200000"),
+            ("cpu,cpuacct", "cpu.cfs_period_us", "100000"),
+        ] {
+            std::fs::create_dir_all(root.join(name))?;
+            std::fs::write(root.join(name).join(file), text)?;
+        }
+        std::fs::write(&own, "5:cpuset:/docker/x\n4:cpu,cpuacct:/docker/x\n")?;
+        let limits = CpuLimits::read(&own, &root);
+        assert_eq!((limits.cpus, limits.threads), (Some(vec![4, 5]), Some(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn pinning_is_only_claimed_where_it_works() {
+        assert!(!super::can_pin(&[]));
+        assert!(!super::can_pin(&[100_000]));
+    }
+
     #[test]
     fn parses_full_proc_meminfo_snapshot_and_cpus_allowed_list() {
         let meminfo = "MemTotal:       32645120 kB\nMemFree:         2048000 kB\nMemAvailable:   11796480 kB\nCached:          8192000 kB\nSwapTotal:       4194304 kB\nSwapFree:        3670016 kB\n";
@@ -336,13 +449,12 @@ mod tests {
             "gaming".to_string(),
             wisp_config::ModeSpec {
                 description: Some("Gaming mode".to_string()),
-                os_reserved_cores: Some(4),
-                min_avail_ram_mib: Some(6144),
+                reserve_cores: Some(4),
+                keep_free_ram_mib: Some(6144),
                 max_ram_pct: Some(50),
                 max_threads: Some(2),
-                max_ctx_cap: Some(2048),
+                max_ctx: Some(2048),
                 min_ctx: None,
-                max_prompt_tokens: None,
                 prefill_e_cores: None,
                 nice_level: Some(15),
                 daemon_worker_threads: Some(1),
@@ -350,8 +462,8 @@ mod tests {
             },
         );
         assert_eq!(cfg.active_mode_name(), "gaming");
-        assert_eq!(cfg.effective_os_reserved_cores(8), 4);
-        assert_eq!(cfg.effective_min_avail_ram_mib(16384), 6144);
+        assert_eq!(cfg.effective_reserve_cores(8), 4);
+        assert_eq!(cfg.effective_keep_free_ram_mib(16384), 6144);
         assert_eq!(cfg.effective_nice_level(), Some(15));
         assert_eq!(cfg.daemon_worker_threads(), 1);
 

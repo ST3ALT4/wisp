@@ -20,9 +20,21 @@ Rust provides the mechanisms (providers, KV slots, CPU placement, on-demand serv
 - Project files in `.wisp/` (`init.lua`, `plugin/`, `lua/`) load only after `wisp trust <file>`, and run from the exact bytes that were hashed.
 - Open the folder in an editor with `lua-language-server` for completion and hover docs on every `wisp.*` call and config field.
 
+## Style
+
+The API follows a few rules, so you can guess the rest:
+
+- One name per idea, with the unit at the end: `keep_warm_secs`, `max_ram_pct`, `keep_free_ram_mib`.
+- A plain string is short for a table: `main = "coder"` is `main = { model = "coder" }`. Both forms merge when several files set the same thing.
+- Related options share a table: `tools.sandbox = { mode, network, write, hide }`.
+- `wisp.register_*(name, spec)`: the name first, then a table.
+- Hooks are named `on_*` and return a table or nothing. A decision is `{ action = "deny", reason = "..." }`.
+- A misspelled setting is an error. An old name is an error that tells you the new one.
+- `init.lua` holds settings; hooks, tools and modes go in `plugin/`.
+
 ## Sandbox
 
-Scripts run without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile` or `os.execute`; `os.time`, `os.clock`, `os.date`, `os.difftime` and `os.getenv` remain, and `require` loads your `lua/` modules. Files, shells, models and the network are reached through the `wisp.*` SDK, gated by `sandbox.capabilities` (`wisp.http.get` needs `"net"`, off by default). Memory and instruction-count limits stop runaway scripts, and a failing hook is reported without stopping the agent. `print` goes to stderr.
+Scripts run without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile` or `os.execute`; `os.time`, `os.clock`, `os.date`, `os.difftime` and `os.getenv` remain, and `require` loads your `lua/` modules. Files, shells, models and the network are reached through the `wisp.*` SDK, gated by `lua.capabilities` (`wisp.http.get` needs `"net"`, off by default). Memory and instruction-count limits stop runaway scripts, and a failing hook is reported without stopping the agent. `print` goes to stderr.
 
 ---
 
@@ -36,16 +48,16 @@ wisp.register_mode("gaming", function(sys)
   local reserve = math.max(2, math.floor(sys.physical_cores / 2))
   return {
     description = "Leave half the cores to a game",
-    os_reserved_cores = reserve,
-    min_avail_ram_mib = math.max(4096, math.floor(sys.total_ram_mib / 4)),
+    reserve_cores = reserve,
+    keep_free_ram_mib = math.max(4096, math.floor(sys.total_ram_mib / 4)),
     max_ram_pct = 50,
-    max_ctx_cap = 4096,
+    max_ctx = 4096,
     nice_level = 15,
   }
 end)
 ```
 
-Fields: `description`, `os_reserved_cores`, `min_avail_ram_mib`, `max_ram_pct`, `max_threads`, `max_ctx_cap`, `min_ctx`, `max_prompt_tokens` (prompt cap in tokens, independent of the context window), `prefill_e_cores`, `nice_level`, `daemon_worker_threads`, `concurrency_gate` (`"mutual_exclusion"`, `"throttled_concurrent"`, `"parallel_budgeted"`). See `plugin/profiles.lua` for the three default modes.
+Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max_threads`, `max_ctx`, `min_ctx`, `prefill_e_cores`, `nice_level`, `daemon_worker_threads`, `concurrency_gate` (`"mutual_exclusion"`, `"throttled_concurrent"`, `"parallel_budgeted"`). See `plugin/profiles.lua` for the three default modes.
 
 ---
 
@@ -56,7 +68,8 @@ Fields: `description`, `os_reserved_cores`, `min_avail_ram_mib`, `max_ram_pct`, 
 | Hook | Receives | Return to change behaviour |
 | :--- | :--- | :--- |
 | `on_route` | `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, filetype, … }` before each turn | `{ role, model, reasoning_effort, sampling, after, keep_warm_secs }` |
-| `on_approval` | `{ kind = "edit"\|"shell", summary, detail }` before you are asked | `"allow"`, `"deny"`, `{ action = "deny", reason }`, or `nil` to ask |
+| `on_approval` | `{ kind = "edit"\|"shell", summary, detail }` before you are asked | `{ action = "allow" }`, `{ action = "deny", reason }`, or `nil` to ask |
+| `on_tool_call` | `{ id, name, arguments }` before each tool call | `{ action = "deny", reason }`, `{ action = "modify", arguments }`, or `nil` to go on to the approval |
 | `on_response` | `{ text, tool_calls, native_tool_calls, role, step }` after each model turn | `{ tool_calls = {...} }` and/or `{ text = "..." }` |
 | `on_verify_fail` | `{ diagnostics, failures, fail_streak }` | `{ consult = true, question }` to ask the thinker now, `{ consult = false }` to skip |
 | `on_assistant` | `{ works_as, trigger, model, question, advice }` | `{ advice = "..." }` |
@@ -65,15 +78,15 @@ Fields: `description`, `os_reserved_cores`, `min_avail_ram_mib`, `max_ram_pct`, 
 | `on_child_done` | `{ child_id, model, duration_ms, after, keep_warm_secs?, output }` | `{ after = "unload"\|"keep_warm"\|"keep", keep_warm_secs }` |
 | `on_session_end` | `{ session_id, steps, stats, profile }` | — |
 
-Also: `on_session_start`, `pre_prompt`, `on_context_pack`, `pre_tool_call`, `post_edit`, `on_verify`. `on_approval` cannot call the SDK and is not consulted inside custom harnesses. It also runs with `--auto-approve`, where a denial still counts.
+Also: `on_session_start`, `on_prompt`, `on_context_pack`, `on_edit`, `on_verify`. `on_approval` cannot call the SDK and is not consulted inside custom harnesses. It also runs with `agent.auto_approve`, where a denial still counts. An "allow" for an edit inside `.git` still asks the user.
 
-Several hooks on one event run in order: each sees the event with earlier answers merged in, and a denial or a non-table answer ends the chain. A hook that fails is reported and skipped, except `pre_tool_call` and `on_approval`: there the action is refused.
+Several hooks on one event run in order: each sees the event with earlier answers merged in, and a denial ends the chain. A hook returns a table or nothing; an unknown key in it is reported. A hook that fails is reported and skipped, except `on_tool_call` and `on_approval`: there the action is refused, also when the answer is unclear.
 
 `on_response` can turn tool calls written as text into real ones for models without native tool support; [`examples/text_tools.lua`](examples/text_tools.lua) does this for `<tool_call>{...}</tool_call>` blocks.
 
 ```lua
 wisp.on("on_approval", function(ev)
-  if ev.kind == "edit" and ev.summary:match("%.md ") then return "allow" end
+  if ev.kind == "edit" and ev.summary:match("%.md ") then return { action = "allow" } end
   if ev.kind == "shell" and ev.detail:match("sudo") then
     return { action = "deny", reason = "no sudo" }
   end
@@ -107,8 +120,8 @@ A role on main's server shares main's single KV slot and would evict its cached 
 
 ## Custom roles, tools and harnesses
 
-- **`wisp.register_role(name, spec)`**: same fields as `roles.<name>` in `wisp.setup`. `main` and `assistant` are reserved.
-- **`wisp.register_tool({ name, description, parameters, capability, execute = function(args, ctx) ... end })`**: `parameters` is a JSON Schema; `execute` returns `{ output = "..." }`.
+- **`wisp.register_role(name, spec)`**: same as `roles.<name>` in `wisp.setup`: a model or a table. `main` and `assistant` are reserved.
+- **`wisp.register_tool(name, { description, parameters, capability, execute = function(args, ctx) ... end })`**: `parameters` is a JSON Schema; `execute` returns `{ output = "..." }`.
 - **`wisp.register_harness(name, { run = fn })`**: replaces the whole agent loop for `wisp run --harness <name>`. It drives the Host SDK: `wisp.infer`, `wisp.tool(name, args)` (built-in tools, with the same confinement, approvals and undo journal), `wisp.child.*`, `wisp.models.*`, `wisp.verify.run`, `wisp.http.get`, `wisp.config.get`, `wisp.context.*`, `wisp.sys.*`, `wisp.ide.*`, `wisp.notify`. A harness also replaces verify, compaction, routing and the assistant, so prefer a hook when you only need to change one step.
 
 ---

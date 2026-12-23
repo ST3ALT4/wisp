@@ -8,18 +8,21 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use wisp_lua::runtime::LuaWorker;
-use wisp_proto::{BackendKind, DaemonStatus, DoctorReport, ModelProfile, PROTOCOL_VERSION};
+use wisp_proto::{
+    BackendKind, DaemonStatus, DoctorReport, ModelPlacement, ModelProfile, PROTOCOL_VERSION,
+};
 
 use crate::build_provider;
 use crate::child_manager::{ASSISTANT_CHILD_ID, ChildLifecycleManager};
 use crate::config::WispConfig;
 use crate::error::CoreError;
+use crate::gates::InferenceGates;
 use crate::inference::InferenceProvider;
 use crate::inference::llamacpp::{
-    ManagedServer, backend_healthy, mlock_limit_warning, server_log_path_for, start_managed_server,
+    ManagedServer, backend_healthy, describe_placement, mlock_limit_warning, server_log_path_for,
+    start_managed_server,
 };
 use crate::lua_bridge::{apply_lua_state, build_lua_runtime_config};
-use crate::routing::InferenceGates;
 use crate::store::EventStore;
 use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config};
 
@@ -495,7 +498,16 @@ impl DaemonRuntime {
             };
         let profile = compute_adaptive_profile(&host, &models, &cfg, None);
         let provider = self.primary_provider().await;
+        // This runs `llama-server --list-devices`.
+        let asked = cfg.clone();
+        let (placements, ram_warnings) = tokio::task::spawn_blocking(move || placements(&asked))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("cannot tell where the models run: {e}");
+                Default::default()
+            });
         DoctorReport {
+            placements,
             host,
             backend: provider.kind(),
             backend_url: provider.base_url().to_string(),
@@ -511,6 +523,8 @@ impl DaemonRuntime {
                 crate::sysprobe::probe_memlock_soft_bytes(),
             )
             .into_iter()
+            .chain(ram_warnings)
+            .chain(crate::tools::sandbox_warning(&cfg.tools.shell))
             .collect(),
         }
     }
@@ -585,6 +599,35 @@ impl DaemonRuntime {
             Err(err) => tracing::warn!(error = %err, "cannot auto-start model server"),
         }
     }
+}
+
+/// Where each model a role uses runs, main's first, and which need more RAM than there is. Only
+/// for servers wisp starts.
+fn placements(cfg: &WispConfig) -> (Vec<ModelPlacement>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let main = (cfg.role_keys.main.as_deref(), &cfg.backend);
+    let assistant = cfg
+        .assistant
+        .iter()
+        .map(|a| (Some(a.model_key.as_str()), &a.backend));
+    let roles = cfg.roles.custom.values();
+    let roles = roles.filter_map(|r| Some((r.model_key.as_deref(), r.backend.as_ref()?)));
+    let mut seen = std::collections::BTreeSet::new();
+    let placements = std::iter::once(main)
+        .chain(assistant)
+        .chain(roles)
+        .filter(|(_, ep)| wisp_managed(ep) && seen.insert(ep.effective_url()))
+        .map(|(key, ep)| {
+            let (runs_on, running, warning) = describe_placement(cfg, ep);
+            warnings.extend(warning);
+            ModelPlacement {
+                model: key.unwrap_or("main").to_string(),
+                runs_on,
+                running,
+            }
+        })
+        .collect();
+    (placements, warnings)
 }
 
 /// Measure current process resident set size (MiB) portably.

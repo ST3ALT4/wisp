@@ -167,8 +167,8 @@ pub struct LuaSpeculativeSpec {
     /// Draft model thread count (`-td`).
     pub threads: Option<usize>,
     /// Where the draft model runs: `"auto"` (default: a detected GPU it fits on, else the CPU),
-    /// `"off"` (always the CPU), or a device id from `llama-server --list-devices` (`"Vulkan0"`).
-    pub gpu: Option<String>,
+    /// `"cpu"`, or a device id from `llama-server --list-devices` (`"Vulkan0"`).
+    pub device: Option<String>,
 }
 
 /// What to load (`wisp.setup({ models = { <key> = ... } })`).
@@ -189,13 +189,17 @@ pub struct LuaModelSpec {
     pub threads_batch: Option<usize>,
     /// Speculative decoding (managed `llama_cpp` only).
     pub speculative: Option<LuaSpeculativeSpec>,
-    /// Start this model's managed server when `wispd` starts (default `true`).
+    /// Start this model's managed server when `wispd` starts (default `false`).
     pub preload: Option<bool>,
     /// Whether the model handles OpenAI tool calls (default `true`).
     pub supports_tools: Option<bool>,
     /// CPU placement of a wisp-managed server: `"main"` (compute cores, default) or `"side"`
     /// (one reserved core + SMT sibling, so it can run alongside main).
     pub placement: Option<String>,
+    /// Where a wisp-managed model runs: `"auto"` (default), `"cpu"`, or a device id.
+    pub device: Option<String>,
+    /// Layers to put on the GPU (default: as many as fit).
+    pub gpu_layers: Option<u32>,
     /// Advanced `llama-server` flags.
     pub llama: Option<LlamaOverrides>,
 }
@@ -206,16 +210,26 @@ pub struct LuaModelSpec {
 pub struct LuaAgentOverrides {
     /// Default max steps per `wisp run` session.
     pub max_steps: Option<u32>,
-    /// Auto-approve edits and commands by default.
+    /// Apply edits and run commands without asking.
     pub auto_approve: Option<bool>,
-    /// Rolling compaction token threshold.
-    pub compaction_trigger_tokens: Option<u32>,
-    /// Role (e.g. `"fast"`) that writes notes on top of the deterministic compaction digest.
-    pub compaction_summarizer: Option<String>,
-    /// Seconds to wait for `compaction_summarizer` before using the digest alone.
-    pub compaction_timeout_secs: Option<u64>,
+    /// Stop an answer when the model only repeats itself.
+    pub stop_repeats: Option<bool>,
+    /// When and how older history is folded into a digest.
+    pub compaction: Option<LuaCompaction>,
     /// Default custom harness name or script path.
     pub default_harness: Option<String>,
+}
+
+/// History compaction (`agent.compaction`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaCompaction {
+    /// History size in tokens that triggers it.
+    pub trigger_tokens: Option<u32>,
+    /// Role (e.g. `"fast"`) that writes notes on top of the deterministic digest.
+    pub summarizer: Option<String>,
+    /// Seconds to wait for `summarizer` before using the digest alone.
+    pub timeout_secs: Option<u64>,
 }
 
 /// Custom named role (`roles.<name> = {...}` or `wisp.register_role`).
@@ -268,7 +282,7 @@ pub struct LuaAssistantRole {
     /// Advice length cap in tokens (default 512).
     pub max_tokens: Option<u32>,
     /// Assistant reasoning effort (`"off"`, `"low"`, `"high"`; default `"high"`).
-    pub reasoning: Option<String>,
+    pub reasoning_effort: Option<String>,
     /// Transcript token budget sent per consultation (default 4096).
     pub context_tokens: Option<u32>,
     /// `"thinker"` (main asks it for advice; default) or `"worker"` (main hands it tasks with
@@ -302,12 +316,30 @@ pub struct LuaToolsOverrides {
     /// Secret-looking environment variables still passed to shell commands.
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub keep_env: Option<Vec<String>>,
+    /// OS sandbox for shell commands; `"auto"` is short for `{ mode = "auto" }`.
+    pub sandbox: Option<LuaCommandSandbox>,
     /// Command globs that run without asking (simple commands only).
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub allow_commands: Option<Vec<String>>,
     /// Command globs that are always refused.
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub deny_commands: Option<Vec<String>>,
+}
+
+/// OS sandbox for shell commands (`tools.sandbox`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaCommandSandbox {
+    /// `"auto"`, `"required"` or `"off"`.
+    pub mode: Option<String>,
+    /// Let sandboxed commands use the network (default false).
+    pub network: Option<bool>,
+    /// Paths outside the workspace that sandboxed commands may write.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub write: Option<Vec<String>>,
+    /// More paths that sandboxed commands cannot read.
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub hide: Option<Vec<String>>,
 }
 
 /// Verification pipeline overrides declared in `wisp.setup({ verify = ... })`.
@@ -338,11 +370,11 @@ pub struct LuaIdeOverrides {
     pub interactive_approval: Option<bool>,
 }
 
-/// Sandbox resource quota overrides declared in `wisp.setup({ sandbox = ... })`.
+/// What Lua scripts may do and use (`wisp.setup({ lua = ... })`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LuaSandboxOverrides {
-    /// Granted sandbox capability names (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`).
+pub struct LuaScriptLimits {
+    /// Granted capability names (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`).
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub capabilities: Option<Vec<String>>,
     /// Maximum Lua VM instructions per hook/tool call.
@@ -370,7 +402,7 @@ pub struct LuaPromptOverrides {
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub stop: Option<Vec<String>>,
     /// Project instruction file names tried per directory, first match wins
-    /// (default `{ "AGENTS.md" }`; `{}` disables).
+    /// (default: none).
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub instruction_files: Option<Vec<String>>,
     /// Byte cap for project instructions in the system prompt (default 32768).
@@ -482,20 +514,17 @@ pub struct LuaModeSpec {
     /// Human-readable description of what this mode configures and protects.
     pub description: Option<String>,
     /// Physical cores reserved for OS/desktop/editor.
-    pub os_reserved_cores: Option<usize>,
+    pub reserve_cores: Option<usize>,
     /// Minimum available RAM reserve (MiB) protecting OS and page cache.
-    pub min_avail_ram_mib: Option<u64>,
+    pub keep_free_ram_mib: Option<u64>,
     /// Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
     pub max_ram_pct: Option<u64>,
     /// Maximum inference threads cap for this mode.
     pub max_threads: Option<usize>,
     /// Maximum context window (`num_ctx`) cap for this mode.
-    pub max_ctx_cap: Option<u32>,
-    /// Context window floor for this mode (raises the host/model-class ceilings, never above the model's trained context).
+    pub max_ctx: Option<u32>,
+    /// Smallest context window wisp picks in this mode, even if memory looks too small for it.
     pub min_ctx: Option<u32>,
-    /// Cap on the packed prompt (system prompt, repo map, file context, diagnostics, history), in
-    /// tokens, independent of the context window: on CPU every prompt token costs prefill time.
-    pub max_prompt_tokens: Option<u32>,
     /// Let llama-server prefill also use efficiency cores (hybrid CPUs).
     pub prefill_e_cores: Option<bool>,
     /// OS `nice` priority applied to tool/build child processes (`-20..=19`).
@@ -597,8 +626,8 @@ pub struct LuaConfigOverrides {
     pub prompt: Option<LuaPromptOverrides>,
     /// Per-reasoning-effort sampling overrides.
     pub sampling: Option<LuaSamplingProfiles>,
-    /// Lua sandbox capability and quota overrides.
-    pub sandbox: Option<LuaSandboxOverrides>,
+    /// Capabilities and quotas of Lua scripts.
+    pub lua: Option<LuaScriptLimits>,
     /// Turn `plugin/**/*.lua` files on or off by file name (`{ ui = false }`).
     /// Read by the Lua worker while loading; Rust only checks the shape.
     #[serde(default)]
@@ -734,5 +763,84 @@ mod tests {
             assert!(serde_json::from_value::<LuaConfigOverrides>(old).is_err());
         }
         Ok(())
+    }
+
+    /// Fields serde accepts for `T`, read from its "unknown field" error.
+    fn rust_fields<T: serde::de::DeserializeOwned>() -> std::collections::BTreeSet<String> {
+        let err = serde_json::from_value::<T>(serde_json::json!({ "?": 0 }))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        let expected = err.split_once("expected").map_or("", |(_, list)| list);
+        let names = expected.split('`').skip(1).step_by(2);
+        names.map(str::to_string).collect()
+    }
+
+    /// Fields the editor hints in `meta/wisp.lua` list for `class`.
+    fn meta_fields(class: &str) -> std::collections::BTreeSet<String> {
+        let head = format!("---@class {class}");
+        let is_head = |l: &&str| l.split(' ').take(2).eq(head.split(' '));
+        let body = crate::WISP_META_LUA.lines().skip_while(|l| !is_head(l));
+        body.skip(1)
+            .map_while(|l| l.strip_prefix("---@field "))
+            .filter_map(|l| l.split([' ', '?']).next())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn editor_hints_list_the_same_fields_as_rust() {
+        let mut setup = rust_fields::<LuaConfigOverrides>();
+        // Handled inside the Lua runtime, never sent to Rust with the rest.
+        setup.insert("modes".to_string());
+        for (class, rust) in [
+            ("WispSetupConfig", setup),
+            ("WispMachineSpec", rust_fields::<LuaMachineSpec>()),
+            ("WispModeSpec", rust_fields::<LuaModeSpec>()),
+            ("WispBackendSpec", rust_fields::<LuaBackendSpec>()),
+            (
+                "WispBackendPaths",
+                rust_fields::<LuaBackendPathsOverrides>(),
+            ),
+            (
+                "WispBackendCapabilities",
+                rust_fields::<LuaBackendCapabilitiesOverrides>(),
+            ),
+            (
+                "WispBackendExecConfig",
+                rust_fields::<LuaBackendExecOverrides>(),
+            ),
+            ("WispModelSpec", rust_fields::<LuaModelSpec>()),
+            ("WispSpeculative", rust_fields::<LuaSpeculativeSpec>()),
+            ("WispLlamaConfig", rust_fields::<LlamaOverrides>()),
+            ("WispRoleSpec", rust_fields::<LuaRoleSpec>()),
+            ("WispAssistantRole", rust_fields::<LuaAssistantRole>()),
+            ("WispAgentConfig", rust_fields::<LuaAgentOverrides>()),
+            ("WispCompactionConfig", rust_fields::<LuaCompaction>()),
+            ("WispToolsConfig", rust_fields::<LuaToolsOverrides>()),
+            ("WispCommandSandbox", rust_fields::<LuaCommandSandbox>()),
+            ("WispVerifyConfig", rust_fields::<LuaVerifyOverrides>()),
+            ("WispIdeConfig", rust_fields::<LuaIdeOverrides>()),
+            ("WispPromptConfig", rust_fields::<LuaPromptOverrides>()),
+            ("WispSamplingProfiles", rust_fields::<LuaSamplingProfiles>()),
+            (
+                "WispSamplingOverride",
+                rust_fields::<LuaSamplingOverrides>(),
+            ),
+            ("WispLuaConfig", rust_fields::<LuaScriptLimits>()),
+        ] {
+            assert!(!rust.is_empty(), "{class}: no Rust fields found");
+            assert_eq!(meta_fields(class), rust, "{class}");
+        }
+        let hooks: Vec<&str> = crate::WISP_META_LUA
+            .lines()
+            .filter_map(|l| l.strip_prefix("---| \"on_"))
+            .filter_map(|l| l.split('"').next())
+            .collect();
+        let known: Vec<&str> = crate::HookEvent::ALL
+            .iter()
+            .filter_map(|e| e.as_str().strip_prefix("on_"))
+            .collect();
+        assert_eq!(hooks, known);
     }
 }

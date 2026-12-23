@@ -72,7 +72,7 @@ Modes exist only when Lua defines them. `wisp config init` writes `plugin/profil
 | `max_swap_used_mib` | Swap use above which wisp stops loading models (default 512) |
 | `max_mem_stall_pct` | Memory-stall share (PSI) that counts as pressure (default 10, `0` = off) |
 | `idle_unload_secs` | Stop managed model servers after this long without a request (default `0` = never) |
-| `max_threads`, `max_ctx` | Upper bounds on the threads and context wisp picks; a model's own `threads` / `ctx` win |
+| `max_threads`, `max_ctx` | Upper bounds on the threads and context (default 32768) wisp picks for models on this machine; a model's own `threads` / `ctx` win |
 | `harness_cpus` | Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use) |
 
 ---
@@ -124,17 +124,87 @@ Optional. An entry with only tuning fields tunes the model its key refers to; an
 
 | Field | Meaning |
 | :--- | :--- |
-| `ctx`, `threads`, `threads_batch` | `-c`, `-t` (decode), `-tb` (prefill). Defaults come from the machine. `wisp server bench` measures the best values. |
-| `speculative` | `{ type, draft, max, min, p_min, threads, gpu }`. `type`: `ngram-mod`, `ngram-simple`, `ngram-cache` (no extra RAM) or `draft-simple` (needs `draft`). `gpu`: `"auto"` (default: a device `llama-server --list-devices` reports with room, else CPU), `"off"`, or a device id. Main always stays on the CPU; a failed GPU start retries on the CPU. |
+| `ctx`, `threads`, `threads_batch` | `-c`, `-t` (decode), `-tb` (prefill). Defaults come from the machine: `ctx` is the largest that fits the memory where the model runs, up to `max_ctx`. It stays on a dedicated GPU if 8192 tokens or more fit there. For a cloud model it is what the server reports; if it reports nothing, wisp assumes 32768 and says so. `wisp server bench` measures the best thread counts. |
+| `device` | Where it runs: `"auto"` (default), `"cpu"`, or a device id ([GPU](#gpu)) |
+| `gpu_layers` | Layers to put on the GPU (default: as many as fit) |
+| `speculative` | `{ type, draft, max, min, p_min, threads, device }`. `type`: `ngram-mod`, `ngram-simple`, `ngram-cache` (no extra RAM) or `draft-simple` (needs `draft`). `device`: where the draft runs. `"auto"` (default) = where its model runs, `"cpu"`, or a device id. |
 | `preload` | Start with the daemon (default: start on first use) |
 | `placement` | `"main"` (default) or `"side"`: a side model gets a reserved core so it can run next to main |
 | `supports_tools` | Model handles native tool calls (default `true`) |
 | `llama` | `bin`, `host`, `port`, `parallel`, `flash_attn` (`true`), `cache_type_k/v` (`"q8_0"`), `batch_size` (512), `ubatch_size` (256), `cache_reuse` (256, `0` = off), `load_mode`, `poll`, `lazy_mode`, `extra_args` |
 | `backend`, `file`, `name` | Declare a model explicitly (a GGUF outside `dirs`, or a served model under a short key) |
 
+### GPU
+
+A model wisp runs uses a GPU when your `llama-server` lists one (`llama-server --list-devices`). With `device = "auto"` it goes to the first of these that holds all of it, its context (`ctx`) included, with the memory free at that moment:
+
+1. a dedicated GPU, or all dedicated GPUs together
+2. an integrated GPU
+3. the CPU
+
+`roles.main` picks first: other models leave room for it even while it is not loaded. Main may also be split between a dedicated GPU and the CPU when at least half of it fits.
+
+If a server does not start on the GPU, wisp starts it on the CPU and says so in the next run. If it hangs while it loads the weights, wisp first tries the GPU again without memory mapping ([`load_mode`](#load_mode)). `wisp doctor` shows where each model runs. The first start on a GPU can take a minute, because the driver compiles its shaders once.
+
+```lua
+models = {
+  small = { file = "~/models/small.gguf", device = "Vulkan1" },  -- this device
+  big   = { file = "~/models/big.gguf", gpu_layers = 20 },       -- 20 layers, the rest on the CPU
+  side  = { file = "~/models/side.gguf", device = "cpu" },       -- leave the GPU to the others
+}
+```
+
+An integrated GPU generates about as fast as the CPU, reads prompts faster, and leaves the CPU free ([measured](BENCHMARKS.md#gpu-offload)). One without fast int8 math is likely slower than the CPU, so wisp uses it only when you name it. When `llama-server` lists no device, it was built without GPU support; on Arch, install `ggml-vulkan` or `ggml-cuda`.
+
+#### Different models on different hardware
+
+Give each model its own device and they can answer at the same time:
+
+```lua
+models = {
+  coder  = { file = "~/models/coder.gguf", device = "Vulkan1" },   -- dedicated GPU
+  review = { file = "~/models/review.gguf", device = "Vulkan0" },  -- integrated GPU
+  small  = { file = "~/models/small.gguf", device = "cpu" },       -- CPU
+}
+roles = { main = "coder", review = "review", quick = "small" }
+```
+
+Models that share hardware take turns, and main goes next when it waits; an answer that has started is not interrupted. A model with `gpu_layers`, or one too big for its GPU, uses the GPU and the CPU, so it waits for both. Leave `gpu_layers` unset when the model fits.
+
+A model that fits on a GPU gets one CPU thread, away from the cores that models on the CPU use. Setting `threads` on it overrides that and slows those models down.
+
+#### A draft model on another GPU
+
+A draft model for speculative decoding runs where its model runs. Name a device to put it elsewhere, for example a model on the CPU with an integrated GPU drafting for it:
+
+```lua
+models = {
+  coder = {
+    file = "~/models/coder.gguf",
+    device = "cpu",
+    speculative = { type = "draft-simple", draft = "~/models/coder-tiny.gguf", device = "Vulkan0" },
+  },
+}
+```
+
+The two count as one model that uses both devices. An `"auto"` model does not take a GPU you named for its draft. If the draft cannot start there, the model runs without it. A draft can also make a model slower, so compare first with `wisp server bench`.
+
 Keep `parallel = 1` on main's server: llama-server splits `ctx` between slots, and wisp uses one slot for main.
 
 `threads_batch` is capped at the CPUs the server is pinned to: more prefill threads than pinned cores only oversubscribes them (measured ~25% slower prefill, see [Benchmarks](BENCHMARKS.md)).
+
+#### `load_mode`
+
+How `llama-server` reads the weights (`--load-mode`). It affects loading and RAM use, not the answers.
+
+| Value | |
+|---|---|
+| `"auto"` | llama-server's default: `"mmap"` where the device supports it |
+| `"mmap"` | Map the file; the system reads parts as they are needed and can drop them again |
+| `"none"` | Read the file into memory. Use it when a model hangs while it loads onto the GPU |
+| `"mlock"`, `"mmap+mlock"` | Keep the weights in RAM |
+
+Unset, a load onto a GPU that makes no progress is stopped and tried again with `"none"`, then on the CPU. wisp remembers what worked until the daemon stops; set `llama = { load_mode = "none" }` on the model to skip the attempt that hangs. A value you set is never changed.
 
 `load_mode = "mlock"` needs an `RLIMIT_MEMLOCK` at least as large as the GGUF, or llama.cpp loads without locking and the weights stay pageable. wisp warns at server start and in `wisp doctor` when the limit is too low. Raise it for the daemon's service: `LimitMEMLOCK=infinity` on a system unit, and for a systemd **user** unit (such as `wispd.service`) also the user manager's ceiling, e.g. on NixOS `systemd.user.extraConfig = "DefaultLimitMEMLOCK=infinity";` plus `security.pam.loginLimits` for `memlock` if your login sessions need it.
 
@@ -147,7 +217,7 @@ Keep `parallel = 1` on main's server: llama-server splits `ctx` between slots, a
 | Role | Fields |
 | :--- | :--- |
 | `main` | A model, or `{ model, reasoning_effort, max_tokens, keep_thinking }`. Runs every step. Optional when only one model exists. `reasoning_effort`: `"off"`, `"low"` (default), `"high"`. `keep_thinking = false` drops thinking from history to save context. |
-| `assistant` | A second model main works with. `{ model, works_as, when, after, keep_warm_secs, on_error, max_calls (3), max_steps (8), max_tokens (512), reasoning ("high"), context_tokens (4096) }`. Must run on its own server, not main's. |
+| `assistant` | A second model main works with. `{ model, works_as, when, after, keep_warm_secs, on_error, max_calls (3), max_steps (the run's limit), max_tokens (512), reasoning_effort ("high"), context_tokens (4096) }`. Must run on its own server, not main's. |
 | any other | `{ model, after, keep_warm_secs, on_error, system_prompt (added after the shared one), reasoning_effort, max_tokens, temperature, keep_thinking }` |
 
 **`works_as`** — how the assistant helps:
@@ -183,27 +253,53 @@ Only one model per role is loaded: the role's previous model is unloaded (unless
 
 | Section | Fields |
 | :--- | :--- |
-| `agent` | `max_steps` (8), `auto_approve` (`false`), `compaction_trigger_tokens`, `compaction_summarizer`, `compaction_timeout_secs` (120), `default_harness` |
-| `tools` | `enabled`, `disabled`, `max_tools`, `command_timeout_secs` (30), `find_ignore`, `git_diff_context` (3), `allow_outside_workspace` (`false`), `allow_commands`, `deny_commands`, `keep_env` |
+| `agent` | `max_steps` (no limit), `auto_approve` (`false`; apply edits and run commands without asking), `stop_repeats` (`true`; stop an answer once the model only repeats the same text, and a run once the same tool call gave the same result 8 times), `compaction` (`{ trigger_tokens, summarizer, timeout_secs (120) }`), `default_harness` |
+| `tools` | `enabled`, `disabled`, `max_tools`, `command_timeout_secs` (30), `find_ignore`, `git_diff_context` (3), `allow_outside_workspace` (`false`), `allow_commands`, `deny_commands`, `keep_env`, `sandbox` (`"auto"`, or `{ mode, network, write, hide }`) |
 | `verify` | `auto_verify` (`true`), `lsp_diagnostics` (`true`), `command` (e.g. `"cargo check --quiet"`), `timeout_secs` (30) |
 | `prompt` | `system` (replace), `append`, `user_prefix`, `user_suffix`, `chat_template_kwargs`, `stop`, `instruction_files`, `instructions_max_bytes` (32768) |
 | `sampling` | Per reasoning effort: `off`, `low`, `high`, each `{ temperature, top_p, top_k, min_p, presence_penalty, repeat_penalty, max_tokens }` |
 | `ide` | `adapter` (`"auto"`, `"socket"`, `"none"`), `socket`, `max_diagnostics` (15), `interactive_approval` (`true`) |
-| `sandbox` | `capabilities` (default `{ "fs_read", "ide_rpc", "infer" }`) |
+| `lua` | What Lua scripts may use: `capabilities` (default `{ "fs_read", "ide_rpc", "infer" }`), `max_instructions_per_hook` (250000), `max_memory_kib` (16384) |
 
 Approval rules (`allow_commands`, `deny_commands`) are described in the [CLI reference](CLI_REFERENCE.md#approvals).
+
+### Command sandbox
+
+On Linux with [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) installed, every command wisp runs in the workspace is sandboxed: `run_command`, the git tools and `verify.command`, approved or not.
+
+- **Writes:** only the workspace and a private `/tmp` that is emptied after each command. Writes to `~/.cache` and `~/.cargo` go to a throwaway layer (bwrap 0.11 or newer; older versions keep them read-only).
+- **Git:** commits work, also from a subfolder, a linked worktree or a submodule, whose git folder is outside the workspace. Hooks and config are read-only, and `.git` cannot be replaced. Hooks and settings that could run a program are disabled when a command leaves them in a new or nested repository: they are renamed to `*.disabled-by-wisp`, and wisp tells you.
+- **Reads:** the rest of the system, except credentials and private data such as `~/.ssh`, `~/.aws`, `~/.config/gh`, browser profiles and wisp's own config and sessions.
+- **No network,** and no access to D-Bus, Docker, other processes or the wisp daemon.
+
+```lua
+wisp.setup({
+  tools = {
+    sandbox = {                       -- or just `sandbox = "required"`
+      mode = "required",                -- "auto" (default), "required" or "off"
+      network = true,                   -- e.g. to let commands download dependencies
+      write = { "~/.cache/go-build" },  -- keep a build cache between commands
+      hide = { "~/work/clients" },      -- more paths no command may read
+    },
+  },
+})
+```
+
+With `"auto"`, commands run unsandboxed where `bwrap` does not work; `wisp doctor` and runs with `agent.auto_approve` say so. `"required"` refuses them instead. Ubuntu 24.04 blocks `bwrap` until its AppArmor profile allows user namespaces.
+
+What it does not cover: a command can still change any file in the workspace, including build scripts you run yourself later, and hook scripts or config files in the workspace that your git config already points to (`core.hooksPath`, `include.path`). What a command prints goes to the model, so a cloud backend sees it. File tools do not use the sandbox; they have their own check that paths stay in the workspace. Your Lua code and the model servers are not sandboxed.
 
 ### Project instructions
 
 With `prompt.instruction_files = { "AGENTS.md" }` (the starter config sets it), every `ask` and `run` adds to the system prompt `~/.config/wisp/AGENTS.md`, then one matching file per directory from the git root down to the working directory, most specific last. They sit in the cached prompt prefix, so they cost prefill once. The total is capped at `instructions_max_bytes` and a quarter of the context window; a cut file tells the model to `read_file` the rest.
 
-Instruction files come from the repository and can carry prompt injection; review them in untrusted checkouts before using `--auto-approve`.
+Instruction files come from the repository and can carry prompt injection; review them in untrusted checkouts before using `agent.auto_approve`.
 
 ### Context compaction
 
-Near the context limit (about 75%, or `agent.compaction_trigger_tokens`), older turns fold into a deterministic digest built from the tool calls: files edited and read, commands with exit codes, open problems, the agent's latest notes. The task is carried forward word for word. No model is involved, so it is free and repeatable.
+Near the context limit (about 75%, or `agent.compaction.trigger_tokens`), older turns fold into a deterministic digest built from the tool calls: files edited and read, commands with exit codes, open problems, the agent's latest notes. The task is carried forward word for word. No model is involved, so it is free and repeatable.
 
-`agent.compaction_summarizer = "fast"` lets a role add a few lines of notes (decisions, plan) on top. That role must run on its own server; on main's server it would evict main's cached prompt, so wisp keeps the plain digest. An `on_compact` hook overrides both.
+`agent.compaction = { summarizer = "fast" }` lets a role add a few lines of notes (decisions, plan) on top. That role must run on its own server; on main's server it would evict main's cached prompt, so wisp keeps the plain digest. An `on_compact` hook overrides both.
 
 ---
 

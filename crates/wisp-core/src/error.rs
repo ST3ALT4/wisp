@@ -113,6 +113,7 @@ impl From<wisp_tools::ToolError> for CoreError {
         match err {
             E::Config(msg) => Self::Config(msg),
             E::Failed(msg) => Self::Inference(msg),
+            e @ E::TimedOut { .. } => Self::Inference(e.to_string()),
             E::Json(e) => Self::Json(e),
             E::Io(e) => Self::Io(e),
         }

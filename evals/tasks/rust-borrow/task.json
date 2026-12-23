@@ -1,0 +1,5 @@
+{
+  "category": "rust",
+  "prompt": "`cargo build` fails. Fix src/lib.rs without changing what the functions are meant to do.",
+  "check": "cargo test --offline --quiet --test check_task"
+}

@@ -1,0 +1,5 @@
+{
+  "category": "refactor",
+  "prompt": "The functions in shapes_report.py repeat the same formatting code. Move it into one helper called `format_row(name, value, unit)` in a new module formatting.py, and use it in all three functions. The output must not change.",
+  "check": "python3 check_task.py"
+}

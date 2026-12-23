@@ -151,7 +151,10 @@ pub enum SseOutcome {
     /// Completion timing and token statistics.
     Stats(InferenceStats),
     /// The server gave a finish reason: the answer is complete even without `[DONE]`.
-    Finished,
+    Finished {
+        /// It stopped at a token limit instead of ending by itself.
+        cut_off: bool,
+    },
     /// Terminal `[DONE]` marker.
     DoneMarker,
 }
@@ -229,12 +232,14 @@ pub fn parse_sse_line(
         }
     }
 
-    if chunk
+    if let Some(reason) = chunk
         .choices
         .first()
-        .is_some_and(|c| c.finish_reason.is_some())
+        .and_then(|c| c.finish_reason.as_deref())
     {
-        outcomes.push(SseOutcome::Finished);
+        outcomes.push(SseOutcome::Finished {
+            cut_off: reason == "length",
+        });
     }
 
     if chunk.timings.is_some() || chunk.usage.is_some() {
@@ -329,7 +334,12 @@ pub fn spawn_openai_sse_stream(
                             });
                         }
                         SseOutcome::Stats(stats) => final_stats = Some(stats),
-                        SseOutcome::Finished => finished = true,
+                        SseOutcome::Finished { cut_off } => {
+                            finished = true;
+                            if cut_off {
+                                pending_events.push(StreamEvent::CutOff);
+                            }
+                        }
                         SseOutcome::DoneMarker => {
                             done = true;
                         }
@@ -405,7 +415,7 @@ mod tests {
         }
         drop(tx);
         let events = spawn_openai_sse_stream(rx, "m".to_string(), BackendKind::OpenAi);
-        crate::collect_stream_events(events, |_| Ok(())).await
+        crate::collect_stream_events(events, true, |_| Ok(())).await
     }
 
     #[tokio::test]
@@ -426,7 +436,17 @@ mod tests {
 
         // Some servers skip `[DONE]`; a finish reason is enough.
         let fin = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
-        assert_eq!(collect(&[text, fin]).await?.text, "hi");
+        let whole = collect(&[text, fin]).await?;
+        assert!(whole.text == "hi" && !whole.cut_off);
+
+        // Cut off at the token limit: half a tool call must not run.
+        let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"pa\"}}]}}]}\n\n";
+        let cut = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+        for end in ["", "data: [DONE]\n\n"] {
+            let turn = collect(&[text, call, cut, end]).await?;
+            assert!(turn.cut_off && turn.tool_calls.is_empty(), "{turn:?}");
+            assert!(turn.answer().contains("cut off"), "{}", turn.answer());
+        }
         Ok(())
     }
 }

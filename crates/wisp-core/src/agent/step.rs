@@ -15,6 +15,7 @@ use crate::config::WispConfig;
 use crate::config::parsers::{after_from_lua, after_words};
 use crate::context::budget::{apply_compaction, split_for_compaction, work_digest};
 use crate::error::CoreError;
+use crate::inference::llamacpp::take_start_notices;
 use crate::inference::{ChatMessage, ChatRequest, CollectedTurn, collect_stream_events};
 use crate::routing::{MAIN_ROLE, TurnAssignment};
 use crate::sysprobe::{PressureLevel, classify_pressure, probe_memory_psi, probe_memory_snapshot};
@@ -99,7 +100,7 @@ where
 
 /// Fold older turns into one summary message when the budget says so (or `force`).
 ///
-/// The summary is a structured deterministic digest. With `agent.compaction_summarizer` set
+/// The summary is a structured deterministic digest. With `agent.compaction.summarizer` set
 /// (and `allow_llm`), that role's model adds a few lines of notes on top; the recorded facts
 /// stay deterministic. A Lua `on_compact` hook returning `{ summary = "..." }` overrides both.
 pub(super) async fn compact_history<F>(
@@ -167,7 +168,7 @@ where
             let ev = AgentEvent::Notice {
                 session_id: session_id.to_string(),
                 text: format!(
-                    "compaction_summarizer role `{role}` runs on main's server, where it would evict \
+                    "agent.compaction.summarizer: role `{role}` runs on main's server, where it would evict \
                      main's KV cache; kept the deterministic digest. Point the role at a model on \
                      its own server to get notes"
                 ),
@@ -431,26 +432,15 @@ where
     };
 
     let permit = match assignment.gate.as_ref() {
-        Some(gate) => match gate.acquire().await {
-            Ok(p) => Some(p),
-            Err(_) => {
-                drop(chat_req);
-                if let Some(lease) = lease {
-                    let _ =
-                        finish_role_server(&input, lease, &assignment.model, "", true, sess, emit)
-                            .await;
-                }
-                sess.messages = without_role_rules(reclaim_history(history), shared_system_len);
-                return Err(CoreError::Internal(
-                    "inference semaphore closed".to_string(),
-                ));
-            }
-        },
+        Some(gate) => Some(gate.acquire().await),
         None => None,
     };
     let sid = input.session_id;
     let streamed = match assignment.provider.stream_chat(chat_req).await {
-        Ok(rx) => collect_stream_events(rx, |delta| emit(delta.into_event(sid))).await,
+        Ok(rx) => {
+            let stop_repeats = input.config.agent.stop_repeats;
+            collect_stream_events(rx, stop_repeats, |delta| emit(delta.into_event(sid))).await
+        }
         Err(e) => Err(e.into()),
     };
     drop(permit);
@@ -468,6 +458,14 @@ where
         }
     };
 
+    if collected.stuck {
+        let ev = AgentEvent::Notice {
+            session_id: sid.to_string(),
+            text: crate::inference::REPEAT_NOTICE.to_string(),
+        };
+        emit(ev.clone())?;
+        sess.log_events.push(ev);
+    }
     if let Some(lease) = lease {
         finish_role_server(
             &input,
@@ -584,6 +582,15 @@ where
         };
         emit(ev_spawn.clone())?;
         sess.log_events.push(ev_spawn);
+    }
+    let mut drain = SdkDrain {
+        session_id: input.session_id,
+        rx: &mut sess.sdk_rx,
+        emit,
+        log_events: &mut sess.log_events,
+    };
+    for text in take_start_notices() {
+        drain.notice(text);
     }
     Ok(Some(ChildLease {
         child_id: acq.child_id,

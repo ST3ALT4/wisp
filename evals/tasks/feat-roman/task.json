@@ -1,0 +1,5 @@
+{
+  "category": "feature",
+  "prompt": "Create roman.py with two functions: `to_roman(n)` for 1 to 3999 (ValueError outside that range) and `from_roman(s)`, its inverse. `from_roman` must raise ValueError for anything `to_roman` would never produce, such as \"IIII\" or \"IC\".",
+  "check": "python3 check_task.py"
+}

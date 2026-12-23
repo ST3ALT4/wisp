@@ -1,0 +1,5 @@
+{
+  "category": "bugfix",
+  "prompt": "`python3 report.py sales.csv` prints a wrong total. Find out why and fix it.",
+  "check": "python3 check_task.py"
+}

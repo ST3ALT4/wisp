@@ -48,9 +48,8 @@ Multi-step agent with tools and verification. Takes the `ask` flags plus:
 
 | Flag | |
 | :--- | :--- |
-| `--auto-approve` | Apply every edit and run every command without asking. `tools.deny_commands` and a denial from `on_approval` still refuse; nothing else is filtered, so use it only in a version-controlled workspace. |
 | `--plan` | Read and explain only: edit tools are hidden and only `tools.allow_commands` may run |
-| `--max-steps <1..24>` | Stop after this many steps |
+| `--max-steps <N>` | Stop after this many steps (default: `agent.max_steps`, else no limit) |
 | `--continue <SESSION_ID>` | Continue that session's chat |
 | `--compact` | With `--continue`: fold the earlier chat into one summary first |
 | `--role <ROLE=MODEL>` | Run `main` or `assistant` on another model ([details](CONFIGURATION.md#switching-models-for-one-run)); repeatable |
@@ -66,7 +65,7 @@ Without `--ide-socket`, `run` uses `ide.socket` / `WISP_IDE_SOCKET`, else the ed
 
 ### Approvals
 
-Without an editor and without `--auto-approve`, `run` asks in the terminal before each write or command:
+Without an editor, `run` asks in the terminal before each write or command:
 
 ```text
 → apply edit? edit_file src/lib.rs (1 hunks)
@@ -78,18 +77,20 @@ Without an editor and without `--auto-approve`, `run` asks in the terminal befor
 
 `y` applies it, anything else refuses it, `a` allows every later action of the same kind this run. Answers come from `/dev/tty`, so piped prompts still work. With `--json` or no terminal, edits are skipped and commands refused.
 
+Edits inside `.git` are always asked about, because git runs what is in there (hooks, commands in its config) outside the sandbox.
+
 Rules skip the question:
 
 ```lua
 wisp.setup({
   tools = {
     allow_commands = { "cargo test*", "git status*" },  -- run without asking
-    deny_commands  = { "git push*", "rm -rf *" },        -- never run, even with --auto-approve
+    deny_commands  = { "git push*", "rm -rf *" },        -- never run
   },
 })
 ```
 
-`*` matches anything; deny wins. Allow rules apply only to simple commands: anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks. A deny rule also matches inside a chain (`git push*` stops `cd app && git push`), but is still best effort; approval is the real guard. Shell commands never see secret-looking variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, …) unless listed in `tools.keep_env`. For logic, use an `on_approval` hook ([Lua guide](LUA_GUIDE.md#hooks)).
+`*` matches anything; deny wins. Allow rules apply only to simple commands: anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks. A deny rule also matches inside a chain (`git push*` stops `cd app && git push`), but is still best effort; approval and the [sandbox](CONFIGURATION.md#command-sandbox) are the real guards. Shell commands never see secret-looking variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, …) unless listed in `tools.keep_env`. For logic, use an `on_approval` hook ([Lua guide](LUA_GUIDE.md#hooks)).
 
 Other clients can opt in with `interactive_approval: true` in the `run` request, then answer each `approval_requested` event on the same connection:
 
@@ -99,11 +100,11 @@ Other clients can opt in with `interactive_approval: true` in the `run` request,
 
 `decision` is `allow`, `allow_always` or `deny`.
 
-With `--auto-approve` the `on_approval` hook still runs: a denial blocks the action, and anything else goes ahead without asking. It is skipped for commands in `tools.allow_commands`, and for tools that your own Lua tools and harnesses call.
+`agent.auto_approve = true` in Lua turns the questions off, for a version-controlled workspace with a working sandbox. The `on_approval` hook still runs then, and its denial blocks the action. The hook is skipped for commands in `tools.allow_commands`, and for tools that your own Lua tools and harnesses call.
 
 ## `wisp chat`
 
-Each message is a `wisp run` continuing the previous one, so approvals, `undo`, mentions and session logs work the same. Flags: `--auto-approve`, `--plan`, `--max-steps`, `--continue <ID>`, `--no-daemon`.
+Each message is a `wisp run` continuing the previous one, so approvals, `undo`, mentions and session logs work the same. Flags: `--plan`, `--max-steps`, `--continue <ID>`, `--no-daemon`.
 
 | Command | |
 | :--- | :--- |
@@ -125,7 +126,7 @@ Prefills main's prompt prefix for this directory in the background so the first 
 
 ## `wisp -t` (terminal UI)
 
-A full-screen version of `wisp chat`: transcript, input box, and a status line with the model, plan mode and step. It takes `--continue ID`, `--plan`, `--auto-approve` and `--max-steps N` with the same meaning, and the same `/commands`.
+A full-screen version of `wisp chat`: transcript, input box, and a status line with the model, plan mode and step. It takes `--continue ID`, `--plan` and `--max-steps N` with the same meaning, and the same `/commands`.
 
 | Key | What it does |
 | :--- | :--- |
@@ -197,11 +198,11 @@ Records the SHA-256 of a project `.wisp/*.lua` file so it may run. Changing the 
 
 | Tool | |
 | :--- | :--- |
-| `read_file` | Up to 120 lines as `N\|text`. Longer files need a range; without one it returns the line count. |
+| `read_file` | A file, or a line range of it, as `N\|text`. One call returns up to an eighth of the context window, in whole lines, and says where to continue. |
 | `edit_file` | `SEARCH/REPLACE` blocks, reviewed in the editor when one is attached |
 | `write_file` | Create or atomically overwrite a file |
-| `grep_search` | Bounded regex search (ripgrep, else `grep -E`) |
+| `grep_search` | Regex search (ripgrep, else `grep -E`). Shows 40 matches (`max_matches`, up to 100) and says how many are left out and in which files |
 | `find_files` | Sorted file list by glob or substring, skipping `tools.find_ignore` |
 | `lsp_query` | `diagnostics`, `definition`, `references`, `hover`, `symbols` through the editor's LSP |
 | `git_status`, `git_diff` | Compact git views |
-| `run_command` | Shell command pinned to harness CPUs; process group killed on timeout; output cut head+tail to 8 KiB |
+| `run_command` | Shell command pinned to harness CPUs; process group killed on timeout, with the output so far returned; output cut head+tail to 8 KiB |

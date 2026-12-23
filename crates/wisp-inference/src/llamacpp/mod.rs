@@ -1,6 +1,8 @@
 //! `llama.cpp` HTTP/UDS server (`llama-server`) streaming, KV slot management, and model discovery adapter.
 
 mod devices;
+pub(crate) mod gguf;
+mod running;
 mod server;
 mod wire;
 
@@ -9,23 +11,24 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
-use wisp_proto::{BackendKind, ModelClass, ModelProfile};
+use wisp_proto::{BackendKind, ModelProfile};
 
 pub use devices::{
-    GpuDevice, choose_draft_device, draft_device_for, needs_device_probe, parse_list_devices,
-    probe_devices,
+    ComputeUse, DevicePlan, GpuDevice, GpuOffload, draft_trial_device, known_devices,
+    parse_list_devices, plan_devices, probe_devices, refresh_devices,
 };
+pub use running::{RunsOn, runs_on, take_start_notices};
 pub use server::{
     LlamaLaunchSpec, ManagedServer, SPEC_TYPES, ServerPlacement, ServerTarget, backend_healthy,
-    build_llama_server_argv, cpu_mask_hex, format_launch_command, launch_spec_for,
-    mlock_limit_warning, resolve_backend_launch_spec, resolve_placement, server_log_path_for,
-    server_log_stdio, start_managed_server,
+    build_llama_server_argv, cpu_mask_hex, describe_placement, format_launch_command,
+    launch_spec_for, mlock_limit_warning, resolve_backend_launch_spec, resolve_placement,
+    server_log_path_for, server_log_stdio, start_managed_server,
 };
 use wire::{LlamaModelsResponse, build_llama_payload};
 
 use super::local_http::LocalHttpClient;
 use super::openai_sse::spawn_openai_sse_stream;
-use super::{ChatRequest, InferenceProvider, StreamEvent, estimate_params_billions};
+use super::{ChatRequest, InferenceProvider, StreamEvent, class_of, estimate_params_billions};
 use crate::InferenceError;
 use wisp_config::BackendCapabilitiesConfig;
 
@@ -121,7 +124,7 @@ impl InferenceProvider for LlamaCppProvider {
                 #[allow(clippy::cast_precision_loss)]
                 let params = meta.and_then(|m| m.n_params).map_or_else(
                     || estimate_params_billions(&entry.id, size_bytes),
-                    |n| n as f32 / 1e9,
+                    |n| Some(n as f32 / 1e9),
                 );
                 // `n_ctx_train`, not the running server's `n_ctx`: wisp picked that `-c` itself,
                 // so reading it back would pin the context at whatever it first chose.
@@ -129,12 +132,14 @@ impl InferenceProvider for LlamaCppProvider {
                 ModelProfile {
                     name: entry.id,
                     backend: BackendKind::LlamaCpp,
-                    param_billions: params,
+                    param_billions: params.unwrap_or_default(),
                     quantization: None,
                     size_mib: size_bytes / (1024 * 1024),
                     max_ctx_trained: n_ctx_trained,
                     served_ctx: meta.and_then(|m| m.n_ctx),
-                    class: ModelClass::from_params_billions(params),
+                    ctx_mib_per_1k: None,
+                    fits_ctx: None,
+                    class: class_of(params),
                     supports_tools,
                 }
             })
@@ -147,12 +152,14 @@ impl InferenceProvider for LlamaCppProvider {
             profiles.push(ModelProfile {
                 name: model.clone(),
                 backend: BackendKind::LlamaCpp,
-                param_billions: params,
+                param_billions: params.unwrap_or_default(),
                 quantization: None,
                 size_mib: 0,
                 max_ctx_trained: None,
                 served_ctx: None,
-                class: ModelClass::from_params_billions(params),
+                ctx_mib_per_1k: None,
+                fits_ctx: None,
+                class: class_of(params),
                 supports_tools,
             });
         }
@@ -218,7 +225,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use wisp_proto::{ReasoningEffort, SamplingParams};
+    use wisp_proto::{ModelClass, ReasoningEffort, SamplingParams};
 
     use super::wire::parse_llama_sse_line;
     use super::*;
@@ -375,6 +382,8 @@ mod tests {
             threads,
             threads_batch: None,
             ctx,
+            gpu: None,
+            hide_gpus: false,
             draft_device: None,
         };
         let (prog, args) = build_llama_server_argv(&cfg, &place(vec![0, 1, 2, 3, 4], 5, 12288))?;

@@ -9,7 +9,7 @@ use tokio::time::timeout;
 use super::shell::run_bounded_shell;
 use super::{ToolExecutionOutcome, ToolExecutor};
 use crate::ToolError;
-use wisp_sysprobe::build_pinned_command_with_nice;
+use crate::sandbox::build_command;
 
 #[derive(Debug, Deserialize)]
 struct GitStatusArgs {
@@ -44,7 +44,7 @@ impl ToolExecutor {
             self.nice_level,
             self.max_build_jobs,
             10,
-            &self.keep_env,
+            &self.shell,
         )
         .await?;
         Ok(ToolExecutionOutcome {
@@ -67,11 +67,13 @@ impl ToolExecutor {
         } else {
             serde_json::from_str(args_json)?
         };
-        let mut std_cmd = build_pinned_command_with_nice(
-            std::ffi::OsStr::new("git"),
+        let (mut std_cmd, _) = build_command(
+            "git",
+            &self.cwd,
             &self.harness_cpus,
             self.nice_level,
-        );
+            &self.shell,
+        )?;
         std_cmd
             .arg("diff")
             .arg(format!("--unified={}", self.git_diff_context));
@@ -81,10 +83,7 @@ impl ToolExecutor {
         if let Some(ref path) = args.path {
             std_cmd.arg("--").arg(path);
         }
-        std_cmd
-            .current_dir(&self.cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        std_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut cmd = tokio::process::Command::from(std_cmd);
         // A timed-out `git diff` must not outlive the call.

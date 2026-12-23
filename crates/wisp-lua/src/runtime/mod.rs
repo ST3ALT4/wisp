@@ -39,6 +39,8 @@ pub struct LoadedLuaState {
     pub roles: BTreeMap<String, LuaRoleSpec>,
     /// Custom or overridden machine mode specs (`setup.modes` + `wisp.register_mode`).
     pub modes: BTreeMap<String, LuaModeSpec>,
+    /// Settings that have no effect, such as a switch for a plugin that does not exist.
+    pub warnings: Vec<String>,
 }
 
 /// Host SDK callbacks exposed to Lua tools and custom harnesses (`wisp.infer`, `wisp.tool`, etc.).
@@ -69,7 +71,7 @@ impl HostSdkHandler for NoopSdkHandler {
 pub struct LuaWorker {
     runtime_cfg: LuaRuntimeConfig,
     hook_mask: AtomicU32,
-    /// Instruction quota sent with each `load`: the host config, or `wisp.setup({ sandbox })`.
+    /// Instruction quota sent with each `load`: the host config, or `wisp.setup({ lua })`.
     max_instructions: AtomicU32,
     /// Heap quota (KiB) sent with each `load`, chosen like `max_instructions`.
     max_memory_kib: AtomicUsize,
@@ -153,7 +155,7 @@ impl LuaWorker {
         });
         let noop = NoopSdkHandler;
         let mut state = parse_loaded_state(&self.exec_worker_op(req.clone(), &noop).await?)?;
-        // The worker enforces quotas but never sets them: limits from `wisp.setup({ sandbox })`
+        // The worker enforces quotas but never sets them: limits from `wisp.setup({ lua })`
         // are adopted here (positive values only) and the scripts load once more under them.
         let (instructions, memory_kib) = self.quotas_for(&state.config);
         let prev_instructions = self.max_instructions.swap(instructions, Ordering::Relaxed);
@@ -171,14 +173,16 @@ impl LuaWorker {
         Ok(state)
     }
 
-    /// Quotas for the next load: positive `sandbox` overrides from `config`, else the host's.
+    /// Quotas for the next load: positive `lua` overrides from `config`, else the host's.
     fn quotas_for(&self, config: &LuaConfigOverrides) -> (u32, usize) {
-        let sb = config.sandbox.as_ref();
+        let limits = config.lua.as_ref();
         (
-            sb.and_then(|s| s.max_instructions_per_hook)
+            limits
+                .and_then(|s| s.max_instructions_per_hook)
                 .filter(|n| *n > 0)
                 .unwrap_or(self.runtime_cfg.max_instructions_per_hook),
-            sb.and_then(|s| s.max_memory_kib)
+            limits
+                .and_then(|s| s.max_memory_kib)
                 .filter(|n| *n > 0)
                 .unwrap_or(self.runtime_cfg.max_memory_kib),
         )
@@ -199,7 +203,11 @@ impl LuaWorker {
         Ok((refreshed, true))
     }
 
-    /// Invoke any registered Lua hook handlers for `event`, returning `Some(modified)` if handled.
+    /// Run the Lua hooks for `event` and return their merged answer, if they gave one.
+    ///
+    /// # Errors
+    /// When a hook raises an error or returns something other than a table. Hooks that decide
+    /// about an action also fail on an unknown key or `action`, so callers can refuse it.
     pub async fn call_hook(
         &self,
         event: HookEvent,
@@ -209,40 +217,15 @@ impl LuaWorker {
         if !self.has_hook(event) {
             return Ok(None);
         }
+        let list = |l: &'static [&'static str]| (!l.is_empty()).then_some(l);
         let req = serde_json::json!({
             "op": "call_hook",
             "event": event.as_str(),
             "payload": payload,
+            "fields": list(event.answer_fields()),
+            "actions": list(event.answer_actions()),
         });
         let res = self.exec_worker_op(req, sdk).await?;
-        if res.get("handled").and_then(Value::as_bool) == Some(true) {
-            Ok(Some(res.get("result").cloned().unwrap_or(Value::Null)))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Like [`Self::call_hook`], but returns `Ok(None)` without waiting when the worker is busy
-    /// (e.g. the call comes from a Lua tool or harness whose SDK request is still in flight,
-    /// where waiting for the worker would deadlock).
-    pub async fn try_call_hook(
-        &self,
-        event: HookEvent,
-        payload: Value,
-        sdk: &dyn HostSdkHandler,
-    ) -> Result<Option<Value>, LuaRuntimeError> {
-        if !self.has_hook(event) {
-            return Ok(None);
-        }
-        let Ok(guard) = self.inner.try_lock() else {
-            return Ok(None);
-        };
-        let req = serde_json::json!({
-            "op": "call_hook",
-            "event": event.as_str(),
-            "payload": payload,
-        });
-        let res = self.exec_with_guard(guard, req, sdk).await?;
         if res.get("handled").and_then(Value::as_bool) == Some(true) {
             Ok(Some(res.get("result").cloned().unwrap_or(Value::Null)))
         } else {
@@ -450,8 +433,8 @@ mod tests {
 wisp.register_mode("gaming", function(sys)
   return {
     description = "Leaves half of physical cores and 25% RAM free for gaming",
-    os_reserved_cores = math.max(2, math.floor(sys.physical_cores / 2)),
-    min_avail_ram_mib = math.floor(sys.total_ram_mib / 4),
+    reserve_cores = math.max(2, math.floor(sys.physical_cores / 2)),
+    keep_free_ram_mib = math.floor(sys.total_ram_mib / 4),
     max_ram_pct = 50,
     nice_level = 15,
     concurrency_gate = "mutual_exclusion",
@@ -476,9 +459,7 @@ wisp.on("on_route", function(ctx)
   end
 end)
 
-wisp.register_tool({
-  name = "echo_tool",
-  description = "Echoes input",
+wisp.register_tool("echo_tool", { description = "Echoes input",
   capability = "fs_read",
   execute = function(args)
     return { output = "echo:" .. (args.msg or "") }
@@ -518,7 +499,7 @@ wisp.register_harness("mini_custom", {
         assert_eq!(state.hook_count, 1);
         assert!(worker.has_hook(HookEvent::OnRoute));
         assert!(!worker.has_hook(HookEvent::OnChildDone));
-        assert!(!worker.has_hook(HookEvent::PreToolCall));
+        assert!(!worker.has_hook(HookEvent::OnToolCall));
         assert_eq!(state.tools.len(), 1);
         assert_eq!(state.harnesses.len(), 1);
         let small: crate::LuaModelSpec = serde_json::from_value(
@@ -532,7 +513,7 @@ wisp.register_harness("mini_custom", {
         assert_eq!(small.llama.and_then(|l| l.port), Some(8095));
         assert_eq!(
             state.config.roles.get("main"),
-            Some(&serde_json::json!("small"))
+            Some(&serde_json::json!({ "model": "small" }))
         );
         let gaming = state
             .modes
@@ -542,8 +523,8 @@ wisp.register_harness("mini_custom", {
             gaming.description.as_deref(),
             Some("Leaves half of physical cores and 25% RAM free for gaming")
         );
-        assert_eq!(gaming.os_reserved_cores, Some(4));
-        assert_eq!(gaming.min_avail_ram_mib, Some(4096));
+        assert_eq!(gaming.reserve_cores, Some(4));
+        assert_eq!(gaming.keep_free_ram_mib, Some(4096));
         assert_eq!(gaming.max_ram_pct, Some(55));
         assert_eq!(gaming.nice_level, Some(15));
         assert_eq!(gaming.concurrency_gate.as_deref(), Some("mutual_exclusion"));
@@ -623,9 +604,7 @@ local function escaped(fn)
   local ok, v = pcall(fn)
   return ok and v ~= nil
 end
-wisp.register_tool({
-  name = "probe",
-  description = "reports which escape routes are reachable",
+wisp.register_tool("probe", { description = "reports which escape routes are reachable",
   execute = function()
     local found = {}
     local checks = {
@@ -721,13 +700,13 @@ wisp.register_tool({
     }
 
     #[tokio::test]
-    async fn sdk_calls_round_trip_and_try_hook_skips_a_busy_runtime()
+    async fn sdk_calls_round_trip_and_a_second_hook_waits_for_a_busy_runtime()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         fs::write(
             &init_lua,
-            r#"wisp.on("on_route", function() return { ram = wisp.sys.ram_mib() } end)"#,
+            r#"wisp.on("on_route", function() return { model = wisp.sys.ram_mib() } end)"#,
         )?;
         let worker = std::sync::Arc::new(LuaWorker::new(LuaRuntimeConfig {
             user_init_path: Some(init_lua),
@@ -750,16 +729,17 @@ wisp.register_tool({
                     .await
             })
         };
-        // The hook is now blocked inside its SDK call: a non-blocking hook gets skipped.
+        // The first hook is now blocked inside its SDK call: a second one waits its turn.
         entered.notified().await;
-        let skipped = worker
-            .try_call_hook(HookEvent::OnRoute, serde_json::json!({}), &MockSdk)
-            .await?;
-        assert!(skipped.is_none());
+        let second = worker.call_hook(HookEvent::OnRoute, serde_json::json!({}), &MockSdk);
+        tokio::pin!(second);
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(50), &mut second).await;
+        assert!(waited.is_err(), "the second hook must not be skipped");
 
         release.notify_one();
         let out = busy.await??.ok_or("hook not handled")?;
-        assert_eq!(out["ram"], 4096);
+        assert_eq!(out["model"], 4096);
+        assert!(second.await?.is_some());
         Ok(())
     }
 
@@ -773,9 +753,7 @@ wisp.register_tool({
         fs::write(
             &init,
             r#"
-wisp.register_tool({
-  name = "late",
-  description = "requires a module at call time",
+wisp.register_tool("late", { description = "requires a module at call time",
   execute = function()
     local ok, v = pcall(require, "late")
     return { output = ok and tostring(v) or "blocked" }
@@ -842,17 +820,17 @@ wisp.register_tool({
             "wisp.register_mode('max', function() return { max_ram_pct = 80 } end)",
         )?;
         let tool = |name: &str| {
-            format!(
-                "wisp.register_tool({{ name = '{name}', execute = function() return {{}} end }})"
-            )
+            format!("wisp.register_tool('{name}', {{ execute = function() return {{}} end }})")
         };
         fs::write(exts.join("keep.lua"), tool("keep_tool"))?;
         fs::write(exts.join("skip.lua"), tool("skip_tool"))?;
         fs::write(
             &init,
-            "wisp.setup({ plugins = { ui = false, skip = false } })",
+            "wisp.setup({ plugins = { ui = false, skip = false, kepe = false } })",
         )?;
         let state = worker(&init).load_configured_scripts().await?;
+        assert_eq!(state.warnings.len(), 1, "{:?}", state.warnings);
+        assert!(state.warnings[0].contains("plugins.kepe"));
         assert!(!state.hook_events.contains(&HookEvent::OnSessionEnd));
         assert!(state.modes.contains_key("max"));
         assert_eq!(tool_names(&state), vec!["keep_tool".to_string()]);
@@ -876,7 +854,7 @@ wisp.register_tool({
         let ext = ws.join("plugin").join("proj.lua");
         fs::write(
             &ext,
-            "wisp.register_tool({ name = 'proj_tool', execute = function() return {} end })",
+            "wisp.register_tool('proj_tool', { execute = function() return {} end })",
         )?;
         let trust = dir.path().join("trust.tsv");
         let cfg = LuaRuntimeConfig {
@@ -1052,7 +1030,7 @@ return {
             .iter()
             .map(|e| {
                 format!(
-                    "wisp.on(\"{0}\", function() return \"{0}\" end)\n",
+                    "wisp.on(\"{0}\", function() error(\"ran {0}\") end)\n",
                     e.as_str()
                 )
             })
@@ -1061,10 +1039,11 @@ return {
             return Ok(());
         };
         for ev in HookEvent::ALL {
-            let out = worker
+            let res = worker
                 .call_hook(ev, serde_json::json!({}), &NoopSdkHandler)
-                .await?;
-            assert_eq!(out, Some(serde_json::json!(ev.as_str())));
+                .await;
+            let err = res.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains(&format!("ran {}", ev.as_str())), "{err}");
         }
         Ok(())
     }
@@ -1079,10 +1058,10 @@ return {
 wisp.on("on_child_start", function(ev) end)
 wisp.on("on_route", function(ev) return { role = "fast" } end)
 wisp.on("on_route", function(ev) return { model = ev.prompt .. "/" .. ev.role } end)
-wisp.on("pre_tool_call", function() return { action = "deny", reason = "no" } end)
-wisp.on("pre_tool_call", function() return { action = "modify" } end)
-wisp.on("on_approval", function() return false end)
-wisp.on("on_approval", function() return "allow" end)
+wisp.on("on_tool_call", function() return { action = "deny", reason = "no" } end)
+wisp.on("on_tool_call", function() return { action = "modify", arguments = {} } end)
+wisp.on("on_approval", function() return { action = "allow" } end)
+wisp.on("on_approval", function() return { action = "deny" } end)
 "#,
         )
         .await?
@@ -1101,12 +1080,166 @@ wisp.on("on_approval", function() return "allow" end)
             .await?,
             Some(serde_json::json!({ "role": "fast", "model": "p/fast" }))
         );
-        let denied = call(HookEvent::PreToolCall, serde_json::json!({})).await?;
+        let denied = call(HookEvent::OnToolCall, serde_json::json!({})).await?;
         assert_eq!(denied.ok_or("no answer")?["action"], "deny");
         assert_eq!(
             call(HookEvent::OnApproval, serde_json::json!({})).await?,
-            Some(serde_json::json!(false))
+            Some(serde_json::json!({ "action": "deny" }))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unclear_hook_answers_are_errors_and_observers_may_return_anything()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (hook, answer, want) in [
+            (HookEvent::OnToolCall, r#""deny""#, "returned a string"),
+            (HookEvent::OnToolCall, "false", "returned a boolean"),
+            (HookEvent::OnToolCall, r#"{ action = "dney" }"#, "dney"),
+            (HookEvent::OnToolCall, r#"{ reason = "x" }"#, "action = nil"),
+            (HookEvent::OnToolCall, "ev", "action = nil"),
+            (
+                HookEvent::OnToolCall,
+                r#"{ action = "modify" }"#,
+                "arguments",
+            ),
+            (
+                HookEvent::OnApproval,
+                r#"{ action = "allow", reson = "x" }"#,
+                "`reson`",
+            ),
+            (HookEvent::OnApproval, r#"{ action = "modify" }"#, "modify"),
+            (HookEvent::OnRoute, r#""fast""#, "returned a string"),
+        ] {
+            let dir = TempDir::new()?;
+            // A later hook that allows must not hide the unclear answer.
+            let script = format!(
+                "wisp.on('{0}', function(ev) return {answer} end)\nwisp.on('{0}', function() return {{ action = 'allow' }} end)",
+                hook.as_str()
+            );
+            let (worker, _) = worker_with(&dir, &script).await?.ok_or("no worker")?;
+            let res = worker
+                .call_hook(hook, serde_json::json!({ "name": "t" }), &NoopSdkHandler)
+                .await;
+            let err = res.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains(want), "{answer}: {err}");
+        }
+        let dir = TempDir::new()?;
+        let script = "wisp.on('on_edit', function() return 1 end)\nwisp.on('on_tool_call', function() return {} end)";
+        let (worker, _) = worker_with(&dir, script).await?.ok_or("no worker")?;
+        let call = |ev| worker.call_hook(ev, serde_json::json!({}), &NoopSdkHandler);
+        assert_eq!(call(HookEvent::OnEdit).await?, None);
+        call(HookEvent::OnToolCall).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unknown_answer_key_gives_one_notice() -> Result<(), Box<dyn std::error::Error>> {
+        #[derive(Default)]
+        struct Notices(std::sync::Mutex<Vec<String>>);
+        #[async_trait]
+        impl HostSdkHandler for Notices {
+            async fn handle_sdk_call(&self, m: &str, p: Value) -> Result<Value, LuaRuntimeError> {
+                if let Ok(mut seen) = self.0.lock() {
+                    seen.push(format!("{m} {p}"));
+                }
+                Ok(Value::Null)
+            }
+        }
+        let dir = TempDir::new()?;
+        let script = "wisp.on('on_route', function(ev) if ev.step > 2 then return ev end return { role = 'fast', modle = 'x' } end)";
+        let (worker, _) = worker_with(&dir, script).await?.ok_or("no worker")?;
+        let sdk = Notices::default();
+        for step in 1..4 {
+            let payload = serde_json::json!({ "step": step, "prompt": "p" });
+            let out = worker.call_hook(HookEvent::OnRoute, payload, &sdk).await?;
+            assert!(out.is_some());
+        }
+        let seen = sdk.0.lock().map_err(|e| e.to_string())?.clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].starts_with("notify") && seen[0].contains("`modle`"),
+            "{seen:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn short_forms_and_tables_merge() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let script = r#"
+local shared = { model = "small", max_tokens = 5 }
+wisp.setup({ machine = "max", roles = { main = "small", a = shared, b = shared }, tools = { sandbox = "required" } })
+wisp.setup({ machine = { max_ctx = 9000 }, roles = { main = { max_tokens = 9 }, a = "big" }, tools = { sandbox = { network = true } } })
+wisp.setup({ roles = { main = "big" } })
+wisp.register_role("fast", "tiny")
+"#;
+        let (_, state) = worker_with(&dir, script).await?.ok_or("no worker")?;
+        let cfg = serde_json::to_value(&state.config)?;
+        assert_eq!(cfg["machine"]["preset"], "max");
+        assert_eq!(cfg["machine"]["max_ctx"], 9000);
+        assert_eq!(
+            cfg["roles"],
+            serde_json::json!({
+                "main": { "model": "big", "max_tokens": 9 },
+                "a": { "model": "big", "max_tokens": 5 },
+                "b": { "model": "small", "max_tokens": 5 },
+            })
+        );
+        assert_eq!(cfg["tools"]["sandbox"]["mode"], "required");
+        assert_eq!(cfg["tools"]["sandbox"]["network"], true);
+        let fast = state.roles.get("fast").and_then(|r| r.model.as_deref());
+        assert_eq!(fast, Some("tiny"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mistakes_in_setup_and_register_calls_are_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (script, want) in [
+            ("wisp.setup('max')", "expects a table"),
+            ("wisp.setup()", "expects a table"),
+            ("wisp.setup({ modes = { x = 5 } })", "machine mode \"x\""),
+            ("wisp.setup({ roles = { main = 5 } })", "roles.main must be"),
+            (
+                "wisp.setup({ tools = { sandbox = true } })",
+                "tools.sandbox must be",
+            ),
+            (
+                "wisp.register_tool({ name = 'x', execute = print })",
+                "name first",
+            ),
+            (
+                "wisp.register_tool('x', { desc = '', execute = print })",
+                "`desc`",
+            ),
+            (
+                "wisp.register_harness('x', { descr = '', run = print })",
+                "`descr`",
+            ),
+            // Old names say what to write instead.
+            ("wisp.on('pre_tool_call', print)", "`on_tool_call`"),
+            ("wisp.setup({ sandbox = {} })", "`tools.sandbox`"),
+            (
+                "wisp.setup({ agent = { compaction_summarizer = 'x' } })",
+                "compaction = { summarizer",
+            ),
+            (
+                "wisp.setup({ tools = { sandbox_network = true } })",
+                "sandbox = { network",
+            ),
+            (
+                "wisp.register_mode('x', { os_reserved_cores = 1 })",
+                "`reserve_cores`",
+            ),
+        ] {
+            let dir = TempDir::new()?;
+            let err = match worker_with(&dir, script).await {
+                Ok(_) => return Err(format!("accepted: {script}").into()),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains(want), "{script}: {err}");
+        }
         Ok(())
     }
 
@@ -1132,7 +1265,7 @@ wisp.on("on_approval", function() return "allow" end)
         let Some((worker, _)) = worker_with(
             &dir,
             r#"
-wisp.setup({ sandbox = { max_instructions_per_hook = 0, max_memory_kib = 0 } })
+wisp.setup({ lua = { max_instructions_per_hook = 0, max_memory_kib = 0 } })
 wisp.on("on_route", function() while true do end end)
 "#,
         )
@@ -1152,7 +1285,7 @@ wisp.on("on_route", function() local n = 0; for i = 1, 10000 do n = n + i end; r
         for (setup, should_fail) in [
             ("", false),
             (
-                "wisp.setup({ sandbox = { max_instructions_per_hook = 1000 } })",
+                "wisp.setup({ lua = { max_instructions_per_hook = 1000 } })",
                 true,
             ),
         ] {
@@ -1196,7 +1329,7 @@ end)
         let dir = TempDir::new()?;
         let Some((_, state)) = worker_with(
             &dir,
-            r#"wisp.register_tool({ name = "bare", execute = function() return {} end })"#,
+            r#"wisp.register_tool("bare", { execute = function() return {} end })"#,
         )
         .await?
         else {
@@ -1229,8 +1362,8 @@ end)
         fs::write(
             &init,
             r#"
-wisp.register_tool({ name = "slow", execute = function() wisp.sys.ram_mib() return "slow" end })
-wisp.register_tool({ name = "quick", execute = function() return "quick" end })
+wisp.register_tool("slow", { execute = function() wisp.sys.ram_mib() return "slow" end })
+wisp.register_tool("quick", { execute = function() return "quick" end })
 "#,
         )?;
         let worker = LuaWorker::new(LuaRuntimeConfig {

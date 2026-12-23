@@ -207,8 +207,8 @@ pub(crate) fn build_config_show_report(
         threads: cfg.models.threads,
         num_ctx: cfg.models.num_ctx,
         warmup: cfg.models.warmup,
-        os_reserved_cores: cfg.effective_os_reserved_cores(host.preferred_inference_cores),
-        min_avail_ram_mib: cfg.effective_min_avail_ram_mib(host.total_ram_mib),
+        reserve_cores: cfg.effective_reserve_cores(host.preferred_inference_cores),
+        keep_free_ram_mib: cfg.effective_keep_free_ram_mib(host.total_ram_mib),
         max_ram_pct: cfg.effective_max_ram_pct(),
         max_swap_used_mib: cfg.resources.max_swap_used_mib,
         max_mem_stall_pct: cfg.resources.max_mem_stall_pct,
@@ -216,6 +216,7 @@ pub(crate) fn build_config_show_report(
         harness_cpus: cfg.resources.harness_cpus.clone(),
         max_steps: cfg.agent.max_steps,
         auto_approve: cfg.agent.auto_approve,
+        stop_repeats: cfg.agent.stop_repeats,
         compaction_trigger_tokens: cfg.agent.compaction_trigger_tokens,
         default_harness: cfg.agent.default_harness.clone(),
         tools_max: cfg.tools.max_tools,
@@ -237,15 +238,15 @@ pub(crate) fn build_config_show_report(
         prompt_user_prefix: cfg.prompt.user_prefix.clone(),
         prompt_user_suffix: cfg.prompt.user_suffix.clone(),
         prompt_stop: cfg.prompt.stop.clone(),
-        sandbox_capabilities: cfg.sandbox.capabilities.clone().unwrap_or_else(|| {
+        lua_capabilities: cfg.sandbox.capabilities.clone().unwrap_or_else(|| {
             vec![
                 "fs_read".to_string(),
                 "ide_rpc".to_string(),
                 "infer".to_string(),
             ]
         }),
-        sandbox_max_instructions: cfg.sandbox.max_instructions_per_hook,
-        sandbox_max_memory_kib: cfg.sandbox.max_memory_kib,
+        lua_max_instructions: cfg.sandbox.max_instructions_per_hook,
+        lua_max_memory_kib: cfg.sandbox.max_memory_kib,
         init_lua: init_path.display().to_string(),
         socket: cfg.socket_path.display().to_string(),
         sessions: cfg.db_path.display().to_string(),
@@ -256,11 +257,11 @@ pub(crate) fn build_config_show_report(
 fn mode_view_from_spec(spec: &ModeSpec) -> ConfigModeView {
     ConfigModeView {
         description: spec.description.clone(),
-        os_reserved_cores: spec.os_reserved_cores,
-        min_avail_ram_mib: spec.min_avail_ram_mib,
+        reserve_cores: spec.reserve_cores,
+        keep_free_ram_mib: spec.keep_free_ram_mib,
         max_ram_pct: spec.max_ram_pct,
         max_threads: spec.max_threads,
-        max_ctx_cap: spec.max_ctx_cap,
+        max_ctx: spec.max_ctx,
         nice_level: spec.nice_level,
         daemon_worker_threads: spec.daemon_worker_threads,
         concurrency_gate: spec.concurrency_gate.map(|g| g.to_string()),

@@ -3,7 +3,7 @@
 mod approval;
 mod bootstrap;
 mod layout;
-pub use approval::parse_approval_answer;
+pub use approval::{approval_noun, parse_approval_answer};
 mod stream;
 mod views;
 
@@ -150,7 +150,7 @@ mod tests {
     use wisp_proto::{
         AdaptiveProfile, BackendKind, ChildLifelinePolicy, ChildStatus, ConcurrencyGate,
         DaemonStatus, DoctorReport, HostCapabilities, ModelClass, ModelProfile, PROTOCOL_VERSION,
-        SessionSummary, TokenBudget,
+        SessionSummary,
     };
 
     use super::*;
@@ -190,6 +190,8 @@ mod tests {
                 size_mib: 420,
                 max_ctx_trained: Some(32768),
                 served_ctx: None,
+                ctx_mib_per_1k: None,
+                fits_ctx: None,
                 class: ModelClass::Micro,
                 supports_tools: true,
             },
@@ -201,6 +203,8 @@ mod tests {
                 size_mib: 3180,
                 max_ctx_trained: Some(32768),
                 served_ctx: None,
+                ctx_mib_per_1k: None,
+                fits_ctx: None,
                 class: ModelClass::Small,
                 supports_tools: true,
             },
@@ -212,13 +216,6 @@ mod tests {
             max_num_ctx: 4096,
             max_tools_exposed: 5,
             concurrency_gate: ConcurrencyGate::MutualExclusion,
-            token_budget: TokenBudget {
-                system: 500,
-                repo_map: 900,
-                target_ast: 900,
-                diagnostics: 370,
-                history: 400,
-            },
             selected_model: Some("qwen3-4b-thinking-q4_k_m".to_string()),
             notes: vec![
                 "Long adaptive note explaining why this model was picked for available system RAM on this machine."
@@ -241,6 +238,11 @@ mod tests {
                 last_cold: Some("memory pressure".to_string()),
             }),
             server_log: None,
+            placements: vec![wisp_proto::ModelPlacement {
+                model: "coder".to_string(),
+                runs_on: "Big GPU (CUDA0)".to_string(),
+                running: true,
+            }],
             warnings: Vec::new(),
         };
         (cfg, report)

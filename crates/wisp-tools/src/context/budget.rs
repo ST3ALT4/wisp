@@ -29,6 +29,18 @@ pub fn tool_output_cap_for(max_num_ctx: u32) -> usize {
     bytes.clamp(MIN_TOOL_BYTES, DEFAULT_MAX_TOOL_BYTES)
 }
 
+/// Largest single `read_file` result, however big the window is.
+const MAX_READ_BYTES: usize = 48 * 1024;
+
+/// Byte cap for one `read_file` result: the same `1/8` share as [`tool_output_cap_for`], but it
+/// keeps growing with the window, so a model with a big context reads files in fewer calls.
+#[must_use]
+pub fn read_cap_for(max_num_ctx: u32) -> usize {
+    let eighth_tokens = f64::from(max_num_ctx) / 8.0;
+    let bytes = (eighth_tokens * DEFAULT_CHARS_PER_TOKEN) as usize;
+    bytes.clamp(MIN_TOOL_BYTES, MAX_READ_BYTES)
+}
+
 /// Slice verbose tool output in a single pass without trial allocations, preserving `head_lines` + `tail_lines`.
 #[must_use]
 pub fn truncate_tool_output(
@@ -332,6 +344,9 @@ fn message_char_len(m: &ChatMessage) -> usize {
 const TASK_HEADER: &str = "[Current Task]\n";
 /// Header prefix of the summary section inside a compacted summary message.
 const HISTORY_HEADER: &str = "[Compacted Earlier History";
+/// Sent after an answer that hit the token limit.
+pub const CONTINUE_PROMPT: &str = "[wisp] Your last reply was cut off at the token limit. Continue \
+where it stopped, with less thinking: make the next tool call, or finish the answer.";
 /// Upper bound on the task text carried verbatim through compaction.
 const MAX_CARRIED_TASK_BYTES: usize = 6 * 1024;
 
@@ -386,6 +401,7 @@ fn is_plain_prompt(m: &ChatMessage) -> bool {
         && !m.content.starts_with(HISTORY_HEADER)
         && !m.content.starts_with(TASK_HEADER)
         && !m.content.starts_with("[assistant]")
+        && m.content != CONTINUE_PROMPT
         // Tool results fed back as text (`on_response` text mode) are not prompts.
         && !m.content.starts_with("<tool_response")
 }

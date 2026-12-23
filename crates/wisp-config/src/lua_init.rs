@@ -237,6 +237,9 @@ pub fn render_minimal_init_lua(spec: &InitLuaBootstrapSpec) -> String {
         }
         None => out.push_str("  -- roles = { main = \"main\" },\n"),
     }
+    out.push_str(
+        "\n  -- Stop a run after this many steps (no limit unless you set one)\n  -- agent = { max_steps = 20 },\n",
+    );
     out.push_str("})\n");
     out
 }

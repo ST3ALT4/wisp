@@ -95,7 +95,7 @@ wisp.on("on_route", function(ev)
 end)
 
 -- 3. Compaction needs no hook: wisp folds history into a deterministic digest, and
---    `agent = { compaction_summarizer = "fast" }` in `wisp.setup` lets `fast` add notes on top
+--    `agent = { compaction = { summarizer = "fast" } }` in `wisp.setup` lets `fast` add notes on top
 --    (bounded prompt, timeout, digest fallback). Use `wisp.on("on_compact", fn)` returning
 --    `{ summary = "..." }` only to replace that with your own summary.
 

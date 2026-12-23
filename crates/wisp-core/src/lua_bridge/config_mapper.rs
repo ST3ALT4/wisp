@@ -14,8 +14,7 @@ use crate::config::parsers::{
     apply_profile_or_mode, parse_concurrency_gate_strict, parse_ide_adapter,
 };
 use crate::config::{
-    MAX_RUN_STEPS, MIN_FREE_RAM_MIB, ModeSpec, WispConfig, default_lua_init_path,
-    default_trust_path,
+    MIN_FREE_RAM_MIB, ModeSpec, SandboxMode, WispConfig, default_lua_init_path, default_trust_path,
 };
 use crate::error::CoreError;
 use crate::lua_bridge::limits::{at_least, in_range};
@@ -86,6 +85,10 @@ pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) -> Result<(
     let lua_tools: Vec<&str> = state.tools.iter().map(|t| t.name.as_str()).collect();
     check_tool_names("tools.enabled", next.tools.enabled.as_deref(), &lua_tools)?;
     check_tool_names("tools.disabled", Some(&next.tools.disabled), &lua_tools)?;
+    for warning in &state.warnings {
+        tracing::warn!("{warning}");
+    }
+    next.lua_warnings.clone_from(&state.warnings);
     *cfg = next;
     Ok(())
 }
@@ -98,17 +101,16 @@ fn mode_from_spec(name: &str, spec: &LuaModeSpec) -> Result<ModeSpec, CoreError>
     let field = |f: &str| format!("mode `{name}`: {f}");
     Ok(ModeSpec {
         description: spec.description.clone(),
-        os_reserved_cores: spec.os_reserved_cores,
-        min_avail_ram_mib: at_least(
-            &field("min_avail_ram_mib"),
-            spec.min_avail_ram_mib,
+        reserve_cores: spec.reserve_cores,
+        keep_free_ram_mib: at_least(
+            &field("keep_free_ram_mib"),
+            spec.keep_free_ram_mib,
             MIN_FREE_RAM_MIB,
         )?,
         max_ram_pct: in_range(&field("max_ram_pct"), spec.max_ram_pct, 10, 95)?,
         max_threads: at_least(&field("max_threads"), spec.max_threads, 1)?,
-        max_ctx_cap: at_least(&field("max_ctx_cap"), spec.max_ctx_cap, 256)?,
+        max_ctx: at_least(&field("max_ctx"), spec.max_ctx, 256)?,
         min_ctx: at_least(&field("min_ctx"), spec.min_ctx, 256)?,
-        max_prompt_tokens: at_least(&field("max_prompt_tokens"), spec.max_prompt_tokens, 1)?,
         prefill_e_cores: spec.prefill_e_cores,
         nice_level: in_range(&field("nice_level"), spec.nice_level, -20, 19)?,
         daemon_worker_threads: in_range(
@@ -165,7 +167,7 @@ fn check_names(cfg: &WispConfig) -> Result<(), CoreError> {
     for cap in cfg.sandbox.capabilities.iter().flatten() {
         if Capability::from_name(cap).is_none() {
             return Err(cfg_err(format!(
-                "sandbox.capabilities: unknown `{cap}` (use fs_read, fs_write, shell, net, ide_rpc, infer)"
+                "lua.capabilities: unknown `{cap}` (use fs_read, fs_write, shell, net, ide_rpc, infer)"
             )));
         }
     }
@@ -209,8 +211,8 @@ fn apply_overrides(
             cfg.sampling.high.merge(high);
         }
     }
-    if let Some(ref sb) = over.sandbox {
-        apply_sandbox_overrides(cfg, sb)?;
+    if let Some(ref limits) = over.lua {
+        apply_script_limits(cfg, limits)?;
     }
     check_names(cfg)
 }
@@ -225,14 +227,14 @@ fn apply_machine(cfg: &mut WispConfig, machine: &LuaMachine) -> Result<(), CoreE
     };
     let res = &mut cfg.resources;
     if let Some(cores) = m.reserve_cores {
-        res.os_reserved_cores = Some(cores);
+        res.reserve_cores = Some(cores);
     }
     if let Some(ram) = at_least(
         "machine.keep_free_ram_mib",
         m.keep_free_ram_mib,
         MIN_FREE_RAM_MIB,
     )? {
-        res.min_avail_ram_mib = Some(ram);
+        res.keep_free_ram_mib = Some(ram);
     }
     if let Some(pct) = in_range("machine.max_ram_pct", m.max_ram_pct, 10, 95)? {
         res.max_ram_pct = Some(pct);
@@ -260,30 +262,26 @@ fn apply_machine(cfg: &mut WispConfig, machine: &LuaMachine) -> Result<(), CoreE
 }
 
 fn apply_agent_overrides(cfg: &mut WispConfig, a: &LuaAgentOverrides) -> Result<(), CoreError> {
-    if let Some(ms) = in_range("agent.max_steps", a.max_steps, 1, MAX_RUN_STEPS)? {
-        cfg.agent.max_steps = ms;
+    if let Some(ms) = at_least("agent.max_steps", a.max_steps, 1)? {
+        cfg.agent.max_steps = Some(ms);
     }
     if let Some(aa) = a.auto_approve {
         cfg.agent.auto_approve = aa;
     }
-    if let Some(tok) = at_least(
-        "agent.compaction_trigger_tokens",
-        a.compaction_trigger_tokens,
-        512,
-    )? {
-        cfg.agent.compaction_trigger_tokens = Some(tok);
+    if let Some(stop) = a.stop_repeats {
+        cfg.agent.stop_repeats = stop;
     }
-    if let Some(ref role) = a.compaction_summarizer {
-        let role = role.trim();
-        cfg.agent.compaction_summarizer = (!role.is_empty()).then(|| role.to_string());
-    }
-    if let Some(secs) = in_range(
-        "agent.compaction_timeout_secs",
-        a.compaction_timeout_secs,
-        5,
-        900,
-    )? {
-        cfg.agent.compaction_timeout_secs = secs;
+    if let Some(ref c) = a.compaction {
+        if let Some(tok) = at_least("agent.compaction.trigger_tokens", c.trigger_tokens, 512)? {
+            cfg.agent.compaction_trigger_tokens = Some(tok);
+        }
+        if let Some(ref role) = c.summarizer {
+            let role = role.trim();
+            cfg.agent.compaction_summarizer = (!role.is_empty()).then(|| role.to_string());
+        }
+        if let Some(secs) = in_range("agent.compaction.timeout_secs", c.timeout_secs, 5, 900)? {
+            cfg.agent.compaction_timeout_secs = secs;
+        }
     }
     if let Some(ref h) = a.default_harness {
         cfg.agent.default_harness = Some(h.clone());
@@ -322,13 +320,54 @@ fn apply_tools_overrides(
         cfg.tools.allow_outside_workspace = allow;
     }
     if let Some(ref keep) = tools.keep_env {
-        cfg.tools.keep_env = keep.clone();
+        cfg.tools.shell.keep_env = keep.clone();
+    }
+    if let Some(ref sandbox) = tools.sandbox {
+        apply_command_sandbox(cfg, sandbox)?;
     }
     if let Some(ref allow) = tools.allow_commands {
         cfg.tools.allow_commands = allow.clone();
     }
     if let Some(ref deny) = tools.deny_commands {
         cfg.tools.deny_commands = deny.clone();
+    }
+    Ok(())
+}
+
+fn apply_command_sandbox(
+    cfg: &mut WispConfig,
+    sandbox: &wisp_lua::LuaCommandSandbox,
+) -> Result<(), CoreError> {
+    let shell = &mut cfg.tools.shell;
+    if let Some(ref mode) = sandbox.mode {
+        shell.sandbox = match mode.as_str() {
+            "auto" => SandboxMode::Auto,
+            "required" => SandboxMode::Required,
+            "off" => SandboxMode::Off,
+            other => {
+                return Err(cfg_err(format!(
+                    "tools.sandbox.mode: unknown `{other}` (use \"auto\", \"required\" or \"off\")"
+                )));
+            }
+        };
+    }
+    if let Some(network) = sandbox.network {
+        shell.sandbox_network = network;
+    }
+    for (name, from, to) in [
+        ("write", &sandbox.write, &mut shell.sandbox_write),
+        ("hide", &sandbox.hide, &mut shell.sandbox_hide),
+    ] {
+        let Some(paths) = from else { continue };
+        if let Some(bad) = paths
+            .iter()
+            .find(|p| !p.starts_with('/') && *p != "~" && !p.starts_with("~/"))
+        {
+            return Err(cfg_err(format!(
+                "tools.sandbox.{name}: `{bad}` must be an absolute path or start with `~/`"
+            )));
+        }
+        to.clone_from(paths);
     }
     Ok(())
 }
@@ -377,21 +416,21 @@ fn apply_ide_overrides(
     Ok(())
 }
 
-fn apply_sandbox_overrides(
+fn apply_script_limits(
     cfg: &mut WispConfig,
-    sb: &wisp_lua::LuaSandboxOverrides,
+    limits: &wisp_lua::LuaScriptLimits,
 ) -> Result<(), CoreError> {
-    if let Some(ref caps) = sb.capabilities {
+    if let Some(ref caps) = limits.capabilities {
         cfg.sandbox.capabilities = Some(caps.clone());
     }
     if let Some(mi) = at_least(
-        "sandbox.max_instructions_per_hook",
-        sb.max_instructions_per_hook,
+        "lua.max_instructions_per_hook",
+        limits.max_instructions_per_hook,
         1,
     )? {
         cfg.sandbox.max_instructions_per_hook = mi;
     }
-    if let Some(mk) = at_least("sandbox.max_memory_kib", sb.max_memory_kib, 1)? {
+    if let Some(mk) = at_least("lua.max_memory_kib", limits.max_memory_kib, 1)? {
         cfg.sandbox.max_memory_kib = mk;
     }
     Ok(())
@@ -443,11 +482,14 @@ mod tests {
             "roles": { "main": "gpt" }
         }))?;
         config.agent = Some(LuaAgentOverrides {
-            max_steps: Some(24),
+            stop_repeats: Some(false),
+            max_steps: Some(100),
             auto_approve: Some(true),
-            compaction_trigger_tokens: Some(4096),
-            compaction_summarizer: Some("fast".to_string()),
-            compaction_timeout_secs: Some(60),
+            compaction: Some(wisp_lua::LuaCompaction {
+                trigger_tokens: Some(4096),
+                summarizer: Some("fast".to_string()),
+                timeout_secs: Some(60),
+            }),
             default_harness: Some("custom".to_string()),
         });
         // Decoded the way Lua sends it: an empty Lua table arrives as `{}` and disables
@@ -481,7 +523,8 @@ mod tests {
         assert_eq!(cfg.main_model_override(), Some("gpt-4o-mini"));
         assert_eq!(cfg.resources.max_ram_pct, Some(85));
         assert_eq!(cfg.resources.harness_cpus, Some(vec![0, 1]));
-        assert_eq!(cfg.agent.max_steps, 24);
+        assert_eq!(cfg.agent.max_steps, Some(100));
+        assert!(!cfg.agent.stop_repeats);
         assert_eq!(cfg.agent.compaction_summarizer.as_deref(), Some("fast"));
         assert_eq!(cfg.agent.compaction_timeout_secs, 60);
         assert_eq!(cfg.prompt.system.as_deref(), Some("Be concise."));
@@ -540,7 +583,7 @@ mod tests {
             modes: BTreeMap::from([(
                 "eco".to_string(),
                 LuaModeSpec {
-                    max_ctx_cap: Some(8192),
+                    max_ctx: Some(8192),
                     ..Default::default()
                 },
             )]),
@@ -551,15 +594,13 @@ mod tests {
         assert_eq!(short.backend, explicit.backend);
         assert_eq!(short.role_keys.main, explicit.role_keys.main);
         assert_eq!(short.mode.as_deref(), Some("eco"));
-        assert_eq!(short.resources.os_reserved_cores, Some(2));
+        assert_eq!(short.resources.reserve_cores, Some(2));
         assert_eq!(short.resources.max_ram_pct, Some(50));
         assert_eq!(
-            short
-                .resolved_active_mode_spec(8, 8, 32768, 16384)
-                .max_ctx_cap,
+            short.resolved_active_mode_spec(8, 8, 32768, 16384).max_ctx,
             explicit
                 .resolved_active_mode_spec(8, 8, 32768, 16384)
-                .max_ctx_cap,
+                .max_ctx,
         );
         // `machine.max_ctx` is a cap on top of the mode; it does not rewrite the registered mode.
         assert_eq!(short.modes.get("eco"), Some(&ModeSpec::default()));
@@ -599,8 +640,8 @@ mod tests {
                 "must be between 10 and 95",
             ),
             (
-                serde_json::json!({ "agent": { "max_steps": 100 } }),
-                "agent.max_steps = 100: must be between",
+                serde_json::json!({ "agent": { "max_steps": 0 } }),
+                "agent.max_steps = 0: must be at least 1",
             ),
             (
                 serde_json::json!({ "tools": { "command_timeout_secs": 0 } }),
@@ -615,8 +656,16 @@ mod tests {
                 "ide.adapter: unknown `nvim`",
             ),
             (
-                serde_json::json!({ "sandbox": { "capabilities": ["read"] } }),
-                "sandbox.capabilities: unknown `read`",
+                serde_json::json!({ "lua": { "capabilities": ["read"] } }),
+                "lua.capabilities: unknown `read`",
+            ),
+            (
+                serde_json::json!({ "tools": { "sandbox": { "mode": "on" } } }),
+                "tools.sandbox.mode: unknown `on`",
+            ),
+            (
+                serde_json::json!({ "tools": { "sandbox": { "write": ["cache"] } } }),
+                "tools.sandbox.write: `cache` must be an absolute path",
             ),
         ] {
             let mut cfg = WispConfig::baseline();

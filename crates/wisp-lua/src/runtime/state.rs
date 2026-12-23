@@ -5,10 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use super::LoadedLuaState;
+use crate::renames::{explain_renamed, renamed};
 use crate::{
     HarnessDescriptor, HookEvent, LuaConfigOverrides, LuaModeSpec, LuaRoleSpec, LuaRuntimeError,
     LuaToolDescriptor,
 };
+
+fn load_error(msg: String) -> LuaRuntimeError {
+    LuaRuntimeError::Runtime(explain_renamed(msg))
+}
 
 pub(super) fn compute_hook_mask(events: &BTreeSet<HookEvent>) -> u32 {
     events.iter().fold(0u32, |acc, ev| acc | ev.bit())
@@ -27,8 +32,10 @@ fn parse_hook_events(val: &Value) -> Result<BTreeSet<HookEvent>, LuaRuntimeError
             HookEvent::from_name(name).ok_or_else(|| {
                 let known: Vec<_> = HookEvent::ALL.iter().map(|e| e.as_str()).collect();
                 let known = known.join(", ");
+                let hint = renamed(name)
+                    .map_or_else(String::new, |new| format!("`{name}` is now called {new}: "));
                 LuaRuntimeError::Runtime(format!(
-                    "wisp.on(\"{name}\"): unknown hook (hooks: {known})"
+                    "{hint}wisp.on(\"{name}\"): unknown hook (hooks: {known})"
                 ))
             })
         })
@@ -41,7 +48,7 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid wisp.setup config: {e}")))?
+        .map_err(|e| load_error(format!("invalid wisp.setup config: {e}")))?
         .unwrap_or_default();
 
     let hook_count = val
@@ -57,7 +64,7 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua tool descriptor: {e}")))?
+        .map_err(|e| load_error(format!("invalid Lua tool descriptor: {e}")))?
         .unwrap_or_default();
 
     let harnesses: Vec<HarnessDescriptor> = val
@@ -65,7 +72,7 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua harness descriptor: {e}")))?
+        .map_err(|e| load_error(format!("invalid Lua harness descriptor: {e}")))?
         .unwrap_or_default();
 
     let mut roles = BTreeMap::new();
@@ -74,7 +81,7 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         .cloned()
         .map(serde_json::from_value::<BTreeMap<String, LuaRoleSpec>>)
         .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua role descriptor: {e}")))?
+        .map_err(|e| load_error(format!("invalid Lua role descriptor: {e}")))?
     {
         for (name, spec) in extra_roles {
             roles.insert(name, spec);
@@ -87,8 +94,16 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|e| LuaRuntimeError::Runtime(format!("invalid Lua mode descriptor: {e}")))?
+        .map_err(|e| load_error(format!("invalid Lua mode descriptor: {e}")))?
         .unwrap_or_default();
+
+    let warnings = val
+        .get("warnings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w.as_str().map(str::to_string))
+        .collect();
 
     Ok(LoadedLuaState {
         config,
@@ -98,5 +113,6 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         harnesses,
         roles,
         modes,
+        warnings,
     })
 }

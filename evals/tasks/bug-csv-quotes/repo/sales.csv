@@ -1,0 +1,5 @@
+date,customer,amount
+2024-01-02,Acme,10.50
+2024-01-03,"Smith, Jones",20.00
+2024-01-04,"O""Neil, Inc",5.25
+2024-01-05,Beta,4.25

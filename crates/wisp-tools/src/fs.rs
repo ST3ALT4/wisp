@@ -6,24 +6,28 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 use wisp_ide::IdeBridge;
 use wisp_proto::DiffHunk;
 
 use super::edit::{SearchReplaceBlock, apply_search_replace_text, write_file_atomic};
-use super::{ToolExecutionOutcome, ToolExecutor};
+use super::{ToolExecutionOutcome, ToolExecutor, lines_that_fit};
 use crate::ToolError;
 use wisp_sysprobe::build_pinned_command_with_nice;
 
-/// Default maximum lines returned by `read_file` in a single call.
-const MAX_READ_LINES: usize = 120;
-/// Lines returned when only `start_line` is given, so an open-ended read stays small.
-const DEFAULT_READ_LINES: usize = 60;
 /// Widest line kept in `grep_search` output; longer (minified/generated) lines are cut.
 const MAX_GREP_LINE_CHARS: usize = 200;
 
+/// Search output read at most; a pattern that matches everything is stopped there.
+const MAX_SEARCH_BYTES: u64 = 8 * 1024 * 1024;
+/// Files named in the note about matches that were left out.
+const MAX_FILES_NAMED: usize = 15;
+
 /// Default maximum matches returned by `grep_search`.
 const DEFAULT_MAX_GREP_MATCHES: usize = 40;
+/// Most matches a call can ask for.
+const MAX_GREP_MATCHES: usize = 100;
 
 #[derive(Debug, Deserialize)]
 struct ReadFileArgs {
@@ -67,35 +71,8 @@ impl ToolExecutor {
         let path = self.resolve_workspace_path(&args.path)?;
         let raw = fs::read_to_string(&path)?;
         let lines: Vec<&str> = raw.lines().collect();
-        let unranged = args.start_line.is_none() && args.end_line.is_none();
-        // A long file read with no range would hand over lines nobody asked for and invite
-        // paging; a short note pointing at grep_search costs a fraction of the tokens.
-        if unranged && lines.len() > MAX_READ_LINES {
-            return Ok(ToolExecutionOutcome {
-                output: format!(
-                    "[{}: {} lines, too long to read whole. grep_search for what you need, then read_file with start_line/end_line.]",
-                    args.path,
-                    lines.len()
-                ),
-                truncated: true,
-                summary: format!("read {} (needs a range, {} lines)", args.path, lines.len()),
-                edit_info: None,
-            });
-        }
         let start = args.start_line.unwrap_or(1).max(1);
-        // No range at all means a short file here: read it whole.
-        let default_len = if unranged {
-            MAX_READ_LINES
-        } else {
-            DEFAULT_READ_LINES
-        };
-        let end = args
-            .end_line
-            .unwrap_or(start + default_len - 1)
-            .min(start + MAX_READ_LINES - 1)
-            .min(lines.len().max(1));
-
-        if lines.is_empty() || start > lines.len() {
+        if start > lines.len() {
             return Ok(ToolExecutionOutcome {
                 output: format!("[empty or EOF after line {}]", lines.len()),
                 truncated: false,
@@ -103,21 +80,38 @@ impl ToolExecutor {
                 edit_info: None,
             });
         }
-
+        let wanted_end = args.end_line.unwrap_or(lines.len()).min(lines.len());
+        let numbered: Vec<String> = (start..=wanted_end.max(start))
+            .map(|n| format!("{n}|{}", lines[n - 1]))
+            .collect();
+        let fit = lines_that_fit(&numbered, self.max_read_bytes);
         let mut out = String::new();
-        for idx in start..=end {
-            out.push_str(&format!("{idx}|{}\n", lines[idx - 1]));
+        for line in &numbered[..fit] {
+            out.push_str(line);
+            out.push('\n');
         }
-        if end < lines.len() {
-            // Say the file goes on, but steer to grep_search rather than paging.
+        if fit == 0 {
+            // One line longer than the whole cap (minified code, data): its start is all there is.
+            let mut cut = self.max_read_bytes.min(numbered[0].len());
+            while !numbered[0].is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out = format!("{}\n[line {start} is cut: too long]\n", &numbered[0][..cut]);
+        }
+        let end = start + fit.max(1) - 1;
+        let more = end < lines.len();
+        if end < wanted_end {
             out.push_str(&format!(
-                "[lines {start}-{end} of {}; grep_search to locate code, then read only that range]\n",
-                lines.len()
+                "[lines {start}-{end} of {}; continue with start_line={}, or grep_search for what you need]\n",
+                lines.len(),
+                end + 1
             ));
+        } else if more {
+            out.push_str(&format!("[lines {start}-{end} of {}]\n", lines.len()));
         }
         Ok(ToolExecutionOutcome {
             output: out,
-            truncated: end < lines.len(),
+            truncated: more,
             summary: format!("read {}:{start}-{end}", args.path),
             edit_info: None,
         })
@@ -125,6 +119,7 @@ impl ToolExecutor {
 
     /// Run `rg` or `grep -E` for `pattern` under `target`; `None` when the tool is missing,
     /// times out or fails (any exit other than 0/1 without output), so the caller can fall back.
+    /// Hits come as `path\0line:text`, so that a `:` in a path does no harm.
     async fn run_search(&self, tool: &str, pattern: &str, target: &Path) -> Option<String> {
         let mut cmd = build_pinned_command_with_nice(
             std::ffi::OsStr::new(tool),
@@ -132,10 +127,10 @@ impl ToolExecutor {
             self.nice_level,
         );
         if tool == "rg" {
-            cmd.args(["--line-number", "--no-heading", "--max-count", "5"]);
+            cmd.args(["--line-number", "--no-heading", "--with-filename", "--null"]);
         } else {
             // grep does not read .gitignore, so skip the usual heavy directories and binaries.
-            cmd.args(["-rnEI", "-m", "5"]);
+            cmd.args(["-rnEIH", "--null"]);
             for dir in &self.find_ignore {
                 cmd.arg(format!("--exclude-dir={dir}"));
             }
@@ -147,18 +142,26 @@ impl ToolExecutor {
             .arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
         let mut async_cmd = tokio::process::Command::from(cmd);
         async_cmd.kill_on_drop(true);
-        match timeout(Duration::from_secs(10), async_cmd.output()).await {
-            // Exit 0 = matches, 1 = none. Anything else (2 = bad pattern, 126/127 = the tool
-            // is missing behind a `nice`/`taskset` wrapper, signals) with no output is a
-            // failure, so the caller falls back instead of reporting "no matches".
-            Ok(Ok(out)) if matches!(out.status.code(), Some(0 | 1)) || !out.stdout.is_empty() => {
-                Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        let mut child = async_cmd.spawn().ok()?;
+        let mut stdout = child.stdout.take()?.take(MAX_SEARCH_BYTES);
+        let search = async {
+            let mut out = Vec::new();
+            stdout.read_to_end(&mut out).await.ok()?;
+            if out.len() as u64 >= MAX_SEARCH_BYTES {
+                // Enough: it would block on the full pipe, so it is not waited for.
+                return Some((None, out));
             }
-            _ => None,
-        }
+            Some((child.wait().await.ok()?.code(), out))
+        };
+        let (code, out) = timeout(Duration::from_secs(10), search).await.ok()??;
+        // Exit 0 = matches, 1 = none. Anything else (2 = bad pattern, 126/127 = the tool is
+        // missing behind a `nice`/`taskset` wrapper, signals) with no output is a failure, so
+        // the caller falls back instead of reporting "no matches".
+        (matches!(code, Some(0 | 1)) || !out.is_empty())
+            .then(|| String::from_utf8_lossy(&out).into_owned())
     }
 
     pub(super) async fn exec_grep(
@@ -175,36 +178,65 @@ impl ToolExecutor {
         let max_matches = args
             .max_matches
             .unwrap_or(DEFAULT_MAX_GREP_MATCHES)
-            .clamp(1, 100);
+            .clamp(1, MAX_GREP_MATCHES);
 
+        let mut literal = false;
         let output = match self.run_search("rg", &args.pattern, &target).await {
             Some(out) => out,
             // No ripgrep (or it rejected the pattern): POSIX extended regex via grep, and only
             // then a literal substring walk.
             None => match self.run_search("grep", &args.pattern, &target).await {
                 Some(out) => out,
-                None => simple_walk_grep(&target, &args.pattern, max_matches)?,
+                None => {
+                    literal = true;
+                    simple_walk_grep(&target, &args.pattern, &self.find_ignore)
+                }
             },
         };
+        let capped = output.len() as u64 >= MAX_SEARCH_BYTES;
 
         // Paths relative to the workspace and capped line width: every hit otherwise repeats
         // the absolute cwd, and one minified line can fill a small context window.
-        let cwd_prefix = format!("{}/", self.cwd.display());
-        let lines: Vec<String> = output
+        let root = self.cwd.canonicalize().unwrap_or_else(|_| self.cwd.clone());
+        let mut hits: Vec<(&str, u64, &str)> = output
             .lines()
-            .take(max_matches)
-            .map(|l| shorten_grep_line(l.strip_prefix(&cwd_prefix).unwrap_or(l)))
+            .filter_map(|l| {
+                let (path, rest) = l.split_once('\0')?;
+                let path = [&self.cwd, &root]
+                    .iter()
+                    .find_map(|dir| Path::new(path).strip_prefix(dir).ok()?.to_str())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or(path);
+                let (line, text) = rest.split_once(':')?;
+                Some((path, line.parse().ok()?, text))
+            })
             .collect();
-        let hits = lines.len();
-        let joined = if lines.is_empty() {
-            "[no matches]".to_string()
-        } else {
-            lines.join("\n")
-        };
+        // `rg` searches files in parallel, so its order changes from run to run.
+        hits.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut lines: Vec<String> = hits
+            .iter()
+            .take(max_matches)
+            .map(|(path, line, text)| shorten_grep_line(&format!("{path}:{line}:{text}")))
+            .collect();
+        lines.truncate(lines_that_fit(&lines, self.max_output_bytes));
+        let (shown, total) = (lines.len(), hits.len());
+        if shown < total {
+            lines.push(left_out_note(&hits, shown, capped));
+        }
+        if total == 0 {
+            lines.push("[no matches]".to_string());
+        }
+        if literal {
+            lines.push(
+                "[searched for the exact text: the pattern is not a valid regular expression, or \
+                 neither rg nor grep is installed]"
+                    .to_string(),
+            );
+        }
         Ok(ToolExecutionOutcome {
-            output: joined,
-            truncated: false,
-            summary: format!("grep '{}' ({hits} hits)", args.pattern),
+            output: lines.join("\n"),
+            truncated: shown < total,
+            summary: format!("grep '{}' ({total} hits)", args.pattern),
             edit_info: None,
         })
     }
@@ -275,6 +307,15 @@ impl ToolExecutor {
                 edit_info: Some((display_path.to_string(), hunk_count, false)),
             });
         }
+        // Git runs what is in there (hooks, commands in its config) on the user's next git command,
+        // outside the sandbox. So the user decides, whatever is approved by default.
+        let in_git = super::inside_git_dir(abs_path);
+        let auto_approve = self.auto_approve && !in_git;
+        let kind = if in_git {
+            super::approval::APPROVAL_KIND_GIT
+        } else {
+            super::approval::APPROVAL_KIND_EDIT
+        };
         // Asked even with auto-approve: a denial always counts.
         if self.approval_hook.is_some() {
             let preview = super::approval::render_diff_preview(display_path, hunks);
@@ -291,7 +332,7 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, false)),
                     });
                 }
-                Some(super::approval::HookDecision::Allow) if !self.auto_approve => {
+                Some(super::approval::HookDecision::Allow) if !auto_approve && !in_git => {
                     let before = write_file_atomic(abs_path, updated)?;
                     self.journal_write(
                         abs_path,
@@ -317,10 +358,7 @@ impl ToolExecutor {
             let ide_label = bridge.ide_name().to_string();
             // The editor writes the file itself; snapshot it first so undo can restore it.
             let before_ide = fs::read(abs_path).ok();
-            match bridge
-                .propose_diff(&abs_str, hunks, self.auto_approve)
-                .await
-            {
+            match bridge.propose_diff(&abs_str, hunks, auto_approve).await {
                 Ok(d) if d.applied => {
                     let after = fs::read(abs_path).unwrap_or_default();
                     self.journal_write(abs_path, display_path, before_ide.as_deref(), &after);
@@ -340,7 +378,7 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, true)),
                     });
                 }
-                Ok(_) if !self.auto_approve => {
+                Ok(_) if !auto_approve => {
                     return Ok(ToolExecutionOutcome {
                         output: format!(
                             "the user rejected this change in {ide_label}; {display_path} is unchanged"
@@ -350,7 +388,7 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, false)),
                     });
                 }
-                Err(e) if !self.auto_approve => {
+                Err(e) if !auto_approve => {
                     return Ok(ToolExecutionOutcome {
                         output: format!(
                             "could not review the change in {ide_label} ({e}); {display_path} is unchanged"
@@ -364,16 +402,10 @@ impl ToolExecutor {
             }
         }
 
-        if !self.auto_approve
-            && let Some(approver) = &self.approver
-        {
+        if !auto_approve && let Some(approver) = &self.approver {
             let preview = super::approval::render_diff_preview(display_path, hunks);
             let summary = format!("{tool_name} {display_path} ({hunk_count} hunks)");
-            if !approver
-                .0
-                .approve(super::approval::APPROVAL_KIND_EDIT, &summary, &preview)
-                .await
-            {
+            if !approver.0.approve(kind, &summary, &preview).await {
                 return Ok(ToolExecutionOutcome {
                     output: format!(
                         "the user rejected this change; {display_path} is unchanged. Ask or try a different approach."
@@ -398,11 +430,14 @@ impl ToolExecutor {
             });
         }
 
-        if !self.auto_approve {
+        if !auto_approve {
+            let why = if in_git {
+                "changes inside .git need the user's approval, and nobody is there to ask"
+            } else {
+                "auto_approve=false and no interactive confirmation"
+            };
             return Ok(ToolExecutionOutcome {
-                output: format!(
-                    "{tool_name} skipped (auto_approve=false and no interactive confirmation): {display_path} ({hunk_count} hunks)"
-                ),
+                output: format!("{tool_name} skipped ({why}): {display_path} ({hunk_count} hunks)"),
                 truncated: false,
                 summary: format!("pending approval: {display_path}"),
                 edit_info: Some((display_path.to_string(), hunk_count, false)),
@@ -490,6 +525,7 @@ impl ToolExecutor {
         files.sort();
         let total = files.len();
         files.truncate(max_results);
+        files.truncate(lines_that_fit(&files, self.max_output_bytes));
         let count = files.len();
         let output = if files.is_empty() {
             "[no files]".to_string()
@@ -518,20 +554,61 @@ fn shorten_grep_line(line: &str) -> String {
     }
 }
 
-fn simple_walk_grep(root: &Path, pattern: &str, max_matches: usize) -> Result<String, ToolError> {
-    let mut hits = Vec::new();
+/// Say how many matches are not shown and in which files, so none is missed unnoticed.
+fn left_out_note(hits: &[(&str, u64, &str)], shown: usize, capped: bool) -> String {
+    let mut files: Vec<(&str, usize)> = Vec::new();
+    for (path, ..) in &hits[shown..] {
+        match files.last_mut() {
+            Some((last, n)) if last == path => *n += 1,
+            _ => files.push((path, 1)),
+        }
+    }
+    let mut named: Vec<String> = files
+        .iter()
+        .take(MAX_FILES_NAMED)
+        .map(|(path, n)| format!("{path} ({n})"))
+        .collect();
+    if files.len() > named.len() {
+        named.push(format!("{} more files", files.len() - named.len()));
+    }
+    format!(
+        "[showing {shown} of {}{} matches; not shown: {}. Narrow path or pattern, or raise max_matches (up to {MAX_GREP_MATCHES})]",
+        if capped { "more than " } else { "" },
+        hits.len(),
+        named.join(", ")
+    )
+}
+
+/// Literal search without external tools; hits in the format of `run_search`.
+fn simple_walk_grep(root: &Path, pattern: &str, ignore: &[String]) -> String {
+    let mut out = String::new();
+    let search = |path: &Path, out: &mut String| {
+        // Unreadable and binary files are skipped, as `rg` and `grep -I` do.
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            if line.contains(pattern) {
+                out.push_str(&format!("{}\0{}:{line}\n", path.display(), idx + 1));
+            }
+        }
+    };
+    if root.is_file() {
+        search(root, &mut out);
+        return out;
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        if hits.len() >= max_matches {
-            break;
-        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            if out.len() as u64 >= MAX_SEARCH_BYTES {
+                return out;
+            }
             let p = entry.path();
             if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && (name == ".git" || name == "target" || name == "node_modules")
+                && (name == ".git" || ignore.iter().any(|ig| ig == name))
             {
                 continue;
             }
@@ -541,21 +618,12 @@ fn simple_walk_grep(root: &Path, pattern: &str, max_matches: usize) -> Result<St
             };
             if kind.is_dir() {
                 stack.push(p);
-            } else if kind.is_file()
-                && let Ok(text) = fs::read_to_string(&p)
-            {
-                for (idx, line) in text.lines().enumerate() {
-                    if line.contains(pattern) {
-                        hits.push(format!("{}:{}:{}", p.display(), idx + 1, line.trim()));
-                        if hits.len() >= max_matches {
-                            break;
-                        }
-                    }
-                }
+            } else if kind.is_file() {
+                search(&p, &mut out);
             }
         }
     }
-    Ok(hits.join("\n"))
+    out
 }
 
 /// Match a lowercased relative path against a `find_files` pattern.
@@ -687,9 +755,12 @@ mod grep_tests {
         let Some(out) = exec.run_search("grep", "fo+bar", dir.path()).await else {
             return Ok(()); // no grep on this machine
         };
-        assert!(out.contains("a.rs:1:"), "{out}");
+        assert!(out.contains("a.rs\x001:"), "{out}");
         assert!(!out.contains("target"), "ignored dir searched: {out}");
         assert!(!out.contains("other"));
+        // A match says so when only the exact text was searched, also for a single file.
+        let walked = simple_walk_grep(&dir.path().join("a.rs"), "other(", &[]);
+        assert!(walked.ends_with("a.rs\x002:fn other() {}\n"), "{walked}");
         // An invalid regex is reported as "fall back", not as zero matches.
         assert!(exec.run_search("grep", "(", dir.path()).await.is_none());
         Ok(())

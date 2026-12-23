@@ -52,10 +52,10 @@ impl WispConfig {
             }
         };
         if let Some(n) = number("WISP_OS_CORES", 0, true) {
-            self.resources.os_reserved_cores = n.and_then(|n| usize::try_from(n).ok());
+            self.resources.reserve_cores = n.and_then(|n| usize::try_from(n).ok());
         }
         if let Some(n) = number("WISP_MIN_AVAIL_RAM_MIB", MIN_FREE_RAM_MIB, true) {
-            self.resources.min_avail_ram_mib = n;
+            self.resources.keep_free_ram_mib = n;
         }
         if let Some(Some(n)) = number("WISP_MAX_SWAP_MIB", 0, false) {
             self.resources.max_swap_used_mib = n;

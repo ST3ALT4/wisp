@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 use wisp_proto::HostCapabilities;
 
 #[cfg(any(target_os = "linux", test))]
-use super::memory::parse_proc_meminfo_snapshot;
+use super::memory::probe_memory_snapshot;
 use wisp_config::{WispConfig, format_cpu_list, parse_cpu_list};
 
 #[derive(Debug, Clone)]
@@ -23,6 +23,92 @@ pub(super) struct StaticHostTopology {
     pub(super) total_ram_mib: u64,
     pub(super) simd_features: Vec<String>,
     pub(super) cpu_samples: Vec<CpuTopologySample>,
+    /// CPU time a container allows, in whole cores (`None` = no limit).
+    pub(super) max_threads: Option<usize>,
+}
+
+/// What the cgroup of this process (a container, a systemd slice) allows. The process's own
+/// affinity does not count: the daemon pins itself, and its children must reach the other cores.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct CpuLimits {
+    /// CPUs it may run on (`None` = all).
+    pub(super) cpus: Option<Vec<usize>>,
+    /// CPU time in whole cores (`None` = no limit).
+    pub(super) threads: Option<usize>,
+}
+
+#[cfg(target_os = "linux")]
+impl CpuLimits {
+    pub(super) fn read(self_cgroup: &Path, root: &Path) -> Self {
+        let cpus = cgroup_dirs(self_cgroup, root, "cpuset")
+            .iter()
+            .find_map(|dir| {
+                let list = ["cpuset.cpus.effective", "cpuset.effective_cpus"]
+                    .iter()
+                    .find_map(|f| fs::read_to_string(dir.join(f)).ok())?;
+                Some(parse_cpu_list(&list)).filter(|cpus| !cpus.is_empty())
+            });
+        let threads = cgroup_dirs(self_cgroup, root, "cpu")
+            .iter()
+            .filter_map(|dir| quota_cores(dir))
+            .min();
+        Self { cpus, threads }
+    }
+
+    fn usable(&self, samples: Vec<CpuTopologySample>) -> Vec<CpuTopologySample> {
+        let Some(cpus) = &self.cpus else {
+            return samples;
+        };
+        let (allowed, rest): (Vec<_>, Vec<_>) = samples
+            .into_iter()
+            .partition(|s| cpus.contains(&s.logical_id));
+        if allowed.is_empty() { rest } else { allowed }
+    }
+}
+
+/// Directories with the limits of `controller` for this process, its own group first. Limits
+/// apply from every level above.
+#[cfg(target_os = "linux")]
+pub(super) fn cgroup_dirs(self_cgroup: &Path, root: &Path, controller: &str) -> Vec<PathBuf> {
+    let raw = fs::read_to_string(self_cgroup).unwrap_or_default();
+    let mut dirs = Vec::new();
+    for line in raw.lines() {
+        // `0::/path` (v2) or `4:cpu,cpuacct:/path` (v1, one directory per controller).
+        let mut parts = line.splitn(3, ':').skip(1);
+        let (Some(controllers), Some(path)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !controllers.is_empty() && !controllers.split(',').any(|c| c == controller) {
+            continue;
+        }
+        let base = if controllers.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(controllers)
+        };
+        // Inside a container the path may not exist; the root is then the container's own group.
+        let own = base.join(path.trim_start_matches('/'));
+        dirs.extend(
+            own.ancestors()
+                .take_while(|d| d.starts_with(&base))
+                .map(Path::to_path_buf),
+        );
+    }
+    dirs
+}
+
+/// CPU quota of one cgroup directory in whole cores, rounded up.
+#[cfg(target_os = "linux")]
+fn quota_cores(dir: &Path) -> Option<usize> {
+    let read = |f: &str| fs::read_to_string(dir.join(f)).ok();
+    let raw = read("cpu.max").or_else(|| {
+        let quota = read("cpu.cfs_quota_us")?;
+        Some(format!("{} {}", quota.trim(), read("cpu.cfs_period_us")?))
+    })?;
+    let mut numbers = raw.split_whitespace().map(str::parse::<u64>);
+    // `max` and `-1` mean no limit.
+    let (quota, period) = (numbers.next()?.ok()?, numbers.next()?.ok()?);
+    usize::try_from(quota.div_ceil(period.max(1)).max(1)).ok()
 }
 
 static STATIC_TOPOLOGY: OnceLock<StaticHostTopology> = OnceLock::new();
@@ -45,14 +131,17 @@ fn init_static_topology() -> StaticHostTopology {
         .unwrap_or(1);
 
     #[cfg(target_os = "linux")]
-    let linux_samples = read_linux_cpu_samples(Path::new("/sys/devices/system/cpu"));
+    let limits = CpuLimits::read(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"));
+    #[cfg(not(target_os = "linux"))]
+    let limits = CpuLimits::default();
+    #[cfg(target_os = "linux")]
+    let linux_samples = read_linux_cpu_samples(Path::new("/sys/devices/system/cpu"))
+        .map(|samples| limits.usable(samples));
     #[cfg(not(target_os = "linux"))]
     let linux_samples: Option<Vec<CpuTopologySample>> = None;
 
     #[cfg(target_os = "linux")]
-    let proc_mem = fs::read_to_string("/proc/meminfo")
-        .ok()
-        .map(|raw| parse_proc_meminfo_snapshot(&raw));
+    let proc_mem = Some(probe_memory_snapshot());
     #[cfg(not(target_os = "linux"))]
     let proc_mem: Option<wisp_proto::MemorySnapshot> = None;
 
@@ -67,11 +156,12 @@ fn init_static_topology() -> StaticHostTopology {
         return StaticHostTopology {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
-            logical_cpus: samples.len().max(fallback_cpus),
+            logical_cpus: samples.len(),
             physical_cores: unique_cores.len().max(1),
             total_ram_mib: mem.total_mib,
             simd_features: detect_simd_features(),
             cpu_samples: samples.clone(),
+            max_threads: limits.threads,
         };
     }
 
@@ -93,6 +183,7 @@ fn init_static_topology() -> StaticHostTopology {
         total_ram_mib,
         simd_features: detect_simd_features(),
         cpu_samples: linux_samples.unwrap_or_default(),
+        max_threads: limits.threads,
     }
 }
 
@@ -142,6 +233,37 @@ pub fn resolve_harness_cpus(host: &HostCapabilities, config: &WispConfig) -> Vec
     host.harness_cpu_ids.clone()
 }
 
+/// Whether `taskset -c` can put a program on `cpus` here. It cannot when `taskset` is missing or
+/// too old for `-c`, or when a container gives this process none of them. Asked once per list.
+#[must_use]
+pub fn can_pin(cpus: &[usize]) -> bool {
+    use std::collections::HashMap;
+    use std::process::{Command, Stdio};
+    use std::sync::{Mutex, PoisonError};
+    static ASKED: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
+    if cpus.is_empty() || !cfg!(target_os = "linux") {
+        return false;
+    }
+    let list = format_cpu_list(cpus);
+    let mut asked = ASKED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(works) = asked.get(&list) {
+        return *works;
+    }
+    let works = Command::new("taskset")
+        .args(["-c", &list, "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    asked.insert(list, works);
+    works
+}
+
 /// Build a pure safe `std::process::Command` pinned via `taskset -c` (and optional `nice -n 10`).
 #[must_use]
 pub fn build_pinned_command_with_nice(
@@ -151,7 +273,7 @@ pub fn build_pinned_command_with_nice(
 ) -> std::process::Command {
     #[cfg(target_os = "linux")]
     {
-        let use_taskset = !harness_cpus.is_empty() && binary_in_path("taskset");
+        let use_taskset = can_pin(harness_cpus);
         let use_nice = nice_level.is_some() && binary_in_path("nice");
 
         if use_taskset
@@ -223,8 +345,14 @@ fn read_linux_cpu_samples(cpu_root: &Path) -> Option<Vec<CpuTopologySample>> {
             continue;
         }
         let pkg = read_u64_file(&path.join("topology/physical_package_id")).unwrap_or(0) as u32;
-        let core_id =
-            read_u64_file(&path.join("topology/core_id")).unwrap_or(logical_id as u64) as u32;
+        // `core_id` repeats between the clusters of an ARM chip, so a core is named by its first
+        // hardware thread instead.
+        let siblings = ["core_cpus_list", "thread_siblings_list"]
+            .iter()
+            .find_map(|f| fs::read_to_string(path.join("topology").join(f)).ok())
+            .map(|list| parse_cpu_list(&list))
+            .unwrap_or_default();
+        let core_id = siblings.into_iter().min().unwrap_or(logical_id) as u32;
         let capacity = read_u64_file(&path.join("cpu_capacity"));
         let freq = read_u64_file(&path.join("cpufreq/cpuinfo_max_freq"))
             .or_else(|| read_u64_file(&path.join("cpufreq/scaling_max_freq")));
@@ -334,7 +462,7 @@ pub(super) fn count_preferred_cores(samples: &[CpuTopologySample]) -> usize {
 pub(super) fn partition_uniform_fallback(
     logical_cpus: usize,
     physical_cores: usize,
-    os_reserved_cores: usize,
+    reserve_cores: usize,
     reserve_side: bool,
 ) -> (usize, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
     let phys = physical_cores.max(1);
@@ -348,13 +476,13 @@ pub(super) fn partition_uniform_fallback(
             score: 100,
         });
     }
-    partition_cpu_samples(&samples, os_reserved_cores, reserve_side)
+    partition_cpu_samples(&samples, reserve_cores, reserve_side)
 }
 
 /// Partition CPUs into `(preferred_count, compute_cpu_ids, side_cpu_ids, harness_cpu_ids, os_cpu_ids)`.
 pub(super) fn partition_cpu_samples(
     samples: &[CpuTopologySample],
-    os_reserved_cores: usize,
+    reserve_cores: usize,
     reserve_side: bool,
 ) -> (usize, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
     let (mut preferred_cores, secondary_cpus) = group_preferred_cores(samples);
@@ -366,7 +494,7 @@ pub(super) fn partition_cpu_samples(
     let mut os_cpu_ids = Vec::new();
 
     // 1. Reserve dedicated physical core(s) (+ SMT siblings) strictly for OS / Neovim / LSP.
-    let actual_os_reserve = os_reserved_cores.min(preferred_cores.len().saturating_sub(1));
+    let actual_os_reserve = reserve_cores.min(preferred_cores.len().saturating_sub(1));
     for _ in 0..actual_os_reserve {
         if let Some(core_cpus) = preferred_cores.pop() {
             os_cpu_ids.extend(core_cpus);

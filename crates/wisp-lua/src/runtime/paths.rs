@@ -58,7 +58,7 @@ pub(super) fn resolve_script_paths(
         // named explicitly (`WISP_LUA_INIT`): running on defaults would hide the typo.
         if !user_path.is_file() {
             return Err(LuaRuntimeError::Io(format!(
-                "init.lua not found at {} (set by WISP_LUA_INIT or sandbox.init_path)",
+                "init.lua not found at {} (set by WISP_LUA_INIT)",
                 user_path.display()
             )));
         }

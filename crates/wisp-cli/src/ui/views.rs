@@ -104,6 +104,13 @@ impl UiContext {
             ));
         }
         rows.push(KvRow::plain("model", models));
+        for p in &report.placements {
+            let state = if p.running { "" } else { " (not loaded)" };
+            rows.push(KvRow::plain(
+                "runs on",
+                format!("{}: {}{state}", p.model, p.runs_on),
+            ));
+        }
         if let Some(kv) = report.kv_prefix.as_ref() {
             let plain = self.kv_prefix_text(kv);
             let styled = self.style(false, kv_prefix_style(kv.state), &plain);
@@ -295,16 +302,16 @@ impl UiContext {
         let gib = |mib: u64| format!("{:.1} GiB", mib as f64 / 1024.0);
         let mut budget = format!(
             "keeps {} core{} and {} MiB free {} models use up to {}% of RAM",
-            cfg.os_reserved_cores,
-            if cfg.os_reserved_cores == 1 { "" } else { "s" },
-            cfg.min_avail_ram_mib,
+            cfg.reserve_cores,
+            if cfg.reserve_cores == 1 { "" } else { "s" },
+            cfg.keep_free_ram_mib,
             g.bullet,
             cfg.max_ram_pct
         );
         if let Some(t) = cfg.active_mode.max_threads {
             budget.push_str(&format!(" {} {t} threads max", g.bullet));
         }
-        if let Some(c) = cfg.active_mode.max_ctx_cap {
+        if let Some(c) = cfg.active_mode.max_ctx {
             budget.push_str(&format!(" {} ctx {c} max", g.bullet));
         }
         let mut rows = vec![
@@ -430,10 +437,13 @@ impl UiContext {
         }
         lines.push(String::new());
         if r.snippet.is_empty() {
-            lines.push(format!(
-                "  {}",
-                self.style(false, style_muted(), "no usable measurements")
-            ));
+            let measured = r.threads.iter().any(|t| t.decode_tps.is_some());
+            let text = if measured {
+                "nothing to change: the defaults were fastest"
+            } else {
+                "no usable measurements"
+            };
+            lines.push(format!("  {}", self.style(false, style_muted(), text)));
         } else {
             lines.push(format!("  paste into models.{}:", r.model_key));
             lines.push(format!("    {},", r.snippet));

@@ -1,0 +1,5 @@
+{
+  "category": "multi_file",
+  "prompt": "Write unit tests for bank.py in a new file test_bank.py, using unittest. Cover normal use and every error case. Do not change bank.py.",
+  "check": "python3 check_task.py"
+}

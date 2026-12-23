@@ -20,6 +20,7 @@ use crate::error::CoreError;
 use crate::inference::ToolCall;
 use crate::lua_bridge::drain_sdk_events;
 use crate::routing::{RoleRegistry, TurnAssignment};
+use crate::tools::approval::{HookDecision, parse_hook_decision};
 use crate::tools::run_bounded_shell;
 
 /// Shared SDK event sink threaded through Lua hook and verification calls.
@@ -188,7 +189,7 @@ where
     })
 }
 
-pub(super) async fn apply_pre_tool_hook<F>(
+pub(super) async fn apply_tool_call_hook<F>(
     worker: &LuaWorker,
     call: &mut ToolCall,
     sdk: &dyn HostSdkHandler,
@@ -201,7 +202,7 @@ where
         .unwrap_or_else(|_| Value::String(call.arguments.clone()));
     let answer = call_hook_draining(
         worker,
-        HookEvent::PreToolCall,
+        HookEvent::OnToolCall,
         serde_json::json!({
             "id": call.id,
             "name": call.name,
@@ -215,25 +216,22 @@ where
         Ok(Some(decision)) => decision,
         Ok(None) => return None,
         // The hook may be there to block this very call, so a broken one must not let it through.
-        Err(e) => return Some(format!("the pre_tool_call hook failed: {e}")),
+        Err(e) => return Some(format!("the on_tool_call hook failed: {e}")),
     };
 
-    match decision.get("action").and_then(Value::as_str) {
-        Some("deny") => Some(
-            decision
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("denied by Lua pre_tool_call hook")
-                .to_string(),
-        ),
-        Some("modify") => {
-            if let Some(new_args) = decision.get("arguments") {
-                call.arguments =
-                    serde_json::to_string(new_args).unwrap_or_else(|_| call.arguments.clone());
+    if decision.get("action").and_then(Value::as_str) == Some("modify") {
+        return match decision.get("arguments") {
+            Some(args) => {
+                call.arguments = args.to_string();
+                None
             }
-            None
-        }
-        _ => None,
+            None => Some("the on_tool_call hook gave no `arguments` to use".to_string()),
+        };
+    }
+    match parse_hook_decision(&decision) {
+        Some(HookDecision::Deny(reason)) => Some(reason),
+        // The call still goes through the usual approval.
+        Some(HookDecision::Allow) | None => None,
     }
 }
 
@@ -278,7 +276,7 @@ where
             ctx.nice_level,
             ctx.profile.max_build_jobs,
             ctx.config.verify.timeout_secs,
-            &ctx.config.tools.keep_env,
+            &ctx.config.tools.shell,
         )
         .await
         {

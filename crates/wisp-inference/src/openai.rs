@@ -7,11 +7,13 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::mpsc;
-use wisp_proto::{BackendKind, ModelClass, ModelProfile, ReasoningEffort};
+use wisp_proto::{BackendKind, ModelProfile, ReasoningEffort};
 
 use super::local_http::LocalHttpClient;
 use super::openai_sse::spawn_openai_sse_stream;
-use super::{ChatMessage, ChatRequest, InferenceProvider, StreamEvent, estimate_params_billions};
+use super::{
+    ChatMessage, ChatRequest, InferenceProvider, StreamEvent, class_of, estimate_params_billions,
+};
 use crate::InferenceError;
 use wisp_config::BackendCapabilitiesConfig;
 
@@ -117,15 +119,18 @@ impl InferenceProvider for OpenAiProvider {
                     .map(|entry| {
                         let size_bytes = entry.meta.as_ref().and_then(|m| m.size).unwrap_or(0);
                         let params = estimate_params_billions(&entry.id, size_bytes);
+                        let context = entry.context();
                         ModelProfile {
                             name: entry.id,
                             backend: BackendKind::OpenAi,
-                            param_billions: params,
+                            param_billions: params.unwrap_or_default(),
                             quantization: None,
                             size_mib: size_bytes / (1024 * 1024),
-                            max_ctx_trained: entry.context_length,
-                            served_ctx: None,
-                            class: ModelClass::from_params_billions(params),
+                            max_ctx_trained: context,
+                            served_ctx: context,
+                            ctx_mib_per_1k: None,
+                            fits_ctx: None,
+                            class: class_of(params),
                             supports_tools,
                         }
                     })
@@ -188,12 +193,14 @@ fn synthetic_profile(model: &str, supports_tools: bool) -> ModelProfile {
     ModelProfile {
         name: model.to_string(),
         backend: BackendKind::OpenAi,
-        param_billions: params,
+        param_billions: params.unwrap_or_default(),
         quantization: None,
         size_mib: 0,
         max_ctx_trained: None,
         served_ctx: None,
-        class: ModelClass::from_params_billions(params),
+        ctx_mib_per_1k: None,
+        fits_ctx: None,
+        class: class_of(params),
         supports_tools,
     }
 }
@@ -345,12 +352,27 @@ struct OpenAiModelEntry {
     #[serde(default)]
     context_length: Option<u32>,
     #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    max_model_len: Option<u32>,
+    #[serde(default)]
     meta: Option<OpenAiModelMeta>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenAiModelMeta {
     size: Option<u64>,
+    n_ctx: Option<u32>,
+}
+
+impl OpenAiModelEntry {
+    /// The context length, under the names that common servers give it.
+    fn context(&self) -> Option<u32> {
+        self.context_length
+            .or(self.context_window)
+            .or(self.max_model_len)
+            .or_else(|| self.meta.as_ref()?.n_ctx)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -570,7 +592,7 @@ mod tests {
         let models = provider.discover_models().await?;
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].name, "qwen3-coder:30b");
-        assert_eq!(models[0].max_ctx_trained, Some(65536));
+        assert_eq!(models[0].served_ctx, Some(65536));
         assert_eq!(models[0].backend, BackendKind::OpenAi);
 
         let rx = provider
@@ -594,7 +616,7 @@ mod tests {
                 chat_template_kwargs: BTreeMap::new(),
             })
             .await?;
-        let turn = collect_stream_events(rx, |_| Ok::<(), InferenceError>(())).await?;
+        let turn = collect_stream_events(rx, true, |_| Ok::<(), InferenceError>(())).await?;
         assert_eq!(turn.reasoning, "plan");
         assert_eq!(turn.text, "hi");
         assert_eq!(turn.stats.as_ref().map(|s| s.prompt_tokens), Some(10));

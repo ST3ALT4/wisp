@@ -525,7 +525,9 @@ fn format_event_plain(ev: &AgentEvent) -> String {
             stats.decode_tok_per_sec(),
             stats.cache_hit_tokens
         ),
-        AgentEvent::SessionFinished { .. } => "done".to_string(),
+        AgentEvent::SessionFinished { complete, .. } => {
+            if *complete { "done" } else { "unfinished" }.to_string()
+        }
         AgentEvent::Error { message, .. } => escape_tsv(message),
     }
 }
@@ -564,6 +566,7 @@ mod tests {
             },
             AgentEvent::SessionFinished {
                 session_id: "sess-1".to_string(),
+                complete: true,
             },
         ];
         store.append_events("sess-1", &events)?;

@@ -1,7 +1,11 @@
 //! Fast `/proc/meminfo` and `/proc/loadavg` memory/load snapshots with cross-platform fallback.
 
 #[cfg(target_os = "linux")]
-use std::fs;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use wisp_proto::MemorySnapshot;
@@ -12,7 +16,14 @@ pub fn probe_memory_snapshot() -> MemorySnapshot {
     #[cfg(target_os = "linux")]
     {
         if let Ok(raw) = fs::read_to_string("/proc/meminfo") {
-            return parse_proc_meminfo_snapshot(&raw);
+            let mut snap = parse_proc_meminfo_snapshot(&raw);
+            static GROUPS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+            let groups = GROUPS.get_or_init(|| {
+                let (own, root) = (Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"));
+                crate::topology::cgroup_dirs(own, root, "memory")
+            });
+            apply_group_limits(&mut snap, groups);
+            return snap;
         }
     }
     let mut sys = System::new_with_specifics(
@@ -30,6 +41,34 @@ pub fn probe_memory_snapshot() -> MemorySnapshot {
         free_mib: sys.free_memory() / (1024 * 1024),
         cached_mib: 0,
         swap_used_mib: sys.used_swap() / (1024 * 1024),
+    }
+}
+
+/// Lower `snap` to what the memory limits of these cgroups leave: `/proc/meminfo` shows the whole
+/// machine, also inside a container.
+#[cfg(target_os = "linux")]
+fn apply_group_limits(snap: &mut MemorySnapshot, groups: &[PathBuf]) {
+    for dir in groups {
+        let read = |f: &str| fs::read_to_string(dir.join(f)).ok();
+        // `max`, or a huge number in cgroup v1, means no limit.
+        let bytes = |f: &str| read(f)?.trim().parse::<u64>().ok();
+        let limits = ["memory.max", "memory.high", "memory.limit_in_bytes"];
+        let Some(limit) = limits.iter().filter_map(|f| bytes(f)).min() else {
+            continue;
+        };
+        let used = bytes("memory.current").or_else(|| bytes("memory.usage_in_bytes"));
+        // File cache counts as used, but the kernel drops it when memory is needed.
+        let stat = read("memory.stat").unwrap_or_default();
+        let field = |name: &str| {
+            let value = stat.lines().find_map(|l| l.strip_prefix(name))?;
+            value.trim().parse::<u64>().ok()
+        };
+        let cache = field("total_inactive_file ").or_else(|| field("inactive_file "));
+        let used = used.unwrap_or(0).saturating_sub(cache.unwrap_or(0));
+        let left = limit.saturating_sub(used) / (1024 * 1024);
+        snap.total_mib = snap.total_mib.min(limit / (1024 * 1024));
+        snap.available_mib = snap.available_mib.min(left);
+        snap.free_mib = snap.free_mib.min(left);
     }
 }
 
@@ -145,7 +184,7 @@ impl PressurePolicy {
     #[must_use]
     pub fn from_config(config: &wisp_config::WispConfig, total_ram_mib: u64) -> Self {
         Self {
-            floor_mib: config.effective_min_avail_ram_mib(total_ram_mib),
+            floor_mib: config.effective_keep_free_ram_mib(total_ram_mib),
             swap_ceiling_mib: config.resources.max_swap_used_mib,
             stall_pct: config.resources.max_mem_stall_pct,
         }
@@ -232,6 +271,39 @@ pub(super) fn fast_load_avg_1m() -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_memory_limits_count() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let (own, root) = (dir.path().join("self"), dir.path().join("cgroup"));
+        let mib = |n: u64| (n * 1024 * 1024).to_string();
+        let seen = |own: &Path| {
+            let mut s = snap(20_000, 0);
+            apply_group_limits(&mut s, &crate::topology::cgroup_dirs(own, &root, "memory"));
+            (s.total_mib, s.available_mib)
+        };
+        // v2: the parent has the limit, the group itself has none.
+        fs::create_dir_all(root.join("a/b"))?;
+        fs::write(&own, "0::/a/b\n")?;
+        fs::write(root.join("a/b/memory.max"), "max\n")?;
+        assert_eq!(seen(&own), (31_000, 20_000));
+        fs::write(root.join("a/memory.max"), mib(4096))?;
+        fs::write(root.join("a/memory.current"), mib(1500))?;
+        let stat = format!("anon 5\ninactive_file {}\n", mib(500));
+        fs::write(root.join("a/memory.stat"), stat)?;
+        assert_eq!(seen(&own), (4096, 3096));
+        // v1 inside a container: the path is not there, the root is the container's group.
+        fs::write(&own, "5:cpu,cpuacct:/x\n7:memory:/docker/123\n")?;
+        let v1 = root.join("memory");
+        fs::create_dir_all(&v1)?;
+        fs::write(v1.join("memory.limit_in_bytes"), "9223372036854771712")?;
+        assert_eq!(seen(&own), (31_000, 20_000));
+        fs::write(v1.join("memory.limit_in_bytes"), mib(2048))?;
+        fs::write(v1.join("memory.usage_in_bytes"), mib(48))?;
+        assert_eq!(seen(&own), (2048, 2000));
+        Ok(())
+    }
 
     fn snap(avail: u64, swap: u64) -> MemorySnapshot {
         MemorySnapshot {

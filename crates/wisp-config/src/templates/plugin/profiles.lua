@@ -29,12 +29,10 @@ wisp.register_mode("daily_driver", function(sys)
 
   return {
     description = "Balanced workstation/laptop default: reserves 1 physical core (+SMT) on >=6-core hosts for OS/editor/LSP, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, uses 1 daemon worker, and throttles concurrent builds.",
-    os_reserved_cores = preferred >= 6 and 1 or 0,
-    min_avail_ram_mib = reserve_ram,
+    reserve_cores = preferred >= 6 and 1 or 0,
+    keep_free_ram_mib = reserve_ram,
     max_ram_pct = 65,
     max_threads = preferred >= 10 and math.max(1, preferred - 2) or 16,
-    -- Prompt cap (tokens): every prompt token is prefill time on a CPU. Raise it on a GPU host.
-    max_prompt_tokens = 3072,
     nice_level = 10,
     daemon_worker_threads = 1,
     concurrency_gate = gate,
@@ -54,16 +52,11 @@ wisp.register_mode("max", function(sys)
   end
 
   return {
-    description = "Dedicated inference host: allocates all preferred physical cores (0 OS reserved), keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, boosts context >=16384 on >10 GiB RAM hosts, runs tools at normal priority (nice 0), and uses 2 daemon workers.",
-    os_reserved_cores = 0,
-    min_avail_ram_mib = 1024,
+    description = "Dedicated inference host: allocates all preferred physical cores (0 OS reserved), keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, runs tools at normal priority (nice 0), and uses 2 daemon workers.",
+    reserve_cores = 0,
+    keep_free_ram_mib = 1024,
     max_ram_pct = 80,
     max_threads = 16,
-    -- Context floor on hosts with more than 10 GiB free (medium/large models; never above trained ctx).
-    min_ctx = avail_ram > 10240 and 16384 or nil,
-    -- A big window holds history and tool output; the prompt itself stays short to prefill
-    -- (every token is prefill time on a CPU). Raise it on a GPU host.
-    max_prompt_tokens = 3072,
     -- Prefill (prompt processing) also uses efficiency cores on hybrid CPUs.
     prefill_e_cores = true,
     nice_level = 0,
@@ -84,11 +77,11 @@ wisp.register_mode("eco", function(sys)
 
   return {
     description = "Battery & cool-and-quiet mode: reserves up to 2 physical cores (>=6c) or 1 core (>=4c), keeps >=2048-6144 MiB RAM free, caps model RAM at 55% and context at 4096 tokens, runs tools at nice 10, and forces mutual exclusion between builds and inference.",
-    os_reserved_cores = reserve_cores,
-    min_avail_ram_mib = reserve_ram,
+    reserve_cores = reserve_cores,
+    keep_free_ram_mib = reserve_ram,
     max_ram_pct = 55,
     max_threads = 16,
-    max_ctx_cap = 4096,
+    max_ctx = 4096,
     nice_level = 10,
     daemon_worker_threads = 1,
     concurrency_gate = "mutual_exclusion",

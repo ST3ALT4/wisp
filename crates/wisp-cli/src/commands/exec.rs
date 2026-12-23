@@ -21,7 +21,6 @@ pub(crate) struct RunArgs {
     pub(crate) exec: PromptExecArgs,
     pub(crate) harness: Option<String>,
     pub(crate) ide_socket: Option<String>,
-    pub(crate) auto_approve: bool,
     pub(crate) max_steps: Option<u32>,
     pub(crate) continue_session: Option<String>,
     pub(crate) compact: bool,
@@ -62,15 +61,14 @@ pub(crate) fn cmd_run(config: &WispConfig, opts: RunArgs, out: &CliOutput) -> Re
             Ok(path) if path.is_file() => path.display().to_string(),
             _ => h,
         }),
-        auto_approve: opts.auto_approve,
+        auto_approve: false,
         max_steps: opts.max_steps.unwrap_or(0),
         continue_session: opts.continue_session,
         compact: opts.compact,
         roles: opts.roles.into_iter().collect(),
         assistant_works_as: opts.assistant,
-        // Ask in the terminal when nothing else will: not with --auto-approve, not for
-        // --json consumers, and only when a terminal is there to answer.
-        interactive_approval: !opts.auto_approve && !out.as_json && can_prompt(),
+        // Ask in the terminal, except for --json consumers and where no terminal can answer.
+        interactive_approval: !out.as_json && can_prompt(),
         read_only: opts.plan,
     };
     let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::Run(run_req));

@@ -1,0 +1,5 @@
+{
+  "category": "bugfix",
+  "prompt": "stats.median gives wrong answers for some lists. Fix it. An empty list should raise ValueError. The input list must not be modified.",
+  "check": "python3 check_task.py"
+}

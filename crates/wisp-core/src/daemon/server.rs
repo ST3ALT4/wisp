@@ -71,6 +71,7 @@ pub async fn serve_until_shutdown(
     }
     *runtime.config.write().await = next;
 
+    stop_leftovers().await;
     runtime.ensure_primary_backend_started().await;
 
     if runtime.config.read().await.models.warmup {
@@ -136,7 +137,17 @@ pub async fn serve_single_stream(
     stream: UnixStream,
     runtime: Arc<DaemonRuntime>,
 ) -> Result<(), CoreError> {
+    stop_leftovers().await;
     handle_connection(stream, runtime).await
+}
+
+/// Stop model servers of a wisp that crashed, before anything could take them for its own.
+async fn stop_leftovers() {
+    match tokio::task::spawn_blocking(crate::inference::stop_leftover_servers).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("stopped {n} model server(s) left by a crashed wisp"),
+        Err(e) => tracing::warn!("cannot look for leftover model servers: {e}"),
+    }
 }
 
 fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch::Receiver<bool>) {
@@ -158,6 +169,7 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                     let cfg = rt_watch.config.read().await;
                     let policy = crate::sysprobe::PressurePolicy::from_config(&cfg, mem.total_mib);
                     let slot = cfg.models.primary_slot;
+                    let main_gate = rt_watch.gates.for_main(&cfg);
                     drop(cfg);
                     let level = classify_pressure(&mem, probe_memory_psi(), &policy);
                     if level == PressureLevel::None
@@ -176,7 +188,7 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                     }
 
                     if latch.admit(level) == Some(PressureLevel::Critical)
-                        && let Ok(_permit) = rt_watch.gates.main.try_acquire()
+                        && let Some(_permit) = main_gate.try_acquire()
                     {
                         let provider = rt_watch.primary_provider().await;
                         match provider.erase_slot(slot).await {

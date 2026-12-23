@@ -14,6 +14,8 @@ local state = {
   harnesses = {},
   roles = {},
   modes = {},
+  -- Notices about hook answers already given since the last load.
+  warned = {},
   sys_info = {},
   in_load = false,
   -- Quotas come only from the host's `load` request; scripts cannot change them.
@@ -103,30 +105,77 @@ local function deep_merge(dst, src)
   end
 end
 
+-- Settings are merged into copies, so a table a script uses twice is never changed under it.
+local function deep_copy(v)
+  if type(v) ~= "table" then return v end
+  local out = {}
+  for k, x in pairs(v) do out[k] = deep_copy(x) end
+  -- Decoded JSON arrays are marked by their metatable.
+  local mt = getmetatable(v)
+  return type(mt) == "table" and setmetatable(out, mt) or out
+end
+
+-- Settings with a short form: a plain string stands for a table with one field. Expanding it
+-- before merging lets `machine = "max"` and `machine = { max_ctx = 9000 }` add up.
+local function expand(where, v, field)
+  if type(v) == "string" then return { [field] = v } end
+  if type(v) ~= "table" then
+    error("wisp.setup: " .. where .. " must be a string or a table, got a " .. type(v), 0)
+  end
+  return v
+end
+
+local function expand_short_forms(opts)
+  if opts.machine ~= nil then opts.machine = expand("machine", opts.machine, "preset") end
+  if type(opts.roles) == "table" then
+    for name, role in pairs(opts.roles) do
+      opts.roles[name] = expand("roles." .. tostring(name), role, "model")
+    end
+  end
+  if type(opts.tools) == "table" and opts.tools.sandbox ~= nil then
+    opts.tools.sandbox = expand("tools.sandbox", opts.tools.sandbox, "mode")
+  end
+end
+
+local function add_mode(name, spec_or_fn)
+  local spec = spec_or_fn
+  if type(spec) == "function" then
+    spec = spec(state.in_load and state.sys_info or host_rpc("sys_info", {}))
+  end
+  if type(spec) ~= "table" then
+    error("machine mode \"" .. tostring(name) .. "\" must be a table, or a function returning one", 0)
+  end
+  state.modes[name] = state.modes[name] or {}
+  deep_merge(state.modes[name], deep_copy(spec))
+end
+
+-- Refuse misspelled fields in `wisp.register_*` specs (Rust checks the ones it receives).
+local function check_fields(where, spec, allowed)
+  for k in pairs(spec) do
+    local known = false
+    for _, a in ipairs(allowed) do known = known or a == k end
+    if not known then
+      error(where .. ": unknown field `" .. tostring(k) .. "` (use " .. table.concat(allowed, ", ") .. ")", 0)
+    end
+  end
+end
+
 -- Public `wisp` Lua API exposed to init.lua and custom harnesses
 wisp = {
   json = json,
   setup = function(opts)
-    if type(opts) ~= "table" then return end
-    for k, v in pairs(opts) do
-      if k == "modes" and type(v) == "table" then
-        local sys = state.in_load and state.sys_info or host_rpc("sys_info", {})
-        for mname, mspec in pairs(v) do
-          local resolved = type(mspec) == "function" and mspec(sys) or mspec
-          if type(resolved) == "table" then
-            if type(state.modes[mname]) == "table" then
-              deep_merge(state.modes[mname], resolved)
-            else
-              state.modes[mname] = resolved
-            end
-          end
-        end
-      elseif type(state.config_overrides[k]) == "table" and type(v) == "table" and not is_array(state.config_overrides[k]) and not is_array(v) then
-        deep_merge(state.config_overrides[k], v)
-      else
-        state.config_overrides[k] = v
-      end
+    if type(opts) ~= "table" then
+      error("wisp.setup expects a table, got " .. type(opts), 2)
     end
+    opts = deep_copy(opts)
+    expand_short_forms(opts)
+    local modes = opts.modes
+    opts.modes = nil
+    if modes ~= nil then
+      if type(modes) ~= "table" then error("wisp.setup: modes must be a table", 2) end
+      for name, spec in pairs(modes) do add_mode(name, spec) end
+    end
+    deep_merge(state.config_overrides, opts)
   end,
   on = function(event_name, fn)
     if type(event_name) ~= "string" or type(fn) ~= "function" then
@@ -135,16 +184,22 @@ wisp = {
     state.hooks[event_name] = state.hooks[event_name] or {}
     table.insert(state.hooks[event_name], fn)
   end,
-  register_tool = function(spec)
-    if type(spec) ~= "table" or type(spec.name) ~= "string" or type(spec.execute) ~= "function" then
-      error("wisp.register_tool requires { name, execute, ... }", 2)
+  register_tool = function(name, spec)
+    if type(name) == "table" then
+      error('wisp.register_tool takes the name first: wisp.register_tool("name", { ... })', 2)
     end
-    state.tools[spec.name] = spec
+    if type(name) ~= "string" or type(spec) ~= "table" or type(spec.execute) ~= "function" then
+      error("wisp.register_tool(name, { execute = fn, ... }) requires a name and an execute function", 2)
+    end
+    check_fields("wisp.register_tool(\"" .. name .. "\")", spec,
+      { "description", "parameters", "capability", "execute" })
+    state.tools[name] = spec
   end,
   register_harness = function(name, spec)
     if type(name) ~= "string" or type(spec) ~= "table" or type(spec.run) ~= "function" then
       error("wisp.register_harness(name, { run = fn }) requires name and run function", 2)
     end
+    check_fields("wisp.register_harness(\"" .. name .. "\")", spec, { "description", "run" })
     state.harnesses[name] = {
       name = name,
       description = spec.description or "",
@@ -152,28 +207,16 @@ wisp = {
     }
   end,
   register_role = function(name, spec)
-    if type(name) ~= "string" or type(spec) ~= "table" then
-      error("wisp.register_role(name, spec) requires name string and table", 2)
+    if type(name) ~= "string" or (type(spec) ~= "table" and type(spec) ~= "string") then
+      error("wisp.register_role(name, spec) requires a name and a model or a table", 2)
     end
-    state.roles[name] = spec
+    state.roles[name] = deep_copy(expand(name, spec, "model"))
   end,
   register_mode = function(name, spec_or_fn)
     if type(name) ~= "string" then
       error("wisp.register_mode(name, spec_or_fn) requires string name", 2)
     end
-    local resolved = spec_or_fn
-    if type(spec_or_fn) == "function" then
-      local sys = state.in_load and state.sys_info or host_rpc("sys_info", {})
-      resolved = spec_or_fn(sys)
-    end
-    if type(resolved) ~= "table" then
-      error("wisp.register_mode(name, spec_or_fn) must resolve to a table", 2)
-    end
-    if type(state.modes[name]) == "table" then
-      deep_merge(state.modes[name], resolved)
-    else
-      state.modes[name] = resolved
-    end
+    add_mode(name, spec_or_fn)
   end,
   infer = function(opts)
     return host_rpc("infer", opts or {})
@@ -405,7 +448,65 @@ local function plugin_enabled(name)
   return not (type(off) == "table" and off[name] == false)
 end
 
-local function list_metadata()
+-- A misspelled name in `plugins` would leave that plugin on. Only a warning: a user-wide switch
+-- may be for a plugin that some projects have and others do not.
+local function plugin_warnings(loaded)
+  local warnings = setmetatable({}, { __is_array = true })
+  local switches = state.config_overrides.plugins
+  if type(switches) ~= "table" then return warnings end
+  local have = {}
+  for _, plugin in ipairs(loaded) do have[#have + 1] = plugin.name end
+  for name in pairs(switches) do
+    local found = false
+    for _, h in ipairs(have) do found = found or h == name end
+    if not found then
+      warnings[#warnings + 1] = "plugins." .. tostring(name) .. ": no such plugin (have: "
+        .. (#have > 0 and table.concat(have, ", ") or "none") .. ")"
+    end
+  end
+  table.sort(warnings)
+  return warnings
+end
+
+-- Check what one hook returned; `req.fields` are the keys wisp reads from this event's answer.
+-- Hooks that decide about an action (`req.actions`) fail on anything unclear, which refuses the
+-- action. Elsewhere an unknown key only gets a notice, once per load.
+local function check_answer(req, event, out)
+  if type(out) ~= "table" then
+    error("the hook returned a " .. type(out) .. "; return a table"
+      .. (req.actions and " such as { action = \"deny\", reason = \"...\" }" or "") .. " or nothing", 0)
+  end
+  if next(out) == nil then return end
+  if req.actions then
+    local known = false
+    for _, a in ipairs(req.actions) do known = known or a == out.action end
+    if not known then
+      error("the hook returned action = " .. tostring(out.action) .. "; use \""
+        .. table.concat(req.actions, "\" or \"") .. "\"", 0)
+    end
+    if out.action == "modify" and type(out.arguments) ~= "table" then
+      error("the hook returned action = modify without an `arguments` table", 0)
+    end
+  end
+  -- `return ev` hands the whole event back.
+  if rawequal(out, event) then return end
+  for k in pairs(out) do
+    local known = false
+    for _, f in ipairs(req.fields) do known = known or f == k end
+    if not known then
+      local text = req.event .. ": unknown field `" .. tostring(k) .. "` in the hook's answer (use "
+        .. table.concat(req.fields, ", ") .. ")"
+      if req.actions then error(text, 0) end
+      if not state.warned[text] then
+        state.warned[text] = true
+        -- Without a session to show it in there is no `notify`.
+        pcall(host_rpc, "notify", { text = "Lua hook " .. text .. "; ignored" })
+      end
+    end
+  end
+end
+
+local function list_metadata(plugins)
   local hook_count = 0
   local registered_hooks = setmetatable({}, { __is_array = true })
   for name, list in pairs(state.hooks) do
@@ -439,6 +540,7 @@ local function list_metadata()
     harnesses = harnesses,
     roles = state.roles,
     modes = state.modes,
+    warnings = plugin_warnings(plugins),
   }
 end
 
@@ -451,6 +553,7 @@ local function handle_request(req)
     state.harnesses = {}
     state.roles = {}
     state.modes = {}
+    state.warned = {}
     state.sys_info = req.sys_info or {}
     state.in_load = true
     state.max_instructions = tonumber(req.max_instructions) or 0
@@ -483,27 +586,26 @@ local function handle_request(req)
     end)
     state.in_load = false
     if not ok then error(err, 0) end
-    return list_metadata()
+    return list_metadata(req.plugins or {})
   elseif op == "call_hook" then
     local list = state.hooks[req.event]
     if not list or #list == 0 then
       return { handled = false }
     end
     -- Every callback sees the event with earlier answers merged in; only what callbacks return
-    -- goes back to Rust. A non-table answer ("allow", false) or a denial is final.
+    -- goes back to Rust. A denial is final. Without `fields` nobody reads the answer, so hooks
+    -- that only observe may return anything.
     local event, answer = req.payload, nil
     for _, fn in ipairs(list) do
       local out = run_with_quota(true, fn, event)
-      if type(out) == "table" then
+      if out ~= nil and req.fields then
+        check_answer(req, event, out)
         answer = answer or {}
         for k, v in pairs(out) do
           answer[k] = v
           if type(event) == "table" then event[k] = v end
         end
         if out.action == "deny" then break end
-      elseif out ~= nil then
-        answer = out
-        break
       end
     end
     return { handled = answer ~= nil, result = answer }

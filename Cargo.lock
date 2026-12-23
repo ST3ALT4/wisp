@@ -1997,6 +1997,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wisp-eval"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "wisp-config",
+ "wisp-proto",
+ "wisp-tools",
+]
+
+[[package]]
 name = "wisp-ide"
 version = "0.2.0"
 dependencies = [
@@ -2072,6 +2087,7 @@ name = "wisp-sysprobe"
 version = "0.2.0"
 dependencies = [
  "sysinfo",
+ "tempfile",
  "wisp-config",
  "wisp-lua",
  "wisp-proto",

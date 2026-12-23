@@ -243,13 +243,9 @@ impl Session<'_> {
             }
             return false;
         }
-        let req = self.state.turn_request(
-            self.config,
-            message,
-            self.args.auto_approve,
-            self.args.max_steps,
-            !self.args.auto_approve,
-        );
+        let req = self
+            .state
+            .turn_request(self.config, message, self.args.max_steps, true);
         self.app.begin_turn(message);
         self.turn = Some(Turn::start(self.config, req));
         false

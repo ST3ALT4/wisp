@@ -123,9 +123,23 @@ pub struct DoctorReport {
     /// Log file of main's server when wisp starts it (stdout and stderr, replaced per start).
     #[serde(default)]
     pub server_log: Option<String>,
+    /// Where each model a role uses runs, for the servers wisp starts (main's first).
+    #[serde(default)]
+    pub placements: Vec<ModelPlacement>,
     /// Setup problems that cost speed without failing anything (e.g. an `mlock` that cannot lock).
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+/// Where one model runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPlacement {
+    /// `models` key.
+    pub model: String,
+    /// The GPU or CPU, in words.
+    pub runs_on: String,
+    /// It is loaded there now; otherwise this is where it would go with the memory free now.
+    pub running: bool,
 }
 
 /// Whether main's KV slot holds the session prefix (system prompt + tool schemas).
@@ -413,6 +427,8 @@ pub enum AgentEvent {
     SessionFinished {
         /// Unique session ID.
         session_id: String,
+        /// The model ended by itself; `false` when a limit or a check stopped it.
+        complete: bool,
     },
     /// Emitted when a non-fatal or terminal error occurs.
     Error {
@@ -539,6 +555,8 @@ pub enum RpcPayload {
         session_id: String,
         /// Number of inference steps executed.
         steps: u32,
+        /// The model ended by itself; `false` when a limit or a check stopped it.
+        complete: bool,
         /// Final turn statistics if emitted by backend.
         stats: Option<InferenceStats>,
     },

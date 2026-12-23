@@ -22,11 +22,14 @@ use crate::context::instructions::{
 };
 use crate::context::prefix::{DEFAULT_AGENT_SYSTEM_PROMPT, PrefixManager};
 use crate::error::CoreError;
+use crate::gates::InferenceGates;
 use crate::inference::{ChatMessage, InferenceProvider};
 use crate::lua_bridge::CoreSdkBridge;
-use crate::routing::{InferenceGates, RoleRegistry, gate_for, threads_for};
+use crate::routing::{RoleRegistry, threads_for};
 use crate::store::ChatTurn;
 use crate::tools::{ToolExecutor, build_tool_executor, tool_schemas_filtered};
+
+use super::repeat_calls::RepeatedCalls;
 
 pub(super) struct PreparedSession {
     pub(super) has_lsp_diagnostics: bool,
@@ -39,12 +42,13 @@ pub(super) struct PreparedSession {
     pub(super) roles: Arc<RoleRegistry>,
     pub(super) sdk_bridge: Arc<CoreSdkBridge>,
     pub(super) sdk_rx: mpsc::Receiver<AgentEvent>,
-    pub(super) max_steps: u32,
+    /// Steps after which the run stops (`None` = no limit).
+    pub(super) max_steps: Option<u32>,
     pub(super) assistant: Option<Assistant>,
     pub(super) verify_fail_streak: u32,
     pub(super) initial_language_id: Option<String>,
     pub(super) log_events: Vec<AgentEvent>,
-    /// Role that adds notes to compaction digests (`agent.compaction_summarizer`).
+    /// Role that adds notes to compaction digests (`agent.compaction.summarizer`).
     pub(super) compaction_summarizer: Option<String>,
     /// Longest wait for the compaction summarizer.
     pub(super) compaction_timeout: std::time::Duration,
@@ -54,6 +58,8 @@ pub(super) struct PreparedSession {
     pub(super) last_diagnostics: Option<String>,
     /// The "summarizer shares main's server" notice was already shown this session.
     pub(super) summarizer_skip_noticed: bool,
+    /// Tool calls the model repeats without getting anywhere.
+    pub(super) repeated: RepeatedCalls,
 }
 
 pub(super) struct PrepareSessionParams<'a> {
@@ -108,13 +114,16 @@ where
     let assistant = match (config.assistant.as_ref(), assistant_provider) {
         (Some(acfg), Some(provider)) => {
             let shares_main = config.role_keys.main.as_deref() == Some(acfg.model_key.as_str());
-            // On main's server it waits on main's cores; otherwise on wherever its own runs.
+            // On main's server it waits on main's hardware; otherwise on its own.
             let (threads, gate) = if shares_main {
-                (profile.inference_threads, Some(Arc::clone(&gates.main)))
+                (
+                    profile.inference_threads,
+                    Some(gates.for_main(config).in_line()),
+                )
             } else {
                 (
                     threads_for(&acfg.backend, profile),
-                    gate_for(&acfg.backend, gates),
+                    gates.for_endpoint(&acfg.backend),
                 )
             };
             Some(Assistant::new(
@@ -123,6 +132,7 @@ where
                 shares_main,
                 threads,
                 gate,
+                config.agent.stop_repeats,
             ))
         }
         _ => None,
@@ -167,9 +177,7 @@ where
     )
     .with_journal(edit_journal)
     .with_read_only(req.read_only)
-    .with_max_output_bytes(crate::context::budget::tool_output_cap_for(
-        profile.max_num_ctx,
-    ));
+    .with_context_window(profile.max_num_ctx);
 
     let (sdk_tx, mut sdk_rx) = mpsc::channel::<AgentEvent>(64);
     let sdk_bridge = Arc::new(CoreSdkBridge {
@@ -180,7 +188,9 @@ where
         roles: Arc::clone(&roles),
         profile: profile.clone(),
         harness_cpus: harness_cpus.to_vec(),
-        executor: executor.clone(),
+        // Lua's own tool calls run while Lua waits for them, so it cannot be asked to approve
+        // them: the hook would deadlock.
+        executor: executor.clone().with_approval_hook(None),
         ide,
         child_manager,
         event_tx: sdk_tx,
@@ -236,6 +246,16 @@ where
         suffix.diagnostics = Some(extra.to_string());
     }
 
+    // With nobody approving commands, the sandbox is the only guard: say when it is missing.
+    if auto_approve && let Some(text) = crate::tools::sandbox_warning(&config.tools.shell) {
+        let ev = AgentEvent::Notice {
+            session_id: session_id.to_string(),
+            text,
+        };
+        emit(ev.clone())?;
+        log_events.push(ev);
+    }
+
     if !instructions.sources.is_empty() {
         let ev = instructions_event(session_id, &instructions);
         emit(ev.clone())?;
@@ -264,10 +284,10 @@ where
     messages.splice(1..1, prior);
 
     if let Some(worker) = lua_worker
-        && worker.has_hook(HookEvent::PrePrompt)
+        && worker.has_hook(HookEvent::OnPrompt)
         && let Ok(Some(pre)) = call_hook_draining(
             worker,
-            HookEvent::PrePrompt,
+            HookEvent::OnPrompt,
             serde_json::json!({ "prompt": full_prompt, "system": prefix.system_prompt() }),
             sdk_bridge.as_ref(),
             &mut SdkDrain {
@@ -284,12 +304,7 @@ where
         last_msg.content = user_override.to_string();
     }
 
-    let requested_steps = if req.max_steps == 0 {
-        config.agent.max_steps
-    } else {
-        req.max_steps
-    };
-    let max_steps = requested_steps.clamp(1, crate::config::MAX_RUN_STEPS);
+    let max_steps = effective_max_steps(req, config);
 
     Ok(PreparedSession {
         has_lsp_diagnostics,
@@ -312,6 +327,7 @@ where
         mem_latch: crate::sysprobe::PressureLatch::default(),
         last_diagnostics: suffix.diagnostics,
         summarizer_skip_noticed: false,
+        repeated: RepeatedCalls::new(config.agent.stop_repeats),
     })
 }
 
@@ -437,4 +453,11 @@ pub(crate) fn prefix_key(prefix: &PrefixManager, model: &str, config: &WispConfi
         v.to_string().hash(&mut h);
     }
     h.finish()
+}
+
+/// The run's step limit: the request's, else the configured one. `None` = no limit.
+pub(crate) fn effective_max_steps(req: &RunRequest, config: &WispConfig) -> Option<u32> {
+    (req.max_steps > 0)
+        .then_some(req.max_steps)
+        .or(config.agent.max_steps)
 }
