@@ -1,8 +1,6 @@
 //! Hardware- and model-adaptive execution governor computing [`AdaptiveProfile`].
 
-use wisp_proto::{
-    AdaptiveProfile, ConcurrencyGate, HostCapabilities, ModelClass, ModelProfile, TokenBudget,
-};
+use wisp_proto::{AdaptiveProfile, ConcurrencyGate, HostCapabilities, ModelClass, ModelProfile};
 
 use wisp_config::WispConfig;
 
@@ -81,8 +79,8 @@ pub fn compute_adaptive_profile(
         host.available_ram_mib, reserve_mib, host.load_avg_1m
     ));
 
-    let (mut token_budget, max_tools_exposed, mut base_ctx_cap) =
-        budget_for_model_class(model_class);
+    let (class_tools, mut base_ctx_cap) = limits_for_model_class(model_class);
+    let max_tools_exposed = config.tools.max_tools.unwrap_or(class_tools);
     let mut host_ctx_cap = host_context_cap(host.available_ram_mib);
     // A mode's `min_ctx` lifts the host ceiling, and the model-class one for medium/large models
     // (micro/small models keep their class cap; the trained context still bounds everything).
@@ -113,20 +111,8 @@ pub fn compute_adaptive_profile(
         ));
     }
 
-    // The prompt budget follows the window, capped by the mode: a larger context leaves room
-    // for history and tool output without making every prompt longer to prefill.
-    let prompt_ceiling = mode_spec
-        .max_prompt_tokens
-        .map_or((max_num_ctx * 3) / 4, |cap| {
-            ((max_num_ctx * 3) / 4).min(cap)
-        });
-    if token_budget.total() > prompt_ceiling && prompt_ceiling > 0 {
-        token_budget = scale_token_budget(token_budget, prompt_ceiling);
-    }
-
     notes.push(format!(
-        "model_class={model_class}, max_num_ctx={max_num_ctx}, active_prompt_budget={} tok, max_tools={max_tools_exposed}",
-        token_budget.total()
+        "model_class={model_class}, max_num_ctx={max_num_ctx}, max_tools={max_tools_exposed}"
     ));
 
     AdaptiveProfile {
@@ -136,7 +122,6 @@ pub fn compute_adaptive_profile(
         max_num_ctx,
         max_tools_exposed,
         concurrency_gate,
-        token_budget,
         selected_model: selected.map(|m| m.name.clone()),
         notes,
     }
@@ -206,52 +191,13 @@ fn compute_concurrency_gate(
     }
 }
 
-const fn budget_for_model_class(class: ModelClass) -> (TokenBudget, usize, u32) {
+/// Tools offered to, and context for, a model of this size.
+const fn limits_for_model_class(class: ModelClass) -> (usize, u32) {
     match class {
-        ModelClass::Micro => (
-            TokenBudget {
-                system: 400,
-                repo_map: 350,
-                target_ast: 750,
-                diagnostics: 250,
-                history: 300,
-            },
-            4,
-            3072,
-        ),
-        ModelClass::Small => (
-            TokenBudget {
-                system: 500,
-                repo_map: 600,
-                target_ast: 1400,
-                diagnostics: 450,
-                history: 900,
-            },
-            5,
-            4096,
-        ),
-        ModelClass::Medium => (
-            TokenBudget {
-                system: 700,
-                repo_map: 1200,
-                target_ast: 3000,
-                diagnostics: 800,
-                history: 2000,
-            },
-            8,
-            8192,
-        ),
-        ModelClass::Large => (
-            TokenBudget {
-                system: 900,
-                repo_map: 2200,
-                target_ast: 5000,
-                diagnostics: 1200,
-                history: 4000,
-            },
-            12,
-            16384,
-        ),
+        ModelClass::Micro => (4, 3072),
+        ModelClass::Small => (5, 4096),
+        ModelClass::Medium => (8, 8192),
+        ModelClass::Large => (12, 16384),
     }
 }
 
@@ -264,19 +210,5 @@ const fn host_context_cap(available_ram_mib: u64) -> u32 {
         8192
     } else {
         32768
-    }
-}
-
-fn scale_token_budget(budget: TokenBudget, target_total: u32) -> TokenBudget {
-    let current = budget.total().max(1);
-    let scale = |v: u32| -> u32 {
-        ((u64::from(v) * u64::from(target_total)) / u64::from(current)).max(64) as u32
-    };
-    TokenBudget {
-        system: scale(budget.system),
-        repo_map: scale(budget.repo_map),
-        target_ast: scale(budget.target_ast),
-        diagnostics: scale(budget.diagnostics),
-        history: scale(budget.history),
     }
 }

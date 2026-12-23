@@ -670,13 +670,6 @@ mod tests {
             max_num_ctx: 8192,
             max_tools_exposed: 4,
             concurrency_gate: ConcurrencyGate::ThrottledConcurrent,
-            token_budget: wisp_proto::TokenBudget {
-                system: 500,
-                repo_map: 1000,
-                target_ast: 2000,
-                diagnostics: 800,
-                history: 2000,
-            },
             selected_model: Some("mock-think:4b".to_string()),
             notes: Vec::new(),
         }

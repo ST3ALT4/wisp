@@ -22,6 +22,7 @@ First public release. Linux only; macOS is untested.
 - `wisp-eval` (in the repository) measures how many of 30 coding tasks the agent solves.
 
 ### Fixed
+- `tools.max_tools` was read but had no effect.
 - A sandboxed command could leave a git hook in a new, nested or replaced repository, which then ran outside the sandbox on your next git command. Such hooks and settings are now disabled, and wisp tells you.
 - `git commit` failed in the sandbox when the workspace is a subfolder of the repository, a linked worktree or a submodule.
 - `read_file` left out the middle of anything over 65 lines. It now returns whole lines without a gap, as many as fit an eighth of the context window, and says where to continue.

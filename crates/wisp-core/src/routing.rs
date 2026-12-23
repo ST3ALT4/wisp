@@ -293,13 +293,6 @@ mod tests {
             max_num_ctx: 8192,
             max_tools_exposed: 8,
             concurrency_gate: ConcurrencyGate::MutualExclusion,
-            token_budget: wisp_proto::TokenBudget {
-                system: 500,
-                repo_map: 1000,
-                target_ast: 2000,
-                diagnostics: 800,
-                history: 2000,
-            },
             selected_model: None,
             notes: Vec::new(),
         }

@@ -111,7 +111,6 @@ fn mode_from_spec(name: &str, spec: &LuaModeSpec) -> Result<ModeSpec, CoreError>
         max_threads: at_least(&field("max_threads"), spec.max_threads, 1)?,
         max_ctx: at_least(&field("max_ctx"), spec.max_ctx, 256)?,
         min_ctx: at_least(&field("min_ctx"), spec.min_ctx, 256)?,
-        max_prompt_tokens: at_least(&field("max_prompt_tokens"), spec.max_prompt_tokens, 1)?,
         prefill_e_cores: spec.prefill_e_cores,
         nice_level: in_range(&field("nice_level"), spec.nice_level, -20, 19)?,
         daemon_worker_threads: in_range(

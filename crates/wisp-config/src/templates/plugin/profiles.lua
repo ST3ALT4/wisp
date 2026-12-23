@@ -33,8 +33,6 @@ wisp.register_mode("daily_driver", function(sys)
     keep_free_ram_mib = reserve_ram,
     max_ram_pct = 65,
     max_threads = preferred >= 10 and math.max(1, preferred - 2) or 16,
-    -- Prompt cap (tokens): every prompt token is prefill time on a CPU. Raise it on a GPU host.
-    max_prompt_tokens = 3072,
     nice_level = 10,
     daemon_worker_threads = 1,
     concurrency_gate = gate,
@@ -61,9 +59,6 @@ wisp.register_mode("max", function(sys)
     max_threads = 16,
     -- Context floor on hosts with more than 10 GiB free (medium/large models; never above trained ctx).
     min_ctx = avail_ram > 10240 and 16384 or nil,
-    -- A big window holds history and tool output; the prompt itself stays short to prefill
-    -- (every token is prefill time on a CPU). Raise it on a GPU host.
-    max_prompt_tokens = 3072,
     -- Prefill (prompt processing) also uses efficiency cores on hybrid CPUs.
     prefill_e_cores = true,
     nice_level = 0,

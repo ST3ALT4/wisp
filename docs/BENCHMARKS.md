@@ -110,7 +110,7 @@ Branch daemon (release build), `wisp --json run --max-steps 1` with a one-word r
 
 ### After the fixes (2026-12-19, same host and method, real `init.lua` without `threads_batch`)
 
-Server argv `-t 5 -c 16384` (was `-t 5 -tb 8 -c 4096`). Presets set `max_prompt_tokens = 3072`, so the token budget and the 1218-token prefix are unchanged.
+Server argv `-t 5 -c 16384` (was `-t 5 -tb 8 -c 4096`). The 1218-token prefix is unchanged.
 
 | Metric | Before (`-tb 8`, 4096 ctx) | `-tb 5` only | Now |
 | :--- | :--- | :--- | :--- |

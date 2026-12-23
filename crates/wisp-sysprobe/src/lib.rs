@@ -190,11 +190,15 @@ mod tests {
         assert_eq!(profile.concurrency_gate, ConcurrencyGate::ParallelBudgeted);
         assert_eq!(profile.max_num_ctx, 16384);
         assert_eq!(profile.max_tools_exposed, 8);
+
+        cfg.tools.max_tools = Some(6);
+        let profile = compute_adaptive_profile(&h, &models, &cfg, None);
+        assert_eq!(profile.max_tools_exposed, 6, "tools.max_tools wins");
     }
 
     #[test]
-    fn big_context_keeps_the_prompt_budget_and_follows_the_running_server() {
-        // A 35B-A3B on a 6-core, 31 GiB box in `max` with a CPU prompt cap.
+    fn context_follows_the_running_server() {
+        // A 35B-A3B on a 6-core, 31 GiB box in `max`.
         let mut cfg = WispConfig {
             mode: Some("max".to_string()),
             ..Default::default()
@@ -204,7 +208,6 @@ mod tests {
             wisp_config::ModeSpec {
                 max_ram_pct: Some(80),
                 min_ctx: Some(16384),
-                max_prompt_tokens: Some(3072),
                 ..Default::default()
             },
         );
@@ -214,18 +217,12 @@ mod tests {
         // Before the server runs (launch sizing): plenty of RAM free.
         let launch = compute_adaptive_profile(&host(6, 6, 29_800, 0.2), &[m.clone()], &cfg, None);
         assert_eq!(launch.max_num_ctx, 16384);
-        assert!(
-            launch.token_budget.total() <= 3072,
-            "{:?}",
-            launch.token_budget
-        );
 
         // Once it runs, the weights are resident and little RAM is left; the server's own
-        // context still holds, and so does the prompt budget (same prefix, same KV cache).
+        // context still holds.
         m.served_ctx = Some(16384);
         let running = compute_adaptive_profile(&host(6, 6, 6_300, 0.2), &[m], &cfg, None);
         assert_eq!(running.max_num_ctx, 16384);
-        assert_eq!(running.token_budget, launch.token_budget);
     }
 
     #[test]
@@ -384,7 +381,6 @@ mod tests {
                 max_threads: Some(2),
                 max_ctx: Some(2048),
                 min_ctx: None,
-                max_prompt_tokens: None,
                 prefill_e_cores: None,
                 nice_level: Some(15),
                 daemon_worker_threads: Some(1),

@@ -12,7 +12,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 
 pub use hardware::{
-    AdaptiveProfile, HostCapabilities, InferenceStats, MemorySnapshot, ModelProfile, TokenBudget,
+    AdaptiveProfile, HostCapabilities, InferenceStats, MemorySnapshot, ModelProfile,
 };
 pub use ide::{
     DiffHunk, EditorDiagnostic, EditorDiagnosticSeverity, EditorSelection, EditorSnapshot,
