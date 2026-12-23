@@ -1,0 +1,5 @@
+{
+  "category": "feature",
+  "prompt": "Add a function `slugify(text)` to textutil.py: lower-case the text, replace every run of characters other than a-z and 0-9 with a single \"-\", and strip \"-\" from both ends.",
+  "check": "python3 check_task.py"
+}

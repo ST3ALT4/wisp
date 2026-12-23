@@ -11,6 +11,7 @@ members = [
     "crates/wisp-tools",
     "crates/wisp-core",
     "crates/wisp-cli",
+    "crates/wisp-eval",
 ]
 
 [workspace.package]
@@ -68,6 +69,14 @@ unsafe_code = "forbid"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+# Keep `target/` small: backtraces still show file:line, dependencies carry no
+# debug info. Tests inherit this.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 lto = "thin"

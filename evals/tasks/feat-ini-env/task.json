@@ -1,0 +1,5 @@
+{
+  "category": "feature",
+  "prompt": "Extend config.py: after the file is read, an environment variable named APP_<SECTION>_<KEY> (upper case) overrides that key, e.g. APP_SERVER_PORT overrides port in [server]. Only keys that exist in the file can be overridden.",
+  "check": "python3 check_task.py"
+}

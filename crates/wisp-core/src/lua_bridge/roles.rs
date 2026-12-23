@@ -18,14 +18,17 @@ use crate::config::parsers::{
 };
 use crate::config::paths::default_llama_unix_socket;
 use crate::config::{
-    AssistantConfig, BackendConfig, BackendExecConfig, DEFAULT_WORKER_STEPS, LlamaServerConfig,
-    MAX_RUN_STEPS, RoleConfig, RoleKeys, SpeculativeConfig, WispConfig,
+    AssistantConfig, BackendConfig, BackendExecConfig, LlamaServerConfig, RoleConfig, RoleKeys,
+    SpeculativeConfig, WispConfig,
 };
 use crate::error::CoreError;
 use crate::lua_bridge::limits::{at_least, in_range};
 
 /// Built-in role names that `wisp.register_role` cannot redefine.
 const RESERVED_ROLES: &[&str] = &["main", "assistant"];
+
+/// Fields `roles.main` takes next to `model`.
+const MAIN_ROLE_FIELDS: &[&str] = &["reasoning_effort", "max_tokens", "keep_thinking"];
 
 /// Resolved model plus the bits of its spec that roles need.
 struct ResolvedModel {
@@ -77,11 +80,7 @@ pub fn resolve_roles(
             "roles.main is required: the model that runs every step (have models: {have_models})"
         ))
     })?;
-    let main_key = role_model_key(
-        "main",
-        main_raw,
-        &["reasoning_effort", "max_tokens", "keep_thinking"],
-    )?;
+    let main_key = role_model_key("main", main_raw, MAIN_ROLE_FIELDS)?;
     let (main_effort, main_max_tokens, main_keep_thinking) = main_role_options(main_raw)?;
     let main = lookup(&models, "main", &main_key, &have_models)?;
 
@@ -112,7 +111,7 @@ pub fn resolve_roles(
                 "on_error",
                 "max_calls",
                 "max_tokens",
-                "reasoning",
+                "reasoning_effort",
                 "context_tokens",
             ],
         )?;
@@ -173,7 +172,7 @@ pub fn resolve_roles(
 }
 
 fn cfg_err(msg: String) -> CoreError {
-    CoreError::Config(msg)
+    CoreError::Config(wisp_lua::explain_renamed(msg))
 }
 
 fn join_keys<'a>(keys: impl Iterator<Item = &'a str>) -> String {
@@ -323,6 +322,25 @@ fn backend_from_spec(name: &str, spec: &LuaBackendSpec) -> Result<BackendConfig,
     Ok(dst)
 }
 
+/// A `device` setting: `"auto"`, `"cpu"` or a device id, which is checked when the server starts.
+fn device_choice(field: &str, raw: Option<&str>) -> Result<Option<String>, CoreError> {
+    let choice = non_empty(raw);
+    if let Some(d) = choice.as_deref() {
+        let word = d.to_ascii_lowercase();
+        let meant = match word.as_str() {
+            "off" | "cpu" | "none" => "cpu",
+            "auto" => "auto",
+            _ => d,
+        };
+        if meant != d {
+            return Err(cfg_err(format!(
+                "{field}: unknown `{d}`; did you mean \"{meant}\"? (use \"auto\", \"cpu\" or a device id from `llama-server --list-devices`)"
+            )));
+        }
+    }
+    Ok(choice)
+}
+
 fn non_empty(s: Option<&str>) -> Option<String> {
     s.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -451,8 +469,23 @@ fn resolve_model(
             min: sp.min,
             p_min: sp.p_min,
             threads: sp.threads,
-            gpu: non_empty(sp.gpu.as_deref()),
+            device: device_choice(
+                &format!("models.{key}.speculative.device"),
+                sp.device.as_deref(),
+            )?,
         });
+    }
+    endpoint.llama.device = device_choice(&field("device"), spec.device.as_deref())?;
+    endpoint.llama.gpu_layers = at_least(&field("gpu_layers"), spec.gpu_layers, 1)?;
+    if !managed && (spec.device.is_some() || spec.gpu_layers.is_some()) {
+        return Err(cfg_err(format!(
+            "models.{key}.device: only for wisp-managed llama_cpp models (`file = ...`)"
+        )));
+    }
+    if endpoint.llama.device.as_deref() == Some("cpu") && spec.gpu_layers.is_some() {
+        return Err(cfg_err(format!(
+            "models.{key}: gpu_layers has no effect with device = \"cpu\""
+        )));
     }
     if let Some(ref placement) = spec.placement {
         endpoint.llama.side = match placement.trim() {
@@ -585,20 +618,18 @@ fn assistant_from_spec(
         on_stuck,
         max_calls: spec.max_calls.unwrap_or(3),
         max_tokens: at_least("roles.assistant.max_tokens", spec.max_tokens, 32)?.unwrap_or(512),
-        reasoning: role_effort("assistant", "reasoning", spec.reasoning.as_deref())?
-            .unwrap_or(ReasoningEffort::High),
+        reasoning: role_effort(
+            "assistant",
+            "reasoning_effort",
+            spec.reasoning_effort.as_deref(),
+        )?
+        .unwrap_or(ReasoningEffort::High),
         context_tokens: at_least("roles.assistant.context_tokens", spec.context_tokens, 512)?
             .unwrap_or(4096),
         after: role_after("assistant", spec.after.as_deref(), spec.keep_warm_secs)?,
         keep_on_error: parse_on_error("assistant", spec.on_error.as_deref())?,
         works_as,
-        max_steps: in_range(
-            "roles.assistant.max_steps",
-            spec.max_steps,
-            1,
-            MAX_RUN_STEPS,
-        )?
-        .unwrap_or(DEFAULT_WORKER_STEPS),
+        max_steps: at_least("roles.assistant.max_steps", spec.max_steps, 1)?,
     })
 }
 
@@ -785,6 +816,86 @@ mod tests {
             (Some(2048), Some(512))
         );
         assert_eq!(plain.cache_reuse, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn editor_hints_know_the_options_of_main_infer_and_child_run() {
+        for (class, fields) in [
+            ("WispMainRole", MAIN_ROLE_FIELDS),
+            ("WispInferOpts", crate::lua_bridge::sdk::INFER_OPTIONS),
+            (
+                "WispChildRunOpts",
+                crate::lua_bridge::sdk::CHILD_RUN_OPTIONS,
+            ),
+        ] {
+            let meta = wisp_lua::WISP_META_LUA;
+            let start = meta.split(&format!("---@class {class}\n")).nth(1);
+            let mut hinted: Vec<&str> = start
+                .unwrap_or_default()
+                .lines()
+                .map_while(|l| l.strip_prefix("---@field "))
+                .filter_map(|l| l.split([' ', '?']).next())
+                .filter(|f| class != "WispMainRole" || *f != "model")
+                .collect();
+            let mut known = fields.to_vec();
+            hinted.sort_unstable();
+            known.sort_unstable();
+            assert_eq!(hinted, known, "{class}");
+        }
+    }
+
+    #[test]
+    fn models_choose_their_device_in_lua() -> Result<(), Box<dyn std::error::Error>> {
+        let with = |model: serde_json::Value| {
+            resolve(json!({
+                "backends": {
+                    "laptop": { "kind": "llama_cpp" },
+                    "far": { "kind": "llama_cpp", "url": "http://10.0.0.2:8080" }
+                },
+                "models": { "m": model },
+                "roles": { "main": "m" }
+            }))
+        };
+        let cfg = with(
+            json!({ "backend": "laptop", "file": "/m/a.gguf", "device": "CUDA0", "gpu_layers": 12 }),
+        )?;
+        assert_eq!(cfg.backend.llama.device.as_deref(), Some("CUDA0"));
+        assert_eq!(cfg.backend.llama.gpu_layers, Some(12));
+        let cfg = with(json!({ "backend": "laptop", "file": "/m/a.gguf" }))?;
+        assert_eq!(
+            (cfg.backend.llama.device, cfg.backend.llama.gpu_layers),
+            (None, None)
+        );
+        for (model, want) in [
+            (
+                json!({ "backend": "laptop", "file": "/m/a.gguf", "device": "cpu", "gpu_layers": 9 }),
+                "no effect",
+            ),
+            (
+                json!({ "backend": "laptop", "file": "/m/a.gguf", "device": "off" }),
+                "did you mean \"cpu\"",
+            ),
+            (
+                json!({ "backend": "laptop", "file": "/m/a.gguf", "device": "CPU" }),
+                "did you mean \"cpu\"",
+            ),
+            (
+                json!({ "backend": "laptop", "file": "/m/a.gguf", "gpu": "auto" }),
+                "now called `device`",
+            ),
+            (
+                json!({ "backend": "laptop", "file": "/m/a.gguf", "gpu_layers": 0 }),
+                "at least 1",
+            ),
+            (
+                json!({ "backend": "far", "name": "x", "device": "auto" }),
+                "only for wisp-managed",
+            ),
+        ] {
+            let err = with(model).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains(want), "{want}: {err}");
+        }
         Ok(())
     }
 
@@ -1028,7 +1139,7 @@ mod tests {
         let a = cfg.assistant.ok_or("assistant missing")?;
         assert_eq!(a.works_as, wisp_proto::WorksAs::Worker);
         assert!(a.on_ask && !a.on_stuck);
-        assert_eq!(a.max_steps, 5);
+        assert_eq!(a.max_steps, Some(5));
 
         let mut v = base.clone();
         v["roles"] = json!({ "main": "small", "assistant": { "model": "big", "works_as": "worker", "when": ["stuck"] } });

@@ -1,0 +1,5 @@
+{
+  "category": "bugfix",
+  "prompt": "The cache in lru.py evicts entries that were just read. Reading an entry must count as using it. Fix it.",
+  "check": "python3 check_task.py"
+}

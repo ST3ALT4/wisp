@@ -84,7 +84,7 @@ Run with only this model resident (daemon stopped), using `wisp server bench` fo
 - **Speculation:** `none`, `ngram-simple` and `ngram-mod` all decoded at 6.3 tok/s, and `ngram-cache` was slower at 5.7 (25% accepted). Nothing beat `none` by the 5% bar, so it stays off.
 - **Chosen settings:** `threads = 5` (decode) and `threads_batch = 8` (prefill). The server runs under `taskset -c 0-4`, so `-tb 8` oversubscribes those 5 CPUs. The end-to-end run below still improved, but the gain is smaller than the 25% `llama-bench` shows. **Superseded:** the 2026-12-19 A/B below measured `-tb 8` about 25% slower than `-tb 5` on that pin, and wisp now caps `-tb` at the pinned prefill CPUs.
 - **End to end through `wisp` (3 runs):** cold 978-token prompt TTFT 27.2 s, about 36 tok/s prefill (up from 30.7 s and 32 tok/s with the earlier settings). Warm-prefix TTFT is 296-313 ms. Decode is 6.1-6.3 tok/s. A cold 38-token prompt took 2.6 s, slower than the earlier 1.6 s; this is likely noise from a first request after loading.
-- **Not measured:** a HumanEval/SWE-bench style pass@1 (not run). Reasoning tokens are included in decode counts, so these tok/s figures are decode speed, not answer length.
+- **Not measured here:** task success; see [evals](EVALS.md). Reasoning tokens are included in decode counts, so these tok/s figures are decode speed, not answer length.
 
 ### Feature A/B through wisp (2026-12-19, same host and model, only the 35B loaded)
 
@@ -139,3 +139,44 @@ Harness overhead only (no inference). Same `on_route` hook (`return { role = "ma
 - About 2.6x less per hook call: no JSON text and no pipe round trip; values go straight between `serde_json::Value` and Lua tables.
 - `wisp config show` (which evaluates `init.lua` in the CLI) did not change measurably: 3.3-5.7 ms per run either way, within noise. Starting `luajit` was never the expensive part of start-up.
 - `luajit` is no longer needed at runtime; the LuaJIT VM is built into the binary (about 0.8 MB larger release binary).
+
+## GPU offload
+
+Host: Core Ultra 7 155H, 15 GiB RAM, RTX 3050 6 GB Laptop, llama.cpp build 13368 with the Vulkan backend, `Qwen3.5-2B-Q4_K_M`, `llama-bench -p 256 -n 40 -r 2` (`-r 8` on the RTX), on mains power, cooled down between runs. Date: 2026-12-22.
+
+| Runs on | Prefill (tok/s) | Decode (tok/s) |
+| :--- | ---: | ---: |
+| CPU, 4 P-cores | 178 | 23 |
+| CPU, 14 threads (P and E cores) | 295 | 27 |
+| Integrated GPU (Intel Arc) | 601 | 27 |
+| Dedicated GPU (RTX 3050) | 3500 | 99 |
+
+The integrated GPU decodes as fast as the best CPU setting, since both read the same memory, and prefills twice as fast. That is why `device = "auto"` uses it when there is no dedicated GPU. Weaker integrated GPUs were not measured; auto skips those without fast int8 math.
+
+### Two models at the same time
+
+The same model on two devices at once, decode in tok/s:
+
+| Pair | First alone → together | Second alone → together |
+| :--- | :--- | :--- |
+| RTX 3050 + Arc | 99 → 98 | 27 → 27 |
+| RTX 3050 + CPU (4 P-cores) | 99 → 93 | 23 → 17-20 |
+| Arc + CPU (4 P-cores) | 27 → 23 | 23 → 17-23 |
+
+Each pair produces more text together than either device alone, so wisp lets models on different hardware answer at the same time. A dedicated GPU has its own memory and loses least.
+
+### What the CPU model loses to a GPU model
+
+llama-server keeps its CPU threads spinning even when the whole model is on a GPU, and `-ngl 0` alone still reads prompts on the GPU. wisp therefore gives a model that fits on a GPU one thread away from the compute cores, and starts CPU models with `-dev none`. Decode of the CPU model (5 threads) in tok/s, one run each, with other programs at a load average of about 4 (2026-12-23):
+
+| CPU model runs | Before | Now |
+| :--- | ---: | ---: |
+| alone | 21.8 | 21.8 |
+| while the RTX 3050 generates | 10.3 | 22.8 |
+| while the Arc generates | 13.9 | 17.6 |
+
+The Arc shares its memory with the CPU, so that pair still slows down. A CPU model no longer borrows an idle GPU to read prompts: prefill went from 260-390 to 180-195 tok/s. With `device = "auto"` the model uses the GPU fully instead.
+
+### Measure on an idle machine
+
+With other programs at a load average of 13, the same laptop gave 14 tok/s on the CPU and 10 on the Arc: about half. `wisp server bench` warns when the machine is busy.

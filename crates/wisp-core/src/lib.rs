@@ -8,6 +8,7 @@ pub mod agent;
 pub mod bench;
 pub mod daemon;
 pub mod error;
+pub mod gates;
 pub mod ide_adapters;
 pub mod lua_bridge;
 pub mod routing;

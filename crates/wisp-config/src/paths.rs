@@ -163,19 +163,73 @@ pub fn model_stem(path: &Path) -> Option<String> {
         return None;
     }
     // Split GGUFs: `name-00001-of-00003`. Keep the first shard, named without the suffix.
-    if let Some(idx) = stem.rfind("-of-") {
-        let (head, tail) = stem.split_at(idx);
-        let total = &tail[4..];
-        if let Some(dash) = head.rfind('-') {
-            let part = &head[dash + 1..];
-            let is_shard = !part.is_empty()
-                && !total.is_empty()
-                && part.bytes().all(|b| b.is_ascii_digit())
-                && total.bytes().all(|b| b.is_ascii_digit());
-            if is_shard {
-                return (part.trim_start_matches('0') == "1").then(|| head[..dash].to_string());
-            }
-        }
+    if let Some((name, part, _)) = split_shard(&stem) {
+        return (part.trim_start_matches('0') == "1").then(|| name.to_string());
     }
     Some(stem)
+}
+
+/// Split `name-00001-of-00003` into name, part and total.
+fn split_shard(stem: &str) -> Option<(&str, &str, &str)> {
+    let (head, total) = stem.rsplit_once("-of-")?;
+    let (name, part) = head.rsplit_once('-')?;
+    let number = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    (number(part) && number(total)).then_some((name, part, total))
+}
+
+/// Every file of the GGUF at `path`: all shards of a split model, else just `path`.
+#[must_use]
+pub fn model_files(path: &Path) -> Vec<PathBuf> {
+    /// More shards than any model has; a stray number in a name must not list millions.
+    const MAX_SHARDS: usize = 1000;
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    let shards = stem.and_then(split_shard).and_then(|(name, part, total)| {
+        let count = total.parse().ok().filter(|n| *n <= MAX_SHARDS)?;
+        let ext = path.extension()?.to_str()?;
+        let width = part.len();
+        let file = |i: usize| path.with_file_name(format!("{name}-{i:0width$}-of-{total}.{ext}"));
+        Some((1..=count).map(file).collect())
+    });
+    shards.unwrap_or_else(|| vec![path.to_path_buf()])
+}
+
+/// Size of the GGUF at `path` in bytes, all shards together. `None` when `path` cannot be read.
+#[must_use]
+pub fn model_bytes(path: &Path) -> Option<u64> {
+    let own = std::fs::metadata(path).ok()?.len();
+    let files = model_files(path);
+    if files.len() == 1 {
+        return Some(own);
+    }
+    // A missing shard counts nothing here; starting the model reports it.
+    let sizes = files.iter().filter_map(|f| std::fs::metadata(f).ok());
+    Some(sizes.map(|m| m.len()).sum())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_split_model_counts_all_its_shards() -> Result<(), std::io::Error> {
+        let dir = tempfile::TempDir::new()?;
+        let at = |name: &str| dir.path().join(name);
+        for (name, len) in [
+            ("Big-00001-of-00003.gguf", 10),
+            ("Big-00002-of-00003.gguf", 20),
+            ("Big-00003-of-00003.gguf", 5),
+            ("one-of-2.gguf", 7),
+        ] {
+            std::fs::File::create(at(name))?.set_len(len)?;
+        }
+        assert_eq!(model_bytes(&at("Big-00001-of-00003.gguf")), Some(35));
+        assert_eq!(model_bytes(&at("one-of-2.gguf")), Some(7));
+        assert_eq!(model_bytes(&at("missing.gguf")), None);
+        assert_eq!(
+            model_stem(&at("Big-00001-of-00003.gguf")).as_deref(),
+            Some("big")
+        );
+        assert_eq!(model_stem(&at("Big-00002-of-00003.gguf")), None);
+        Ok(())
+    }
 }

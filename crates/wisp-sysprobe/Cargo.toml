@@ -15,3 +15,6 @@ sysinfo.workspace = true
 wisp-config.workspace = true
 wisp-lua.workspace = true
 wisp-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

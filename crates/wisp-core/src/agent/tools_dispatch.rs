@@ -1,4 +1,4 @@
-//! Tool call execution loop, `PreToolCall` / `PostEdit` Lua hooks, and post-edit verification.
+//! Tool call execution loop, `OnToolCall` / `OnEdit` Lua hooks, and post-edit verification.
 
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use super::assistant::{
 use super::setup::PreparedSession;
 use super::step::{is_main, reclaim_history, render_text_result};
 use super::verify::{
-    SdkDrain, VerifyContext, apply_pre_tool_hook, call_hook_draining, verify_after_edits,
+    SdkDrain, VerifyContext, apply_tool_call_hook, call_hook_draining, verify_after_edits,
 };
 use crate::child_manager::{
     ASSISTANT_CHILD_ID, ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager,
@@ -24,6 +24,7 @@ use crate::config::WispConfig;
 use crate::context::budget::{DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES, truncate_tool_output};
 use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
+use crate::inference::llamacpp::take_start_notices;
 use crate::inference::{ChatMessage, ToolCall, collect_stream_events};
 use crate::lua_bridge::drain_sdk_events;
 use crate::routing::REPAIRS_BEFORE_ESCALATION;
@@ -68,9 +69,9 @@ where
         sess.log_events.push(ev_tc);
 
         let denied_reason = if let Some(worker) = input.lua_worker
-            && worker.has_hook(HookEvent::PreToolCall)
+            && worker.has_hook(HookEvent::OnToolCall)
         {
-            apply_pre_tool_hook(
+            apply_tool_call_hook(
                 worker,
                 &mut active_call,
                 sess.sdk_bridge.as_ref(),
@@ -195,12 +196,12 @@ where
 
                 if applied
                     && let Some(worker) = input.lua_worker
-                    && worker.has_hook(HookEvent::PostEdit)
+                    && worker.has_hook(HookEvent::OnEdit)
                 {
                     // A failing hook must not stop the run; it is reported, not swallowed.
                     if let Err(e) = call_hook_draining(
                         worker,
-                        HookEvent::PostEdit,
+                        HookEvent::OnEdit,
                         serde_json::json!({ "file": file, "hunks": hunks }),
                         sess.sdk_bridge.as_ref(),
                         &mut SdkDrain {
@@ -212,7 +213,7 @@ where
                     )
                     .await
                     {
-                        tracing::warn!("post_edit hook failed: {e}");
+                        tracing::warn!("on_edit hook failed: {e}");
                     }
                 }
             }
@@ -374,6 +375,14 @@ where
             role: acq.role,
             model: acq.model,
             managed_pid: acq.managed_pid,
+        };
+        emit(ev.clone())?;
+        sess.log_events.push(ev);
+    }
+    for text in take_start_notices() {
+        let ev = AgentEvent::Notice {
+            session_id: input.session_id.to_string(),
+            text,
         };
         emit(ev.clone())?;
         sess.log_events.push(ev);
@@ -611,7 +620,8 @@ where
     let mut final_text = None;
     let gate = worker.gate();
 
-    for _ in 0..worker.max_steps() {
+    let max_steps = worker.max_steps().or(sess.max_steps).unwrap_or(u32::MAX);
+    for _ in 0..max_steps {
         // Lend the history to the request instead of copying it every step.
         let history = Arc::new(std::mem::take(&mut messages));
         let req = worker.worker_request(
@@ -619,23 +629,21 @@ where
             Arc::clone(&tools),
             sess.budgeter.max_num_ctx(),
         );
-        let streamed = match Assistant::acquire(gate.as_deref()).await {
-            Ok(permit) => {
-                let res = match worker.provider().stream_chat(req).await {
-                    Ok(rx) => collect_stream_events(rx, |_| Ok::<(), CoreError>(())).await,
-                    Err(e) => Err(e.into()),
-                };
-                drop(permit);
-                res
+        let permit = Assistant::acquire(gate.as_ref()).await;
+        let streamed = match worker.provider().stream_chat(req).await {
+            Ok(rx) => {
+                let stop_repeats = input.config.agent.stop_repeats;
+                collect_stream_events(rx, stop_repeats, |_| Ok::<(), CoreError>(())).await
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         };
+        drop(permit);
         messages = reclaim_history(history);
         let collected = streamed?;
-        stats = collected.stats.or(stats);
+        stats = collected.stats.clone().or(stats);
 
         if collected.tool_calls.is_empty() {
-            final_text = Some(collected.text.trim().to_string());
+            final_text = Some(collected.answer());
             break;
         }
         PrefixManager::push_assistant_turn(
@@ -654,13 +662,13 @@ where
             emit(ev.clone())?;
             sess.log_events.push(ev);
 
-            // The worker is held to the same Lua policy as main: `pre_tool_call` may deny or
-            // rewrite the call, and `post_edit` sees every applied edit.
+            // The worker is held to the same Lua policy as main: `on_tool_call` may deny or
+            // rewrite the call, and `on_edit` sees every applied edit.
             let mut call = call.clone();
             let denied = if let Some(worker) = input.lua_worker
-                && worker.has_hook(HookEvent::PreToolCall)
+                && worker.has_hook(HookEvent::OnToolCall)
             {
-                apply_pre_tool_hook(
+                apply_tool_call_hook(
                     worker,
                     &mut call,
                     sess.sdk_bridge.as_ref(),
@@ -693,12 +701,12 @@ where
                 }
                 if applied
                     && let Some(worker) = input.lua_worker
-                    && worker.has_hook(HookEvent::PostEdit)
+                    && worker.has_hook(HookEvent::OnEdit)
                 {
                     // A failing hook must not stop the run; it is reported, not swallowed.
                     if let Err(e) = call_hook_draining(
                         worker,
-                        HookEvent::PostEdit,
+                        HookEvent::OnEdit,
                         serde_json::json!({ "file": file, "hunks": hunks }),
                         sess.sdk_bridge.as_ref(),
                         &mut SdkDrain {
@@ -710,7 +718,7 @@ where
                     )
                     .await
                     {
-                        tracing::warn!("post_edit hook failed: {e}");
+                        tracing::warn!("on_edit hook failed: {e}");
                     }
                 }
                 let ev = AgentEvent::EditProposed {
@@ -739,10 +747,7 @@ where
     let mut text = match final_text {
         Some(t) if !t.is_empty() => t,
         Some(_) => "(the worker finished without a report)".to_string(),
-        None => format!(
-            "(the worker stopped after {} steps without finishing)",
-            worker.max_steps()
-        ),
+        None => format!("(the worker stopped after {max_steps} steps without finishing)"),
     };
     if !edited_files.is_empty() {
         text.push_str("\n\nFiles changed: ");

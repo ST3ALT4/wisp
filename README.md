@@ -2,16 +2,16 @@
 
 A local-first coding agent for the hardware you already have. It reads your CPU and RAM, runs `llama-server` with settings that fit, keeps the prompt cache warm between turns, and lets you program the whole harness in Lua. Its own overhead is milliseconds next to seconds of inference ([benchmarks](docs/BENCHMARKS.md)).
 
-- **CPU-first, GPU-optional.** Threads, context and memory limits come from the detected machine. A GPU, if `llama-server` sees one, can host a speculative draft model.
+- **CPU-first, GPU-optional.** Threads, context and memory limits come from the detected machine. A GPU is used when `llama-server` sees one, and models on different hardware can run at the same time.
 - **Local by default.** Runs GGUF models through `llama-server`, or uses Ollama or any OpenAI-compatible server.
-- **Asks first.** Edits and commands need your approval, `wisp undo` reverts a run, and transcripts are plain text.
+- **Asks first.** Edits and commands need your approval, commands run in a [sandbox](docs/CONFIGURATION.md#command-sandbox) without network, `wisp undo` reverts a run, and transcripts are plain text.
 - **Programmable.** Models, roles, tools, hooks and whole agent loops are Lua.
 
 wisp supports **Linux** (x86_64, aarch64). macOS is untested, and Windows is not supported.
 
 ## 1. Install
 
-You need a model server: [`llama-server`](https://github.com/ggml-org/llama.cpp) (recommended; wisp runs it for you), [Ollama](https://ollama.com/), or an OpenAI-compatible API. `ripgrep` is optional and makes search faster. LuaJIT is built in.
+You need a model server: [`llama-server`](https://github.com/ggml-org/llama.cpp) (recommended; wisp runs it for you), [Ollama](https://ollama.com/), or an OpenAI-compatible API. `ripgrep` is optional and makes search faster. `bubblewrap` is optional but recommended: it sandboxes the commands the agent runs. LuaJIT is built in.
 
 Download a binary from the [releases page](https://github.com/ST3ALT4/wisp/releases), or build with Rust 1.89 or newer and a C compiler:
 

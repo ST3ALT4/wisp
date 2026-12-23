@@ -3,11 +3,13 @@
 pub mod child_manager;
 pub mod error;
 mod factory;
+mod leftovers;
 pub mod llamacpp;
 pub mod local_http;
 pub mod ollama;
 pub mod openai;
 pub mod openai_sse;
+mod repeats;
 pub mod sampling;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -23,6 +25,9 @@ use wisp_proto::{
 
 pub use error::InferenceError;
 pub use factory::{build_provider, build_provider_for_backend};
+pub use leftovers::stop_leftover_servers;
+pub use repeats::REPEAT_NOTICE;
+use repeats::Repeats;
 
 /// Maximum buffered line length allowed while parsing streaming HTTP responses (1 MiB).
 pub const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
@@ -192,6 +197,24 @@ pub struct CollectedTurn {
     pub tool_calls: Vec<ToolCall>,
     /// Completion telemetry if reported by the backend.
     pub stats: Option<InferenceStats>,
+    /// The model kept repeating itself, so the answer was stopped. The repeated copies are not in
+    /// `text` or `reasoning`, and there are no tool calls and no telemetry.
+    pub stuck: bool,
+}
+
+impl CollectedTurn {
+    /// The trimmed answer, saying so when it was stopped: for readers that see no notices.
+    #[must_use]
+    pub fn answer(&self) -> String {
+        let text = self.text.trim();
+        if self.stuck {
+            format!("{text}\n({REPEAT_NOTICE})")
+                .trim_start()
+                .to_string()
+        } else {
+            text.to_string()
+        }
+    }
 }
 
 /// Incremental text chunk forwarded to callers by [`collect_stream_events`].
@@ -216,8 +239,12 @@ impl CollectedDelta {
 }
 
 /// Drain an inference stream, invoking a callback for deltas while assembling [`CollectedTurn`].
+///
+/// With `stop_repeats` it ends the stream, and so the generation, when the model is stuck
+/// repeating itself (see [`CollectedTurn::stuck`]).
 pub async fn collect_stream_events<F, E>(
     mut rx: mpsc::Receiver<Result<StreamEvent, InferenceError>>,
+    stop_repeats: bool,
     mut on_delta: F,
 ) -> Result<CollectedTurn, E>
 where
@@ -225,17 +252,43 @@ where
     E: From<InferenceError>,
 {
     let mut out = CollectedTurn::default();
+    let (mut in_reasoning, mut in_text) = (Repeats::in_text(), Repeats::in_text());
+    let (mut in_call, mut call) = (Repeats::in_arguments(), 0);
     while let Some(item) = rx.recv().await {
         match item? {
             StreamEvent::ReasoningDelta(r) => {
                 out.reasoning.push_str(&r);
+                let found = stop_repeats.then(|| in_reasoning.push(&r)).flatten();
                 on_delta(CollectedDelta::Reasoning(r))?;
+                if let Some(found) = found {
+                    found.cut(&mut out.reasoning);
+                    out.stuck = true;
+                    break;
+                }
             }
             StreamEvent::Delta(t) => {
                 out.text.push_str(&t);
+                let found = stop_repeats.then(|| in_text.push(&t)).flatten();
                 on_delta(CollectedDelta::Token(t))?;
+                if let Some(found) = found {
+                    found.cut(&mut out.text);
+                    out.stuck = true;
+                    break;
+                }
             }
-            StreamEvent::ToolCallDelta { .. } => {}
+            StreamEvent::ToolCallDelta {
+                index,
+                arguments_delta,
+                ..
+            } => {
+                if index != call {
+                    (in_call, call) = (Repeats::in_arguments(), index);
+                }
+                if stop_repeats && in_call.push(&arguments_delta).is_some() {
+                    out.stuck = true;
+                    break;
+                }
+            }
             StreamEvent::ToolCallsReady(calls) => {
                 out.tool_calls = calls;
             }

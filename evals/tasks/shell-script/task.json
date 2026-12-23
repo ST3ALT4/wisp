@@ -1,0 +1,5 @@
+{
+  "category": "shell",
+  "prompt": "Write a POSIX shell script backup.sh. `sh backup.sh DIR` creates DIR.tar.gz next to DIR and prints its path. It exits with status 2 and a message on stderr when DIR is missing or not a directory, and it must work for names with spaces.",
+  "check": "python3 check_task.py"
+}

@@ -1,0 +1,5 @@
+{
+  "category": "multi_file",
+  "prompt": "Orders over 100 should ship for free, but customers are still charged for shipping. Find the bug and fix it.",
+  "check": "python3 check_task.py"
+}

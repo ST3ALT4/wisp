@@ -3,7 +3,7 @@
 mod approval;
 mod bootstrap;
 mod layout;
-pub use approval::parse_approval_answer;
+pub use approval::{approval_noun, parse_approval_answer};
 mod stream;
 mod views;
 
@@ -241,6 +241,11 @@ mod tests {
                 last_cold: Some("memory pressure".to_string()),
             }),
             server_log: None,
+            placements: vec![wisp_proto::ModelPlacement {
+                model: "coder".to_string(),
+                runs_on: "Big GPU (CUDA0)".to_string(),
+                running: true,
+            }],
             warnings: Vec::new(),
         };
         (cfg, report)

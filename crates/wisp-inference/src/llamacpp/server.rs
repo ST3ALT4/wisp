@@ -8,12 +8,22 @@ use std::time::{Duration, Instant};
 use tokio::process::Child;
 use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
-use super::devices::{draft_device_for, needs_device_probe, probe_devices};
+use super::devices::{
+    Claims, DevicePlan, GpuDevice, GpuOffload, OffloadReport, hardware_key, is_auto, moves_layers,
+    parse_offload_report, plan_devices, refresh_devices,
+};
+use super::running::{Registration, RunsOn, notice, register, runs_on};
+use crate::leftovers::{Note, note};
 use crate::local_http::LocalHttpClient;
 use crate::{InferenceError, estimate_params_billions};
 use wisp_config::paths::model_stem;
-use wisp_config::{BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list, server_log_path};
-use wisp_sysprobe::{compute_adaptive_profile, probe_host_for_config, probe_memlock_soft_bytes};
+use wisp_config::{
+    BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list, model_bytes, model_files,
+    server_log_path,
+};
+use wisp_sysprobe::{
+    can_pin, compute_adaptive_profile, probe_host_for_config, probe_memlock_soft_bytes,
+};
 
 /// Resolved launch specification (`program`, `args`, `endpoint`) for a managed backend process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +34,10 @@ pub struct LlamaLaunchSpec {
     pub args: Vec<String>,
     /// Target HTTP, HTTPS, or Unix domain socket endpoint URL.
     pub endpoint: String,
-    /// Device the speculative draft model is offloaded to (`None` = CPU or no draft).
-    pub draft_device: Option<String>,
+    /// Where the model and its draft model go.
+    pub plan: DevicePlan,
+    /// Set when the RAM is too small for it.
+    pub ram_warning: Option<String>,
     /// File the server's stdout and stderr go to (`None` = discarded).
     pub log_path: Option<PathBuf>,
 }
@@ -59,6 +71,52 @@ fn log_tail(path: &Path) -> Option<String> {
     (!lines.is_empty()).then(|| lines[start..].join("\n"))
 }
 
+/// The last few errors in a llama-server log (`None` = it names none).
+fn log_errors(path: &Path) -> Option<String> {
+    const MAX_ERRORS: usize = 4;
+    let tail = log_tail(path)?;
+    // `0.00.066.370 E gguf_init: ...`
+    let is_error = |l: &&str| l.split_whitespace().nth(1) == Some("E");
+    let errors: Vec<&str> = tail.lines().filter(is_error).collect();
+    let start = errors.len().saturating_sub(MAX_ERRORS);
+    (!errors.is_empty()).then(|| errors[start..].join("\n"))
+}
+
+/// The program `spec` runs, without the `taskset` in front of it.
+fn shown_program(spec: &LlamaLaunchSpec) -> &str {
+    match (spec.program.as_str(), spec.args.as_slice()) {
+        ("taskset", [_, _, program, ..]) => program,
+        (program, _) => program,
+    }
+}
+
+/// Check the model files before a server start: a clearer answer than its log, and no retries.
+fn check_model_files(cfg: &LlamaServerConfig) -> Result<(), InferenceError> {
+    let draft = cfg.speculative.as_ref().and_then(|s| s.draft.as_deref());
+    for model in cfg.model.as_deref().into_iter().chain(draft) {
+        for file in model_files(Path::new(model)) {
+            let bad = |why: &str| {
+                Err(InferenceError::Config(format!(
+                    "model file {}: {why}",
+                    file.display()
+                )))
+            };
+            let mut magic = [0u8; 4];
+            match std::fs::File::open(&file).and_then(|mut f| f.read_exact(&mut magic)) {
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return bad("not a GGUF file (it is empty; an unfinished download?)");
+                }
+                Err(e) => return bad(&e.to_string()),
+                Ok(()) if magic != *b"GGUF" => {
+                    return bad("not a GGUF file (damaged, or another format)");
+                }
+                Ok(()) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// stdout/stderr for a server: its log file, truncated per start, else discarded.
 ///
 /// The file is handed to the child directly, so logging costs wisp nothing per token.
@@ -86,7 +144,7 @@ fn log_context(spec: &LlamaLaunchSpec) -> String {
     let Some(path) = spec.log_path.as_deref() else {
         return String::new();
     };
-    match log_tail(path) {
+    match log_errors(path).or_else(|| log_tail(path)) {
         Some(tail) => format!(" (log: {})\n{tail}", path.display()),
         None => format!(" (log: {})", path.display()),
     }
@@ -126,28 +184,96 @@ pub fn resolve_backend_launch_spec(
 }
 
 /// Launch spec for one model endpoint (`exec.cmd`, or a pinned `llama-server` for `file = ...`).
-/// A draft model goes to a detected GPU it fits on (see [`draft_device_for`]); this may run
-/// `llama-server --list-devices` once per binary.
+/// Asks `llama-server` for its GPUs, so call it off the async threads.
 pub fn launch_spec_for(
     config: &WispConfig,
     backend_cfg: &BackendConfig,
 ) -> Result<LlamaLaunchSpec, InferenceError> {
-    launch_spec_with(config, backend_cfg, DraftOn::Detected)
+    let devices = devices_of(backend_cfg);
+    launch_spec_with(config, backend_cfg, &devices, &Retry::default())
 }
 
-/// Where [`launch_spec_with`] puts a speculative draft model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DraftOn {
-    /// A detected GPU when `speculative.gpu` allows it and the draft fits, else the CPU.
-    Detected,
-    /// The CPU (fallback after a GPU draft failed to start).
-    Cpu,
+/// GPUs `backend`'s server can use, with the memory that is free now.
+fn devices_of(backend: &BackendConfig) -> Vec<GpuDevice> {
+    if backend.exec.cmd.is_some() || backend.kind != BackendKind::LlamaCpp {
+        return Vec::new();
+    }
+    refresh_devices(&backend.llama.bin)
+}
+
+/// What earlier starts of the same server taught.
+#[derive(Debug, Clone, Default)]
+struct Retry {
+    /// GPUs that turned out too small.
+    full: Claims,
+    /// Expect the model to be split between the GPU and the CPU.
+    split: bool,
+    /// Leave the draft model out.
+    no_draft: bool,
+    /// Use no GPU at all.
+    cpu_only: bool,
+    /// The build does not know `-ngl auto`.
+    count_layers: bool,
+}
+
+/// `cfg` with the context size its server gets, which decides how much memory it needs.
+fn with_context(config: &WispConfig, cfg: &LlamaServerConfig) -> LlamaServerConfig {
+    LlamaServerConfig {
+        ctx_size: Some(cpu_placement(config, cfg).ctx),
+        ..cfg.clone()
+    }
+}
+
+/// GPU memory to keep free for main, which gets first pick, while its server is not running.
+fn room_for_main(config: &WispConfig, backend: &BackendConfig) -> Claims {
+    let main = &config.backend;
+    if backend.same_server(main)
+        || main.exec.cmd.is_some()
+        || !main.is_wisp_managed()
+        || is_up(main)
+    {
+        return Claims::new();
+    }
+    let devices = devices_of(main);
+    let llama = with_context(config, &main.llama);
+    match plan_devices(&llama, &devices, true, &[]) {
+        Ok(plan) => plan.claims(&llama, &devices),
+        Err(e) => {
+            // Main's own start reports it.
+            tracing::debug!("cannot tell which GPU main needs: {e}");
+            Claims::new()
+        }
+    }
+}
+
+/// Whether something listens at `backend`'s address (its memory use is then already measured).
+fn is_up(backend: &BackendConfig) -> bool {
+    let url = backend.effective_url();
+    if runs_on(&url).is_some() {
+        return true;
+    }
+    if let Some(path) = url.strip_prefix("unix://") {
+        return std::os::unix::net::UnixStream::connect(path).is_ok();
+    }
+    let address = url
+        .split_once("://")
+        .map_or(url.as_str(), |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    std::net::ToSocketAddrs::to_socket_addrs(address)
+        .ok()
+        .and_then(|mut found| found.next())
+        .is_some_and(|a| {
+            std::net::TcpStream::connect_timeout(&a, Duration::from_millis(300)).is_ok()
+        })
 }
 
 fn launch_spec_with(
     config: &WispConfig,
     backend_cfg: &BackendConfig,
-    draft_on: DraftOn,
+    devices: &[GpuDevice],
+    retry: &Retry,
 ) -> Result<LlamaLaunchSpec, InferenceError> {
     if backend_cfg.exec.cmd.is_none()
         && backend_cfg.llama.model.is_none()
@@ -163,7 +289,8 @@ fn launch_spec_with(
             program: cmd.to_string(),
             args: backend_cfg.exec.args.clone(),
             endpoint: backend_cfg.effective_url(),
-            draft_device: None,
+            plan: DevicePlan::default(),
+            ram_warning: None,
             log_path: Some(server_log_path_for(backend_cfg)),
         });
     }
@@ -175,12 +302,33 @@ fn launch_spec_with(
         )));
     }
 
-    let mut placement = resolve_placement(config, &backend_cfg.llama);
-    if draft_on == DraftOn::Detected {
-        placement.draft_device = draft_device_for(&backend_cfg.llama)?;
+    let mut server_cfg = with_context(config, &backend_cfg.llama);
+    if retry.no_draft {
+        server_cfg.speculative = None;
     }
-    let server_cfg = backend_cfg.llama.clone();
-
+    let plan = if retry.cpu_only {
+        DevicePlan::default()
+    } else {
+        let mut claimed = room_for_main(config, backend_cfg);
+        claimed.extend(retry.full.iter().cloned());
+        let main = backend_cfg.same_server(&config.backend);
+        let mut plan = plan_devices(&server_cfg, devices, main, &claimed)?;
+        if let Some(gpu) = plan.gpu.as_mut() {
+            if retry.count_layers && gpu.whole {
+                gpu.layers = Some(ALL_LAYERS);
+            }
+            gpu.whole &= !retry.split;
+        }
+        plan
+    };
+    let placement = resolve_placement(config, &server_cfg, &plan, !devices.is_empty());
+    let host = probe_host_for_config(config);
+    let ram_warning = ram_warning(
+        &server_name(backend_cfg),
+        plan.ram_mib(&server_cfg, devices),
+        host.available_ram_mib,
+        config.effective_keep_free_ram_mib(host.total_ram_mib),
+    );
     let endpoint = backend_cfg
         .url
         .clone()
@@ -190,14 +338,60 @@ fn launch_spec_with(
         program,
         args,
         endpoint,
-        draft_device: placement.draft_device,
+        plan,
+        ram_warning,
         log_path: Some(server_log_path_for(backend_cfg)),
     })
 }
 
+/// Says so when a server needs more RAM than is free without what wisp keeps for other programs.
+fn ram_warning(name: &str, needed: u64, free: u64, keep_free: u64) -> Option<String> {
+    let gib = |mib: u64| format!("{:.1} GiB", mib as f64 / 1024.0);
+    (needed > free.saturating_sub(keep_free)).then(|| {
+        format!(
+            "{name} needs about {} of RAM; {} is free, and wisp keeps {} of that for other \
+             programs. It may run very slowly or be stopped by the system: use a smaller model or \
+             `ctx`, or close programs",
+            gib(needed),
+            gib(free),
+            gib(keep_free)
+        )
+    })
+}
+
+/// Where `backend`'s model runs in words, and whether it is loaded there; otherwise where it would
+/// go now, with a warning if the RAM is too small for that. May ask `llama-server` for its GPUs, so call it off the async threads.
+#[must_use]
+pub fn describe_placement(
+    config: &WispConfig,
+    backend: &BackendConfig,
+) -> (String, bool, Option<String>) {
+    if let Some(on) = runs_on(&backend.effective_url()) {
+        return (on.text, true, None);
+    }
+    if is_up(backend) {
+        return ("a server this wisp did not start".to_string(), true, None);
+    }
+    let devices = devices_of(backend);
+    match launch_spec_with(config, backend, &devices, &Retry::default()) {
+        Ok(spec) => {
+            let text = spec.plan.describe(&backend.llama, &devices);
+            (text, false, spec.ram_warning)
+        }
+        Err(e) => (e.to_string(), false, None),
+    }
+}
+
+/// More layers than any model has.
+const ALL_LAYERS: u32 = 999;
+
 /// A model server process wisp started; killed when dropped.
 pub struct ManagedServer {
     child: Child,
+    /// Where it runs, known to the rest of wisp while this lives.
+    registration: Option<Registration>,
+    /// Lets the next wisp stop it if this one is killed.
+    _note: Option<Note>,
     /// OS process ID.
     pub pid: Option<u32>,
 }
@@ -208,7 +402,12 @@ impl ManagedServer {
     #[must_use]
     pub fn from_child(child: Child) -> Self {
         let pid = child.id();
-        Self { child, pid }
+        Self {
+            child,
+            registration: None,
+            _note: None,
+            pid,
+        }
     }
 
     /// Whether the process is still running.
@@ -244,6 +443,10 @@ pub async fn backend_healthy(backend: &BackendConfig) -> bool {
 
 /// Start `backend`'s server and wait until it is healthy (see [`ready_timeout`]).
 ///
+/// A start that fails with a GPU is tried again with less: without the draft model on its GPU,
+/// then on the CPU. [`runs_on`] then tells where the model ended up, and
+/// [`super::take_start_notices`] what went differently from the config.
+///
 /// # Errors
 /// Returns [`InferenceError`] if the launch spec is invalid, the process exits early, or it never
 /// becomes healthy in time.
@@ -251,31 +454,149 @@ pub async fn start_managed_server(
     config: &WispConfig,
     backend: &BackendConfig,
 ) -> Result<ManagedServer, InferenceError> {
-    // Ask the binary for its GPUs off the async threads; `launch_spec_for` then hits the cache.
-    if backend.exec.cmd.is_none() && needs_device_probe(&backend.llama) {
-        let bin = backend.llama.bin.clone();
-        tokio::task::spawn_blocking(move || probe_devices(&bin))
-            .await
-            .map_err(|e| InferenceError::Backend(format!("GPU device probe failed: {e}")))?;
-    }
-    let spec = launch_spec_for(config, backend)?;
+    /// One start at a time: each sees the GPU memory the one before it took.
+    static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     if let Some(warning) = parallel_slot_warning(config, backend) {
         tracing::warn!("{warning}");
     }
     if let Some(warning) = mlock_limit_warning(backend, probe_memlock_soft_bytes()) {
         tracing::warn!("{warning}");
     }
-    match spawn_until_healthy(backend, &spec).await {
-        Err(e) if spec.draft_device.is_some() => {
-            // Degrade instead of failing: the same server with the draft on the CPU.
-            tracing::warn!(
-                "llama-server with the draft model on {} did not start ({e}); retrying with the draft on the CPU",
-                spec.draft_device.as_deref().unwrap_or_default()
-            );
-            let cpu = launch_spec_with(config, backend, DraftOn::Cpu)?;
-            spawn_until_healthy(backend, &cpu).await
+    if backend.exec.cmd.is_some() {
+        let spec = launch_spec_with(config, backend, &[], &Retry::default())?;
+        return spawn_until_healthy(backend, &spec).await;
+    }
+    check_model_files(&backend.llama)?;
+    let _starting = STARTING.lock().await;
+    let name = server_name(backend);
+    let mut retry = Retry::default();
+    // Told only if a later try works; otherwise the last error says it all.
+    let mut fallbacks = Vec::new();
+    loop {
+        let (spec, devices) = {
+            let (config, backend, retry) = (config.clone(), backend.clone(), retry.clone());
+            tokio::task::spawn_blocking(move || {
+                let devices = devices_of(&backend);
+                launch_spec_with(&config, &backend, &devices, &retry).map(|spec| (spec, devices))
+            })
+            .await
+            .map_err(|e| InferenceError::Backend(format!("GPU device probe failed: {e}")))??
+        };
+        match spawn_until_healthy(backend, &spec).await {
+            Ok(mut server) => {
+                let report = offload_report(&spec, !retry.no_draft && has_draft(&backend.llama));
+                let expected_whole = spec.plan.gpu.as_ref().is_some_and(|g| g.whole);
+                if expected_whole && report.is_some_and(|r| !r.whole) && !retry.split {
+                    // It got the one thread a GPU model needs; the layers left on the CPU need
+                    // more, or a device that holds all of them.
+                    tracing::info!("{name} does not fit on its GPU; starting it again");
+                    server.stop().await;
+                    let main = backend.same_server(&config.backend);
+                    match spec.plan.gpu.as_ref() {
+                        Some(g) if is_auto(&backend.llama) && !main => {
+                            let keys = g.devices.iter().map(|id| hardware_key(id, &devices));
+                            retry.full.extend(keys.map(|key| (key, u64::MAX)));
+                        }
+                        _ => retry.split = true,
+                    }
+                    continue;
+                }
+                let on = where_it_runs(backend, &spec.plan, report, &devices, &retry);
+                tracing::info!("{name} runs on {}", on.text);
+                if backend.llama.device.is_some()
+                    && !is_auto(&backend.llama)
+                    && backend.llama.gpu_layers.is_none()
+                    && let Some(r) = report.filter(|r| !r.whole)
+                {
+                    notice(format!(
+                        "{name} does not fit on its device: {} of {} layers are on the GPU and the \
+                         rest runs on the CPU, which is slower",
+                        r.on_gpu, r.total
+                    ));
+                }
+                server.registration = Some(register(backend.effective_url(), on));
+                fallbacks.extend(spec.ram_warning);
+                fallbacks.into_iter().for_each(notice);
+                return Ok(server);
+            }
+            Err(e) => {
+                let auto_layers = spec.plan.gpu.as_ref().is_some_and(|g| g.layers.is_none());
+                if auto_layers && !retry.count_layers && refuses_auto_layers(&e.to_string()) {
+                    retry.count_layers = true;
+                } else if spec.plan.draft_device.is_some() {
+                    fallbacks.push(format!(
+                        "{name} did not start with its draft model on a GPU; trying without the \
+                         draft model ({e})"
+                    ));
+                    retry.no_draft = true;
+                } else if spec.plan.gpu.is_some() {
+                    fallbacks.push(format!(
+                        "{name} did not start on the GPU; using the CPU ({e})"
+                    ));
+                    retry.cpu_only = true;
+                } else {
+                    return Err(e);
+                }
+            }
         }
-        res => res,
+    }
+}
+
+/// Whether a start failed because an older `llama-server` wants a number after `-ngl`.
+fn refuses_auto_layers(error: &str) -> bool {
+    error.contains("argument \"-ngl\"") || error.contains("argument: -ngl")
+}
+
+fn has_draft(cfg: &LlamaServerConfig) -> bool {
+    cfg.speculative.as_ref().is_some_and(|s| s.draft.is_some())
+}
+
+/// Name of `backend`'s model for messages.
+fn server_name(backend: &BackendConfig) -> String {
+    let file = backend.llama.model.as_deref();
+    file.and_then(|m| model_stem(Path::new(m)))
+        .or_else(|| backend.model.clone())
+        .unwrap_or_else(|| "the model".to_string())
+}
+
+/// What the log of the running server says about its layers.
+fn offload_report(spec: &LlamaLaunchSpec, has_draft: bool) -> Option<OffloadReport> {
+    const LOG_BYTES: u64 = 512 * 1024;
+    spec.plan.gpu.as_ref()?;
+    let file = std::fs::File::open(spec.log_path.as_deref()?).ok()?;
+    let mut raw = Vec::new();
+    file.take(LOG_BYTES).read_to_end(&mut raw).ok()?;
+    parse_offload_report(&String::from_utf8_lossy(&raw), has_draft)
+}
+
+/// Where a started server runs: the plan, corrected by what its log reports.
+fn where_it_runs(
+    backend: &BackendConfig,
+    plan: &DevicePlan,
+    report: Option<OffloadReport>,
+    devices: &[GpuDevice],
+    retry: &Retry,
+) -> RunsOn {
+    let mut cfg = backend.llama.clone();
+    if retry.no_draft {
+        cfg.speculative = None;
+    }
+    let mut plan = plan.clone();
+    let mut layers = String::new();
+    if let (Some(gpu), Some(r)) = (plan.gpu.as_mut(), report) {
+        gpu.whole = r.whole && !moves_layers(&cfg);
+        if r.on_gpu < r.total {
+            layers = format!(" ({} of {} layers on the GPU)", r.on_gpu, r.total);
+        }
+    }
+    let mut text = format!("{}{layers}", plan.describe(&cfg, devices));
+    if retry.cpu_only {
+        text = "CPU (it did not start on the GPU)".to_string();
+    }
+    RunsOn {
+        hardware: plan.hardware(&cfg, devices),
+        text,
     }
 }
 
@@ -302,14 +623,23 @@ async fn spawn_until_healthy(
         .spawn()
         .map_err(|e| InferenceError::Backend(format!("cannot start `{}`: {e}", spec.program)))?;
     let pid = child.id();
-    let mut server = ManagedServer { child, pid };
+    let mut server = ManagedServer {
+        child,
+        registration: None,
+        _note: pid.and_then(note),
+        pid,
+    };
 
-    let deadline = Instant::now() + ready_timeout(backend);
+    let deadline = Instant::now()
+        + ready_timeout(
+            backend,
+            spec.plan.gpu.is_some() || spec.plan.draft_device.is_some(),
+        );
     while Instant::now() < deadline {
         if let Ok(Some(status)) = server.child.try_wait() {
             return Err(InferenceError::Backend(format!(
                 "`{}` exited early with {status}{}",
-                spec.program,
+                shown_program(spec),
                 log_context(spec)
             )));
         }
@@ -321,7 +651,7 @@ async fn spawn_until_healthy(
     server.stop().await;
     Err(InferenceError::Backend(format!(
         "timed out waiting for `{}` at {}{}",
-        spec.program,
+        shown_program(spec),
         spec.endpoint,
         log_context(spec)
     )))
@@ -336,7 +666,9 @@ pub fn parallel_slot_warning(config: &WispConfig, backend: &BackendConfig) -> Op
     if n <= 1 || backend.exec.cmd.is_some() || backend.kind != BackendKind::LlamaCpp {
         return None;
     }
-    let ctx = resolve_placement(config, &backend.llama).ctx.max(256);
+    let ctx = resolve_placement(config, &backend.llama, &DevicePlan::default(), false)
+        .ctx
+        .max(256);
     let per_slot = ctx / n;
     Some(if backend.same_server(&config.backend) {
         format!(
@@ -361,9 +693,7 @@ pub fn mlock_limit_warning(backend: &BackendConfig, memlock_bytes: Option<u64>) 
         return None;
     }
     let limit = memlock_bytes?;
-    let size = std::fs::metadata(backend.llama.model.as_deref()?)
-        .ok()?
-        .len();
+    let size = model_bytes(Path::new(backend.llama.model.as_deref()?))?;
     (limit < size).then(|| {
         format!(
             "load_mode = \"mlock\" cannot lock {:.1} GiB: RLIMIT_MEMLOCK is {} MiB, so the weights stay \
@@ -393,24 +723,29 @@ async fn remove_dead_socket(backend: &BackendConfig) {
 
 /// How long a starting server may take: `exec.ready_timeout_secs`, but at least what loading
 /// its GGUF needs (about 15 s plus 6 s per GiB, e.g. ~2 min for a 20 GiB model with `mlock`),
-/// at most 5 minutes.
-fn ready_timeout(backend: &BackendConfig) -> Duration {
+/// at most 5 minutes. A GPU gets two minutes more: the driver compiles its shaders at the first
+/// start (20 s measured on a laptop, 1 s once they are cached), and giving up would leave the
+/// model on the CPU. A server that crashes is noticed at once either way.
+fn ready_timeout(backend: &BackendConfig, on_gpu: bool) -> Duration {
+    const SHADERS_SECS: u64 = 120;
     const GIB: u64 = 1024 * 1024 * 1024;
     let file_gib = backend
         .llama
         .model
         .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map_or(0, |m| m.len().div_ceil(GIB));
+        .and_then(|p| model_bytes(Path::new(p)))
+        .map_or(0, |bytes| bytes.div_ceil(GIB));
     let by_size = 15 + 6 * file_gib;
-    Duration::from_secs(backend.exec.ready_timeout_secs.max(by_size).clamp(1, 300))
+    let shaders = if on_gpu { SHADERS_SECS } else { 0 };
+    let secs = backend.exec.ready_timeout_secs.max(by_size) + shaders;
+    Duration::from_secs(secs.clamp(1, 300))
 }
 
 /// What wisp knows about a GGUF before its server runs: name, file size, and the parameter
 /// count read from the name (else estimated from the size). `None` without a readable file.
 fn gguf_model_profile(server_cfg: &LlamaServerConfig) -> Option<ModelProfile> {
     let path = Path::new(server_cfg.model.as_deref()?);
-    let size = std::fs::metadata(path).ok()?.len();
+    let size = model_bytes(path)?;
     let name = model_stem(path)?;
     let params = estimate_params_billions(&name, size);
     Some(ModelProfile {
@@ -426,9 +761,48 @@ fn gguf_model_profile(server_cfg: &LlamaServerConfig) -> Option<ModelProfile> {
     })
 }
 
-/// CPU placement for a managed server (`server_cfg.side` = the reserved side cores).
+/// Cores, threads and context for a managed server that runs where `plan` says
+/// (`server_cfg.side` = the reserved side cores). `gpus_listed`: its build can use a GPU.
 #[must_use]
-pub fn resolve_placement(config: &WispConfig, server_cfg: &LlamaServerConfig) -> ServerPlacement {
+pub fn resolve_placement(
+    config: &WispConfig,
+    server_cfg: &LlamaServerConfig,
+    plan: &DevicePlan,
+    gpus_listed: bool,
+) -> ServerPlacement {
+    let mut place = cpu_placement(config, server_cfg);
+    place.gpu.clone_from(&plan.gpu);
+    place.draft_device.clone_from(&plan.draft_device);
+    place.hide_gpus = gpus_listed && plan.gpu.is_none() && !moves_layers(server_cfg);
+    let cpu_draft = has_draft(server_cfg) && plan.draft_device.is_none();
+    if plan.gpu.as_ref().is_some_and(|g| g.whole) && !cpu_draft && server_cfg.threads.is_none() {
+        // The CPU only hands work to the GPU. More threads would spin on the cores that a model
+        // on the CPU computes with (docs/BENCHMARKS.md).
+        place.cpus = driver_cpus(&probe_host_for_config(config));
+        place.batch_cpus.clone_from(&place.cpus);
+        place.threads = 1;
+        place.threads_batch = server_cfg.threads_batch;
+    }
+    place
+}
+
+/// Cores for a server that only drives a GPU: away from the compute cores where there are others.
+fn driver_cpus(host: &wisp_proto::HostCapabilities) -> Vec<usize> {
+    let spare = |ids: &[usize]| -> Vec<usize> {
+        let taken =
+            |id: &usize| host.compute_cpu_ids.contains(id) || host.side_cpu_ids.contains(id);
+        ids.iter().copied().filter(|id| !taken(id)).collect()
+    };
+    let mut others = host.harness_cpu_ids.clone();
+    others.extend(&host.os_cpu_ids);
+    others.sort_unstable();
+    [spare(&host.efficiency_cpu_ids), spare(&others)]
+        .into_iter()
+        .find(|ids| !ids.is_empty())
+        .unwrap_or_else(|| host.compute_cpu_ids.clone())
+}
+
+fn cpu_placement(config: &WispConfig, server_cfg: &LlamaServerConfig) -> ServerPlacement {
     let host = probe_host_for_config(config);
     // Size the server for the GGUF it loads: without it the profile falls back to the
     // smallest model class and its context cap.
@@ -452,6 +826,8 @@ pub fn resolve_placement(config: &WispConfig, server_cfg: &LlamaServerConfig) ->
             threads: server_cfg.threads.unwrap_or(profile.side_threads).max(1),
             threads_batch: server_cfg.threads_batch,
             ctx: server_cfg.ctx_size.unwrap_or(2048),
+            gpu: None,
+            hide_gpus: false,
             draft_device: None,
         }
     } else {
@@ -478,6 +854,8 @@ pub fn resolve_placement(config: &WispConfig, server_cfg: &LlamaServerConfig) ->
                 .max(1),
             threads_batch,
             ctx: server_cfg.ctx_size.unwrap_or(profile.max_num_ctx),
+            gpu: None,
+            hide_gpus: false,
             draft_device: None,
         }
     }
@@ -509,8 +887,12 @@ pub struct ServerPlacement {
     pub threads_batch: Option<usize>,
     /// Context size (`-c`).
     pub ctx: u32,
-    /// Device for the speculative draft model (`-devd`; `None` = the CPU). Main always stays
-    /// on the CPU (`-ngl 0`).
+    /// GPU offload of the model (`-ngl`, `-dev`; `None` = the CPU).
+    pub gpu: Option<GpuOffload>,
+    /// Keep a model that runs on the CPU off the GPUs (`-dev none`): with `-ngl 0` alone,
+    /// llama-server still reads prompts on one.
+    pub hide_gpus: bool,
+    /// Device for the speculative draft model (`-devd`; `None` = the CPU).
     pub draft_device: Option<String>,
 }
 
@@ -533,7 +915,8 @@ pub fn cpu_mask_hex(cpus: &[usize]) -> String {
     format!("0x{}", if trimmed.is_empty() { "0" } else { trimmed })
 }
 
-/// Build a `taskset`-pinned `llama-server` `(program, args)` launch specification.
+/// Build a `llama-server` `(program, args)` launch specification, pinned with `taskset` where that
+/// works and by llama-server itself elsewhere.
 pub fn build_llama_server_argv(
     cfg: &LlamaServerConfig,
     place: &ServerPlacement,
@@ -577,15 +960,41 @@ pub fn build_llama_server_argv(
     if let Some(tb) = threads_batch.filter(|tb| *tb != threads) {
         push("-tb", tb.to_string());
     }
+    let mut pin: Vec<usize> = place
+        .cpus
+        .iter()
+        .chain(&place.batch_cpus)
+        .copied()
+        .collect();
+    pin.sort_unstable();
+    pin.dedup();
+    let by_taskset = can_pin(&pin);
     let split_batch = !place.cpus.is_empty() && place.batch_cpus != place.cpus;
-    if split_batch {
+    if split_batch || (!by_taskset && !place.cpus.is_empty()) {
         push("-C", cpu_mask_hex(&place.cpus));
         push("-Cb", cpu_mask_hex(&place.batch_cpus));
     }
     push("-c", ctx_size.to_string());
-    // Main stays on the pinned CPU cores: never let a GPU build's `-ngl auto` default move
-    // it. (`extra_args` come last, so a user can still override this.)
-    push("-ngl", "0".to_string());
+    // Always explicit, since a GPU build defaults to `-ngl auto`. (`extra_args` come last, so a
+    // user can still override this.)
+    match place.gpu.as_ref() {
+        Some(offload) => {
+            if !offload.devices.is_empty() {
+                push("-dev", offload.devices.join(","));
+            }
+            // The log then tells how many layers fit (nothing extra per token).
+            push("-lv", "4".to_string());
+            // `auto` fits as many layers as the free GPU memory holds.
+            let layers = offload.layers.map_or("auto".to_string(), |n| n.to_string());
+            push("-ngl", layers);
+        }
+        None => {
+            if place.hide_gpus {
+                push("-dev", "none".to_string());
+            }
+            push("-ngl", "0".to_string());
+        }
+    }
     push("-np", cfg.parallel.max(1).to_string());
     if cfg.flash_attn {
         push("-fa", "on".to_string());
@@ -667,15 +1076,7 @@ pub fn build_llama_server_argv(
     }
     a.extend(cfg.extra_args.iter().cloned());
 
-    let mut pin: Vec<usize> = place
-        .cpus
-        .iter()
-        .chain(&place.batch_cpus)
-        .copied()
-        .collect();
-    pin.sort_unstable();
-    pin.dedup();
-    if !pin.is_empty() && cfg!(target_os = "linux") {
+    if by_taskset {
         let mut args = vec!["-c".to_string(), format_cpu_list(&pin), cfg.bin.clone()];
         args.extend(a);
         return Ok(("taskset".to_string(), args));
@@ -763,12 +1164,19 @@ mod tests {
         std::fs::File::create(&gguf)?.set_len(20 * 1024 * 1024 * 1024)?;
         let mut backend = BackendConfig::primary_default();
         backend.llama.model = Some(gguf.display().to_string());
-        assert_eq!(ready_timeout(&backend), Duration::from_secs(15 + 6 * 20));
+        assert_eq!(
+            ready_timeout(&backend, false),
+            Duration::from_secs(15 + 6 * 20)
+        );
+        assert_eq!(
+            ready_timeout(&backend, true),
+            Duration::from_secs(15 + 6 * 20 + 120)
+        );
 
         // A small model keeps the configured timeout; an unreadable path falls back to it.
         backend.llama.model = Some("/nonexistent/x.gguf".to_string());
         assert_eq!(
-            ready_timeout(&backend),
+            ready_timeout(&backend, false),
             Duration::from_secs(backend.exec.ready_timeout_secs.max(15))
         );
         Ok(())
@@ -785,6 +1193,8 @@ mod tests {
             threads: 4,
             threads_batch: Some(12),
             ctx: 8192,
+            gpu: None,
+            hide_gpus: false,
             draft_device: None,
         }
     }
@@ -826,7 +1236,7 @@ mod tests {
     #[test]
     fn hybrid_placement_splits_decode_and_prefill_cores() -> Result<(), InferenceError> {
         let (prog, args) = build_llama_server_argv(&base_cfg(), &hybrid_placement())?;
-        if cfg!(target_os = "linux") {
+        if can_pin(&[0]) {
             assert_eq!(prog, "taskset");
             assert_eq!(
                 args.get(1).map(String::as_str),
@@ -882,7 +1292,8 @@ mod tests {
                 "echo 'warning: failed to mlock 21 GiB' >&2; exit 3".to_string(),
             ],
             endpoint: backend.effective_url(),
-            draft_device: None,
+            plan: DevicePlan::default(),
+            ram_warning: None,
             log_path: Some(log.clone()),
         };
         let err = match spawn_until_healthy(&backend, &spec).await {
@@ -1006,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn main_stays_on_cpu_and_only_the_draft_is_offloaded() -> Result<(), InferenceError> {
+    fn model_and_draft_are_offloaded_separately() -> Result<(), InferenceError> {
         // No draft: main is pinned to the CPU, nothing about a draft device.
         let (_, args) = build_llama_server_argv(&base_cfg(), &hybrid_placement())?;
         assert_eq!(flag(&args, "-ngl"), Some("0"));
@@ -1024,6 +1435,33 @@ mod tests {
         assert_eq!(flag(&args, "-ngld"), Some("0"));
         assert!(flag(&args, "-devd").is_none());
 
+        // The model on a GPU: layers that fit on whatever llama-server picks, or as configured.
+        let mut place = hybrid_placement();
+        place.gpu = Some(GpuOffload {
+            devices: vec!["CUDA0".to_string(), "CUDA1".to_string()],
+            layers: None,
+            whole: false,
+        });
+        let (_, args) = build_llama_server_argv(&base_cfg(), &place)?;
+        assert_eq!(flag(&args, "-ngl"), Some("auto"));
+        assert_eq!(flag(&args, "-dev"), Some("CUDA0,CUDA1"));
+        place.gpu = Some(GpuOffload {
+            devices: vec!["CUDA0".to_string()],
+            layers: Some(12),
+            whole: false,
+        });
+        let (_, args) = build_llama_server_argv(&base_cfg(), &place)?;
+        assert_eq!(flag(&args, "-ngl"), Some("12"));
+        assert_eq!(flag(&args, "-dev"), Some("CUDA0"));
+
+        // A build that lists GPUs must be told to leave them alone.
+        let hidden = ServerPlacement {
+            hide_gpus: true,
+            ..hybrid_placement()
+        };
+        let (_, args) = build_llama_server_argv(&base_cfg(), &hidden)?;
+        assert_eq!(flag(&args, "-dev"), Some("none"));
+
         // Draft on a detected device.
         let on_gpu = ServerPlacement {
             draft_device: Some("Vulkan0".to_string()),
@@ -1036,36 +1474,314 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn launch_spec_keeps_the_draft_on_cpu_when_gpu_is_off() -> Result<(), InferenceError> {
+    /// A stand-in `llama-server` that lists a GPU but cannot start with one.
+    #[tokio::test]
+    async fn a_failed_gpu_start_falls_back_to_the_cpu() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new()?;
+        let (bin, tried) = (dir.path().join("llama-server"), dir.path().join("tried"));
+        let draft = dir.path().join("draft");
+        std::fs::write(
+            &draft,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--list-devices*) echo '  CUDA0: Big GPU (9000 MiB, 8000 MiB free)'; exit ;; esac\n\
+                 echo \"$*\" >> {}\necho 'out of memory' >&2\nexit 1\n",
+                tried.display()
+            ),
+        )?;
+        std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&draft, &bin)?;
         let mut backend = BackendConfig::primary_default();
         backend.kind = BackendKind::LlamaCpp;
         backend.llama = base_cfg();
-        // A binary that does not exist: the probe must not even be needed with `gpu = "off"`.
+        let model = dir.path().join("3b.gguf");
+        std::fs::write(&model, "GGUF")?;
+        backend.llama.model = Some(model.display().to_string());
+        backend.llama.host = dir.path().join("s.sock").display().to_string();
+        backend.llama.bin = bin.display().to_string();
+        let started = start_managed_server(&WispConfig::baseline(), &backend).await;
+        assert!(started.is_err());
+        let tried = std::fs::read_to_string(tried)?;
+        let ngl: Vec<&str> = tried
+            .lines()
+            .filter_map(|l| l.split(" -ngl ").nth(1)?.split(' ').next())
+            .collect();
+        assert_eq!(ngl, ["auto", "0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn launch_spec_keeps_the_draft_on_cpu_when_its_device_is_cpu() -> Result<(), InferenceError> {
+        let mut backend = BackendConfig::primary_default();
+        backend.kind = BackendKind::LlamaCpp;
+        backend.llama = base_cfg();
+        // A binary that does not exist lists no GPU.
         backend.llama.bin = "/nonexistent/llama-server".to_string();
         backend.llama.speculative = Some(SpeculativeConfig {
             draft: Some("/m/0.5b.gguf".to_string()),
-            gpu: Some("off".to_string()),
+            device: Some("cpu".to_string()),
             ..Default::default()
         });
         let spec = launch_spec_for(&WispConfig::default(), &backend)?;
-        assert!(spec.draft_device.is_none());
+        assert!(spec.plan.draft_device.is_none());
         assert_eq!(flag(&spec.args, "-ngld"), Some("0"));
 
         // Auto with a binary that lists nothing: CPU as well. An explicit device it does not
         // list is a config error.
         if let Some(sp) = backend.llama.speculative.as_mut() {
-            sp.gpu = None;
+            sp.device = None;
         }
         assert!(
             launch_spec_for(&WispConfig::default(), &backend)?
+                .plan
                 .draft_device
                 .is_none()
         );
         if let Some(sp) = backend.llama.speculative.as_mut() {
-            sp.gpu = Some("Vulkan0".to_string());
+            sp.device = Some("Vulkan0".to_string());
         }
         assert!(launch_spec_for(&WispConfig::default(), &backend).is_err());
         Ok(())
+    }
+
+    /// Answers one health check per start of the fake server below, which leaves a file when it
+    /// has written its log.
+    async fn answer_when_ready(listener: tokio::net::TcpListener, ready: PathBuf) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            // A client that goes away is simply not answered.
+            let _ = conn.read(&mut buf).await;
+            let status = if std::fs::remove_file(&ready).is_ok() {
+                "200 OK"
+            } else {
+                "503 Service Unavailable"
+            };
+            let reply =
+                format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            let _ = conn.write_all(reply.as_bytes()).await;
+        }
+    }
+
+    /// Start a model on a stand-in `llama-server` that lists `gpus` and runs `body` (shell; its
+    /// arguments are in `$*`). Returns the arguments of every start, where it ended up and notices.
+    async fn start_fake(
+        name: &str,
+        gpus: &str,
+        body: &str,
+        edit: impl FnOnce(&mut BackendConfig),
+    ) -> Result<(Vec<String>, RunsOn, Vec<String>), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new()?;
+        let at = |f: &str| dir.path().join(f);
+        std::fs::write(
+            at("tmp"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--list-devices*) echo '{gpus}'; exit ;; esac\n\
+                 echo \"$*\" >> {tried}\n{body}\ntouch {ready}\nexec sleep 30\n",
+                tried = at("tried").display(),
+                ready = at("ready").display(),
+            ),
+        )?;
+        std::fs::set_permissions(at("tmp"), std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(at("tmp"), at("llama-server"))?;
+        std::fs::write(at(name), "GGUF")?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut backend = BackendConfig::primary_default();
+        backend.kind = BackendKind::LlamaCpp;
+        backend.url = None;
+        backend.llama = base_cfg();
+        backend.llama.model = Some(at(name).display().to_string());
+        backend.llama.host = "127.0.0.1".to_string();
+        backend.llama.port = listener.local_addr()?.port();
+        backend.llama.bin = at("llama-server").display().to_string();
+        edit(&mut backend);
+        let answers = tokio::spawn(answer_when_ready(listener, at("ready")));
+        let started = start_managed_server(&WispConfig::baseline(), &backend).await;
+        answers.abort();
+        // Named after the stand-in model; best effort.
+        let _ = std::fs::remove_file(server_log_path_for(&backend));
+        let server = started?;
+        let on = runs_on(&backend.effective_url()).ok_or("not registered")?;
+        server.stop().await;
+        assert_eq!(runs_on(&backend.effective_url()), None);
+        // Other tests may add theirs at the same time.
+        let stem = name.trim_end_matches(".gguf");
+        let mut notices = super::super::running::take_start_notices();
+        notices.retain(|n| n.starts_with(stem));
+        let tried = std::fs::read_to_string(at("tried"))?;
+        Ok((tried.lines().map(str::to_string).collect(), on, notices))
+    }
+
+    const TWO_GPUS: &str =
+        "  CUDA0: Big (9000 MiB, 8000 MiB free)\n  CUDA1: Small (9000 MiB, 7000 MiB free)";
+
+    #[tokio::test]
+    async fn a_model_that_does_not_fit_moves_on() -> Result<(), Box<dyn std::error::Error>> {
+        let body = "case \"$*\" in *CUDA0*) echo 'offloaded 20/25 layers to GPU' ;; \
+                    *) echo 'offloaded 25/25 layers to GPU' ;; esac";
+        let (tried, on, _) = start_fake("moves-on.gguf", TWO_GPUS, body, |_| {}).await?;
+        assert_eq!(tried.len(), 2, "{tried:?}");
+        assert!(tried[1].contains("-dev CUDA1"), "{tried:?}");
+        assert_eq!(
+            (on.hardware.cpu, on.text.as_str()),
+            (false, "Small (CUDA1)")
+        );
+
+        // Named in Lua: it stays there, with the cores for the rest, and the user is told.
+        let (tried, on, notices) = start_fake("stays.gguf", TWO_GPUS, body, |b| {
+            b.llama.device = Some("CUDA0".to_string());
+        })
+        .await?;
+        assert!(tried.iter().all(|t| t.contains("-dev CUDA0")), "{tried:?}");
+        assert!(on.hardware.cpu && on.text.contains("20 of 25"), "{on:?}");
+        assert!(
+            notices.iter().any(|n| n.contains("20 of 25")),
+            "{notices:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_gpu_starts_end_on_the_cpu_and_are_recorded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let body = "case \"$*\" in *'-dev none'*) ;; *) echo 'out of memory' >&2; exit 1 ;; esac";
+        let (tried, on, notices) = start_fake("no-room.gguf", TWO_GPUS, body, |_| {}).await?;
+        assert_eq!(tried.len(), 2, "{tried:?}");
+        assert_eq!((on.hardware.cpu, on.hardware.devices.len()), (true, 0));
+        assert!(
+            notices.iter().any(|n| n.contains("out of memory")),
+            "{notices:?}"
+        );
+
+        // A draft that cannot start on its GPU is left out; the model stays where it is.
+        let body = "case \"$*\" in *-devd*) exit 1 ;; esac";
+        let (tried, on, notices) = start_fake("drafted.gguf", TWO_GPUS, body, |b| {
+            b.llama.device = Some("cpu".to_string());
+            b.llama.speculative = Some(SpeculativeConfig {
+                draft: b.llama.model.clone(),
+                device: Some("CUDA1".to_string()),
+                ..Default::default()
+            });
+        })
+        .await?;
+        assert!(!tried[1].contains("-md"), "{tried:?}");
+        assert_eq!(on.text, "CPU");
+        assert!(notices.iter().any(|n| n.contains("draft")), "{notices:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn builds_without_gpus_or_auto_layers_still_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tried, on, _) = start_fake("cpu-build.gguf", "", "", |_| {}).await?;
+        assert!(!tried[0].contains("-dev"), "{tried:?}");
+        assert!(on.hardware.cpu);
+
+        let body = "case \"$*\" in *'-ngl auto'*) \
+                    echo 'error while handling argument \"-ngl\": stoi' >&2; exit 1 ;; esac";
+        let (tried, on, notices) = start_fake("old-build.gguf", TWO_GPUS, body, |_| {}).await?;
+        assert!(tried[1].contains("-ngl 999"), "{tried:?}");
+        assert!(!on.hardware.cpu && notices.is_empty(), "{on:?} {notices:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_on_a_gpu_leaves_the_compute_cores_alone() {
+        let config = WispConfig::baseline();
+        let host = probe_host_for_config(&config);
+        let whole = DevicePlan {
+            gpu: Some(GpuOffload {
+                devices: vec!["CUDA0".to_string()],
+                layers: None,
+                whole: true,
+            }),
+            draft_device: None,
+        };
+        let place = resolve_placement(&config, &base_cfg(), &whole, true);
+        assert_eq!((place.threads, place.threads_batch), (1, None));
+        assert!(!place.cpus.is_empty());
+        let mut host = host;
+        host.efficiency_cpu_ids = vec![8, 9];
+        host.compute_cpu_ids = vec![0, 2];
+        assert_eq!(driver_cpus(&host), [8, 9]);
+        // Uniform cores: the hardware threads next to the compute ones, or the OS core.
+        host.efficiency_cpu_ids.clear();
+        host.harness_cpu_ids = vec![1, 3];
+        host.os_cpu_ids = Vec::new();
+        assert_eq!(driver_cpus(&host), [1, 3]);
+        // One core has to do everything.
+        host.compute_cpu_ids = vec![0];
+        host.harness_cpu_ids = vec![0];
+        assert_eq!(driver_cpus(&host), [0]);
+
+        // Chosen threads stay, and a draft model on the CPU needs its cores.
+        let mut cfg = base_cfg();
+        cfg.threads = Some(3);
+        assert_eq!(resolve_placement(&config, &cfg, &whole, true).threads, 3);
+    }
+
+    #[tokio::test]
+    async fn bad_model_files_are_named_without_a_start() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let mut backend = BackendConfig::primary_default();
+        backend.kind = BackendKind::LlamaCpp;
+        backend.llama = base_cfg();
+        // Would fail differently if it were reached.
+        backend.llama.bin = "/nonexistent/llama-server".to_string();
+        std::fs::write(dir.path().join("html.gguf"), "<html>")?;
+        std::fs::write(dir.path().join("big-00001-of-00002.gguf"), "GGUF")?;
+        for (file, why) in [
+            ("none.gguf", "none.gguf: No such file"),
+            ("html.gguf", "not a GGUF file"),
+            (
+                "big-00001-of-00002.gguf",
+                "big-00002-of-00002.gguf: No such file",
+            ),
+        ] {
+            backend.llama.model = Some(dir.path().join(file).display().to_string());
+            let err = start_managed_server(&WispConfig::baseline(), &backend).await;
+            let err = err.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains(why), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_start_shows_the_errors_not_the_whole_log() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::TempDir::new()?;
+        let path = dir.path().join("s.log");
+        std::fs::write(
+            &path,
+            "0.00.1 I srv start\n0.00.2 E load: bad tensor\n0.00.3 I srv bye\n",
+        )?;
+        assert_eq!(
+            log_errors(&path).as_deref(),
+            Some("0.00.2 E load: bad tensor")
+        );
+        std::fs::write(&path, "plain text\n")?;
+        assert_eq!(log_errors(&path), None);
+        let spec = LlamaLaunchSpec {
+            program: "taskset".to_string(),
+            args: ["-c", "0", "llama-server", "-m"].map(String::from).to_vec(),
+            endpoint: String::new(),
+            plan: DevicePlan::default(),
+            ram_warning: None,
+            log_path: None,
+        };
+        assert_eq!(shown_program(&spec), "llama-server");
+        Ok(())
+    }
+
+    #[test]
+    fn too_little_ram_is_said_with_numbers() {
+        assert_eq!(ram_warning("m", 4000, 8000, 2000), None);
+        assert_eq!(ram_warning("m", 0, 1000, 2000), None);
+        let text = ram_warning("m", 7168, 8192, 2048).unwrap_or_default();
+        assert!(
+            text.starts_with("m needs about 7.0 GiB of RAM; 8.0 GiB is free"),
+            "{text}"
+        );
     }
 }

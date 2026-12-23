@@ -1,0 +1,5 @@
+{
+  "category": "refactor",
+  "prompt": "Rename the function `calc` to `net_price` everywhere in this project. Behaviour must stay the same and the old name must be gone.",
+  "check": "python3 check_task.py"
+}

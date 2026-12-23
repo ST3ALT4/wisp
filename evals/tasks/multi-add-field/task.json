@@ -1,0 +1,5 @@
+{
+  "category": "multi_file",
+  "prompt": "Add a `due` field to todo items: an ISO date string or None. `Store.add(title, due=None)` accepts it, it is saved to and loaded from JSON (old files without it must still load), and `render` appends \" (due YYYY-MM-DD)\" when it is set.",
+  "check": "python3 check_task.py"
+}

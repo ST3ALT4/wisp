@@ -34,13 +34,10 @@ pub(crate) struct TuiArgs {
     #[arg(long = "continue", value_name = "SESSION_ID", requires = "tui")]
     pub(crate) continue_session: Option<String>,
     /// With -t: start in plan mode (toggle with /plan).
-    #[arg(long, requires = "tui", conflicts_with = "auto_approve")]
-    pub(crate) plan: bool,
-    /// With -t: apply every edit and run every shell command without asking.
     #[arg(long, requires = "tui")]
-    pub(crate) auto_approve: bool,
-    /// With -t: stop each reply after this many agent steps (1-24).
-    #[arg(long, requires = "tui", value_parser = max_steps_parser())]
+    pub(crate) plan: bool,
+    /// With -t: stop each reply after this many agent steps (default: `agent.max_steps`, else no limit).
+    #[arg(long, requires = "tui", value_parser = clap::value_parser!(u32).range(1..))]
     pub(crate) max_steps: Option<u32>,
 }
 
@@ -62,11 +59,8 @@ pub(crate) enum Commands {
         /// Connect to an editor over this Unix socket.
         #[arg(long)]
         ide_socket: Option<String>,
-        /// Apply every edit and run every shell command without asking (`tools.deny_commands` still refuses).
-        #[arg(long)]
-        auto_approve: bool,
-        /// Stop after this many agent steps (1-24).
-        #[arg(long, value_parser = max_steps_parser())]
+        /// Stop after this many agent steps (default: `agent.max_steps`, else no limit).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_steps: Option<u32>,
         /// Continue the chat of this session (its id is in `session_started` / `wisp sessions`).
         #[arg(long = "continue", value_name = "SESSION_ID")]
@@ -82,16 +76,13 @@ pub(crate) enum Commands {
         #[arg(long = "assistant", value_name = "thinker|worker", value_parser = parse_works_as)]
         assistant: Option<wisp_proto::WorksAs>,
         /// Plan mode: read and explain only. No edits; only `tools.allow_commands` may run.
-        #[arg(long, conflicts_with = "auto_approve")]
+        #[arg(long)]
         plan: bool,
     },
     /// Chat with the agent in the terminal; each message continues the conversation.
     Chat {
-        /// Apply every edit and run every shell command without asking.
-        #[arg(long)]
-        auto_approve: bool,
-        /// Stop each reply after this many agent steps (1-24).
-        #[arg(long, value_parser = max_steps_parser())]
+        /// Stop each reply after this many agent steps (default: `agent.max_steps`, else no limit).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_steps: Option<u32>,
         /// Run in-process without the daemon (Ctrl-C then quits instead of stopping a reply).
         #[arg(long)]
@@ -100,7 +91,7 @@ pub(crate) enum Commands {
         #[arg(long = "continue", value_name = "SESSION_ID")]
         continue_session: Option<String>,
         /// Start in plan mode (toggle with /plan).
-        #[arg(long, conflicts_with = "auto_approve")]
+        #[arg(long)]
         plan: bool,
     },
     /// Show whether the daemon is up and which child models are loaded.
@@ -288,11 +279,6 @@ fn parse_works_as(raw: &str) -> Result<wisp_proto::WorksAs, String> {
         .ok_or_else(|| format!("expected thinker or worker, got `{raw}`"))
 }
 
-/// `--max-steps`: 1 to [`MAX_RUN_STEPS`](wisp_core::config::MAX_RUN_STEPS).
-fn max_steps_parser() -> clap::builder::RangedI64ValueParser<u32> {
-    clap::value_parser!(u32).range(1..=i64::from(wisp_core::config::MAX_RUN_STEPS))
-}
-
 /// Parse `--role main=<model>` / `--role assistant=<model>`.
 fn parse_role_model(raw: &str) -> Result<(String, String), String> {
     let (role, model) = raw
@@ -408,22 +394,18 @@ mod tests {
             "--no-stdin",
             "--ide-socket",
             "/tmp/s.sock",
-            "--auto-approve",
             "fix it",
         ])?;
         assert!(nvim_run.json);
-        assert!(matches!(
-            nvim_run.command,
-            Some(Commands::Run {
-                auto_approve: true,
-                ..
-            })
-        ));
+        assert!(matches!(nvim_run.command, Some(Commands::Run { .. })));
         assert!(Cli::try_parse_from(["wisp", "--json", "ask", "--no-stdin", "hi"]).is_ok());
 
         // Removed commands and config-duplicating flags are rejected.
         for removed in [
             vec!["wisp", "ping"],
+            vec!["wisp", "run", "--auto-approve", "x"],
+            vec!["wisp", "chat", "--auto-approve"],
+            vec!["wisp", "-t", "--auto-approve"],
             vec!["wisp", "reload"],
             vec!["wisp", "child", "status"],
             vec!["wisp", "daemon", "--detach"],
@@ -432,7 +414,7 @@ mod tests {
             vec!["wisp", "run", "--reasoning", "high", "x"],
             vec!["wisp", "ask", "--tier", "fast", "x"],
             vec!["wisp", "server-cmd"],
-            vec!["wisp", "run", "--max-steps", "99", "x"],
+            vec!["wisp", "run", "--max-steps", "0", "x"],
             vec!["wisp", "run", "--role", "advisor=x", "y"],
         ] {
             assert!(

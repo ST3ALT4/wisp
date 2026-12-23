@@ -27,7 +27,6 @@ use crate::output::CliOutput;
 
 /// Options for `wisp chat`.
 pub(crate) struct ChatArgs {
-    pub(crate) auto_approve: bool,
     pub(crate) max_steps: Option<u32>,
     pub(crate) no_daemon: bool,
     pub(crate) continue_session: Option<String>,
@@ -63,7 +62,6 @@ impl ChatState {
         &self,
         config: &WispConfig,
         message: &str,
-        auto_approve: bool,
         max_steps: Option<u32>,
         interactive_approval: bool,
     ) -> RpcRequest {
@@ -76,7 +74,6 @@ impl ChatState {
                 prompt,
                 cwd,
                 ide_socket: config.ide.socket.clone(),
-                auto_approve,
                 max_steps: max_steps.unwrap_or(0),
                 continue_session: self.session.clone(),
                 compact: self.compact_next && self.session.is_some(),
@@ -335,13 +332,7 @@ fn run_turn(
     interrupt: &Interrupt,
     out: &CliOutput,
 ) {
-    let req = state.turn_request(
-        config,
-        message,
-        args.auto_approve,
-        args.max_steps,
-        !args.auto_approve && can_prompt(),
-    );
+    let req = state.turn_request(config, message, args.max_steps, can_prompt());
 
     let mut stdout = io::stdout();
     let mut mid_line = false;

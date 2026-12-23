@@ -15,7 +15,7 @@ pub use memory::{
     probe_memlock_soft_bytes, probe_memory_psi, probe_memory_snapshot,
 };
 pub use topology::{
-    build_pinned_command, build_pinned_command_with_nice, current_cpu_affinity_matches,
+    build_pinned_command, build_pinned_command_with_nice, can_pin, current_cpu_affinity_matches,
     parse_cpus_allowed_list, resolve_harness_cpus,
 };
 
@@ -61,10 +61,10 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
     } else {
         count_preferred_cores(&topo.cpu_samples)
     };
-    let os_reserved = config.effective_os_reserved_cores(preferred_raw);
+    let os_reserved = config.effective_reserve_cores(preferred_raw);
     let reserve_side = config.has_side_models();
 
-    let (preferred_inference_cores, compute_cpu_ids, side_cpu_ids, harness_cpu_ids, os_cpu_ids) =
+    let (preferred_inference_cores, mut compute_cpu_ids, side_cpu_ids, harness_cpu_ids, os_cpu_ids) =
         if topo.cpu_samples.is_empty() {
             partition_uniform_fallback(
                 topo.logical_cpus,
@@ -75,6 +75,11 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
         } else {
             partition_cpu_samples(&topo.cpu_samples, os_reserved, reserve_side)
         };
+
+    if let Some(max) = topo.max_threads {
+        // More threads than the container's CPU time would only be stopped in turns.
+        compute_cpu_ids.truncate(max);
+    }
 
     HostCapabilities {
         os: topo.os.clone(),
@@ -167,8 +172,8 @@ mod tests {
         cfg.modes.insert(
             "max".to_string(),
             wisp_config::ModeSpec {
-                os_reserved_cores: Some(0),
-                min_avail_ram_mib: Some(1024),
+                reserve_cores: Some(0),
+                keep_free_ram_mib: Some(1024),
                 max_ram_pct: Some(80),
                 max_threads: Some(16),
                 min_ctx: Some(16384),
@@ -314,6 +319,43 @@ mod tests {
         assert_eq!(pref, 6);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_cpu_limits_are_read_from_every_level() -> Result<(), std::io::Error> {
+        use super::topology::CpuLimits;
+        let dir = tempfile::TempDir::new()?;
+        let (own, root) = (dir.path().join("self"), dir.path().join("cgroup"));
+        std::fs::create_dir_all(root.join("a/b"))?;
+        std::fs::write(&own, "0::/a/b\n")?;
+        assert_eq!(CpuLimits::read(&own, &root), CpuLimits::default());
+        std::fs::write(root.join("a/b/cpu.max"), "max 100000\n")?;
+        std::fs::write(root.join("a/cpu.max"), "250000 100000\n")?;
+        std::fs::write(root.join("cpuset.cpus.effective"), "0-3,8\n")?;
+        let limits = CpuLimits::read(&own, &root);
+        assert_eq!(limits.cpus, Some(vec![0, 1, 2, 3, 8]));
+        assert_eq!(limits.threads, Some(3));
+
+        // cgroup v1, seen from inside a container: the path does not exist there.
+        for (name, file, text) in [
+            ("cpuset", "cpuset.effective_cpus", "4-5"),
+            ("cpu,cpuacct", "cpu.cfs_quota_us", "200000"),
+            ("cpu,cpuacct", "cpu.cfs_period_us", "100000"),
+        ] {
+            std::fs::create_dir_all(root.join(name))?;
+            std::fs::write(root.join(name).join(file), text)?;
+        }
+        std::fs::write(&own, "5:cpuset:/docker/x\n4:cpu,cpuacct:/docker/x\n")?;
+        let limits = CpuLimits::read(&own, &root);
+        assert_eq!((limits.cpus, limits.threads), (Some(vec![4, 5]), Some(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn pinning_is_only_claimed_where_it_works() {
+        assert!(!super::can_pin(&[]));
+        assert!(!super::can_pin(&[100_000]));
+    }
+
     #[test]
     fn parses_full_proc_meminfo_snapshot_and_cpus_allowed_list() {
         let meminfo = "MemTotal:       32645120 kB\nMemFree:         2048000 kB\nMemAvailable:   11796480 kB\nCached:          8192000 kB\nSwapTotal:       4194304 kB\nSwapFree:        3670016 kB\n";
@@ -336,11 +378,11 @@ mod tests {
             "gaming".to_string(),
             wisp_config::ModeSpec {
                 description: Some("Gaming mode".to_string()),
-                os_reserved_cores: Some(4),
-                min_avail_ram_mib: Some(6144),
+                reserve_cores: Some(4),
+                keep_free_ram_mib: Some(6144),
                 max_ram_pct: Some(50),
                 max_threads: Some(2),
-                max_ctx_cap: Some(2048),
+                max_ctx: Some(2048),
                 min_ctx: None,
                 max_prompt_tokens: None,
                 prefill_e_cores: None,
@@ -350,8 +392,8 @@ mod tests {
             },
         );
         assert_eq!(cfg.active_mode_name(), "gaming");
-        assert_eq!(cfg.effective_os_reserved_cores(8), 4);
-        assert_eq!(cfg.effective_min_avail_ram_mib(16384), 6144);
+        assert_eq!(cfg.effective_reserve_cores(8), 4);
+        assert_eq!(cfg.effective_keep_free_ram_mib(16384), 6144);
         assert_eq!(cfg.effective_nice_level(), Some(15));
         assert_eq!(cfg.daemon_worker_threads(), 1);
 

@@ -1,0 +1,5 @@
+{
+  "category": "rust",
+  "prompt": "Implement the iterator `Chunked` in src/lib.rs so that `chunked(iter, n)` yields Vecs of up to n items; the last one may be shorter. It must be lazy: take items from the inner iterator only when needed. `n == 0` panics.",
+  "check": "cargo test --offline --quiet --test check_task"
+}

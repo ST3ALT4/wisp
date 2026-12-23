@@ -1,0 +1,5 @@
+{
+  "category": "rust",
+  "prompt": "`parse_pairs` panics on bad input. Make it return `Result<Vec<(String, u32)>, ParseError>` instead. `ParseError` is a public enum with the variants `MissingEquals { line: usize }` and `BadNumber { line: usize }`, lines counted from 1, and implements Debug, PartialEq, Display and std::error::Error. Blank lines are still skipped.",
+  "check": "cargo test --offline --quiet --test check_task"
+}

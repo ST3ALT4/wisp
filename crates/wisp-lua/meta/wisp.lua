@@ -51,23 +51,23 @@
 ---| "fs_read" # Allow reading workspace files via `wisp.tool`.
 ---| "fs_write" # Allow editing/writing workspace files via `wisp.tool`.
 ---| "shell" # Allow spawning bounded shell commands (`run_command`, `wisp.verify.run`).
----| "net" # Allow `wisp.http.get` (outbound HTTP/HTTPS). Not granted by default; list it in `sandbox.capabilities`.
+---| "net" # Allow `wisp.http.get` (outbound HTTP/HTTPS). Not granted by default; list it in `lua.capabilities`.
 ---| "ide_rpc" # Allow `wisp.ide.*` RPC calls.
 ---| "infer" # Allow `wisp.infer`, `wisp.child`, `wisp.models`, and `wisp.llama.erase_slot`.
 
 ---@alias WispHookEvent
 ---| "on_session_start"
 ---| "on_session_end"
----| "pre_prompt"
----| "on_context_pack"
+---| "on_prompt" # Before the first turn: `{ prompt, system }`; return `{ prompt = "..." }` to replace the prompt.
+---| "on_context_pack" # When the context is gathered: `{ cwd, editor, diagnostics }`; return `{ diagnostics = "..." }` to replace the diagnostics text.
 ---| "on_route" # Before each turn: `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, ... }`; return `{ role?, model?, reasoning_effort?, sampling?, after?, keep_warm_secs? }` to re-route.
 ---| "on_child_start" # Before a role's on-demand server is used: `{ child_id, role, model, prompt, after, keep_warm_secs?, step }`; return `{ cancel = true }` (run on main) or `{ model?, after?, keep_warm_secs? }`.
 ---| "on_child_done" # After that turn: `{ child_id, model, duration_ms, after, keep_warm_secs?, output }`; return `{ after = WispAfter, keep_warm_secs? }` to change what happens to it.
----| "pre_tool_call"
----| "post_edit"
----| "on_verify"
+---| "on_tool_call" # Before each tool call: `{ id, name, arguments }`; return `{ action = "deny", reason }`, `{ action = "modify", arguments = {...} }`, or `nil` / `{ action = "allow" }` to go on to the usual approval. Anything else refuses the call.
+---| "on_edit" # After an applied edit: `{ file, hunks }`. Observes only.
+---| "on_verify" # After the built-in checks: `{ cwd, edited_files, diagnostics }`; return `{ ok = false, message = "..." }` to report a failure.
 ---| "on_verify_fail" # After a failed verification: `{ diagnostics, failures, fail_streak }`; return `{ consult = true|false, question? }` to force or skip asking the thinker assistant (default: ask after 2 failures in a row when `roles.assistant.when` has `"stuck"`).
----| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `"allow"`, `"deny"`, a boolean, or `{ action, reason }`; `nil` asks the user as usual. Runs with `--auto-approve` too: a denial counts, anything else goes ahead. SDK calls are unavailable here.
+---| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `{ action = "allow" }` or `{ action = "deny", reason }`; `nil` asks the user as usual, and anything else refuses the action. Runs with `agent.auto_approve` too: a denial counts, anything else goes ahead (edits inside `.git` still ask the user). SDK calls are unavailable here.
 ---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary = "..." }` to replace the deterministic digest.
 ---| "on_assistant" # After a thinker assistant answers: `{ works_as, trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.
 ---| "on_response" # After each model turn, before its tools run: `{ text, tool_calls, native_tool_calls, role, step }`; return `{ tool_calls?, text?, text_mode?, result_template? }` (see docs/examples/text_tools.lua).
@@ -87,11 +87,11 @@
 ---@field host? string Bind host or Unix socket path (Linux default: `$XDG_RUNTIME_DIR/wisp-<model key>.sock`).
 ---@field port? integer Bind TCP port when using a TCP host.
 ---@field parallel? integer Parallel KV slots `-np` (default `1`).
----@field flash_attn? boolean Flash Attention `-fa on` (default off).
----@field cache_type_k? string KV cache K quantization `-ctk` (default: llama-server's own).
----@field cache_type_v? string KV cache V quantization `-ctv` (default: llama-server's own).
----@field batch_size? integer Logical batch size `-b` (default: llama-server's own).
----@field ubatch_size? integer Physical ubatch size `-ub` (default: llama-server's own).
+---@field flash_attn? boolean Flash Attention `-fa on` (default `true`).
+---@field cache_type_k? string KV cache K quantization `-ctk` (default `"q8_0"`).
+---@field cache_type_v? string KV cache V quantization `-ctv` (default `"q8_0"`).
+---@field batch_size? integer Logical batch size `-b` (default `512`).
+---@field ubatch_size? integer Physical ubatch size `-ub` (default `256`).
 ---@field lazy_mode? boolean `--lazy-mode on` (default `false`).
 ---@field cache_reuse? integer Reuse cached KV chunks of at least N tokens after edits/compaction (`--cache-reuse`, default 256, `0` = off).
 ---@field load_mode? string Weight loading `-lm` (`"auto"`, `"mmap"`, `"mlock"`, `"mmap+mlock"`). `mlock` pins weights so they are never re-read from disk, but on a tight host it pushes other memory into swap.
@@ -124,13 +124,15 @@
 ---@field min? integer Min drafted tokens per step (`--spec-draft-n-min`).
 ---@field p_min? number Min draft probability (`--spec-draft-p-min`).
 ---@field threads? integer Draft model threads (`-td`).
----@field gpu? string Where the draft runs: `"auto"` (default: a detected GPU it fits on, else the CPU), `"off"` (CPU), or a device id from `llama-server --list-devices` (e.g. `"Vulkan0"`). Main always stays on the CPU (`-ngl 0`).
+---@field device? "auto"|"cpu"|string Where the draft runs: `"auto"` (default: where its model runs), `"cpu"`, or a device id from `llama-server --list-devices` (e.g. `"Vulkan0"`).
 
 ---@class WispModelSpec
 ---@field backend? string Name of a `backends` entry (optional when only one backend exists).
 ---@field file? string GGUF path wisp loads into a managed `llama-server` (managed `llama_cpp` backends only).
 ---@field name? string Model name served by the backend (remote llama-server, Ollama, OpenAI).
 ---@field ctx? integer Context window (`nil` = from profile and RAM).
+---@field device? "auto"|"cpu"|string Where a wisp-managed model runs: `"auto"` (default: the first that holds the whole model: a dedicated GPU, an integrated one, the CPU; `roles.main` picks first and may be split), `"cpu"`, or a device id from `llama-server --list-devices` (e.g. `"Vulkan0"`). Models on different devices can answer at the same time.
+---@field gpu_layers? integer Layers to put on the GPU (`nil` = as many as fit in its memory; the rest run on the CPU).
 ---@field threads? integer Decode threads `-t` (`nil` = from profile and sysprobe).
 ---@field threads_batch? integer Prompt-processing threads `-tb` (`nil` = from topology).
 ---@field speculative? WispSpeculative Speculative decoding (managed models only; measure with `wisp server bench`).
@@ -144,13 +146,13 @@
 ---@field model WispModelRef The assistant's model (bigger for a thinker, smaller and faster for a worker).
 ---@field works_as? WispWorksAs `"thinker"` (default) or `"worker"`.
 ---@field when? WispAssistantWhen[] When it is called. Required, no default: `"ask"` and/or `"stuck"` (`"stuck"` is thinker-only).
----@field max_steps? integer Worker only: step cap for one delegated task (default `8`).
+---@field max_steps? integer Worker only: step cap for one delegated task (`nil` = the run's own limit).
 ---@field after? WispAfter What happens to its server after each consultation. Unset: starts at its first call (or with the daemon, with `preload = true`) and stays loaded.
 ---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`).
 ---@field on_error? "unload"|"keep" What happens to its server when a consultation or task fails (default `"unload"`; `"keep"` follows `after`).
 ---@field max_calls? integer Calls (advice or tasks) per run (default `3`).
 ---@field max_tokens? integer Advice length cap (default `512`).
----@field reasoning? WispReasoningEffort Assistant reasoning effort (default `"high"`).
+---@field reasoning_effort? WispReasoningEffort Assistant reasoning effort (default `"high"`).
 ---@field context_tokens? integer Transcript budget sent per consultation (default `4096`).
 
 ---@class WispRoleSpec
@@ -192,12 +194,22 @@
 ---@field harness_cpus? integer[] Logical CPUs `wispd` and its tools are pinned to (default: those inference does not use).
 
 ---@class WispAgentConfig
----@field max_steps? integer Default max steps per `wisp run` session (`1..=24`, default `8`).
----@field auto_approve? boolean Auto-approve file edits and shell commands by default (default `false`).
----@field compaction_trigger_tokens? integer Rolling history compaction token trigger (`nil` = auto from context budget).
----@field compaction_summarizer? string Role (e.g. `"fast"`) whose model adds a few lines of notes (decisions, current plan, what remains) to the deterministic compaction digest. `nil` (default) = digest only. Never used for emergency compaction under memory pressure.
----@field compaction_timeout_secs? integer Longest wait for `compaction_summarizer` before using the digest alone (`5..=900`, default `120`).
+---@field max_steps? integer Stop a run after this many steps (`nil` = no limit). `--max-steps` overrides it.
+---@field auto_approve? boolean Apply edits and run commands without asking (default `false`). Edits inside `.git` are always asked about.
+---@field stop_repeats? boolean Stop an answer when the model only repeats itself (default `true`).
+---@field compaction? WispCompactionConfig When and how older history is folded into a digest.
 ---@field default_harness? string Default custom Lua harness name or standalone `.lua` script path.
+
+---@class WispCompactionConfig
+---@field trigger_tokens? integer History size in tokens that triggers it, at least `512` (`nil` = auto from context budget).
+---@field summarizer? string Role (e.g. `"fast"`) whose model adds a few lines of notes (decisions, current plan, what remains) to the deterministic digest. `nil` (default) = digest only. Never used for emergency compaction under memory pressure.
+---@field timeout_secs? integer Longest wait for `summarizer` before using the digest alone (`5..=900`, default `120`).
+
+---@class WispCommandSandbox
+---@field mode? "auto"|"required"|"off" `"auto"` (default) runs without a sandbox where `bwrap` does not work; `"required"` refuses instead.
+---@field network? boolean Let sandboxed commands use the network (default `false`).
+---@field write? string[] Paths outside the workspace that sandboxed commands may write, e.g. `{ "~/.cache/go-build" }`.
+---@field hide? string[] More paths that sandboxed commands cannot read; `~/.ssh`, `~/.aws` and similar always are.
 
 ---@class WispToolsConfig
 ---@field max_tools? integer Hard cap on built-in tools exposed to the model (`nil` = adaptive).
@@ -207,8 +219,9 @@
 ---@field find_ignore? string[] Directory/file names skipped by `find_files` (default none; the starter `init.lua` sets `{ ".git", "target", "node_modules" }`).
 ---@field allow_outside_workspace? boolean Let file tools read/write outside the workspace via absolute paths, `..` or symlinks (default false).
 ---@field keep_env? string[] Secret-looking environment variables (`*_KEY`, `*_TOKEN`, `*SECRET*`, ...) that shell commands may still see; all others are removed (default `{}`).
+---@field sandbox? "auto"|"required"|"off"|WispCommandSandbox Run shell commands in an OS sandbox (`bwrap`): the host is read-only except the workspace and a private `/tmp`, credentials are hidden, no network. A string is short for `{ mode = "..." }`.
 ---@field allow_commands? string[] Command globs that run without asking, e.g. `{ "cargo test*", "git status" }`. Only simple commands match: anything with `;`, `&`, `|`, a backtick, `$(`, `>`, `<` or a newline still asks.
----@field deny_commands? string[] Command globs that are always refused, even with `--auto-approve`, e.g. `{ "git push*", "rm -rf *" }`. Best effort: a determined command can be rephrased, so pair it with approvals.
+---@field deny_commands? string[] Command globs that are always refused, even with `agent.auto_approve`, e.g. `{ "git push*", "rm -rf *" }`. Best effort: a determined command can be rephrased, so pair it with approvals.
 ---@field git_diff_context? integer Unified diff context lines returned by `git_diff` (default `3`, max `20`).
 
 ---@class WispVerifyConfig
@@ -230,7 +243,7 @@
 ---@field user_suffix? string Optional suffix appended to each user prompt turn.
 ---@field chat_template_kwargs? table<string, any> Extra `chat_template_kwargs` forwarded when supported.
 ---@field stop? string[] Default stop sequences passed to inference backends.
----@field instruction_files? string[] Project instruction files tried in each directory from the git root down to cwd, first match wins (default `{ "AGENTS.md" }`; `{}` disables). `~/.config/wisp/AGENTS.md` is always read first.
+---@field instruction_files? string[] Project instruction files tried in each directory from the git root down to cwd, first match wins (default: none; the starter `init.lua` sets `{ "AGENTS.md" }`). `~/.config/wisp/AGENTS.md` is always read first.
 ---@field instructions_max_bytes? integer Byte cap for project instructions in the system prompt (default 32768, and never more than a quarter of the context window).
 
 ---@class WispSamplingOverride
@@ -247,18 +260,18 @@
 ---@field low? WispSamplingOverride Overrides when `reasoning_effort == "low"` (defaults: temp `1.0`, top_p `0.95`, top_k `20`, presence_penalty `0.0`).
 ---@field high? WispSamplingOverride Overrides when `reasoning_effort == "high"` (defaults: temp `1.0`, top_p `0.95`, top_k `20`, presence_penalty `0.0`).
 
----@class WispSandboxConfig
+---@class WispLuaConfig What Lua scripts may do and use.
 ---@field capabilities? WispCapability[] Granted host permissions (default `{ "fs_read", "ide_rpc", "infer" }`).
 ---@field max_instructions_per_hook? integer Max Lua VM instructions per hook/tool call (default `250000`).
 ---@field max_memory_kib? integer Max Lua heap memory in KiB (default `16384`).
 
 ---@class WispModeSpec
 ---@field description? string Explicit human-readable explanation of what this mode configures and protects.
----@field os_reserved_cores? integer Physical cores reserved strictly for OS/desktop/editor.
----@field min_avail_ram_mib? integer Minimum available RAM floor (MiB) protecting OS and page cache.
+---@field reserve_cores? integer Physical cores reserved strictly for OS/desktop/editor.
+---@field keep_free_ram_mib? integer Minimum available RAM floor (MiB) protecting OS and page cache.
 ---@field max_ram_pct? integer Maximum percentage (`10..=95`) of available RAM allocated to model budgets.
 ---@field max_threads? integer Maximum inference thread cap for this mode.
----@field max_ctx_cap? integer Maximum context window (`num_ctx`) cap for this mode.
+---@field max_ctx? integer Maximum context window (`num_ctx`) cap for this mode.
 ---@field min_ctx? integer Context window floor: lifts the host ceiling (and the model-size ceiling for medium/large models); never above the model's trained context.
 ---@field max_prompt_tokens? integer Cap on the packed prompt in tokens (system prompt, repo map, file context, diagnostics, history), independent of the context window. On CPU every prompt token costs prefill time, so a big context does not have to mean a big prompt.
 ---@field prefill_e_cores? boolean Let llama-server prompt processing (prefill) also use efficiency cores on hybrid CPUs (default `false`).
@@ -279,7 +292,7 @@
 ---@field ide? WispIdeConfig Universal IDE bridge (`wisp-ide`) settings.
 ---@field prompt? WispPromptConfig System/user prompt and backend template customization.
 ---@field sampling? WispSamplingProfiles Per-reasoning-effort sampling curves.
----@field sandbox? WispSandboxConfig LuaJIT sandbox capabilities and resource limits.
+---@field lua? WispLuaConfig Capabilities and resource limits of Lua scripts.
 ---@field plugins? table<string, boolean> Turn plugins on or off by name. Every `*.lua` under `~/.config/wisp/plugin/` and trusted `.wisp/plugin/` (subfolders included, like nvim) is loaded and named after its file (`plugin/git/router.lua` is `router`). `{ ui = false }` turns off the stats footer from `plugin/ui.lua`.
 ---@field modes? table<string, WispModeSpec|WispModeFactory> Declarative or hardware-computed machine modes.
 
@@ -309,8 +322,7 @@
 ---@field profile { threads: integer, ctx: integer } Inference threads and context size used.
 
 ---@class WispToolSpec
----@field name string Unique tool function name exposed to the model.
----@field description string Concise tool description shown in JSON tool schemas.
+---@field description? string Concise tool description shown in JSON tool schemas.
 ---@field capability? WispCapability Capability required to run this tool (default `"fs_read"`).
 ---@field parameters? table JSON Schema object describing tool arguments.
 ---@field execute fun(args: table, ctx: table): { output: string }|table Tool implementation callback.
@@ -321,7 +333,7 @@
 ---@field stdin_context? string Piped stdin context if supplied.
 ---@field cwd string Working directory.
 ---@field auto_approve boolean Effective auto-approve flag.
----@field max_steps integer Effective step limit.
+---@field max_steps? integer Effective step limit (`nil` = no limit).
 ---@field editor? WispIdeSnapshot Initial IDE snapshot if connected.
 
 ---@class WispHarnessSpec
@@ -341,7 +353,7 @@
 ---@field id_slot? integer KV cache slot ID.
 ---@field cache_prompt? boolean Reuse KV prompt prefix (default `true`).
 ---@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
----@field preserve_thinking? boolean Preserve thinking trace in tool loops.
+---@field keep_thinking? boolean Keep earlier thinking in the messages sent to the model (default `true`).
 ---@field tools? table[] Tool schema definitions.
 ---@field grammar? string Optional GBNF grammar string (`llama_cpp`).
 ---@field response_format? table Optional OpenAI-compatible `response_format`.
@@ -353,6 +365,7 @@
 ---@field reasoning string Generated reasoning trace.
 ---@field tool_calls table[] Parsed tool calls.
 ---@field stats? table Inference telemetry stats.
+---@field stuck boolean The answer was stopped because the model kept repeating itself (`agent.stop_repeats`).
 
 ---@class WispChildRunOpts
 ---@field child_id? string Logical child identifier.
@@ -365,6 +378,8 @@
 ---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"`.
 ---@field id_slot? integer KV cache slot ID.
 ---@field max_tokens? integer Max tokens to generate.
+---@field grammar? string Optional GBNF grammar string (`llama_cpp`).
+---@field response_format? table Optional OpenAI-compatible `response_format`.
 
 ---@class WispIdeSnapshot
 ---@field connected boolean Whether an IDE bridge is attached.
@@ -412,11 +427,11 @@
 ---@field decode fun(raw: string): any Decode JSON string to Lua value.
 
 ---@class WispApi
----@field setup fun(opts: WispSetupConfig) Deep-merge declarative configuration into `wisp`.
----@field on fun(event: WispHookEvent, fn: fun(payload: table): any) Register a lifecycle hook callback. Several on one event run in order, each seeing the event with earlier answers merged in; a denial or a non-table answer ends the chain. Return nothing to only observe.
----@field register_tool fun(spec: WispToolSpec) Register a custom Lua tool exposed to the agent.
+---@field setup fun(opts: WispSetupConfig) Deep-merge declarative configuration into `wisp`. A short form and its table form (`machine = "max"` and `{ preset = "max" }`) merge too.
+---@field on fun(event: WispHookEvent, fn: fun(payload: table): any) Register a lifecycle hook callback. Several on one event run in order, each seeing the event with earlier answers merged in; a denial ends the chain. Return a table or nothing.
+---@field register_tool fun(name: string, spec: WispToolSpec) Register a custom Lua tool exposed to the agent.
 ---@field register_harness fun(name: string, spec: WispHarnessSpec) Register a custom execution harness (`wisp run --harness`).
----@field register_role fun(name: string, spec: WispRoleSpec) Register a custom role (same as `roles.<name>` in `wisp.setup`; `main`/`assistant` are reserved).
+---@field register_role fun(name: string, spec: WispModelRef|WispRoleSpec) Register a custom role (same as `roles.<name>` in `wisp.setup`; `main`/`assistant` are reserved).
 ---@field register_mode fun(name: string, spec_or_fn: WispModeSpec|WispModeFactory) Register a machine mode (only registered modes can be chosen with `machine = "<name>"`).
 ---@field infer fun(opts: WispInferOpts): WispInferResult Execute a streaming inference turn via the Host SDK.
 ---@field tool fun(name: string, args?: table): { output: string, truncated: boolean, summary: string } Invoke a built-in Rust tool.

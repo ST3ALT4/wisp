@@ -1,0 +1,5 @@
+{
+  "category": "refactor",
+  "prompt": "`summarize` in logs.py reads a file and does the counting in one function. Split it: add `count_levels(lines)`, which takes any iterable of lines and returns the dict, and make `summarize(path)` use it. Results must stay the same.",
+  "check": "python3 check_task.py"
+}

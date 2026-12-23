@@ -11,10 +11,26 @@ First public release. Linux only; macOS is untested.
 - The setup wizard offers the cloud-AI route first.
 - `wisp warm` prefills the prompt cache, so the first reply starts sooner.
 - Machine modes and the run footer are plugins in `~/.config/wisp/plugin/` that you can edit or remove.
-- A draft model for speculative decoding can run on a detected GPU.
+- A draft model for speculative decoding runs where its model runs, or on the GPU you name in `speculative.device`.
 - Output of a model server wisp starts goes to a log file; `wisp doctor` prints its path.
 
+- Commands run in an OS sandbox where `bwrap` works: the host is read-only except the workspace, credentials are hidden, and there is no network. **This changes the default:** commands that download something need `tools.sandbox = { network = true }`, and `tools.sandbox = "off"` turns it off.
+- Models run on a GPU when `llama-server` lists one: a dedicated one first, then an integrated one, then the CPU, whichever holds the whole model. `roles.main` picks first. Set `models.<key>.device` (`"auto"`, `"cpu"` or a device id) and `gpu_layers` in Lua. `wisp doctor` shows where each model runs, and a run says when a model did not start on its GPU.
+- Models on different hardware (each GPU, the CPU) can answer at the same time; before, all models wisp runs on the main cores took turns. Main goes next when it waits.
+- `wisp server bench` warns when other programs keep the machine busy.
+- A run has no step limit unless you set one with `agent.max_steps` or `--max-steps`, and any number works. Before, runs stopped after 8 steps and could not go past 24.
+- `wisp-eval` (in the repository) measures how many of 30 coding tasks the agent solves.
+
 ### Fixed
+- The agent could write files inside `.git`, such as a hook that git later runs outside the sandbox. You are now asked about every such edit, whatever is approved by default.
+- After a crash of the daemon, its model servers kept their memory and nothing stopped them. The next daemon stops them; servers you started yourself are left alone.
+- A split model (`name-00001-of-00003.gguf`) counts with all its files when wisp decides where it fits.
+- The memory a model's context takes counts when wisp decides where the model fits. A long context used to be planned onto a GPU that could not hold it.
+- A model stuck in a loop no longer writes the same text until its context is full: wisp stops it and says so. `agent.stop_repeats = false` turns that off.
+- `wisp doctor` and the next run say when a model needs more RAM than is free.
+- A missing or damaged model file is named directly, instead of `taskset` exiting early.
+- wisp respects the CPU set and CPU limit of a container, and model servers start where `taskset` is missing.
+- On ARM chips with several core clusters, cores of different clusters are no longer taken for one core.
 - The generated starter config was rejected by wisp and silently replaced with defaults.
 - A README example with an `assistant` role was missing the required `when`.
 - A local model without `preload` now starts at its first request, as documented. Before, `ask` and `run` failed to connect. The same goes for a local `assistant` without `after`.
@@ -32,11 +48,13 @@ First public release. Linux only; macOS is untested.
   - A command that times out is killed with everything it started.
   - `tools.deny_commands` also matches commands inside a chain: `git push*` stops `cd app && git push`.
   - Session logs are readable only by you.
-  - An `on_approval` hook also runs with `--auto-approve`, where its denials used to be skipped.
+  - An `on_approval` hook also runs with `agent.auto_approve`, where its denials used to be skipped.
+  - `on_approval` is no longer skipped while another session keeps Lua busy; the action waits for its answer.
 - Lua:
   - The `on_assistant` hook runs. It never did before.
+  - `ctx.max_steps` in a harness is the configured limit; it was 0 without `--max-steps`.
   - A hook that returns nothing no longer changes anything, and several hooks on one event each see the event.
-  - Errors in hooks are shown. A failing `pre_tool_call` or `on_approval` refuses the action.
+  - Errors in hooks are shown. A failing `on_tool_call` or `on_approval` refuses the action.
   - A role's `system_prompt` is used when `on_route` picks that role.
   - Text returned by a harness is shown even if the harness streamed something first.
 - `--model` with a name that neither `init.lua` nor the server knows is an error. Before, some servers answered with another model.
@@ -49,8 +67,17 @@ First public release. Linux only; macOS is untested.
 - Without a terminal, a first run writes no config.
 - With no model set up, errors name the command to run next.
 - Cancelling the first-run wizard ends the command.
+- A short form and a table form of one setting, such as `machine = "max"` and `machine = { max_ctx = 9000 }`, add up. Before, the later one replaced the other.
 - Unknown names and out-of-range values in `init.lua`, and unusable `WISP_*` variables, are errors. Before, many were ignored.
 
 ### Removed
+- `--auto-approve`. wisp asks before edits and commands; `tools.allow_commands` and an `on_approval` hook skip questions you do not need, and `agent.auto_approve` in Lua turns them off.
 - Old config names: `profile` and `resources` (now `machine`), `roles.advisor` (`roles.assistant`), `on` (`when`), `lifeline` (`after`), the `on_advice` hook (`on_assistant`) and the `pure_ai` mode (`max`). Using one is an error.
+- Names that did not follow one style. Using an old one is an error that names the new one:
+  - `gpu` is `device`, with `"cpu"` instead of `"off"`; `roles.assistant.reasoning` is `reasoning_effort`; `preserve_thinking` in `wisp.infer` is `keep_thinking`.
+  - Modes: `os_reserved_cores` is `reserve_cores`, `min_avail_ram_mib` is `keep_free_ram_mib`, `max_ctx_cap` is `max_ctx`, as in `machine`.
+  - `sandbox` (limits for Lua scripts) is `lua`; `tools.sandbox_*` is `tools.sandbox = { mode, network, write, hide }`; `agent.compaction_*` is `agent.compaction = { trigger_tokens, summarizer, timeout_secs }`.
+  - Hooks: `pre_prompt` is `on_prompt`, `pre_tool_call` is `on_tool_call`, `post_edit` is `on_edit`.
+  - `wisp.register_tool` takes the name first: `wisp.register_tool(name, { ... })`.
+- Hook answers other than a table. `on_approval` takes `{ action = "allow" }` or `{ action = "deny", reason }`; an unclear answer there or in `on_tool_call` refuses the action.
 - `--color`. Colors are used in a terminal and never in a pipe; `NO_COLOR` turns them off.

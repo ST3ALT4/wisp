@@ -275,12 +275,7 @@ async fn ensure_warm_inner(
     }
 
     // Waits behind a running turn; a turn sent meanwhile waits behind this one and reuses it.
-    let _permit = rt
-        .gates
-        .main
-        .acquire()
-        .await
-        .map_err(|e| CoreError::Internal(format!("main gate closed: {e}")))?;
+    let _permit = rt.gates.for_main(&cfg).in_line().acquire().await;
     if !rt.warm.still_wanted(key) {
         return Ok(());
     }

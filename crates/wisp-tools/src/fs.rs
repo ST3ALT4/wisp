@@ -275,6 +275,15 @@ impl ToolExecutor {
                 edit_info: Some((display_path.to_string(), hunk_count, false)),
             });
         }
+        // Git runs what is in there (hooks, commands in its config) on the user's next git command,
+        // outside the sandbox. So the user decides, whatever is approved by default.
+        let in_git = super::inside_git_dir(abs_path);
+        let auto_approve = self.auto_approve && !in_git;
+        let kind = if in_git {
+            super::approval::APPROVAL_KIND_GIT
+        } else {
+            super::approval::APPROVAL_KIND_EDIT
+        };
         // Asked even with auto-approve: a denial always counts.
         if self.approval_hook.is_some() {
             let preview = super::approval::render_diff_preview(display_path, hunks);
@@ -291,7 +300,7 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, false)),
                     });
                 }
-                Some(super::approval::HookDecision::Allow) if !self.auto_approve => {
+                Some(super::approval::HookDecision::Allow) if !auto_approve && !in_git => {
                     let before = write_file_atomic(abs_path, updated)?;
                     self.journal_write(
                         abs_path,
@@ -317,10 +326,7 @@ impl ToolExecutor {
             let ide_label = bridge.ide_name().to_string();
             // The editor writes the file itself; snapshot it first so undo can restore it.
             let before_ide = fs::read(abs_path).ok();
-            match bridge
-                .propose_diff(&abs_str, hunks, self.auto_approve)
-                .await
-            {
+            match bridge.propose_diff(&abs_str, hunks, auto_approve).await {
                 Ok(d) if d.applied => {
                     let after = fs::read(abs_path).unwrap_or_default();
                     self.journal_write(abs_path, display_path, before_ide.as_deref(), &after);
@@ -340,7 +346,7 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, true)),
                     });
                 }
-                Ok(_) if !self.auto_approve => {
+                Ok(_) if !auto_approve => {
                     return Ok(ToolExecutionOutcome {
                         output: format!(
                             "the user rejected this change in {ide_label}; {display_path} is unchanged"
@@ -350,7 +356,7 @@ impl ToolExecutor {
                         edit_info: Some((display_path.to_string(), hunk_count, false)),
                     });
                 }
-                Err(e) if !self.auto_approve => {
+                Err(e) if !auto_approve => {
                     return Ok(ToolExecutionOutcome {
                         output: format!(
                             "could not review the change in {ide_label} ({e}); {display_path} is unchanged"
@@ -364,16 +370,10 @@ impl ToolExecutor {
             }
         }
 
-        if !self.auto_approve
-            && let Some(approver) = &self.approver
-        {
+        if !auto_approve && let Some(approver) = &self.approver {
             let preview = super::approval::render_diff_preview(display_path, hunks);
             let summary = format!("{tool_name} {display_path} ({hunk_count} hunks)");
-            if !approver
-                .0
-                .approve(super::approval::APPROVAL_KIND_EDIT, &summary, &preview)
-                .await
-            {
+            if !approver.0.approve(kind, &summary, &preview).await {
                 return Ok(ToolExecutionOutcome {
                     output: format!(
                         "the user rejected this change; {display_path} is unchanged. Ask or try a different approach."
@@ -398,11 +398,14 @@ impl ToolExecutor {
             });
         }
 
-        if !self.auto_approve {
+        if !auto_approve {
+            let why = if in_git {
+                "changes inside .git need the user's approval, and nobody is there to ask"
+            } else {
+                "auto_approve=false and no interactive confirmation"
+            };
             return Ok(ToolExecutionOutcome {
-                output: format!(
-                    "{tool_name} skipped (auto_approve=false and no interactive confirmation): {display_path} ({hunk_count} hunks)"
-                ),
+                output: format!("{tool_name} skipped ({why}): {display_path} ({hunk_count} hunks)"),
                 truncated: false,
                 summary: format!("pending approval: {display_path}"),
                 edit_info: Some((display_path.to_string(), hunk_count, false)),

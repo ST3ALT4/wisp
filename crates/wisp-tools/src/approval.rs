@@ -15,6 +15,8 @@ use wisp_proto::DiffHunk;
 
 /// Kind label for file edits (`edit_file`, `write_file`).
 pub const APPROVAL_KIND_EDIT: &str = "edit";
+/// Kind label for file edits inside `.git`, which are asked about whatever the rules say.
+pub const APPROVAL_KIND_GIT: &str = "git";
 /// Kind label for shell commands (`run_command`).
 pub const APPROVAL_KIND_SHELL: &str = "shell";
 
@@ -24,8 +26,8 @@ const MAX_PREVIEW_LINES: usize = 200;
 /// Decides whether the agent may perform an edit or command.
 #[async_trait]
 pub trait Approver: Send + Sync {
-    /// Ask the user; `true` allows the action. `kind` is [`APPROVAL_KIND_EDIT`] or
-    /// [`APPROVAL_KIND_SHELL`], `summary` a one-line label, `detail` the full preview.
+    /// Ask the user; `true` allows the action. `kind` is one of the `APPROVAL_KIND_*`
+    /// labels, `summary` a one-line label, `detail` the full preview.
     async fn approve(&self, kind: &str, summary: &str, detail: &str) -> bool;
 }
 
@@ -87,8 +89,12 @@ pub enum HookDecision {
 
 /// Lua `on_approval` policy, consulted before any IDE or terminal prompt.
 ///
-/// The handler gets `{ kind, summary, detail }` and may return `"allow"`, `"deny"`, a boolean,
-/// or `{ action = "allow"|"deny", reason = "..." }`; anything else falls through to the prompt.
+/// The handler gets `{ kind, summary, detail }` and returns `{ action = "allow" }`,
+/// `{ action = "deny", reason = "..." }`, or nothing to ask the user as usual. An answer that is
+/// neither refuses the action.
+///
+/// Never attach it to an executor that serves SDK calls from Lua: Lua is waiting for that call,
+/// so asking it for a decision would deadlock.
 #[derive(Clone)]
 pub struct ApprovalHook(pub Arc<LuaWorker>);
 
@@ -102,11 +108,11 @@ impl ApprovalHook {
     /// Ask the Lua policy; `None` means "no opinion, ask the user as usual".
     pub async fn decide(&self, kind: &str, summary: &str, detail: &str) -> Option<HookDecision> {
         let payload = serde_json::json!({ "kind": kind, "summary": summary, "detail": detail });
-        // `try_call_hook`: if a Lua tool or harness is mid-call the worker is busy, and waiting
-        // for it would deadlock, so the ordinary prompt decides instead.
+        // Waits when another session keeps Lua busy: skipping the policy would let
+        // `agent.auto_approve` run something it denies.
         match self
             .0
-            .try_call_hook(HookEvent::OnApproval, payload, &NoopSdkHandler)
+            .call_hook(HookEvent::OnApproval, payload, &NoopSdkHandler)
             .await
         {
             Ok(Some(v)) => parse_hook_decision(&v),
@@ -121,30 +127,21 @@ impl ApprovalHook {
     }
 }
 
-/// Interpret an `on_approval` return value.
+/// Interpret what an `on_approval` or `on_tool_call` hook returned (`None` = no opinion).
+/// The Lua runtime rejects unclear answers already; one that gets here is refused too.
 #[must_use]
 pub fn parse_hook_decision(v: &Value) -> Option<HookDecision> {
-    let deny = |reason: Option<&str>| {
-        HookDecision::Deny(
-            reason
-                .unwrap_or("denied by the Lua on_approval policy")
-                .to_string(),
-        )
-    };
-    match v {
-        Value::Bool(true) => Some(HookDecision::Allow),
-        Value::Bool(false) => Some(deny(None)),
-        Value::String(s) => match s.as_str() {
-            "allow" | "approve" => Some(HookDecision::Allow),
-            "deny" | "reject" => Some(deny(None)),
-            _ => None,
-        },
-        Value::Object(map) => match map.get("action").and_then(Value::as_str) {
-            Some("allow" | "approve") => Some(HookDecision::Allow),
-            Some("deny" | "reject") => Some(deny(map.get("reason").and_then(Value::as_str))),
-            _ => None,
-        },
-        _ => None,
+    let text = |key: &str| v.get(key).and_then(Value::as_str);
+    match text("action") {
+        Some("allow") => Some(HookDecision::Allow),
+        Some("deny") => {
+            let reason = text("reason").unwrap_or("denied by a Lua hook");
+            Some(HookDecision::Deny(reason.to_string()))
+        }
+        _ if v.is_null() || *v == serde_json::json!({}) || *v == serde_json::json!([]) => None,
+        _ => Some(HookDecision::Deny(format!(
+            "a Lua hook gave an unclear answer: {v}"
+        ))),
     }
 }
 
@@ -156,19 +153,20 @@ mod tests {
     fn hook_decisions_parse() {
         use serde_json::json;
         assert_eq!(
-            parse_hook_decision(&json!("allow")),
+            parse_hook_decision(&json!({"action": "allow"})),
             Some(HookDecision::Allow)
         );
-        assert_eq!(parse_hook_decision(&json!(true)), Some(HookDecision::Allow));
-        assert!(matches!(
-            parse_hook_decision(&json!(false)),
-            Some(HookDecision::Deny(_))
-        ));
+        for unclear in [json!("allow"), json!(true), json!({"action": "ask"})] {
+            assert!(
+                matches!(parse_hook_decision(&unclear), Some(HookDecision::Deny(_))),
+                "{unclear}"
+            );
+        }
         assert_eq!(
             parse_hook_decision(&json!({"action": "deny", "reason": "nope"})),
             Some(HookDecision::Deny("nope".to_string()))
         );
-        assert_eq!(parse_hook_decision(&json!("ask")), None);
+        assert_eq!(parse_hook_decision(&json!({})), None);
         assert_eq!(parse_hook_decision(&json!(null)), None);
     }
 

@@ -164,7 +164,7 @@ where
         "stdin_context": run_req.stdin_context,
         "cwd": run_req.cwd,
         "auto_approve": run_req.auto_approve || config.agent.auto_approve,
-        "max_steps": run_req.max_steps,
+        "max_steps": crate::agent::effective_max_steps(run_req, config),
         "editor": initial_snap,
         "roles": roles.names(),
     });

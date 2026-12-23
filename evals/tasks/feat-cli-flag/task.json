@@ -1,0 +1,5 @@
+{
+  "category": "feature",
+  "prompt": "Add an option `--json` to wc.py. With it, print one JSON object with the keys \"lines\", \"words\" and \"chars\" instead of the text output. Without it, nothing changes.",
+  "check": "python3 check_task.py"
+}

@@ -30,8 +30,13 @@ jobs:
       matrix:
         # The oldest supported Rust (`rust-version` in Cargo.toml) and the newest.
         toolchain: ["1.89", stable]
+    env:
+      # Fail, instead of skipping, when the sandbox tests cannot run.
+      WISP_TEST_REQUIRE_SANDBOX: 1
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - run: sudo apt-get update && sudo apt-get install -y ripgrep bubblewrap
+      # Ubuntu 24.04 stops unprivileged programs, bwrap included, from creating namespaces.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal && rustup default ${{ matrix.toolchain }}
       - run: cargo test --workspace --locked

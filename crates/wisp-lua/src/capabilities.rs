@@ -13,7 +13,7 @@ pub enum HookEvent {
     /// Runs once when an agent session finishes.
     OnSessionEnd,
     /// Runs before building the prompt payload for a turn.
-    PrePrompt,
+    OnPrompt,
     /// Runs after context gathering to customize or trim context slices.
     OnContextPack,
     /// Runs before turn routing to customize `role`, `model`, `reasoning_effort`, or `sampling`.
@@ -23,9 +23,9 @@ pub enum HookEvent {
     /// Runs right after that turn; may return `{ after = ..., keep_warm_secs = ... }`.
     OnChildDone,
     /// Runs before executing any tool call; can approve, transform, or deny.
-    PreToolCall,
+    OnToolCall,
     /// Runs after applying a verified file edit batch.
-    PostEdit,
+    OnEdit,
     /// Runs post-edit verification steps cleanly from Lua.
     OnVerify,
     /// Runs when a syntax/compiler/LSP check fails after an edit.
@@ -46,13 +46,13 @@ impl HookEvent {
     pub const ALL: [Self; 15] = [
         Self::OnSessionStart,
         Self::OnSessionEnd,
-        Self::PrePrompt,
+        Self::OnPrompt,
         Self::OnContextPack,
         Self::OnRoute,
         Self::OnChildStart,
         Self::OnChildDone,
-        Self::PreToolCall,
-        Self::PostEdit,
+        Self::OnToolCall,
+        Self::OnEdit,
         Self::OnVerify,
         Self::OnVerifyFail,
         Self::OnApproval,
@@ -67,13 +67,13 @@ impl HookEvent {
         match self {
             Self::OnSessionStart => "on_session_start",
             Self::OnSessionEnd => "on_session_end",
-            Self::PrePrompt => "pre_prompt",
+            Self::OnPrompt => "on_prompt",
             Self::OnContextPack => "on_context_pack",
             Self::OnRoute => "on_route",
             Self::OnChildStart => "on_child_start",
             Self::OnChildDone => "on_child_done",
-            Self::PreToolCall => "pre_tool_call",
-            Self::PostEdit => "post_edit",
+            Self::OnToolCall => "on_tool_call",
+            Self::OnEdit => "on_edit",
             Self::OnVerify => "on_verify",
             Self::OnVerifyFail => "on_verify_fail",
             Self::OnApproval => "on_approval",
@@ -89,19 +89,56 @@ impl HookEvent {
         Self::ALL.into_iter().find(|ev| ev.as_str() == raw)
     }
 
+    /// Keys wisp reads from the table this hook returns; empty for hooks that only observe.
+    #[must_use]
+    pub const fn answer_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::OnSessionStart | Self::OnSessionEnd | Self::OnEdit => &[],
+            Self::OnPrompt => &["prompt"],
+            Self::OnContextPack => &["diagnostics"],
+            Self::OnRoute => &[
+                "role",
+                "model",
+                "reasoning_effort",
+                "sampling",
+                "after",
+                "keep_warm_secs",
+            ],
+            Self::OnChildStart => &["cancel", "model", "after", "keep_warm_secs"],
+            Self::OnChildDone => &["after", "keep_warm_secs"],
+            Self::OnToolCall => &["action", "reason", "arguments"],
+            Self::OnVerify => &["ok", "message"],
+            Self::OnVerifyFail => &["consult", "question"],
+            Self::OnApproval => &["action", "reason"],
+            Self::OnCompact => &["summary"],
+            Self::OnAssistant => &["advice"],
+            Self::OnResponse => &["tool_calls", "text", "text_mode", "result_template"],
+        }
+    }
+
+    /// Values of `action` for hooks that decide about an action; empty for all others.
+    #[must_use]
+    pub const fn answer_actions(self) -> &'static [&'static str] {
+        match self {
+            Self::OnToolCall => &["allow", "deny", "modify"],
+            Self::OnApproval => &["allow", "deny"],
+            _ => &[],
+        }
+    }
+
     /// Single-bit flag for lock-free zero-allocation hook dispatch checks.
     #[must_use]
     pub const fn bit(self) -> u32 {
         match self {
             Self::OnSessionStart => 1 << 0,
             Self::OnSessionEnd => 1 << 1,
-            Self::PrePrompt => 1 << 2,
+            Self::OnPrompt => 1 << 2,
             Self::OnContextPack => 1 << 3,
             Self::OnRoute => 1 << 4,
             Self::OnChildStart => 1 << 5,
             Self::OnChildDone => 1 << 6,
-            Self::PreToolCall => 1 << 7,
-            Self::PostEdit => 1 << 8,
+            Self::OnToolCall => 1 << 7,
+            Self::OnEdit => 1 << 8,
             Self::OnVerify => 1 << 9,
             Self::OnVerifyFail => 1 << 10,
             Self::OnApproval => 1 << 11,
@@ -131,7 +168,7 @@ pub enum Capability {
 }
 
 impl Capability {
-    /// Parse a capability name as written in `sandbox.capabilities` or `WISP_LUA_CAPS`
+    /// Parse a capability name as written in `lua.capabilities` or `WISP_LUA_CAPS`
     /// (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`).
     #[must_use]
     pub fn from_name(raw: &str) -> Option<Self> {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use wisp_ide::DynIdeBridge;
 use wisp_lua::LuaRuntimeError;
 use wisp_lua::runtime::HostSdkHandler;
@@ -21,6 +21,8 @@ use crate::context::budget::{
     DEFAULT_CHARS_PER_TOKEN, DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES,
     estimate_tokens_at, truncate_tool_output,
 };
+use crate::gates::Gate;
+use crate::inference::llamacpp::take_start_notices;
 use crate::inference::{
     ChatMessage, ChatRequest, InferenceProvider, ToolCall, collect_stream_events,
     pre_serialize_tools,
@@ -63,7 +65,7 @@ struct RoleLease {
     model: String,
     threads: usize,
     id_slot: i32,
-    gate: Option<Arc<Semaphore>>,
+    gate: Option<Gate>,
     child: Option<(String, ChildLifelinePolicy, bool)>,
 }
 
@@ -193,6 +195,15 @@ impl CoreSdkBridge {
                 })
                 .await;
         }
+        for text in take_start_notices() {
+            let _ = self
+                .event_tx
+                .send(AgentEvent::Notice {
+                    session_id: self.session_id.clone(),
+                    text,
+                })
+                .await;
+        }
         Ok(RoleLease {
             provider: acq.provider,
             model: acq.model,
@@ -235,6 +246,7 @@ impl CoreSdkBridge {
     }
 
     async fn sdk_infer(&self, params: Value) -> Result<Value, LuaRuntimeError> {
+        check_options("wisp.infer", &params, INFER_OPTIONS)?;
         let role_name = params
             .get("role")
             .and_then(Value::as_str)
@@ -276,7 +288,7 @@ impl CoreSdkBridge {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let preserve_thinking = params
-            .get("preserve_thinking")
+            .get("keep_thinking")
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let grammar = params
@@ -326,25 +338,22 @@ impl CoreSdkBridge {
         };
 
         let res = self
-            .execute_stream_with_semaphore(Arc::clone(&lease.provider), lease.gate.clone(), req)
+            .execute_stream_with_gate(Arc::clone(&lease.provider), lease.gate.clone(), req)
             .await;
         self.finish_lease(lease.child, res.is_err()).await;
         res
     }
 
-    async fn execute_stream_with_semaphore(
+    async fn execute_stream_with_gate(
         &self,
         provider: Arc<dyn InferenceProvider>,
-        gate: Option<Arc<Semaphore>>,
+        gate: Option<Gate>,
         req: ChatRequest,
     ) -> Result<Value, LuaRuntimeError> {
-        let _permit =
-            match gate {
-                Some(g) => Some(g.acquire_owned().await.map_err(|_| {
-                    LuaRuntimeError::Runtime("inference semaphore closed".to_string())
-                })?),
-                None => None,
-            };
+        let _permit = match gate {
+            Some(g) => Some(g.acquire().await),
+            None => None,
+        };
 
         let rx = provider
             .stream_chat(req)
@@ -353,7 +362,7 @@ impl CoreSdkBridge {
 
         let tx = &self.event_tx;
         let sid = &self.session_id;
-        let collected = collect_stream_events(rx, |delta| {
+        let collected = collect_stream_events(rx, self.config.agent.stop_repeats, |delta| {
             let _ = tx.try_send(delta.into_event(sid));
             Ok::<(), crate::inference::InferenceError>(())
         })
@@ -379,6 +388,7 @@ impl CoreSdkBridge {
             "reasoning": collected.reasoning,
             "tool_calls": tool_calls_json,
             "stats": collected.stats,
+            "stuck": collected.stuck,
         }))
     }
 
@@ -542,6 +552,7 @@ impl CoreSdkBridge {
     }
 
     async fn sdk_child_run(&self, params: Value) -> Result<Value, LuaRuntimeError> {
+        check_options("wisp.child.run", &params, CHILD_RUN_OPTIONS)?;
         let role_name = params
             .get("role")
             .and_then(Value::as_str)
@@ -616,7 +627,7 @@ impl CoreSdkBridge {
             chat_template_kwargs: self.config.prompt.chat_template_kwargs.clone(),
         };
         let res = self
-            .execute_stream_with_semaphore(Arc::clone(&lease.provider), lease.gate.clone(), req)
+            .execute_stream_with_gate(Arc::clone(&lease.provider), lease.gate.clone(), req)
             .await;
         self.finish_lease(lease.child, res.is_err()).await;
         res
@@ -695,7 +706,7 @@ impl CoreSdkBridge {
             self.nice_level,
             self.profile.max_build_jobs,
             timeout_secs,
-            &self.config.tools.keep_env,
+            &self.config.tools.shell,
         )
         .await
         .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
@@ -740,6 +751,50 @@ impl CoreSdkBridge {
         let messages = parse_lua_messages(params.get("messages"))?;
         let tokens = estimate_tokens_at(&messages, DEFAULT_CHARS_PER_TOKEN);
         Ok(serde_json::json!({ "tokens": tokens }))
+    }
+}
+
+/// Options of `wisp.infer`.
+pub(super) const INFER_OPTIONS: &[&str] = &[
+    "role",
+    "model",
+    "messages",
+    "sampling",
+    "id_slot",
+    "cache_prompt",
+    "reasoning_effort",
+    "keep_thinking",
+    "tools",
+    "grammar",
+    "response_format",
+    "stop",
+    "max_tokens",
+];
+
+/// Options of `wisp.child.run`.
+pub(super) const CHILD_RUN_OPTIONS: &[&str] = &[
+    "child_id",
+    "role",
+    "model",
+    "prompt",
+    "system_prompt",
+    "messages",
+    "after",
+    "keep_warm_secs",
+    "id_slot",
+    "max_tokens",
+    "grammar",
+    "response_format",
+];
+
+/// Refuse misspelled options, which would otherwise be ignored.
+fn check_options(call: &str, params: &Value, known: &[&str]) -> Result<(), LuaRuntimeError> {
+    let keys = params.as_object().into_iter().flat_map(|m| m.keys());
+    match keys.into_iter().find(|k| !known.contains(&k.as_str())) {
+        Some(k) => Err(LuaRuntimeError::Runtime(wisp_lua::explain_renamed(
+            format!("{call}: unknown field `{k}` (use {})", known.join(", ")),
+        ))),
+        None => Ok(()),
     }
 }
 

@@ -29,7 +29,7 @@ pub fn compute_adaptive_profile(
         host.total_ram_mib,
         host.available_ram_mib,
     );
-    let reserve_mib = config.effective_min_avail_ram_mib(host.total_ram_mib);
+    let reserve_mib = config.effective_keep_free_ram_mib(host.total_ram_mib);
     let pct_cap = config.effective_max_ram_pct();
     let pct_budget = (host.available_ram_mib * pct_cap) / 100;
     let abs_budget = host.available_ram_mib.saturating_sub(reserve_mib);
@@ -55,7 +55,7 @@ pub fn compute_adaptive_profile(
     } else {
         compute_inference_threads(
             host.preferred_inference_cores,
-            config.effective_os_reserved_cores(host.preferred_inference_cores),
+            config.effective_reserve_cores(host.preferred_inference_cores),
         )
     };
     let mode_capped_threads = mode_spec
@@ -92,7 +92,7 @@ pub fn compute_adaptive_profile(
             base_ctx_cap = base_ctx_cap.max(floor);
         }
     }
-    let mode_ctx_cap = mode_spec.max_ctx_cap.map_or(u32::MAX, |c| c.max(256));
+    let mode_ctx_cap = mode_spec.max_ctx.map_or(u32::MAX, |c| c.max(256));
     let trained_ctx_cap = active_model
         .and_then(|m| m.max_ctx_trained)
         .unwrap_or(u32::MAX);
@@ -155,7 +155,7 @@ fn select_model<'a>(
         );
         return None;
     }
-    let selected = configured
+    configured
         .and_then(|name| sorted_models.iter().copied().find(|m| m.name == name))
         .or_else(|| {
             sorted_models
@@ -163,23 +163,14 @@ fn select_model<'a>(
                 .copied()
                 .rfind(|m| m.size_mib <= safe_budget_mib)
         })
-        .or_else(|| sorted_models.first().copied());
-    if let Some(m) = selected
-        && m.size_mib > safe_budget_mib
-    {
-        notes.push(format!(
-            "warning: model '{}' ({} MiB) exceeds safe RAM budget ({safe_budget_mib} MiB)",
-            m.name, m.size_mib
-        ));
-    }
-    selected
+        .or_else(|| sorted_models.first().copied())
 }
 
 /// Preferred cores minus the ones the mode keeps for the OS (1..=16; the mode's `max_threads` caps it later).
-fn compute_inference_threads(preferred_cores: usize, os_reserved_cores: usize) -> usize {
+fn compute_inference_threads(preferred_cores: usize, reserve_cores: usize) -> usize {
     preferred_cores
         .max(1)
-        .saturating_sub(os_reserved_cores)
+        .saturating_sub(reserve_cores)
         .clamp(1, 16)
 }
 

@@ -30,11 +30,11 @@ wisp.setup({
   --    flash attention, a q8_0 KV cache, batch 512 / ubatch 256 and --cache-reuse 256 unless
   --    you change them under `llama` (e.g. `flash_attn = false`, `cache_reuse = 0`).
   --    `wisp server bench` measures threads and speculative decoding here and prints what to set.
-  --    A speculative draft model goes to a GPU llama-server lists if it fits (an iGPU on a
-  --    Vulkan build counts), else the CPU; main always stays on the CPU.
+  --    A GPU is used when llama-server lists one (a dedicated one first), with as many layers as fit. Set
+  --    `device` ("cpu" or a device id) and `gpu_layers` to change that.
   -- models = {
-  --   ["coder-3b"] = { ctx = 16384, threads = 6 },
-  --   ["coder-7b"] = { speculative = { draft = "~/models/coder-0.5b.gguf" } },  -- gpu = "off" keeps the draft on the CPU
+  --   ["coder-3b"] = { ctx = 16384, threads = 6, device = "cpu" },
+  --   ["coder-7b"] = { speculative = { draft = "~/models/coder-0.5b.gguf" } },
   --   ["tower/qwen2.5-coder-14b"] = { ctx = 32768 },
   -- },
 

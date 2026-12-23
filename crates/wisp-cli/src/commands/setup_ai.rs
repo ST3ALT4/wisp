@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use wisp_core::build_provider;
 use wisp_core::config::{
-    BackendConfig, DEFAULT_OLLAMA_URL, WispConfig, default_lua_init_path, support_paths_for_init,
-    write_default_plugins,
+    BackendConfig, DEFAULT_OLLAMA_URL, WispConfig, default_lua_init_path, model_bytes,
+    support_paths_for_init, write_default_plugins,
 };
 use wisp_core::sysprobe::probe_host_for_config;
 use wisp_proto::{BackendKind, HostCapabilities};
@@ -209,7 +209,8 @@ fn find_ggufs(roots: &[PathBuf]) -> Vec<(PathBuf, u64)> {
                 && meta.is_file()
                 && found.len() < MAX_LISTED_MODELS
             {
-                found.push((path, meta.len() / (1024 * 1024)));
+                let bytes = model_bytes(&path).unwrap_or(meta.len());
+                found.push((path, bytes / (1024 * 1024)));
             }
         }
     }
@@ -439,7 +440,7 @@ fn check_model_files(effective: &WispConfig) -> Result<()> {
 }
 
 fn describe_config(cfg: &WispConfig, file: String) -> ConfigFileCheck {
-    let mut warnings = Vec::new();
+    let mut warnings = cfg.lua_warnings.clone();
     let mut review = Vec::new();
     if cfg.missing_model_message().is_some() {
         warnings.push("no model is configured, so wisp cannot answer yet".to_string());

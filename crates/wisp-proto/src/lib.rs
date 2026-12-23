@@ -24,6 +24,6 @@ pub use policy::{
 };
 pub use rpc::{
     AgentEvent, ApprovalDecision, AskRequest, ChildStatus, DaemonStatus, DoctorReport,
-    KvPrefixState, KvPrefixStatus, RpcMethod, RpcPayload, RpcRequest, RpcResponse, RunRequest,
-    SessionSummary, WarmRequest,
+    KvPrefixState, KvPrefixStatus, ModelPlacement, RpcMethod, RpcPayload, RpcRequest, RpcResponse,
+    RunRequest, SessionSummary, WarmRequest,
 };

@@ -1,0 +1,5 @@
+{
+  "category": "feature",
+  "prompt": "Create toposort.py with `toposort(deps)`. `deps` maps a name to the list of names it depends on. Return every name (also those that appear only as a dependency) with dependencies before dependents. When several names are possible next, take the alphabetically smallest. Raise ValueError if there is a cycle.",
+  "check": "python3 check_task.py"
+}

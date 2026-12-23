@@ -32,6 +32,8 @@ use crate::context::instructions::{
     append_to_system_prompt, instructions_event, load_session_instructions,
 };
 use crate::error::CoreError;
+use crate::gates::probe_model_devices;
+use crate::inference::llamacpp::take_start_notices;
 use crate::inference::sampling::sampling_for_effort;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
 use crate::routing::{MAIN_ROLE, default_effort};
@@ -216,12 +218,7 @@ async fn handle_ask(
     // Settle roles before taking the inference permit: a swap waits for running sessions,
     // and those may be waiting for this permit.
     let roles = setup_roles(rt, &mut cfg, &BTreeMap::new(), &mut ask.model_override).await?;
-    let _infer_permit = rt
-        .gates
-        .main
-        .acquire()
-        .await
-        .map_err(|_| CoreError::Internal("inference semaphore closed".to_string()))?;
+    let _infer_permit = rt.gates.for_main(&cfg).acquire().await;
     // An ask sends its own prompt on main's slot, replacing the session prefix there.
     rt.warm.lost("replaced by an ask");
 
@@ -311,7 +308,7 @@ async fn handle_ask(
     let rx = primary_provider.stream_chat(chat_req).await?;
     let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<AgentEvent>(RPC_EVENT_CAPACITY);
     let sid = session_id.clone();
-    let collect_fut = collect_stream_events(rx, move |delta| {
+    let collect_fut = collect_stream_events(rx, cfg.agent.stop_repeats, move |delta| {
         let _ = ev_tx.try_send(delta.into_event(&sid));
         Ok(())
     });
@@ -331,6 +328,14 @@ async fn handle_ask(
             session_id: session_id.clone(),
             text: collected.text,
         });
+    }
+    if collected.stuck {
+        let ev = AgentEvent::Notice {
+            session_id: session_id.clone(),
+            text: crate::inference::REPEAT_NOTICE.to_string(),
+        };
+        send_event(framed, req_id, &ev).await?;
+        log_events.push(ev);
     }
     if let Some(ref stats) = collected.stats {
         let ev_stats = AgentEvent::InferenceCompleted {
@@ -419,6 +424,14 @@ async fn handle_run(
         &mut log_events,
     )
     .await?;
+    for text in take_start_notices() {
+        let ev = AgentEvent::Notice {
+            session_id: session_id.clone(),
+            text,
+        };
+        send_event(framed, req_id, &ev).await?;
+        log_events.push(ev);
+    }
     // The run queues behind a warm-up on main's gate and then reuses what it prefilled.
     if let Some(eta) = rt.warm.warming_eta() {
         let text = match eta {
@@ -441,9 +454,8 @@ async fn handle_run(
 
     let (tx, rx) = tokio::sync::mpsc::channel::<AgentEvent>(RPC_EVENT_CAPACITY);
     let primary_provider = Arc::clone(&roles.main_provider);
-    // Terminal approvals: only when the client said it will answer and nothing auto-approves.
-    let interactive =
-        run_req.interactive_approval && !run_req.auto_approve && !cfg.agent.auto_approve;
+    // Also with auto-approve: edits inside `.git` are asked about anyway.
+    let interactive = run_req.interactive_approval;
     let approvals = PendingApprovals::default();
     let approver = interactive.then(|| {
         SharedApprover(Arc::new(RpcApprover::new(
@@ -819,6 +831,7 @@ pub(super) async fn setup_roles<'a>(
     if let Some(raw) = model_override.take() {
         *model_override = cfg.resolve_model_arg(&raw)?;
     }
+    probe_model_devices(cfg).await?;
     let (main_provider, models) = if cfg.role_keys.main == config_main {
         (
             rt.primary_provider().await,

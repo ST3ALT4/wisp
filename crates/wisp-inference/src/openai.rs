@@ -594,7 +594,7 @@ mod tests {
                 chat_template_kwargs: BTreeMap::new(),
             })
             .await?;
-        let turn = collect_stream_events(rx, |_| Ok::<(), InferenceError>(())).await?;
+        let turn = collect_stream_events(rx, true, |_| Ok::<(), InferenceError>(())).await?;
         assert_eq!(turn.reasoning, "plan");
         assert_eq!(turn.text, "hi");
         assert_eq!(turn.stats.as_ref().map(|s| s.prompt_tokens), Some(10));

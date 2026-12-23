@@ -1,0 +1,5 @@
+{
+  "category": "bugfix",
+  "prompt": "The last page is missing when the number of items is not a multiple of the page size. Fix it in paging.py.",
+  "check": "python3 check_task.py"
+}

@@ -25,14 +25,14 @@ pub use parsers::{
 };
 pub use paths::{
     ConfigSupportPaths, default_config_dir, default_llama_unix_socket, default_lua_init_path,
-    default_socket_path, default_state_dir, default_trust_path, server_log_path,
-    support_paths_for_init,
+    default_socket_path, default_state_dir, default_trust_path, model_bytes, model_files,
+    server_log_path, support_paths_for_init,
 };
 pub use types::{
     AgentPolicyConfig, AssistantConfig, BackendCapabilitiesConfig, BackendConfig,
-    BackendExecConfig, BackendPathsConfig, DEFAULT_WORKER_STEPS, IdeConfig, LlamaServerConfig,
-    MAX_RUN_STEPS, MIN_FREE_RAM_MIB, ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig,
-    RoleConfig, RoleKeys, RolesConfig, SamplingOverride, SamplingProfilesConfig, SandboxConfig,
+    BackendExecConfig, BackendPathsConfig, IdeConfig, LlamaServerConfig, MIN_FREE_RAM_MIB,
+    ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig, RoleConfig, RoleKeys, RolesConfig,
+    SamplingOverride, SamplingProfilesConfig, SandboxConfig, SandboxMode, ShellPolicy,
     SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
 };
 
@@ -102,6 +102,8 @@ pub struct WispConfig {
     pub db_path: PathBuf,
     /// `WISP_*` variables that hold no usable value; reported when the config is applied.
     pub env_errors: Vec<String>,
+    /// Lua settings that have no effect, for `wisp config check` and the daemon log.
+    pub lua_warnings: Vec<String>,
 }
 
 impl Default for WispConfig {
@@ -134,6 +136,7 @@ impl WispConfig {
             socket_path: default_socket_path(),
             db_path: default_sessions_dir(),
             env_errors: Vec::new(),
+            lua_warnings: Vec::new(),
         }
     }
 
@@ -229,15 +232,15 @@ impl WispConfig {
         };
         ModeSpec {
             description: Some(FALLBACK_MODE_DESCRIPTION.to_string()),
-            os_reserved_cores: Some(usize::from(preferred >= 6)),
-            min_avail_ram_mib: Some(reserve_ram),
+            reserve_cores: Some(usize::from(preferred >= 6)),
+            keep_free_ram_mib: Some(reserve_ram),
             max_ram_pct: Some(65),
             max_threads: Some(if preferred >= 10 {
                 preferred.saturating_sub(2).max(1)
             } else {
                 16
             }),
-            max_ctx_cap: None,
+            max_ctx: None,
             min_ctx: None,
             max_prompt_tokens: None,
             prefill_e_cores: None,
@@ -265,11 +268,11 @@ impl WispConfig {
                 available_ram_mib,
             )
         });
-        if let Some(c) = self.resources.os_reserved_cores {
-            spec.os_reserved_cores = Some(c);
+        if let Some(c) = self.resources.reserve_cores {
+            spec.reserve_cores = Some(c);
         }
-        if let Some(r) = self.resources.min_avail_ram_mib {
-            spec.min_avail_ram_mib = Some(r);
+        if let Some(r) = self.resources.keep_free_ram_mib {
+            spec.keep_free_ram_mib = Some(r);
         }
         if let Some(p) = self.resources.max_ram_pct {
             spec.max_ram_pct = Some(p);
@@ -278,7 +281,7 @@ impl WispConfig {
             spec.max_threads = Some(t);
         }
         if let Some(c) = self.resources.max_ctx {
-            spec.max_ctx_cap = Some(c);
+            spec.max_ctx = Some(c);
         }
         spec
     }
@@ -298,14 +301,14 @@ impl WispConfig {
 
     /// Compute the number of physical cores reserved strictly for the OS/desktop/editor.
     #[must_use]
-    pub fn effective_os_reserved_cores(&self, preferred_cores: usize) -> usize {
+    pub fn effective_reserve_cores(&self, preferred_cores: usize) -> usize {
         let cores = self
             .resources
-            .os_reserved_cores
-            .or_else(|| self.active_mode_spec().and_then(|m| m.os_reserved_cores))
+            .reserve_cores
+            .or_else(|| self.active_mode_spec().and_then(|m| m.reserve_cores))
             .unwrap_or_else(|| {
                 Self::fallback_mode_spec(preferred_cores, preferred_cores, 0, 0)
-                    .os_reserved_cores
+                    .reserve_cores
                     .unwrap_or(0)
             });
         cores.min(preferred_cores.saturating_sub(1))
@@ -313,12 +316,12 @@ impl WispConfig {
 
     /// Compute the effective minimum available RAM reserve (MiB) protecting OS and page cache.
     #[must_use]
-    pub fn effective_min_avail_ram_mib(&self, total_ram_mib: u64) -> u64 {
+    pub fn effective_keep_free_ram_mib(&self, total_ram_mib: u64) -> u64 {
         self.resources
-            .min_avail_ram_mib
-            .or_else(|| self.active_mode_spec().and_then(|m| m.min_avail_ram_mib))
+            .keep_free_ram_mib
+            .or_else(|| self.active_mode_spec().and_then(|m| m.keep_free_ram_mib))
             .or_else(|| {
-                Self::fallback_mode_spec(4, 4, total_ram_mib, total_ram_mib).min_avail_ram_mib
+                Self::fallback_mode_spec(4, 4, total_ram_mib, total_ram_mib).keep_free_ram_mib
             })
             .unwrap_or(DEFAULT_MIN_AVAIL_RAM_MIB)
     }

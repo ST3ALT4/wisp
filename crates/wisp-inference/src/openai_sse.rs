@@ -405,7 +405,7 @@ mod tests {
         }
         drop(tx);
         let events = spawn_openai_sse_stream(rx, "m".to_string(), BackendKind::OpenAi);
-        crate::collect_stream_events(events, |_| Ok(())).await
+        crate::collect_stream_events(events, true, |_| Ok(())).await
     }
 
     #[tokio::test]

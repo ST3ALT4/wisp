@@ -1,0 +1,5 @@
+{
+  "category": "bugfix",
+  "prompt": "Tags added to one note show up on other notes too. Find the cause and fix it.",
+  "check": "python3 check_task.py"
+}

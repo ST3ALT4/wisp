@@ -13,8 +13,8 @@ use serde_json::Value;
 use crate::config::{LlamaServerConfig, SpeculativeConfig, WispConfig};
 use crate::error::CoreError;
 use crate::inference::llamacpp::{
-    ServerPlacement, build_llama_server_argv, choose_draft_device, cpu_mask_hex, probe_devices,
-    resolve_placement,
+    DevicePlan, GpuOffload, ServerPlacement, build_llama_server_argv, cpu_mask_hex,
+    draft_trial_device, plan_devices, refresh_devices, resolve_placement,
 };
 use crate::inference::local_http::LocalHttpClient;
 use crate::sysprobe::probe_host_for_config;
@@ -129,6 +129,16 @@ pub struct BenchReport {
     pub snippet: String,
 }
 
+/// Warning when other programs keep more than a quarter of the cores busy: they take cores,
+/// memory bandwidth and cooling from the model, and results can come out at half speed.
+fn busy_note(load_avg_1m: f32, physical_cores: usize) -> Option<String> {
+    (load_avg_1m > physical_cores.max(1) as f32 / 4.0).then(|| {
+        format!(
+            "warning: this machine is busy (load average {load_avg_1m:.1}); results will be too low, close other programs and run it again"
+        )
+    })
+}
+
 /// Thread candidates from the host topology: all P-cores, one fewer, and P+E for prefill.
 #[must_use]
 pub fn thread_candidates(compute: &[usize], efficiency: &[usize]) -> Vec<ThreadCandidate> {
@@ -236,7 +246,7 @@ pub fn pick_winners(
 /// Render the Lua fields to paste into `models.<key>`.
 ///
 /// `spec` may be `draft-simple@gpu` (the draft offloaded to `gpu`). When a GPU was tried (`gpu`
-/// set) and the CPU draft won, the snippet says `gpu = "off"` so wisp keeps it on the CPU.
+/// set) and the CPU draft won, the snippet says `device = "cpu"` so wisp keeps it on the CPU.
 #[must_use]
 pub fn render_snippet(
     threads: Option<usize>,
@@ -262,8 +272,8 @@ pub fn render_snippet(
     match (kind, draft) {
         (Some(s), Some(d)) if s.starts_with("draft") => {
             let gpu_field = match (on_gpu, gpu) {
-                (true, Some(dev)) => format!(", gpu = \"{dev}\""),
-                (false, Some(_)) => ", gpu = \"off\"".to_string(),
+                (true, Some(dev)) => format!(", device = \"{dev}\""),
+                (false, Some(_)) => ", device = \"cpu\"".to_string(),
                 _ => String::new(),
             };
             fields.push(format!(
@@ -324,16 +334,58 @@ pub async fn run_bench(
     }
 
     let host = probe_host_for_config(config);
-    let placement = resolve_placement(config, &llama);
+    let bin = llama.bin.clone();
+    let devices = tokio::task::spawn_blocking(move || refresh_devices(&bin))
+        .await
+        .map_err(|e| CoreError::Internal(format!("GPU device probe failed: {e}")))?;
+    // Measure the model where wisp would run it.
+    let main = endpoint.same_server(&config.backend);
+    let plan = DevicePlan {
+        draft_device: None,
+        ..plan_devices(&llama, &devices, main, &[])?
+    };
+    let on_gpu_only = plan.gpu.as_ref().is_some_and(|g| g.whole);
+    let place = |cfg: &LlamaServerConfig, plan: &DevicePlan| {
+        resolve_placement(config, cfg, plan, !devices.is_empty())
+    };
+
+    if let Some(note) = busy_note(host.load_avg_1m, host.physical_cores) {
+        progress(&note);
+    }
 
     // 1. Thread sweep.
     let mut threads = Vec::new();
-    for cand in thread_candidates(&host.compute_cpu_ids, &host.efficiency_cpu_ids) {
+    let candidates = if on_gpu_only {
+        // The CPU only hands work to the GPU, and wisp picks the thread for that itself.
+        let bare = LlamaServerConfig {
+            threads: None,
+            speculative: None,
+            ..llama.clone()
+        };
+        let driver = place(&bare, &plan);
+        vec![ThreadCandidate {
+            label: "GPU".to_string(),
+            threads: driver.threads,
+            cpus: driver.cpus,
+        }]
+    } else {
+        thread_candidates(&host.compute_cpu_ids, &host.efficiency_cpu_ids)
+    };
+    let hide_gpus = place(&llama, &plan).hide_gpus;
+    for cand in candidates {
         progress(&format!(
             "llama-bench {} ({} threads)",
             cand.label, cand.threads
         ));
-        let res = run_llama_bench(&llama, &model_file, &cand, opts).await;
+        let res = run_llama_bench(
+            &llama,
+            &model_file,
+            &cand,
+            plan.gpu.as_ref(),
+            hide_gpus,
+            opts,
+        )
+        .await;
         threads.push(match res {
             Ok((pp, tg)) => ThreadResult {
                 candidate: cand,
@@ -350,19 +402,9 @@ pub async fn run_bench(
         });
     }
 
-    // 2. Speculation A/B (a draft model on the CPU, and on a detected GPU it fits on).
+    // 2. Speculation A/B (a draft model on the CPU, and on the GPU named for it or one it fits on).
     let draft = llama.speculative.as_ref().and_then(|s| s.draft.clone());
-    let draft_device = match draft.as_deref() {
-        Some(path) => {
-            let bin = llama.bin.clone();
-            let devices = tokio::task::spawn_blocking(move || probe_devices(&bin))
-                .await
-                .map_err(|e| CoreError::Internal(format!("GPU device probe failed: {e}")))?;
-            let draft_mib = std::fs::metadata(path).map_or(0, |m| m.len() / (1024 * 1024));
-            choose_draft_device(None, &devices, draft_mib)?
-        }
-        None => None,
-    };
+    let draft_device = draft_trial_device(&llama, &devices)?;
     let gpu_label = format!("draft-simple{GPU_SUFFIX}");
     let mut specs: Vec<&str> = NGRAM_SPECS.to_vec();
     if draft.is_some() {
@@ -391,10 +433,11 @@ pub async fn run_bench(
             },
             ..llama.speculative.clone().unwrap_or_default()
         });
-        let trial_place = ServerPlacement {
-            draft_device: if on_gpu { draft_device.clone() } else { None },
-            ..placement.clone()
+        let trial_plan = DevicePlan {
+            draft_device: draft_device.clone().filter(|_| on_gpu),
+            ..plan.clone()
         };
+        let trial_place = place(&cfg, &trial_plan);
         let mut res = match run_spec_trial(&cfg, &trial_place, &key, opts).await {
             Ok(r) => r,
             Err(e) => SpecResult {
@@ -410,7 +453,11 @@ pub async fn run_bench(
         spec.push(res);
     }
 
-    let (best_threads, best_threads_batch, best_spec) = pick_winners(&threads, &spec);
+    let (mut best_threads, mut best_threads_batch, best_spec) = pick_winners(&threads, &spec);
+    if on_gpu_only {
+        // Set in Lua, they would replace the thread wisp keeps off the compute cores.
+        (best_threads, best_threads_batch) = (None, None);
+    }
     let snippet = render_snippet(
         best_threads,
         best_threads_batch,
@@ -435,6 +482,8 @@ async fn run_llama_bench(
     llama: &LlamaServerConfig,
     model_file: &str,
     cand: &ThreadCandidate,
+    gpu: Option<&GpuOffload>,
+    hide_gpus: bool,
     opts: BenchOptions,
 ) -> Result<(Option<f64>, Option<f64>), CoreError> {
     let bin = sibling_binary(&llama.bin, "llama-bench");
@@ -462,6 +511,25 @@ async fn run_llama_bench(
     .kill_on_drop(true);
     if let Some(ctk) = llama.cache_type_k.as_deref() {
         cmd.args(["-ctk", ctk]);
+    }
+    match gpu {
+        None => {
+            if hide_gpus {
+                cmd.args(["-dev", "none"]);
+            }
+            cmd.args(["-ngl", "0"]);
+        }
+        Some(offload) => {
+            if !offload.devices.is_empty() {
+                // `/` joins devices; `,` would measure them one after the other.
+                cmd.args(["-dev", &offload.devices.join("/")]);
+            }
+            match offload.layers {
+                Some(n) => cmd.args(["-ngl", &n.to_string()]),
+                // As many layers as fit, with llama-server's default margin (MiB).
+                None => cmd.args(["-fitt", "1024"]),
+            };
+        }
     }
     let out = tokio::time::timeout(Duration::from_secs(900), cmd.output())
         .await
@@ -570,6 +638,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_busy_machine_gets_a_warning() {
+        assert!(busy_note(13.2, 16).is_some_and(|n| n.contains("13.2")));
+        assert_eq!(busy_note(1.0, 16), None);
+    }
+
+    #[test]
     fn candidates_cover_p_p_minus_one_and_p_plus_e() {
         let c = thread_candidates(&[0, 1, 3, 6, 8, 10], &[12, 13, 14, 15]);
         let labels: Vec<_> = c.iter().map(|c| (c.label.as_str(), c.threads)).collect();
@@ -667,7 +741,7 @@ not json"#;
                 Some("/m/d.gguf"),
                 Some("Vulkan0")
             ),
-            r#"threads = 6, speculative = { type = "draft-simple", draft = "/m/d.gguf", gpu = "Vulkan0" }"#
+            r#"threads = 6, speculative = { type = "draft-simple", draft = "/m/d.gguf", device = "Vulkan0" }"#
         );
         // A GPU was tried but the CPU draft won: keep it off the GPU.
         assert_eq!(
@@ -678,7 +752,7 @@ not json"#;
                 Some("/m/d.gguf"),
                 Some("Vulkan0")
             ),
-            r#"threads = 6, speculative = { type = "draft-simple", draft = "/m/d.gguf", gpu = "off" }"#
+            r#"threads = 6, speculative = { type = "draft-simple", draft = "/m/d.gguf", device = "cpu" }"#
         );
     }
 }

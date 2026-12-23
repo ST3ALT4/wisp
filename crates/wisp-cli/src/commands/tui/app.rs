@@ -367,11 +367,12 @@ impl App {
         );
 
         if let Some(approval) = &self.approval {
-            let (question, what) = if approval.kind == "shell" {
-                ("run this command?".to_string(), "commands")
-            } else {
-                (format!("apply edit? {}", approval.summary), "edits")
+            let question = match approval.kind.as_str() {
+                "shell" => "run this command?".to_string(),
+                "git" => format!("change git's own files? {}", approval.summary),
+                _ => format!("apply edit? {}", approval.summary),
             };
+            let what = crate::ui::approval_noun(&approval.kind);
             let block = Block::bordered()
                 .title(format!(" {question} "))
                 .border_style(Style::new().fg(Color::Yellow));

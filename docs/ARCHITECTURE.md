@@ -26,6 +26,7 @@ flowchart LR
 | `wisp-lua` | Sandboxed LuaJIT runtime, hooks, Host SDK bridge |
 | `wisp-core` | Agent loop, verify, role routing, Lua bridge, daemon |
 | `wisp-cli` | `wisp` binary: sync UDS client, daemon spawner, terminal UI |
+| `wisp-eval` | Development tool: task-success evaluation ([evals](EVALS.md)); not released |
 
 ## Hardware governor
 
@@ -54,6 +55,7 @@ The Lua state lives on one dedicated thread and never leaves it; values cross as
 
 - **Framing:** every socket and stdin reader has a line/byte cap (`MAX_RPC_LINE_BYTES`); streaming uses bounded `tokio::sync::mpsc`.
 - **Socket access:** the daemon socket is `0600` and every peer's UID must match its owner.
+- **Command sandbox:** every workspace command goes through `wisp-tools/src/sandbox.rs`, which wraps it in `bwrap`: host read-only except the workspace, no network, credentials and service sockets hidden ([details](CONFIGURATION.md#command-sandbox)).
 - **Shell environment:** commands start without secret-looking variables unless listed in `tools.keep_env`.
 - **Transcripts:** sessions are plain text under `$XDG_DATA_HOME/wisp/sessions/` (`index.tsv` + `<id>.log`), guarded against path traversal; every write is journaled for `wisp undo`.
 - **Errors:** clients see stable `CoreError::code()` strings, never panics or backtraces.

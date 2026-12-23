@@ -15,6 +15,7 @@ impl UiContext {
         let mut out = String::new();
         let header = match kind {
             "shell" => format!("{} run command?", g.arrow),
+            "git" => format!("{} change git's own files? {summary}", g.arrow),
             _ => format!("{} apply edit? {summary}", g.arrow),
         };
         out.push_str(&self.style(
@@ -41,9 +42,19 @@ impl UiContext {
                 out.push('\n');
             }
         }
-        let what = if kind == "shell" { "commands" } else { "edits" };
+        let what = approval_noun(kind);
         out.push_str(&format!("  [y]es  [n]o  [a]lways allow {what} this run > "));
         out
+    }
+}
+
+/// What "always" allows for an approval of this `kind`.
+#[must_use]
+pub fn approval_noun(kind: &str) -> &'static str {
+    match kind {
+        "shell" => "commands",
+        "git" => "edits inside .git",
+        _ => "edits",
     }
 }
 

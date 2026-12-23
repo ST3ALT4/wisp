@@ -1,0 +1,5 @@
+{
+  "category": "bugfix",
+  "prompt": "`find` in search.py sometimes never returns, and it should return the index of the first match when the value occurs several times (-1 if it does not occur). Fix it; it must stay a binary search.",
+  "check": "python3 check_task.py"
+}

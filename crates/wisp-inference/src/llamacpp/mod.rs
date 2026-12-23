@@ -1,6 +1,8 @@
 //! `llama.cpp` HTTP/UDS server (`llama-server`) streaming, KV slot management, and model discovery adapter.
 
 mod devices;
+mod gguf;
+mod running;
 mod server;
 mod wire;
 
@@ -12,14 +14,15 @@ use tokio::sync::mpsc;
 use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
 pub use devices::{
-    GpuDevice, choose_draft_device, draft_device_for, needs_device_probe, parse_list_devices,
-    probe_devices,
+    ComputeUse, DevicePlan, GpuDevice, GpuOffload, draft_trial_device, known_devices,
+    parse_list_devices, plan_devices, probe_devices, refresh_devices,
 };
+pub use running::{RunsOn, runs_on, take_start_notices};
 pub use server::{
     LlamaLaunchSpec, ManagedServer, SPEC_TYPES, ServerPlacement, ServerTarget, backend_healthy,
-    build_llama_server_argv, cpu_mask_hex, format_launch_command, launch_spec_for,
-    mlock_limit_warning, resolve_backend_launch_spec, resolve_placement, server_log_path_for,
-    server_log_stdio, start_managed_server,
+    build_llama_server_argv, cpu_mask_hex, describe_placement, format_launch_command,
+    launch_spec_for, mlock_limit_warning, resolve_backend_launch_spec, resolve_placement,
+    server_log_path_for, server_log_stdio, start_managed_server,
 };
 use wire::{LlamaModelsResponse, build_llama_payload};
 
@@ -375,6 +378,8 @@ mod tests {
             threads,
             threads_batch: None,
             ctx,
+            gpu: None,
+            hide_gpus: false,
             draft_device: None,
         };
         let (prog, args) = build_llama_server_argv(&cfg, &place(vec![0, 1, 2, 3, 4], 5, 12288))?;

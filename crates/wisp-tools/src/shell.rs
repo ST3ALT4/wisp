@@ -7,12 +7,13 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::timeout;
+use wisp_config::ShellPolicy;
 use wisp_ide::IdeBridge;
 use wisp_proto::ConcurrencyGate;
 
 use super::{ToolExecutionOutcome, ToolExecutor};
 use crate::ToolError;
-use wisp_sysprobe::build_pinned_command_with_nice;
+use crate::sandbox::{build_command, failure_hint};
 
 /// Remove every secret-looking variable in `names` from `cmd`, except those in `keep`.
 fn scrub_secret_env(
@@ -196,7 +197,7 @@ impl ToolExecutor {
             self.nice_level,
             jobs,
             secs,
-            &self.keep_env,
+            &self.shell,
         )
         .await?;
 
@@ -272,21 +273,19 @@ pub async fn run_bounded_shell(
     nice_level: Option<i8>,
     build_jobs: usize,
     timeout_secs: u64,
-    keep_env: &[String],
+    policy: &ShellPolicy,
 ) -> Result<(i32, String), ToolError> {
     let jobs = build_jobs.max(1);
-    let mut std_cmd =
-        build_pinned_command_with_nice(std::ffi::OsStr::new("sh"), harness_cpus, nice_level);
+    let (mut std_cmd, sandboxed) = build_command("sh", cwd, harness_cpus, nice_level, policy)?;
     // The model chooses these commands, so never hand it the daemon's API keys and tokens.
     scrub_secret_env(
         &mut std_cmd,
         std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
-        keep_env,
+        &policy.keep_env,
     );
     std_cmd
         .arg("-c")
         .arg(command)
-        .current_dir(cwd)
         .env("CARGO_BUILD_JOBS", jobs.to_string())
         .env("MAKEFLAGS", format!("-j{jobs}"))
         .stdin(Stdio::null())
@@ -316,11 +315,18 @@ pub async fn run_bounded_shell(
     let (status, stdout, stderr) = finished?;
     group.0 = None;
     let code = status.code().unwrap_or(-1);
-    let combined = if stderr.trim().is_empty() {
+    let mut combined = if stderr.trim().is_empty() {
         format!("exit={code}\n{stdout}")
     } else {
         format!("exit={code}\n{stdout}\n--- stderr ---\n{stderr}")
     };
+    if code != 0
+        && sandboxed
+        && let Some(hint) = failure_hint(&combined, policy)
+    {
+        combined.push('\n');
+        combined.push_str(hint);
+    }
     Ok((code, combined))
 }
 
@@ -334,7 +340,8 @@ mod tests {
         let marker = dir.path().join("survived");
         // A background grandchild that would write the marker after the timeout fires.
         let cmd = format!("(sleep 2 && touch {}) & sleep 30", marker.display());
-        let res = run_bounded_shell(dir.path(), &cmd, &[], None, 1, 1, &[]).await;
+        let res =
+            run_bounded_shell(dir.path(), &cmd, &[], None, 1, 1, &ShellPolicy::default()).await;
         assert!(res.is_err(), "expected a timeout error");
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!marker.exists(), "grandchild outlived the timeout");
@@ -376,7 +383,8 @@ mod tests {
     #[tokio::test]
     async fn real_commands_see_no_secret_env() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
-        let (_, out) = run_bounded_shell(dir.path(), "env", &[], None, 1, 5, &[]).await?;
+        let (_, out) =
+            run_bounded_shell(dir.path(), "env", &[], None, 1, 5, &ShellPolicy::default()).await?;
         let leaked: Vec<&str> = out
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, _)| k))
@@ -396,8 +404,16 @@ mod tests {
     #[tokio::test]
     async fn reports_exit_code_and_output() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
-        let (code, out) =
-            run_bounded_shell(dir.path(), "echo hi; exit 3", &[], None, 1, 5, &[]).await?;
+        let (code, out) = run_bounded_shell(
+            dir.path(),
+            "echo hi; exit 3",
+            &[],
+            None,
+            1,
+            5,
+            &ShellPolicy::default(),
+        )
+        .await?;
         assert_eq!(code, 3);
         assert!(out.contains("hi"));
         Ok(())
@@ -407,7 +423,8 @@ mod tests {
     async fn endless_output_is_cut_and_not_buffered() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
         let cmd = "head -c 20000000 /dev/zero | tr '\\0' 'a'; echo; echo THE_END";
-        let (code, out) = run_bounded_shell(dir.path(), cmd, &[], None, 1, 20, &[]).await?;
+        let (code, out) =
+            run_bounded_shell(dir.path(), cmd, &[], None, 1, 20, &ShellPolicy::default()).await?;
         assert_eq!(code, 0);
         assert!(out.len() < 3 * 1024 * 1024, "kept {} bytes", out.len());
         assert!(out.trim_end().ends_with("THE_END"), "the tail must survive");
@@ -420,7 +437,8 @@ mod tests {
         let marker = dir.path().join("survived");
         let cmd = format!("(sleep 1 && touch {}) & sleep 30", marker.display());
         // Dropping the future is what happens when the client goes away (Ctrl-C).
-        let run = run_bounded_shell(dir.path(), &cmd, &[], None, 1, 30, &[]);
+        let policy = ShellPolicy::default();
+        let run = run_bounded_shell(dir.path(), &cmd, &[], None, 1, 30, &policy);
         assert!(timeout(Duration::from_millis(300), run).await.is_err());
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "a child outlived the cancelled command");

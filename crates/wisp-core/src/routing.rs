@@ -7,12 +7,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
 use wisp_proto::{AdaptiveProfile, ChildLifelinePolicy, ReasoningEffort, SamplingParams};
 
 use crate::build_provider_for_backend;
 use crate::config::{BackendConfig, SamplingProfilesConfig, WispConfig};
 use crate::error::CoreError;
+use crate::gates::{Gate, InferenceGates};
 use crate::inference::InferenceProvider;
 use crate::inference::sampling::sampling_for_effort;
 
@@ -25,24 +25,6 @@ pub const MAIN_ROLE: &str = "main";
 /// Failed verifications after which effort escalates to `high` and a thinker assistant is
 /// consulted. Lua `on_route` / `on_verify_fail` can override either.
 pub const REPAIRS_BEFORE_ESCALATION: u32 = 2;
-
-/// Daemon-wide permits that keep inference from oversubscribing the local CPU cores.
-#[derive(Clone)]
-pub struct InferenceGates {
-    /// Main's compute cores: main, roles on main's server, and managed `placement = "main"` roles.
-    pub main: Arc<Semaphore>,
-    /// The reserved side core(s): managed `placement = "side"` roles.
-    pub side: Arc<Semaphore>,
-}
-
-impl Default for InferenceGates {
-    fn default() -> Self {
-        Self {
-            main: Arc::new(Semaphore::new(1)),
-            side: Arc::new(Semaphore::new(1)),
-        }
-    }
-}
 
 /// A role resolved to a ready provider.
 pub struct ResolvedRole {
@@ -74,8 +56,8 @@ pub struct ResolvedRole {
     pub keep_thinking: bool,
     /// Served by main's server (same provider as `main`).
     pub on_main_server: bool,
-    /// Permit taken around each request; `None` for remote or API servers.
-    pub gate: Option<Arc<Semaphore>>,
+    /// Local hardware each request waits for; `None` for remote or API servers.
+    pub gate: Option<Gate>,
 }
 
 /// Provider, model, and request parameters chosen for one turn.
@@ -99,8 +81,8 @@ pub struct TurnAssignment {
     pub sampling: SamplingParams,
     /// Short rationale for events and logs.
     pub reason: String,
-    /// Permit taken around the request; `None` for remote or API servers.
-    pub gate: Option<Arc<Semaphore>>,
+    /// Local hardware the request waits for; `None` for remote or API servers.
+    pub gate: Option<Gate>,
 }
 
 /// All roles of a run, resolved to providers.
@@ -125,6 +107,7 @@ impl RoleRegistry {
         main_model: String,
         gates: &InferenceGates,
     ) -> Result<Self, CoreError> {
+        let main_gate = gates.for_main(config);
         let main = ResolvedRole {
             name: MAIN_ROLE.to_string(),
             provider: Arc::clone(&main_provider),
@@ -140,7 +123,7 @@ impl RoleRegistry {
             on_demand: None,
             keep_thinking: config.roles.main_keep_thinking.unwrap_or(true),
             on_main_server: true,
-            gate: Some(Arc::clone(&gates.main)),
+            gate: Some(main_gate.clone()),
         };
 
         let mut providers: Vec<(BackendConfig, Arc<dyn InferenceProvider>)> = Vec::new();
@@ -156,7 +139,7 @@ impl RoleRegistry {
                     profile.inference_threads.max(1),
                     config.models.primary_slot,
                     None,
-                    Some(Arc::clone(&gates.main)),
+                    Some(main_gate.in_line()),
                 ),
                 Some(ep) => {
                     let provider = match providers.iter().find(|(e, _)| e.same_server(ep)) {
@@ -173,7 +156,7 @@ impl RoleRegistry {
                         threads_for(ep, profile),
                         ROLE_SERVER_SLOT,
                         on_demand,
-                        gate_for(ep, gates),
+                        gates.for_endpoint(ep),
                     )
                 }
             };
@@ -268,16 +251,6 @@ impl RoleRegistry {
     }
 }
 
-/// Permit a model on its own endpoint waits for: a server wisp runs here competes for local
-/// cores (side or main), a remote one does not.
-pub(crate) fn gate_for(ep: &BackendConfig, gates: &InferenceGates) -> Option<Arc<Semaphore>> {
-    match (ep.is_wisp_managed(), ep.llama.side) {
-        (true, true) => Some(Arc::clone(&gates.side)),
-        (true, false) => Some(Arc::clone(&gates.main)),
-        (false, _) => None,
-    }
-}
-
 /// CPU threads hint for a model on its own endpoint (side placement gets the side cores).
 pub(crate) fn threads_for(ep: &BackendConfig, profile: &AdaptiveProfile) -> usize {
     let threads = if ep.llama.side {
@@ -347,17 +320,17 @@ mod tests {
         let mut ep = BackendConfig::primary_default();
         ep.url = None;
         ep.llama.model = Some("/m/a.gguf".to_string());
+        ep.llama.device = Some("cpu".to_string());
         assert!(ep.is_wisp_managed());
 
         ep.llama.side = true;
-        let side = gate_for(&ep, &gates).ok_or("side gate")?;
-        assert!(Arc::ptr_eq(&side, &gates.side));
+        let side = gates.for_endpoint(&ep).ok_or("side gate")?;
         assert_eq!(threads_for(&ep, &profile()), 2);
 
         ep.llama.side = false;
         ep.llama.threads = Some(4);
-        let main = gate_for(&ep, &gates).ok_or("main gate")?;
-        assert!(Arc::ptr_eq(&main, &gates.main));
+        let main = gates.for_endpoint(&ep).ok_or("main gate")?;
+        assert!(!main.shares_hardware(&side));
         assert_eq!(threads_for(&ep, &profile()), 4);
 
         // A server wisp does not run (another machine, an OpenAI-compatible API) needs no permit.
@@ -366,7 +339,7 @@ mod tests {
         remote.url = Some("http://100.64.0.12:8000/v1".to_string());
         assert!(!remote.is_wisp_managed());
         assert!(
-            gate_for(&remote, &gates).is_none(),
+            gates.for_endpoint(&remote).is_none(),
             "remote servers use no local cores"
         );
         Ok(())
@@ -402,6 +375,7 @@ mod tests {
             ep.url = Some(url.to_string());
             ep.llama.model = Some(file.to_string());
             ep.llama.side = side;
+            ep.llama.device = Some("cpu".to_string());
             ep
         };
         for (name, ep) in [
@@ -426,20 +400,18 @@ mod tests {
         let main: Arc<dyn InferenceProvider> = Arc::new(MockProvider::sample(vec![]));
         let gates = InferenceGates::default();
         let reg = RoleRegistry::build(&cfg, &profile(), main, "small".to_string(), &gates)?;
-        let gate_is = |role: &str, want: Option<&Arc<Semaphore>>| -> Result<bool, String> {
-            let r = reg.get(role).ok_or_else(|| role.to_string())?;
-            Ok(match (r.gate.as_ref(), want) {
-                (Some(g), Some(w)) => Arc::ptr_eq(g, w),
-                (None, None) => true,
-                _ => false,
-            })
+        let shares_main = |role: &str| -> Result<Option<bool>, String> {
+            let gate = &reg.get(role).ok_or_else(|| role.to_string())?.gate;
+            Ok(gate
+                .as_ref()
+                .map(|g| g.shares_hardware(&gates.for_main(&cfg))))
         };
-        // Same cores as main -> main's permit; reserved side core -> side permit; remote -> none.
-        assert!(gate_is("main", Some(&gates.main))?);
-        assert!(gate_is("quick", Some(&gates.main))?);
-        assert!(gate_is("helper", Some(&gates.main))?);
-        assert!(gate_is("sider", Some(&gates.side))?);
-        assert!(gate_is("reviewer", None)?);
+        // Same cores as main -> main's permit; reserved side core -> its own; remote -> none.
+        assert_eq!(shares_main("main")?, Some(true));
+        assert_eq!(shares_main("quick")?, Some(true));
+        assert_eq!(shares_main("helper")?, Some(true));
+        assert_eq!(shares_main("sider")?, Some(false));
+        assert_eq!(shares_main("reviewer")?, None);
         assert!(reg.get("helper").ok_or("helper")?.on_demand.is_some());
 
         assert_eq!(

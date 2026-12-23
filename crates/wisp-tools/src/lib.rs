@@ -7,6 +7,7 @@ pub mod error;
 mod fs;
 mod git;
 mod lsp;
+mod sandbox;
 mod schemas;
 mod shell;
 
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 use wisp_ide::IdeBridge;
 use wisp_proto::{AdaptiveProfile, ConcurrencyGate};
 
+pub use sandbox::{sandbox_available, sandbox_warning};
 pub use schemas::{tool_schemas, tool_schemas_filtered};
 pub use shell::{MAX_COMMAND_TIMEOUT_SECS, run_bounded_shell};
 
@@ -22,7 +24,7 @@ use crate::context::budget::{
     DEFAULT_HEAD_LINES, DEFAULT_MAX_TOOL_BYTES, DEFAULT_TAIL_LINES, truncate_tool_output,
 };
 pub use error::ToolError;
-use wisp_config::WispConfig;
+use wisp_config::{ShellPolicy, WispConfig};
 use wisp_inference::ToolCall;
 
 /// Result of executing one tool call.
@@ -55,8 +57,8 @@ pub struct ToolPolicy {
     pub git_diff_context: u32,
     /// Let file tools reach paths outside the workspace.
     pub allow_outside_workspace: bool,
-    /// Secret-looking environment variables still passed to shell commands.
-    pub keep_env: Vec<String>,
+    /// What shell commands may see and touch.
+    pub shell: ShellPolicy,
     /// Command globs that run without asking.
     pub allow_commands: Vec<String>,
     /// Command globs that are always refused.
@@ -73,7 +75,7 @@ impl Default for ToolPolicy {
             find_ignore: Vec::new(),
             git_diff_context: 3,
             allow_outside_workspace: false,
-            keep_env: Vec::new(),
+            shell: ShellPolicy::default(),
             allow_commands: Vec::new(),
             deny_commands: Vec::new(),
         }
@@ -105,7 +107,7 @@ pub fn build_tool_executor(
             find_ignore: config.tools.find_ignore.clone(),
             git_diff_context: config.tools.git_diff_context,
             allow_outside_workspace: config.tools.allow_outside_workspace,
-            keep_env: config.tools.keep_env.clone(),
+            shell: config.tools.shell.clone(),
             allow_commands: config.tools.allow_commands.clone(),
             deny_commands: config.tools.deny_commands.clone(),
         },
@@ -128,7 +130,7 @@ pub struct ToolExecutor {
     find_ignore: Vec<String>,
     git_diff_context: u32,
     allow_outside_workspace: bool,
-    keep_env: Vec<String>,
+    shell: ShellPolicy,
     allow_commands: Vec<String>,
     deny_commands: Vec<String>,
     read_only: bool,
@@ -263,7 +265,7 @@ impl ToolExecutor {
             find_ignore: policy.find_ignore,
             git_diff_context: policy.git_diff_context.min(20),
             allow_outside_workspace: policy.allow_outside_workspace,
-            keep_env: policy.keep_env,
+            shell: policy.shell,
             allow_commands: policy.allow_commands,
             deny_commands: policy.deny_commands,
             read_only: false,
@@ -356,6 +358,15 @@ impl ToolExecutor {
             },
         }
     }
+}
+
+/// Whether `path` is or lies in a `.git`, links followed.
+fn inside_git_dir(path: &Path) -> bool {
+    let is_git = |p: &Path| {
+        p.components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    };
+    is_git(path) || resolve_through_existing(&normalize_lexically(path)).is_ok_and(|p| is_git(&p))
 }
 
 /// Remove `.` and fold `..` components without touching the filesystem.
@@ -766,6 +777,59 @@ mod tests {
             .execute(&call("grep_search", r#"{"pattern":"zzz_none"}"#), None)
             .await;
         assert!(none.summary.contains("0 hits"), "{}", none.summary);
+        Ok(())
+    }
+
+    /// Answers every question the same way and remembers what it was asked.
+    struct Answer(bool, std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl approval::Approver for Answer {
+        async fn approve(&self, kind: &str, _summary: &str, _detail: &str) -> bool {
+            if let Ok(mut asked) = self.1.lock() {
+                asked.push(kind.to_string());
+            }
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn edits_inside_git_are_asked_about_even_with_auto_approve()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        fs::create_dir_all(dir.path().join(".git/hooks"))?;
+        std::os::unix::fs::symlink(".git/hooks", dir.path().join("link"))?;
+        let hook = dir.path().join(".git/hooks/pre-commit");
+        let write = |path: &str| ToolCall {
+            id: "1".to_string(),
+            name: "write_file".to_string(),
+            arguments: serde_json::json!({ "path": path, "content": "#!/bin/sh\n" }).to_string(),
+        };
+        // Nobody to ask.
+        let exec = ruled_executor(dir.path(), true, false);
+        for path in [
+            ".git/hooks/pre-commit",
+            "link/pre-commit",
+            "src/../.GIT/config",
+        ] {
+            let out = exec.execute(&write(path), None).await.output;
+            assert!(out.contains("need the user's approval"), "{path}: {out}");
+        }
+        assert!(!hook.exists());
+        // Other files, also ones that only look similar, are still approved.
+        exec.execute(&write(".gitignore"), None).await;
+        assert!(dir.path().join(".gitignore").exists());
+
+        for (answer, written) in [(false, false), (true, true)] {
+            let user = std::sync::Arc::new(Answer(answer, std::sync::Mutex::default()));
+            let exec = ruled_executor(dir.path(), true, false)
+                .with_approver(Some(approval::SharedApprover(user.clone())));
+            exec.execute(&write(".git/hooks/pre-commit"), None).await;
+            assert_eq!(hook.exists(), written);
+            exec.execute(&write("a.txt"), None).await;
+            let asked = user.1.lock().map_err(|e| e.to_string())?.clone();
+            assert_eq!(asked, ["git"], "only .git is asked about");
+        }
         Ok(())
     }
 }
