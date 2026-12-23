@@ -389,6 +389,7 @@ impl CoreSdkBridge {
             "tool_calls": tool_calls_json,
             "stats": collected.stats,
             "stuck": collected.stuck,
+            "cut_off": collected.cut_off,
         }))
     }
 

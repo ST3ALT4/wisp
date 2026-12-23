@@ -351,6 +351,8 @@ struct OllamaChatStreamChunk {
     #[serde(default)]
     done: bool,
     #[serde(default)]
+    done_reason: Option<String>,
+    #[serde(default)]
     error: Option<String>,
     #[serde(default)]
     prompt_eval_count: Option<u32>,
@@ -447,6 +449,9 @@ fn parse_ollama_chat_line(
     }
 
     if chunk.done {
+        if chunk.done_reason.as_deref() == Some("length") {
+            events.push(StreamEvent::CutOff);
+        }
         // Ollama sends whole tool calls (not deltas); emit them once, just before `Done`,
         // because the collector replaces its call list on every `ToolCallsReady`.
         if !calls.is_empty() {

@@ -366,6 +366,7 @@
 ---@field tool_calls table[] Parsed tool calls.
 ---@field stats? table Inference telemetry stats.
 ---@field stuck boolean The answer was stopped because the model kept repeating itself (`agent.stop_repeats`).
+---@field cut_off boolean The answer hit the context or output token limit; it has no `tool_calls` then.
 
 ---@class WispChildRunOpts
 ---@field child_id? string Logical child identifier.

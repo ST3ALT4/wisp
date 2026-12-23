@@ -26,6 +26,7 @@ use self::tools_dispatch::{ToolDispatchInput, dispatch_tool_calls};
 use self::verify::{SdkDrain, call_hook_draining};
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
+use crate::context::budget::CONTINUE_PROMPT;
 use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
 use crate::gates::InferenceGates;
@@ -74,6 +75,8 @@ pub struct AgentLoopContext<'a> {
 pub struct AgentRunResult {
     /// Total inference steps executed.
     pub steps: u32,
+    /// The model ended by itself; `false` when a limit or a check stopped it.
+    pub complete: bool,
     /// Statistics from the final inference step, if reported.
     pub final_stats: Option<InferenceStats>,
     /// Recorded events emitted during the run.
@@ -84,6 +87,10 @@ pub struct AgentRunResult {
     /// server). See `setup::prefix_key`.
     pub main_prefix: Option<u64>,
 }
+
+/// Shown when an answer hit the token limit for good.
+pub(crate) const CUT_OFF_NOTICE: &str = "the answer is incomplete: it hit the context or output \
+token limit. Raise `ctx` or `max_tokens` on the model, or lower `reasoning_effort`";
 
 /// Execute either a custom Lua harness (`--harness`) or the built-in CPU-first Rust agent loop.
 pub async fn run_agent_loop<F>(
@@ -212,6 +219,7 @@ where
         .await?;
         return Ok(AgentRunResult {
             steps: out.steps,
+            complete: true,
             final_stats: out.final_stats,
             log_events: out.log_events,
             chat: chat_after(prior_chat, req.prompt.trim(), None),
@@ -274,7 +282,9 @@ where
     let mut repair_attempt = 0u32;
     let mut last_role: Option<String> = None;
     let mut steps_taken = 0u32;
-    let mut finished = false;
+    // `Some(complete)` once the run is over.
+    let mut finished: Option<bool> = None;
+    let mut was_cut_off = false;
     let mut main_used = false;
 
     for step in 1..=sess.max_steps.unwrap_or(u32::MAX) {
@@ -376,7 +386,49 @@ where
         let keep_thinking = sess.roles.get(&role).is_none_or(|r| r.keep_thinking);
         let reasoning_opt =
             (keep_thinking && !collected.reasoning.is_empty()).then_some(collected.reasoning);
+        if collected.cut_off && !was_cut_off {
+            was_cut_off = true;
+            let notice = AgentEvent::Notice {
+                session_id: session_id.to_string(),
+                text: "the answer hit the token limit; shortened the history to let the model \
+                       continue once"
+                    .to_string(),
+            };
+            emit(notice.clone())?;
+            sess.log_events.push(notice);
+            // The half-finished thinking filled the window: only the answer so far is worth keeping.
+            compact_history(
+                session_id,
+                lua_worker.as_ref(),
+                &mut sess,
+                2,
+                true,
+                true,
+                &mut emit,
+            )
+            .await?;
+            if !collected.text.trim().is_empty() {
+                PrefixManager::push_assistant_turn(
+                    &mut sess.messages,
+                    collected.text,
+                    None,
+                    Vec::new(),
+                );
+            }
+            sess.messages
+                .push(ChatMessage::user(CONTINUE_PROMPT.to_string()));
+            continue;
+        }
         if collected.tool_calls.is_empty() {
+            if collected.cut_off {
+                let notice = AgentEvent::Notice {
+                    session_id: session_id.to_string(),
+                    text: CUT_OFF_NOTICE.to_string(),
+                };
+                emit(notice.clone())?;
+                sess.log_events.push(notice);
+            }
+            finished = Some(!collected.cut_off && !collected.stuck);
             PrefixManager::push_assistant_turn(
                 &mut sess.messages,
                 collected.text,
@@ -384,9 +436,9 @@ where
                 Vec::new(),
             );
             let _ = strip_reasoning_from_history(&mut sess.messages);
-            finished = true;
             break;
         }
+        was_cut_off = false;
 
         // In text mode the model never saw native tool calls, so its turn stays plain text.
         let history_calls = if text_mode.is_some() {
@@ -422,7 +474,7 @@ where
         .await?;
     }
 
-    if !finished {
+    if finished.is_none() {
         // The model still wanted to call tools: say so instead of ending silently.
         let ev = AgentEvent::Notice {
             session_id: session_id.to_string(),
@@ -489,6 +541,7 @@ where
 
     Ok(AgentRunResult {
         steps: steps_taken,
+        complete: finished.unwrap_or(false),
         final_stats,
         log_events: sess.log_events,
         chat,
@@ -512,12 +565,21 @@ fn chat_turns(messages: &[ChatMessage]) -> Vec<ChatTurn> {
 
 /// The final answer of a run, plus a one-line note of the tools it used.
 fn final_answer(run_messages: &[ChatMessage]) -> String {
-    let text = run_messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "assistant" && m.tool_calls.is_empty() && !m.content.trim().is_empty())
-        .map(|m| m.content.trim().to_string())
-        .unwrap_or_default();
+    let is_answer = |m: &ChatMessage| {
+        m.role == "assistant" && m.tool_calls.is_empty() && !m.content.trim().is_empty()
+    };
+    let mut text = String::new();
+    if let Some(at) = run_messages.iter().rposition(is_answer) {
+        // An answer that was cut off and continued is in two messages.
+        if let [.., start, asked] = &run_messages[..at]
+            && asked.content == CONTINUE_PROMPT
+            && is_answer(start)
+        {
+            text.push_str(start.content.trim_start());
+        }
+        text.push_str(&run_messages[at].content);
+    }
+    let text = text.trim().to_string();
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for call in run_messages.iter().flat_map(|m| m.tool_calls.iter()) {
         *counts.entry(call.name.as_str()).or_default() += 1;
@@ -2388,7 +2450,7 @@ end)
                 tool_calls: vec![ToolCall {
                     id: format!("c{i}"),
                     name: "find_files".to_string(),
-                    arguments: "{}".to_string(),
+                    arguments: format!(r#"{{"pattern":"f{i}"}}"#),
                 }],
                 ..MockTurn::default()
             })
@@ -2661,6 +2723,80 @@ end)
             "{}",
             tools[1]
         );
+        Ok(())
+    }
+
+    /// Run `turns` on a fresh workspace; returns the result, the notices and the provider.
+    async fn run_turns(
+        turns: Vec<MockTurn>,
+    ) -> Result<(AgentRunResult, Vec<String>, Arc<MockProvider>), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let provider = Arc::new(MockProvider::scripted(vec![], turns));
+        let req = RunRequest {
+            prompt: "fix the parser".to_string(),
+            cwd: dir.path().display().to_string(),
+            auto_approve: true,
+            max_steps: 30,
+            ..RunRequest::default()
+        };
+        let mut notices = Vec::new();
+        let result = run_agent_loop(
+            AgentLoopContext {
+                session_id: "sess-turns",
+                req: &req,
+                config: &WispConfig::default(),
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: provider.clone(),
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                assistant_provider: None,
+                lua_worker: None,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+            },
+            |ev| {
+                if let AgentEvent::Notice { text, .. } = ev {
+                    notices.push(text);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok((result, notices, provider))
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_hits_the_token_limit_is_continued_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let turn = |text: &str, cut_off: bool| MockTurn {
+            reasoning_chunks: vec!["long thinking".to_string()],
+            chunks: vec![text.to_string()],
+            cut_off,
+            ..MockTurn::default()
+        };
+        let (res, notices, provider) =
+            run_turns(vec![turn("The bug is ", true), turn("in line 3.", false)]).await?;
+        assert!(res.complete);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let answer = res.chat.last().ok_or("no answer")?;
+        assert_eq!(answer.content, "The bug is in line 3.");
+        let sent = provider.recorded_requests()?;
+        let retry = &sent.last().ok_or("no retry")?.messages;
+        assert!(retry.iter().any(|m| m.content.contains("fix the parser")));
+        assert_eq!(
+            retry.last().map(|m| m.content.as_str()),
+            Some(CONTINUE_PROMPT)
+        );
+        assert!(retry.iter().all(|m| m.reasoning_content.is_none()));
+
+        // Cut off again: the run ends, and says that it is not finished.
+        let (res, notices, provider) = run_turns(vec![turn("a", true), turn("b", true)]).await?;
+        assert!(!res.complete);
+        assert_eq!(provider.recorded_requests()?.len(), 2);
+        assert_eq!(notices.last().map(String::as_str), Some(CUT_OFF_NOTICE));
         Ok(())
     }
 

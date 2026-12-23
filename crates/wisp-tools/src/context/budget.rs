@@ -344,6 +344,9 @@ fn message_char_len(m: &ChatMessage) -> usize {
 const TASK_HEADER: &str = "[Current Task]\n";
 /// Header prefix of the summary section inside a compacted summary message.
 const HISTORY_HEADER: &str = "[Compacted Earlier History";
+/// Sent after an answer that hit the token limit.
+pub const CONTINUE_PROMPT: &str = "[wisp] Your last reply was cut off at the token limit. Continue \
+where it stopped, with less thinking: make the next tool call, or finish the answer.";
 /// Upper bound on the task text carried verbatim through compaction.
 const MAX_CARRIED_TASK_BYTES: usize = 6 * 1024;
 
@@ -398,6 +401,7 @@ fn is_plain_prompt(m: &ChatMessage) -> bool {
         && !m.content.starts_with(HISTORY_HEADER)
         && !m.content.starts_with(TASK_HEADER)
         && !m.content.starts_with("[assistant]")
+        && m.content != CONTINUE_PROMPT
         // Tool results fed back as text (`on_response` text mode) are not prompts.
         && !m.content.starts_with("<tool_response")
 }

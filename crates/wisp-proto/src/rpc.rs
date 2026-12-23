@@ -427,6 +427,8 @@ pub enum AgentEvent {
     SessionFinished {
         /// Unique session ID.
         session_id: String,
+        /// The model ended by itself; `false` when a limit or a check stopped it.
+        complete: bool,
     },
     /// Emitted when a non-fatal or terminal error occurs.
     Error {
@@ -553,6 +555,8 @@ pub enum RpcPayload {
         session_id: String,
         /// Number of inference steps executed.
         steps: u32,
+        /// The model ended by itself; `false` when a limit or a check stopped it.
+        complete: bool,
         /// Final turn statistics if emitted by backend.
         stats: Option<InferenceStats>,
     },

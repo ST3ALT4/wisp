@@ -182,6 +182,8 @@ pub enum StreamEvent {
     },
     /// Complete assembled tool calls emitted when generation finishes tool-calling.
     ToolCallsReady(Vec<ToolCall>),
+    /// The answer stopped at the context or output token limit, not at its end.
+    CutOff,
     /// Terminal completion telemetry emitted once generation ends.
     Done(InferenceStats),
 }
@@ -200,20 +202,25 @@ pub struct CollectedTurn {
     /// The model kept repeating itself, so the answer was stopped. The repeated copies are not in
     /// `text` or `reasoning`, and there are no tool calls and no telemetry.
     pub stuck: bool,
+    /// The answer hit the context or output token limit. A tool call may be only half there, so
+    /// `tool_calls` is empty.
+    pub cut_off: bool,
 }
+
+/// What a reader without notices is told about an answer that hit a token limit.
+const CUT_OFF_NOTE: &str = "the answer was cut off at the context or output token limit";
 
 impl CollectedTurn {
     /// The trimmed answer, saying so when it was stopped: for readers that see no notices.
     #[must_use]
     pub fn answer(&self) -> String {
         let text = self.text.trim();
-        if self.stuck {
-            format!("{text}\n({REPEAT_NOTICE})")
-                .trim_start()
-                .to_string()
-        } else {
-            text.to_string()
-        }
+        let note = match (self.stuck, self.cut_off) {
+            (true, _) => REPEAT_NOTICE,
+            (_, true) => CUT_OFF_NOTE,
+            _ => return text.to_string(),
+        };
+        format!("{text}\n({note})").trim_start().to_string()
     }
 }
 
@@ -292,10 +299,14 @@ where
             StreamEvent::ToolCallsReady(calls) => {
                 out.tool_calls = calls;
             }
+            StreamEvent::CutOff => out.cut_off = true,
             StreamEvent::Done(stats) => {
                 out.stats = Some(stats);
             }
         }
+    }
+    if out.cut_off {
+        out.tool_calls.clear();
     }
     Ok(out)
 }
@@ -462,6 +473,8 @@ pub struct MockTurn {
     pub prompt_tokens: u32,
     /// Reported cached prefix token count.
     pub cache_hit_tokens: Option<u32>,
+    /// The answer ends at a token limit.
+    pub cut_off: bool,
     /// When set, the request fails with this inference error instead of streaming.
     pub error: Option<String>,
 }
@@ -474,6 +487,7 @@ impl Default for MockTurn {
             tool_calls: Vec::new(),
             prompt_tokens: 64,
             cache_hit_tokens: Some(48),
+            cut_off: false,
             error: None,
         }
     }
@@ -643,6 +657,9 @@ impl InferenceProvider for MockProvider {
                 {
                     return;
                 }
+            }
+            if turn.cut_off {
+                let _ = tx.send(Ok(StreamEvent::CutOff)).await;
             }
             let stats = InferenceStats {
                 model,
