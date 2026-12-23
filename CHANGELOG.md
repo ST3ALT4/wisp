@@ -22,6 +22,7 @@ First public release. Linux only; macOS is untested.
 - `wisp-eval` (in the repository) measures how many of 30 coding tasks the agent solves.
 
 ### Fixed
+- A model that hung while `llama-server` copied it from a memory-mapped file to the GPU ended up on the CPU after minutes. wisp notices sooner, loads it without mapping (`load_mode = "none"`) and says so.
 - Cloud models without a size in their name (`gpt-5`, `deepseek-chat`) were taken for tiny ones and got 3072 tokens of context and 5 tools. They now get the context the server reports, or 32768 with a notice, and all tools.
 - A local model's context followed from free RAM and the model's size class, at most 4096 tokens for small models. It is now the largest that fits where the model runs, by the model's own cost per token, up to 32768 (`max_ctx`).
 - `tools.max_tools` was read but had no effect.

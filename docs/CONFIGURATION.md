@@ -144,7 +144,7 @@ A model wisp runs uses a GPU when your `llama-server` lists one (`llama-server -
 
 `roles.main` picks first: other models leave room for it even while it is not loaded. Main may also be split between a dedicated GPU and the CPU when at least half of it fits.
 
-If a server does not start on the GPU, wisp starts it on the CPU and says so in the next run. `wisp doctor` shows where each model runs. The first start on a GPU can take a minute, because the driver compiles its shaders once.
+If a server does not start on the GPU, wisp starts it on the CPU and says so in the next run. If it hangs while it loads the weights, wisp first tries the GPU again without memory mapping ([`load_mode`](#load_mode)). `wisp doctor` shows where each model runs. The first start on a GPU can take a minute, because the driver compiles its shaders once.
 
 ```lua
 models = {
@@ -192,6 +192,19 @@ The two count as one model that uses both devices. An `"auto"` model does not ta
 Keep `parallel = 1` on main's server: llama-server splits `ctx` between slots, and wisp uses one slot for main.
 
 `threads_batch` is capped at the CPUs the server is pinned to: more prefill threads than pinned cores only oversubscribes them (measured ~25% slower prefill, see [Benchmarks](BENCHMARKS.md)).
+
+#### `load_mode`
+
+How `llama-server` reads the weights (`--load-mode`). It affects loading and RAM use, not the answers.
+
+| Value | |
+|---|---|
+| `"auto"` | llama-server's default: `"mmap"` where the device supports it |
+| `"mmap"` | Map the file; the system reads parts as they are needed and can drop them again |
+| `"none"` | Read the file into memory. Use it when a model hangs while it loads onto the GPU |
+| `"mlock"`, `"mmap+mlock"` | Keep the weights in RAM |
+
+Unset, a load onto a GPU that makes no progress is stopped and tried again with `"none"`, then on the CPU. wisp remembers what worked until the daemon stops; set `llama = { load_mode = "none" }` on the model to skip the attempt that hangs. A value you set is never changed.
 
 `load_mode = "mlock"` needs an `RLIMIT_MEMLOCK` at least as large as the GGUF, or llama.cpp loads without locking and the weights stay pageable. wisp warns at server start and in `wisp doctor` when the limit is too low. Raise it for the daemon's service: `LimitMEMLOCK=infinity` on a system unit, and for a systemd **user** unit (such as `wispd.service`) also the user manager's ceiling, e.g. on NixOS `systemd.user.extraConfig = "DefaultLimitMEMLOCK=infinity";` plus `security.pam.loginLimits` for `memlock` if your login sessions need it.
 

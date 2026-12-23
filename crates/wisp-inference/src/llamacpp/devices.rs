@@ -503,6 +503,11 @@ impl DevicePlan {
         ComputeUse { cpu, devices: keys }
     }
 
+    /// Whether the model or its draft uses a GPU.
+    pub(super) fn uses_gpu(&self) -> bool {
+        self.gpu.is_some() || self.draft_device.is_some()
+    }
+
     /// Whether dedicated GPUs hold the whole model.
     pub(super) fn on_dedicated(&self, devices: &[GpuDevice]) -> bool {
         self.gpu.as_ref().is_some_and(|g| {

@@ -32,7 +32,7 @@ flowchart LR
 
 At startup and before each turn, `wisp-sysprobe` builds an `AdaptiveProfile` from the CPU topology (physical/logical cores, P/E split, L3 groups), live `/proc/meminfo`, and the active machine mode (a `ModeSpec` registered from Lua). It decides decode and prefill threads, context size, which cores stay free for the desktop, and the RAM budget models must fit. The governor reads only the resolved spec; it never branches on a mode name.
 
-Decode is memory-bandwidth bound, so `-t` stays on P-cores; prefill is compute bound, so `-tb` may add E-cores. Each managed `llama-server` is pinned with `taskset`. A background watchdog unloads idle role servers under RAM, swap or PSI pressure.
+Decode is memory-bandwidth bound, so `-t` stays on P-cores; prefill is compute bound, so `-tb` may add E-cores. Each managed `llama-server` is pinned with `taskset`. A GPU start that hangs or fails is tried again with less (no memory mapping, no draft model, then the CPU), and the next run says so. A background watchdog unloads idle role servers under RAM, swap or PSI pressure.
 
 ## Inference and the KV cache
 

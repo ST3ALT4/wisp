@@ -1,8 +1,10 @@
 //! Hardware-pinned `llama-server` and custom `backend.exec` command builders shared by `wispd` and `wisp server`.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::process::Child;
@@ -216,6 +218,51 @@ struct Retry {
     cpu_only: bool,
     /// The build does not know `-ngl auto`.
     count_layers: bool,
+    /// How to read the weights for a GPU.
+    load: Load,
+}
+
+/// How a server reads the weights when the config does not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Load {
+    /// As `llama-server` does by default: memory-mapped.
+    #[default]
+    Default,
+    /// Not mapped (`-lm none`).
+    Unmapped,
+    /// The same for builds that do not know `-lm` (`--no-mmap`).
+    UnmappedOldFlag,
+}
+
+/// `llama-server` flags that choose how weights are read.
+const LOAD_FLAGS: &[&str] = &[
+    "-lm",
+    "--load-mode",
+    "--mmap",
+    "--no-mmap",
+    "--mlock",
+    "-dio",
+    "--direct-io",
+    "-ndio",
+    "--no-direct-io",
+];
+
+/// Whether the user chose how weights are read.
+fn load_is_set(cfg: &LlamaServerConfig) -> bool {
+    cfg.load_mode.is_some()
+        || cfg.extra_args.iter().any(|a| {
+            let flag = a.split('=').next().unwrap_or(a);
+            LOAD_FLAGS.contains(&flag)
+        })
+}
+
+/// Models that load onto a GPU only this way, so that later starts need not find out again.
+static LOADS: Mutex<BTreeMap<String, Load>> = Mutex::new(BTreeMap::new());
+
+fn learned_load(cfg: &LlamaServerConfig) -> Load {
+    let loads = LOADS.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = cfg.model.as_ref().and_then(|m| loads.get(m));
+    known.copied().unwrap_or_default()
 }
 
 /// Smallest context for which a model stays on a dedicated GPU instead of getting a larger one
@@ -389,8 +436,15 @@ fn launch_spec_with(
         }
         Ok(plan)
     };
-    let server_cfg = with_context(config, &server_cfg, devices, &plan_for)?;
+    let mut server_cfg = with_context(config, &server_cfg, devices, &plan_for)?;
     let plan = plan_for(&server_cfg)?;
+    if plan.uses_gpu() && !load_is_set(&server_cfg) {
+        match retry.load {
+            Load::Default => {}
+            Load::Unmapped => server_cfg.load_mode = Some("none".to_string()),
+            Load::UnmappedOldFlag => server_cfg.extra_args.push("--no-mmap".to_string()),
+        }
+    }
     let placement = resolve_placement(config, &server_cfg, &plan, !devices.is_empty());
     let host = probe_host_for_config(config);
     let ram_warning = ram_warning(
@@ -513,8 +567,9 @@ pub async fn backend_healthy(backend: &BackendConfig) -> bool {
 
 /// Start `backend`'s server and wait until it is healthy (see [`ready_timeout`]).
 ///
-/// A start that fails with a GPU is tried again with less: without the draft model on its GPU,
-/// then on the CPU. [`runs_on`] then tells where the model ended up, and
+/// A start that hangs with a GPU is tried again without memory-mapping the weights, which some
+/// drivers cannot copy from. One that fails is tried with less: without the draft model on its
+/// GPU, then on the CPU. [`runs_on`] then tells where the model ended up, and
 /// [`super::take_start_notices`] what went differently from the config.
 ///
 /// # Errors
@@ -535,12 +590,17 @@ pub async fn start_managed_server(
     }
     if backend.exec.cmd.is_some() {
         let spec = launch_spec_with(config, backend, &[], &Retry::default())?;
-        return spawn_until_healthy(backend, &spec).await;
+        return spawn_until_healthy(backend, &spec)
+            .await
+            .map_err(|failed| failed.error);
     }
     check_model_files(&backend.llama)?;
     let _starting = STARTING.lock().await;
     let name = server_name(backend);
-    let mut retry = Retry::default();
+    let mut retry = Retry {
+        load: learned_load(&backend.llama),
+        ..Retry::default()
+    };
     // Told only if a later try works; otherwise the last error says it all.
     let mut fallbacks = Vec::new();
     loop {
@@ -586,14 +646,38 @@ pub async fn start_managed_server(
                     ));
                 }
                 server.registration = Some(register(backend.effective_url(), on));
+                if retry.load != Load::Default
+                    && spec.plan.uses_gpu()
+                    && let Some(model) = backend.llama.model.clone()
+                {
+                    let mut loads = LOADS.lock().unwrap_or_else(PoisonError::into_inner);
+                    if loads.insert(model, retry.load).is_none() {
+                        fallbacks.push(format!(
+                            "{name} loaded on the GPU that way. Set `llama = {{ load_mode = \
+                             \"none\" }}` on the model in init.lua to skip the attempt that hangs"
+                        ));
+                    }
+                }
                 fallbacks.extend(spec.ram_warning);
                 fallbacks.into_iter().for_each(notice);
                 return Ok(server);
             }
-            Err(e) => {
+            Err(StartFailure { error: e, hung }) => {
                 let auto_layers = spec.plan.gpu.as_ref().is_some_and(|g| g.layers.is_none());
                 if auto_layers && !retry.count_layers && refuses_auto_layers(&e.to_string()) {
                     retry.count_layers = true;
+                } else if retry.load == Load::Unmapped && refuses_load_mode(&e.to_string()) {
+                    retry.load = Load::UnmappedOldFlag;
+                } else if hung
+                    && retry.load == Load::Default
+                    && spec.plan.uses_gpu()
+                    && !load_is_set(&backend.llama)
+                {
+                    fallbacks.push(format!(
+                        "{name} hung while it was loaded onto the GPU; trying without memory \
+                         mapping"
+                    ));
+                    retry.load = Load::Unmapped;
                 } else if spec.plan.draft_device.is_some() {
                     fallbacks.push(format!(
                         "{name} did not start with its draft model on a GPU; trying without the \
@@ -616,6 +700,11 @@ pub async fn start_managed_server(
 /// Whether a start failed because an older `llama-server` wants a number after `-ngl`.
 fn refuses_auto_layers(error: &str) -> bool {
     error.contains("argument \"-ngl\"") || error.contains("argument: -ngl")
+}
+
+/// Whether a start failed because an older `llama-server` has no `-lm`.
+fn refuses_load_mode(error: &str) -> bool {
+    error.contains("argument: -lm") || error.contains("argument \"-lm\"")
 }
 
 fn has_draft(cfg: &LlamaServerConfig) -> bool {
@@ -670,11 +759,54 @@ fn where_it_runs(
     }
 }
 
+/// Why a server did not become ready.
+struct StartFailure {
+    error: InferenceError,
+    /// It was still running, but did not get ready.
+    hung: bool,
+}
+
+impl From<InferenceError> for StartFailure {
+    fn from(error: InferenceError) -> Self {
+        Self { error, hung: false }
+    }
+}
+
+/// Notices a server that stopped making progress while it loads the weights. Later stages may be
+/// silent for long: a driver compiles its shaders then.
+struct LoadWatch<'a> {
+    log: Option<&'a Path>,
+    limit: Duration,
+    size: u64,
+    since: Instant,
+}
+
+impl LoadWatch<'_> {
+    fn is_stuck(&mut self) -> bool {
+        let Some(log) = self.log else { return false };
+        let size = std::fs::metadata(log).map_or(0, |m| m.len());
+        if size != self.size {
+            (self.size, self.since) = (size, Instant::now());
+        }
+        if self.since.elapsed() < self.limit {
+            return false;
+        }
+        // Do not read the log again on every poll.
+        self.since = Instant::now();
+        let tail = log_tail(log).unwrap_or_default();
+        let mut lines = tail.lines().rev().map(str::trim);
+        // Progress is a line of dots.
+        lines
+            .find(|l| !l.trim_matches('.').is_empty())
+            .is_some_and(|l| l.contains("load_tensors:"))
+    }
+}
+
 /// Spawn `spec` and wait until `backend` answers its health check.
 async fn spawn_until_healthy(
     backend: &BackendConfig,
     spec: &LlamaLaunchSpec,
-) -> Result<ManagedServer, InferenceError> {
+) -> Result<ManagedServer, StartFailure> {
     remove_dead_socket(backend).await;
     let (stdout, stderr) = server_log_stdio(spec.log_path.as_deref());
     let mut cmd = tokio::process::Command::new(&spec.program);
@@ -700,31 +832,41 @@ async fn spawn_until_healthy(
         pid,
     };
 
-    let deadline = Instant::now()
-        + ready_timeout(
-            backend,
-            spec.plan.gpu.is_some() || spec.plan.draft_device.is_some(),
-        );
+    let on_gpu = spec.plan.uses_gpu();
+    let deadline = Instant::now() + ready_timeout(backend, on_gpu);
+    let mut watch = LoadWatch {
+        log: spec.log_path.as_deref().filter(|_| on_gpu),
+        limit: load_time(backend),
+        size: 0,
+        since: Instant::now(),
+    };
     while Instant::now() < deadline {
         if let Ok(Some(status)) = server.child.try_wait() {
             return Err(InferenceError::Backend(format!(
                 "`{}` exited early with {status}{}",
                 shown_program(spec),
                 log_context(spec)
-            )));
+            ))
+            .into());
         }
         if backend_healthy(backend).await {
             return Ok(server);
         }
+        if watch.is_stuck() {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     server.stop().await;
-    Err(InferenceError::Backend(format!(
-        "timed out waiting for `{}` at {}{}",
-        shown_program(spec),
-        spec.endpoint,
-        log_context(spec)
-    )))
+    Err(StartFailure {
+        error: InferenceError::Backend(format!(
+            "timed out waiting for `{}` at {}{}",
+            shown_program(spec),
+            spec.endpoint,
+            log_context(spec)
+        )),
+        hung: true,
+    })
 }
 
 /// Warning for a wisp-run llama-server with `parallel` (`-np`) above 1: llama-server splits
@@ -798,6 +940,20 @@ async fn remove_dead_socket(backend: &BackendConfig) {
 /// model on the CPU. A server that crashes is noticed at once either way.
 fn ready_timeout(backend: &BackendConfig, on_gpu: bool) -> Duration {
     const SHADERS_SECS: u64 = 120;
+    let shaders = if on_gpu { SHADERS_SECS } else { 0 };
+    let secs = expected_load_secs(backend) + shaders;
+    Duration::from_secs(secs.clamp(1, 300))
+}
+
+/// How long a server may load weights without any sign of progress.
+fn load_time(backend: &BackendConfig) -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(1500);
+    }
+    Duration::from_secs(expected_load_secs(backend).clamp(1, 300))
+}
+
+fn expected_load_secs(backend: &BackendConfig) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     let file_gib = backend
         .llama
@@ -805,10 +961,7 @@ fn ready_timeout(backend: &BackendConfig, on_gpu: bool) -> Duration {
         .as_deref()
         .and_then(|p| model_bytes(Path::new(p)))
         .map_or(0, |bytes| bytes.div_ceil(GIB));
-    let by_size = 15 + 6 * file_gib;
-    let shaders = if on_gpu { SHADERS_SECS } else { 0 };
-    let secs = backend.exec.ready_timeout_secs.max(by_size) + shaders;
-    Duration::from_secs(secs.clamp(1, 300))
+    backend.exec.ready_timeout_secs.max(15 + 6 * file_gib)
 }
 
 /// What wisp knows about a GGUF before its server runs: name, file size, and the parameter
@@ -1463,7 +1616,7 @@ mod tests {
         };
         let err = match spawn_until_healthy(&backend, &spec).await {
             Ok(_) => return Err("fake server came up".into()),
-            Err(e) => e.to_string(),
+            Err(e) => e.error.to_string(),
         };
         assert!(err.contains("exited early"), "{err}");
         assert!(err.contains("failed to mlock 21 GiB"), "{err}");
@@ -1833,6 +1986,55 @@ mod tests {
         assert!(!tried[1].contains("-md"), "{tried:?}");
         assert_eq!(on.text, "CPU");
         assert!(notices.iter().any(|n| n.contains("draft")), "{notices:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_load_that_hangs_is_tried_without_mapping() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let hang =
+            "echo 'load_tensors: CUDA0 model buffer size = 9 MiB'; printf ...; exec sleep 30";
+        let body = format!("case \"$*\" in *'-lm none'*) ;; *) {hang} ;; esac");
+        let (tried, on, notices) = start_fake("hangs.gguf", TWO_GPUS, &body, |_| {}).await?;
+        assert_eq!(tried.len(), 2, "{tried:?}");
+        assert!(tried[1].contains("-dev CUDA0"), "{tried:?}");
+        assert!(!on.hardware.cpu, "{on:?}");
+        assert!(
+            notices.iter().any(|n| n.contains("load_mode")),
+            "{notices:?}"
+        );
+
+        // A build without `-lm`.
+        let body = format!(
+            "case \"$*\" in *'-lm none'*) echo 'error: invalid argument: -lm' >&2; exit 1 ;; \
+             *--no-mmap*) ;; *) {hang} ;; esac"
+        );
+        let (tried, on, _) = start_fake("hangs-old.gguf", TWO_GPUS, &body, |_| {}).await?;
+        assert_eq!(tried.len(), 3, "{tried:?}");
+        assert!(!on.hardware.cpu, "{on:?}");
+
+        // It hangs either way: the CPU, with the default there.
+        let body = format!("case \"$*\" in *'-dev none'*) ;; *) {hang} ;; esac");
+        let (tried, on, notices) = start_fake("hangs-both.gguf", TWO_GPUS, &body, |_| {}).await?;
+        assert_eq!(tried.len(), 3, "{tried:?}");
+        assert!(on.hardware.cpu && !tried[2].contains("-lm"), "{tried:?}");
+        assert!(
+            notices.iter().any(|n| n.contains("using the CPU")),
+            "{notices:?}"
+        );
+
+        // The user's own choice stays.
+        let (tried, _, _) = start_fake("hangs-set.gguf", TWO_GPUS, &body, |b| {
+            b.llama.load_mode = Some("mmap".to_string());
+        })
+        .await?;
+        assert_eq!(tried.len(), 2, "{tried:?}");
+
+        // Silence after the weights are loaded is no hang.
+        let body = "echo 'load_tensors: done'; echo 'warming up the model'; sleep 3";
+        let (tried, on, _) = start_fake("shaders.gguf", TWO_GPUS, body, |_| {}).await?;
+        assert_eq!(tried.len(), 1, "{tried:?}");
+        assert!(!on.hardware.cpu);
         Ok(())
     }
 
