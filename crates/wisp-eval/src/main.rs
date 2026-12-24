@@ -90,6 +90,9 @@ fn main() -> Result<ExitCode> {
                 &tasks,
                 &runner::Options {
                     wisp,
+                    user_init: std::env::var_os("WISP_LUA_INIT")
+                        .filter(|v| !v.is_empty())
+                        .map_or_else(wisp_config::default_lua_init_path, PathBuf::from),
                     runs,
                     timeout_secs: timeout,
                     max_steps,

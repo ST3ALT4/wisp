@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::task::JoinSet;
-use wisp_config::{ShellPolicy, default_lua_init_path};
+use wisp_config::ShellPolicy;
 use wisp_proto::AgentEvent;
 use wisp_tools::{run_bounded_shell, sandbox_available};
 
@@ -27,6 +27,8 @@ const MAX_ERRORS_IN_A_ROW: usize = 3;
 pub struct Options {
     /// Binary under test.
     pub wisp: PathBuf,
+    /// The `init.lua` to evaluate with.
+    pub user_init: PathBuf,
     /// Attempts per task.
     pub runs: u32,
     /// Limit per attempt.
@@ -47,10 +49,7 @@ pub async fn run_all(tasks: &[Task], opts: &Options) -> Result<Report> {
         );
     }
     let home = TempDir::new()?;
-    let user_init = std::env::var_os("WISP_LUA_INIT")
-        .filter(|v| !v.is_empty())
-        .map_or_else(default_lua_init_path, PathBuf::from);
-    private_config(&user_init, &home.path().join("config"))?;
+    private_config(&opts.user_init, &home.path().join("config"))?;
     let logs = opts.out.with_extension("logs");
     fs::create_dir_all(&logs).with_context(|| format!("cannot create {}", logs.display()))?;
     let mut report = Report {
@@ -427,8 +426,13 @@ echo '{{"type":"session_started","session_id":"s","role":"main","model":"fake","
             task.join("task.json"),
             r#"{"category":"t","prompt":"p","check":"cmp a.txt expected.txt"}"#,
         )?;
+        // Its own config: the machine running the tests may have none.
+        let user_init = dir.path().join("config/init.lua");
+        fs::create_dir_all(dir.path().join("config"))?;
+        fs::write(&user_init, "")?;
         let opts = Options {
             wisp: fake_wisp(dir.path(), body)?,
+            user_init,
             runs,
             timeout_secs,
             max_steps: Some(7),
