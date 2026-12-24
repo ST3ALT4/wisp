@@ -17,7 +17,7 @@ use super::devices::{
 };
 use super::gguf::{context_mib_per_1k, read_numbers};
 use super::running::{Registration, RunsOn, notice, register, runs_on};
-use crate::leftovers::{Note, note};
+use crate::leftovers::{Guard, Note, note};
 use crate::local_http::LocalHttpClient;
 use crate::{InferenceError, class_of, estimate_params_billions};
 use wisp_config::paths::model_stem;
@@ -527,13 +527,37 @@ pub struct ManagedServer {
     child: Child,
     /// Where it runs, known to the rest of wisp while this lives.
     registration: Option<Registration>,
-    /// Lets the next wisp stop it if this one is killed.
+    /// Stops it when this wisp crashes.
+    guard: Option<Guard>,
+    /// Lets the next wisp stop it if the guard is killed too.
     _note: Option<Note>,
     /// OS process ID.
     pub pid: Option<u32>,
 }
 
 impl ManagedServer {
+    /// Start `cmd` as a server that ends with this wisp, even when wisp crashes.
+    ///
+    /// # Errors
+    /// Returns the error of starting the program.
+    pub fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<Self> {
+        // Its own group, so stopping it also stops what it started (`exec` launchers).
+        let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
+        let pid = child.id();
+        Ok(Self {
+            child,
+            registration: None,
+            guard: pid.and_then(Guard::new),
+            _note: pid.and_then(note),
+            pid,
+        })
+    }
+
+    /// How the process ended, if it did.
+    pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
     /// Track an already spawned process (tests of the daemon's server lifecycle).
     #[doc(hidden)]
     #[must_use]
@@ -542,6 +566,7 @@ impl ManagedServer {
         Self {
             child,
             registration: None,
+            guard: None,
             _note: None,
             pid,
         }
@@ -554,6 +579,9 @@ impl ManagedServer {
 
     /// Kill the process and wait for it to exit.
     pub async fn stop(mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.stop_server().await;
+        }
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
@@ -959,24 +987,15 @@ async fn spawn_until_healthy(
     cmd.args(&spec.args)
         .stdin(Stdio::null())
         .stdout(stdout)
-        .stderr(stderr)
-        .kill_on_drop(true);
+        .stderr(stderr);
     if let Some(ref cwd) = backend.exec.cwd {
         cmd.current_dir(cwd);
     }
     if !backend.exec.env.is_empty() {
         cmd.envs(&backend.exec.env);
     }
-    let child = cmd
-        .spawn()
+    let mut server = ManagedServer::spawn(cmd)
         .map_err(|e| InferenceError::Backend(format!("cannot start `{}`: {e}", spec.program)))?;
-    let pid = child.id();
-    let mut server = ManagedServer {
-        child,
-        registration: None,
-        _note: pid.and_then(note),
-        pid,
-    };
 
     let on_gpu = spec.plan.uses_gpu();
     let deadline = Instant::now() + ready_timeout(backend, on_gpu);
@@ -987,7 +1006,7 @@ async fn spawn_until_healthy(
         since: Instant::now(),
     };
     while Instant::now() < deadline {
-        if let Ok(Some(status)) = server.child.try_wait() {
+        if let Some(status) = server.exit_status() {
             return Err(InferenceError::Backend(format!(
                 "`{}` exited early with {status}{}",
                 shown_program(spec),

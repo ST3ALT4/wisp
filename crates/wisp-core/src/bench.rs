@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::config::{LlamaServerConfig, SpeculativeConfig, WispConfig};
 use crate::error::CoreError;
 use crate::inference::llamacpp::{
-    DevicePlan, GpuOffload, ServerPlacement, build_llama_server_argv, cpu_mask_hex,
+    DevicePlan, GpuOffload, ManagedServer, ServerPlacement, build_llama_server_argv, cpu_mask_hex,
     draft_trial_device, plan_devices, refresh_devices, resolve_placement,
 };
 use crate::inference::local_http::LocalHttpClient;
@@ -563,13 +563,12 @@ async fn run_spec_trial(
     let mut cfg = llama.clone();
     cfg.host = sock.display().to_string();
     let (program, args) = build_llama_server_argv(&cfg, placement)?;
-    let mut child = tokio::process::Command::new(&program)
-        .args(&args)
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+        .stderr(std::process::Stdio::null());
+    let mut server = ManagedServer::spawn(cmd)
         .map_err(|e| CoreError::Inference(format!("failed spawning {program}: {e}")))?;
 
     let result = async {
@@ -579,7 +578,7 @@ async fn run_spec_trial(
         )?;
         let deadline = Instant::now() + Duration::from_secs(180);
         loop {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Some(status) = server.exit_status() {
                 return Err(CoreError::Inference(format!(
                     "llama-server exited early ({status})"
                 )));
@@ -616,8 +615,7 @@ async fn run_spec_trial(
     }
     .await;
 
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    server.stop().await;
     let _ = std::fs::remove_file(&sock);
     result
 }

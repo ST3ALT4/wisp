@@ -52,7 +52,7 @@ Old names are errors that say what to write instead (only `filetype` is just mis
 - A model that repeats the same tool call with the same result is told after 3 times and stopped after 8 (`agent.stop_repeats`).
 - A command that times out returns what it had printed.
 - The agent could write files inside `.git`, such as a hook that git later runs outside the sandbox. You are now asked about every such edit, whatever is approved by default.
-- After a crash of the daemon, its model servers kept their memory and nothing stopped them. The next daemon stops them; servers you started yourself are left alone.
+- After a crash of wisp, its model servers kept their memory and nothing stopped them. They now stop at once, with everything they started, even after `kill -9`. This covers `llama-server` and servers from `exec`. Servers you started yourself, `wisp server start` included, are left alone.
 - A split model (`name-00001-of-00003.gguf`) counts with all its files when wisp decides where it fits.
 - The memory a model's context takes counts when wisp decides where the model fits. A long context used to be planned onto a GPU that could not hold it.
 - A model stuck in a loop no longer writes the same text until its context is full: wisp stops it and says so. `agent.stop_repeats = false` turns that off.

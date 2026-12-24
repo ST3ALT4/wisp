@@ -1,9 +1,10 @@
 //! Model servers that outlived the wisp process that started them.
 //!
 //! wisp stops its servers when it exits. A wisp that crashed or was killed cannot, and its
-//! servers would keep their memory with nobody left to stop them. So each started server is
-//! noted in a small file, and the next wisp stops those whose wisp is gone. Servers wisp did not
-//! start, `wisp server start` included, are never noted and never touched.
+//! servers would keep their memory with nobody left to stop them. So each started server gets a
+//! [`Guard`], a small process that stops it as soon as wisp is gone. Should the guard be killed
+//! too, a note in a small file lets the next wisp stop the server. Servers wisp does not run
+//! itself, `wisp server start` included, have neither and are never touched.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,59 @@ impl Process {
 
 fn boot_id() -> String {
     fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default()
+}
+
+/// Waits until wisp closes the pipe, which the kernel does however wisp ends, then kills the
+/// server's process group. `$1` is the server's pid, `$2` its start time: field 22 of its `stat`
+/// tells whether the pid now belongs to someone else. The group outlives a server that left
+/// workers behind, and no new process gets its number while it does.
+const GUARD_SCRIPT: &str = r#"
+trap '' HUP INT TERM
+while read -r _; do :; done
+if read -r stat < "/proc/$1/stat"; then
+  set -- "$1" "$2" ${stat##*) }
+  [ "${22}" = "$2" ] || exit 0
+fi
+kill -9 "-$1"
+"#;
+
+/// Stops a server, and what it started, when wisp exits or crashes, or when this is dropped.
+#[derive(Debug)]
+pub(crate) struct Guard(tokio::process::Child);
+
+impl Guard {
+    /// Guard the server `pid`, which must lead its own process group.
+    pub(crate) fn new(pid: u32) -> Option<Self> {
+        let started = Process::running(pid).map_or(0, |p| p.started);
+        let guard = tokio::process::Command::new("sh")
+            .args(["-c", GUARD_SCRIPT, "wisp-guard"])
+            .args([pid.to_string(), started.to_string()])
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // What kills wisp's group (Ctrl-C, a closed terminal) must not reach the guard.
+            .process_group(0)
+            .spawn();
+        match guard {
+            Ok(child) => Some(Self(child)),
+            Err(e) => {
+                tracing::warn!("a crash of wisp would leave its model server running: {e}");
+                None
+            }
+        }
+    }
+
+    /// Stop the server now and wait until that is done.
+    pub(crate) async fn stop_server(mut self) {
+        // `wait` closes the pipe first.
+        if tokio::time::timeout(EXIT_TIMEOUT, self.0.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the guard of a model server did not finish");
+        }
+    }
 }
 
 /// The note about one running server; removed when dropped.
@@ -137,9 +191,11 @@ fn read(text: &str) -> Option<(Process, Process, String)> {
 }
 
 fn kill(server: &Process) -> bool {
-    // The shell's own `kill`: small systems may not have the program.
+    // The shell's own `kill`: small systems may not have the program. The group holds what the
+    // server started.
     let sent = Command::new("sh")
-        .args(["-c", &format!("kill -9 {}", server.pid)])
+        .args(["-c", "kill -9 \"-$1\" || kill -9 \"$1\"", "sh"])
+        .arg(server.pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -186,6 +242,123 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
         mine.kill()?;
         mine.wait()?;
+        Ok(())
+    }
+
+    /// A server that leads its own group and starts a worker; returns it with the worker's pid.
+    fn server_with_worker() -> Result<(Child, u32), Box<dyn std::error::Error>> {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        let mut server = Command::new("sh")
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let mut line = String::new();
+        let out = server.stdout.take().ok_or("stdout")?;
+        std::io::BufReader::new(out).read_line(&mut line)?;
+        Ok((server, line.trim().parse()?))
+    }
+
+    async fn gone(pid: u32) -> bool {
+        for _ in 0..200 {
+            if Process::running(pid).is_none() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_guard_stops_the_server_and_its_workers_when_the_pipe_closes() -> TestResult {
+        let (mut server, worker) = server_with_worker()?;
+        let guard = Guard::new(server.id()).ok_or("guard")?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            Process::running(server.id()).is_some(),
+            "guarded, not killed"
+        );
+        // The kernel closes the pipe the same way when wisp crashes.
+        drop(guard);
+        assert!(gone(server.id()).await && gone(worker).await);
+        server.wait()?;
+
+        // The server is gone, its worker is not.
+        let (mut server, worker) = server_with_worker()?;
+        let guard = Guard::new(server.id()).ok_or("guard")?;
+        server.kill()?;
+        server.wait()?;
+        assert!(Process::running(worker).is_some());
+        guard.stop_server().await;
+        assert!(gone(worker).await);
+        Ok(())
+    }
+
+    /// Not a test by itself: the wisp that `a_killed_wisp_takes_its_server_along` kills.
+    #[tokio::test]
+    async fn stand_in_wisp() -> TestResult {
+        let Some(report) = std::env::var_os("WISP_TEST_STAND_IN") else {
+            return Ok(());
+        };
+        let (server, worker) = server_with_worker()?;
+        let _guard = Guard::new(server.id()).ok_or("guard")?;
+        let partial = Path::new(&report).with_extension("partial");
+        fs::write(&partial, format!("{} {worker}", server.id()))?;
+        fs::rename(&partial, &report)?;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_killed_wisp_takes_its_server_along() -> TestResult {
+        let dir = tempfile::TempDir::new()?;
+        let report = dir.path().join("pids");
+        let mut wisp = Command::new(std::env::current_exe()?)
+            .args(["--exact", "leftovers::tests::stand_in_wisp"])
+            .env("WISP_TEST_STAND_IN", &report)
+            .stdout(Stdio::null())
+            .spawn()?;
+        for _ in 0..500 {
+            if report.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pids = fs::read_to_string(&report)?;
+        let (server, worker) = pids.split_once(' ').ok_or("pids")?;
+        let (server, worker) = (server.parse()?, worker.parse()?);
+        assert!(Process::running(server).is_some() && Process::running(worker).is_some());
+
+        // SIGKILL: wisp gets no chance to clean up.
+        wisp.kill()?;
+        wisp.wait()?;
+        assert!(gone(server).await, "the server outlived wisp");
+        assert!(gone(worker).await, "its worker outlived wisp");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_guard_leaves_a_process_that_got_the_same_pid_alone() -> TestResult {
+        let (mut other, _) = server_with_worker()?;
+        let mut guard = Guard::new(other.id()).ok_or("guard")?;
+        // The same, with a start time that is not this process's.
+        guard.0.kill().await?;
+        guard.0 = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                GUARD_SCRIPT,
+                "wisp-guard",
+                &other.id().to_string(),
+                "1",
+            ])
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        guard.stop_server().await;
+        assert!(Process::running(other.id()).is_some());
+        Guard::new(other.id()).ok_or("guard")?.stop_server().await;
+        other.wait()?;
         Ok(())
     }
 
