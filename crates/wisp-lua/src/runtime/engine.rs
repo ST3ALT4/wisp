@@ -205,9 +205,7 @@ fn run_job(lua: &Lua, handle: &Function, req: &Value) -> Result<Value, String> {
 /// Capability an SDK call needs (`None` = always allowed).
 pub(super) fn required_capability_for_sdk(method: &str, params: &Value) -> Option<Capability> {
     match method {
-        "infer" | "erase_slot" | "child_run" | "child_release" | "models_unload" => {
-            Some(Capability::Infer)
-        }
+        "infer" | "erase_slot" | "child_release" | "models_unload" => Some(Capability::Infer),
         "ide_snapshot" | "ide_propose_diff" | "ide_approve" | "ide_reload" => {
             Some(Capability::IdeRpc)
         }
@@ -241,6 +239,6 @@ mod tests {
             required_capability_for_sdk("tool", &serde_json::json!({"name": "write_file"})),
             Some(Capability::FsWrite)
         );
-        assert_eq!(required_capability_for_sdk("ram_mib", &none), None);
+        assert_eq!(required_capability_for_sdk("sys_info", &none), None);
     }
 }

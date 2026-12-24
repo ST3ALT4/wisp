@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort, WorksAs};
+use wisp_proto::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WorksAs};
 
 use super::paths::default_llama_unix_socket;
 use super::{
@@ -630,11 +630,11 @@ pub struct ModeSpec {
     pub nice_level: Option<i8>,
     /// Tokio daemon worker thread count (`1..=4`).
     pub daemon_worker_threads: Option<usize>,
-    /// Build-vs-inference concurrency gate for this mode.
-    pub concurrency_gate: Option<ConcurrencyGate>,
+    /// Parallel jobs for build tools (`None` = from the host; 1 while it is overloaded).
+    pub build_jobs: Option<usize>,
 }
 
-/// A custom role (`roles.<name>` or `wisp.register_role`), resolved to its model's endpoint.
+/// A custom role (`roles.<name>`), resolved to its model's endpoint.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RoleConfig {
     /// `models` key this role runs (`None` = main's model).
@@ -954,23 +954,24 @@ impl SamplingProfilesConfig {
     }
 }
 
-/// Active IDE adapter configuration (configured via Lua `wisp.setup({ ide = ... })`).
+/// Editor connection settings (configured via Lua `wisp.setup({ ide = ... })`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdeConfig {
-    /// Adapter selection (`auto`, `socket`, `none`).
-    pub adapter: String,
+    /// Connect to an editor when there is one.
+    pub enabled: bool,
     /// Optional generic IDE RPC socket path.
     pub socket: Option<String>,
     /// Maximum diagnostics captured per snapshot.
     pub max_diagnostics: usize,
-    /// Prompt the connected IDE interactively before edits/commands when `!auto_approve`.
+    /// Ask in the connected editor (not the terminal) before running a command when
+    /// `!auto_approve`. Edits are always shown there.
     pub interactive_approval: bool,
 }
 
 impl Default for IdeConfig {
     fn default() -> Self {
         Self {
-            adapter: "auto".to_string(),
+            enabled: true,
             socket: None,
             max_diagnostics: 15,
             interactive_approval: true,

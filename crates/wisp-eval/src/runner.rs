@@ -164,7 +164,7 @@ fn wisp_command(wisp: &Path, home: &Path) -> Command {
     cmd.env("WISP_SOCKET", home.join("wisp.sock"))
         .env("WISP_SESSIONS_DIR", home.join("sessions"))
         .env("WISP_LUA_INIT", home.join("config/init.lua"))
-        .env("WISP_IDE_ADAPTER", "none")
+        .env("WISP_IDE_ENABLED", "false")
         .env_remove("WISP_IDE_SOCKET")
         .stdin(Stdio::null())
         .kill_on_drop(true);

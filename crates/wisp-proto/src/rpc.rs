@@ -9,7 +9,7 @@ use crate::policy::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WorksAs};
 /// Live status of a role's managed model server inside `wispd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildStatus {
-    /// Logical child identifier (`role:<name>`, or a `wisp.child.run` `child_id`).
+    /// Logical child identifier (`role:<name>`, or a `wisp.infer` `child_id`).
     pub child_id: String,
     /// Role handled by this child worker.
     pub role: String,

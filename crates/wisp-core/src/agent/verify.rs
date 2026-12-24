@@ -135,7 +135,6 @@ where
             "step": input.step,
             "repair_attempt": input.repair_attempt,
             "has_lsp_diagnostics": input.has_lsp_diagnostics,
-            "filetype": input.language_id,
             "language_id": input.language_id,
             "role": assignment.role,
             "roles": roles.names(),

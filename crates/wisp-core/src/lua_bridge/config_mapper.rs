@@ -2,17 +2,14 @@
 
 use std::path::Path;
 
-use std::collections::BTreeMap;
 use wisp_lua::runtime::{LoadedLuaState, default_worker_capabilities};
 
 use wisp_lua::{
     Capability, CapabilitySet, LuaAgentOverrides, LuaConfigOverrides, LuaMachine, LuaModeSpec,
-    LuaRoleSpec, LuaRuntimeConfig,
+    LuaRuntimeConfig,
 };
 
-use crate::config::parsers::{
-    apply_profile_or_mode, parse_concurrency_gate_strict, parse_ide_adapter,
-};
+use crate::config::parsers::apply_profile_or_mode;
 use crate::config::{
     ContinueWith, MIN_FREE_RAM_MIB, ModeSpec, SandboxMode, WispConfig, default_lua_init_path,
     default_trust_path,
@@ -68,7 +65,7 @@ pub fn build_lua_runtime_config(
     }
 }
 
-/// Apply full loaded Lua state (`setup` config + `register_role` + `register_mode`) onto [`WispConfig`].
+/// Apply full loaded Lua state (`setup` config + `register_mode`) onto [`WispConfig`].
 ///
 /// All-or-nothing: on error `cfg` is left unchanged.
 ///
@@ -81,7 +78,7 @@ pub fn apply_lua_state(cfg: &mut WispConfig, state: &LoadedLuaState) -> Result<(
         next.modes
             .insert(name.to_ascii_lowercase(), mode_from_spec(name, spec)?);
     }
-    apply_overrides(&mut next, &state.config, &state.roles)?;
+    apply_overrides(&mut next, &state.config)?;
     next.validate_mode()?;
     let lua_tools: Vec<&str> = state.tools.iter().map(|t| t.name.as_str()).collect();
     check_tool_names("tools.enabled", next.tools.enabled.as_deref(), &lua_tools)?;
@@ -120,18 +117,7 @@ fn mode_from_spec(name: &str, spec: &LuaModeSpec) -> Result<ModeSpec, CoreError>
             1,
             4,
         )?,
-        concurrency_gate: spec
-            .concurrency_gate
-            .as_deref()
-            .map(|raw| {
-                parse_concurrency_gate_strict(raw).ok_or_else(|| {
-                    cfg_err(format!(
-                        "{}: unknown `{raw}` (use \"mutual_exclusion\", \"throttled_concurrent\" or \"parallel_budgeted\")",
-                        field("concurrency_gate")
-                    ))
-                })
-            })
-            .transpose()?,
+        build_jobs: at_least(&field("build_jobs"), spec.build_jobs, 1)?,
     })
 }
 
@@ -175,17 +161,12 @@ fn check_names(cfg: &WispConfig) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn apply_overrides(
-    cfg: &mut WispConfig,
-    over: &LuaConfigOverrides,
-    registered_roles: &BTreeMap<String, LuaRoleSpec>,
-) -> Result<(), CoreError> {
-    let (desugared, registered) = desugar(over, registered_roles)?;
-    let over = &desugared;
+fn apply_overrides(cfg: &mut WispConfig, over: &LuaConfigOverrides) -> Result<(), CoreError> {
+    let over = &desugar(over)?;
     if let Some(ref machine) = over.machine {
         apply_machine(cfg, machine)?;
     }
-    resolve_roles(cfg, over, &registered)?;
+    resolve_roles(cfg, over)?;
     if let Some(ref a) = over.agent {
         apply_agent_overrides(cfg, a)?;
     }
@@ -436,9 +417,8 @@ fn apply_ide_overrides(
     cfg: &mut WispConfig,
     ide: &wisp_lua::LuaIdeOverrides,
 ) -> Result<(), CoreError> {
-    if let Some(ref adapter) = ide.adapter {
-        cfg.ide.adapter =
-            parse_ide_adapter(adapter).map_err(|e| cfg_err(format!("ide.adapter: {e}")))?;
+    if let Some(enabled) = ide.enabled {
+        cfg.ide.enabled = enabled;
     }
     if let Some(ref sock) = ide.socket {
         cfg.ide.socket = Some(sock.clone());
@@ -501,6 +481,8 @@ fn apply_prompt_overrides(cfg: &mut WispConfig, pr: &wisp_lua::LuaPromptOverride
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use wisp_lua::runtime::LoadedLuaState;
     use wisp_lua::{LuaAgentOverrides, LuaConfigOverrides, LuaModeSpec, LuaPromptOverrides};
@@ -549,7 +531,7 @@ mod tests {
                 LuaModeSpec {
                     description: Some("Dedicated workstation".to_string()),
                     max_ram_pct: Some(88),
-                    concurrency_gate: Some("mutual_exclusion".to_string()),
+                    build_jobs: Some(1),
                     ..Default::default()
                 },
             )]),
@@ -701,10 +683,6 @@ mod tests {
                 "tools.disabled: no tool `run_comand`",
             ),
             (
-                serde_json::json!({ "ide": { "adapter": "nvim" } }),
-                "ide.adapter: unknown `nvim`",
-            ),
-            (
                 serde_json::json!({ "lua": { "capabilities": ["read"] } }),
                 "lua.capabilities: unknown `read`",
             ),
@@ -732,7 +710,7 @@ mod tests {
             modes: BTreeMap::from([(
                 "x".to_string(),
                 LuaModeSpec {
-                    concurrency_gate: Some("allow".to_string()),
+                    build_jobs: Some(0),
                     ..Default::default()
                 },
             )]),
@@ -740,10 +718,10 @@ mod tests {
         };
         let err = apply_lua_state(&mut WispConfig::baseline(), &state)
             .err()
-            .ok_or("accepted a bad gate")?;
+            .ok_or("accepted 0 build jobs")?;
         assert!(
             err.to_string()
-                .contains("concurrency_gate: unknown `allow`")
+                .contains("build_jobs = 0: must be at least 1")
         );
         Ok(())
     }

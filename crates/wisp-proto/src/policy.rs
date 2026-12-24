@@ -71,28 +71,6 @@ impl fmt::Display for BackendKind {
     }
 }
 
-/// Scheduling policy governing heavy tool/build jobs relative to active inference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConcurrencyGate {
-    /// Pause heavy builds/checks while inference is running.
-    MutualExclusion,
-    /// Allow light/throttled verification builds concurrently with capped job count.
-    ThrottledConcurrent,
-    /// Run bounded parallel builds alongside inference on high-core/high-RAM hosts.
-    ParallelBudgeted,
-}
-
-impl fmt::Display for ConcurrencyGate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MutualExclusion => f.write_str("mutual_exclusion"),
-            Self::ThrottledConcurrent => f.write_str("throttled_concurrent"),
-            Self::ParallelBudgeted => f.write_str("parallel_budgeted"),
-        }
-    }
-}
-
 /// Reasoning effort level requested for a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -59,7 +59,7 @@ wisp.register_mode("gaming", function(sys)
 end)
 ```
 
-Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max_threads`, `max_ctx`, `min_ctx`, `prefill_e_cores`, `nice_level`, `daemon_worker_threads`, `concurrency_gate` (`"mutual_exclusion"`, `"throttled_concurrent"`, `"parallel_budgeted"`). See `plugin/profiles.lua` for the three default modes.
+Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max_threads`, `max_ctx`, `min_ctx`, `prefill_e_cores`, `nice_level`, `daemon_worker_threads`, `build_jobs` (parallel jobs for build tools; default: from cores and free RAM). See `plugin/profiles.lua` for the three default modes.
 
 ---
 
@@ -69,7 +69,7 @@ Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max
 
 | Hook | Receives | Return to change behaviour |
 | :--- | :--- | :--- |
-| `on_route` | `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, filetype, … }` before each turn | `{ role, model, reasoning_effort, sampling, after, keep_warm_secs }` |
+| `on_route` | `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, language_id, … }` before each turn | `{ role, model, reasoning_effort, sampling, after, keep_warm_secs }` |
 | `on_approval` | `{ kind = "edit"\|"shell", summary, detail }` before you are asked | `{ action = "allow" }`, `{ action = "deny", reason }`, or `nil` to ask |
 | `on_tool_call` | `{ id, name, arguments }` before each tool call | `{ action = "deny", reason }`, `{ action = "modify", arguments }`, or `nil` to go on to the approval |
 | `on_response` | `{ text, tool_calls, native_tool_calls, role, step }` after each model turn | `{ tool_calls = {...} }` and/or `{ text = "..." }` |
@@ -162,9 +162,21 @@ A role on main's server shares main's single KV slot and would evict its cached 
 
 ## Custom roles, tools and harnesses
 
-- **`wisp.register_role(name, spec)`**: same as `roles.<name>` in `wisp.setup`: a model or a table. `main` and `assistant` are reserved.
+- **Roles**: `roles.<name>` in `wisp.setup`, a model or a table. Every `setup` call adds to the earlier ones, so a plugin can add a role too.
 - **`wisp.register_tool(name, { description, parameters, capability, execute = function(args, ctx) ... end })`**: `parameters` is a JSON Schema; `execute` returns `{ output = "..." }`.
-- **`wisp.register_harness(name, { run = fn })`**: replaces the whole agent loop for `wisp run --harness <name>`. It drives the Host SDK: `wisp.infer`, `wisp.tool(name, args)` (built-in tools, with the same confinement, approvals and undo journal), `wisp.child.*`, `wisp.models.*`, `wisp.verify.run`, `wisp.http.get`, `wisp.config.get`, `wisp.context.*`, `wisp.sys.*`, `wisp.ide.*`, `wisp.notify`. A harness also replaces verify, compaction, routing and the assistant, so prefer a hook when you only need to change one step.
+- **`wisp.register_harness(name, { run = fn })`**: replaces the whole agent loop for `wisp run --harness <name>`. It drives the Host SDK: `wisp.infer`, `wisp.tool(name, args)` (built-in tools, with the same confinement, approvals and undo journal), `wisp.child.release` / `status`, `wisp.models.*`, `wisp.verify.run`, `wisp.http.get`, `wisp.config.get`, `wisp.context.*`, `wisp.sys.*`, `wisp.ide.*`, `wisp.notify`. A harness also replaces verify, compaction, routing and the assistant, so prefer a hook when you only need to change one step.
+
+`wisp.infer` asks any role's model and starts its server when needed:
+
+```lua
+local r = wisp.infer({
+  role = "review",
+  prompt = "Review this diff:\n" .. diff,   -- or messages = { { role = "user", content = ... } }
+  sampling = { max_tokens = 400 },
+  after = "keep_warm", keep_warm_secs = 120, -- default: what the role says
+})
+wisp.notify(r.text)
+```
 
 ---
 

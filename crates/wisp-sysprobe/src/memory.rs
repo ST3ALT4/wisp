@@ -249,12 +249,6 @@ fn parse_meminfo_kib(line: &str, prefix: &str) -> Option<u64> {
     rest.split_whitespace().next()?.parse::<u64>().ok()
 }
 
-/// Probe live available physical RAM (MiB) rapidly from `/proc/meminfo` on Linux.
-#[must_use]
-pub fn fast_available_ram_mib() -> u64 {
-    probe_memory_snapshot().available_mib
-}
-
 pub(super) fn fast_load_avg_1m() -> f32 {
     #[cfg(target_os = "linux")]
     {

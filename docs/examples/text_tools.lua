@@ -1,7 +1,7 @@
 -- docs/examples/text_tools.lua
 --
 -- Tool calling for models that can't do it natively (no `tools` support in their chat
--- template, or `capabilities = { supports_tools = false }` on the backend). The model is told
+-- template, or `supports_tools = false` on the model). The model is told
 -- to write calls as text:
 --
 --   <tool_call>{"name": "read_file", "arguments": {"path": "src/lib.rs"}}</tool_call>

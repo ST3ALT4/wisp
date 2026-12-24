@@ -1,9 +1,9 @@
 //! Lowers the three-layer Lua config (`backends` → `models` → `roles`) onto [`WispConfig`].
 //!
 //! Every `models` entry is resolved into a [`BackendConfig`] endpoint. `roles.main` becomes
-//! `cfg.backend` and `roles.assistant` becomes `cfg.assistant`. Any other `roles` key (or
-//! `wisp.register_role`) is a custom role that keeps its own model's endpoint, so Lua can route
-//! a turn to any model on any backend.
+//! `cfg.backend` and `roles.assistant` becomes `cfg.assistant`. Any other `roles` key
+//! is a custom role that keeps its own model's endpoint, so Lua can route a turn to any model on
+//! any backend.
 
 use std::collections::BTreeMap;
 
@@ -25,7 +25,7 @@ use crate::config::{
 use crate::error::CoreError;
 use crate::lua_bridge::limits::{at_least, in_range};
 
-/// Built-in role names that `wisp.register_role` cannot redefine.
+/// Built-in role names; every other one is a custom role.
 const RESERVED_ROLES: &[&str] = &["main", "assistant"];
 
 /// Fields `roles.main` takes next to `model`.
@@ -37,29 +37,24 @@ struct ResolvedModel {
     preload: bool,
 }
 
-/// Resolve `backends` / `models` / `roles` (plus `wisp.register_role` roles) onto `cfg`.
+/// Resolve `backends` / `models` / `roles` onto `cfg`.
 ///
 /// A config without any of the three sections keeps the baseline single `llama_cpp` endpoint.
 ///
 /// # Errors
 /// Returns [`CoreError::Config`] naming the offending key for bad references or shapes.
-pub fn resolve_roles(
-    cfg: &mut WispConfig,
-    over: &LuaConfigOverrides,
-    registered: &BTreeMap<String, LuaRoleSpec>,
-) -> Result<(), CoreError> {
-    if over.models.is_empty() && over.roles.is_empty() {
+pub fn resolve_roles(cfg: &mut WispConfig, over: &LuaConfigOverrides) -> Result<(), CoreError> {
+    let names_a_model = |(name, raw): (&String, &Value)| {
+        RESERVED_ROLES.contains(&name.as_str()) || !raw.is_object() || raw.get("model").is_some()
+    };
+    if over.models.is_empty() && !over.roles.iter().any(names_a_model) {
         // No models declared: keep the baseline endpoint; custom roles run on it.
         cfg.roles.custom.clear();
-        for (name, spec) in registered {
-            if RESERVED_ROLES.contains(&name.as_str()) || spec.model.is_some() {
-                return Err(cfg_err(format!(
-                    "wisp.register_role(\"{name}\"): define `models` and `roles.main` first"
-                )));
-            }
+        for (name, raw) in &over.roles {
+            let spec: LuaRoleSpec = role_table(name, raw)?;
             cfg.roles
                 .custom
-                .insert(name.clone(), custom_role(name, spec, None, None)?);
+                .insert(name.clone(), custom_role(name, &spec, None, None)?);
         }
         return Ok(());
     }
@@ -138,7 +133,6 @@ pub fn resolve_roles(
         assistant: assistant_key,
     };
 
-    // Custom roles: setup `roles.<name>` tables plus `wisp.register_role`.
     let mut custom: BTreeMap<String, LuaRoleSpec> = BTreeMap::new();
     for (name, raw) in &over.roles {
         if RESERVED_ROLES.contains(&name.as_str()) {
@@ -152,14 +146,6 @@ pub fn resolve_roles(
             other => role_table(name, other)?,
         };
         custom.insert(name.clone(), spec);
-    }
-    for (name, spec) in registered {
-        if RESERVED_ROLES.contains(&name.as_str()) {
-            return Err(cfg_err(format!(
-                "wisp.register_role(\"{name}\"): `{name}` is a built-in role; set roles.{name} in wisp.setup"
-            )));
-        }
-        custom.insert(name.clone(), spec.clone());
     }
     cfg.roles.custom.clear();
     for (name, spec) in &custom {
@@ -312,9 +298,6 @@ fn backend_from_spec(name: &str, spec: &LuaBackendSpec) -> Result<BackendConfig,
         dst.paths.health = non_empty(paths.health.as_deref());
     }
     if let Some(ref caps) = spec.capabilities {
-        if let Some(st) = caps.supports_tools {
-            dst.capabilities.supports_tools = st;
-        }
         dst.capabilities.send_llama_fields = caps.send_llama_fields;
         dst.capabilities.send_reasoning_effort = caps.send_reasoning_effort;
     }
@@ -732,13 +715,13 @@ mod tests {
 
     fn resolve(v: Value) -> Result<WispConfig, Box<dyn std::error::Error>> {
         let mut cfg = WispConfig::baseline();
-        resolve_roles(&mut cfg, &overrides(v)?, &BTreeMap::new())?;
+        resolve_roles(&mut cfg, &overrides(v)?)?;
         Ok(cfg)
     }
 
     fn resolve_err(v: Value) -> Result<String, Box<dyn std::error::Error>> {
         let mut cfg = WispConfig::baseline();
-        match resolve_roles(&mut cfg, &overrides(v)?, &BTreeMap::new()) {
+        match resolve_roles(&mut cfg, &overrides(v)?) {
             Ok(()) => Err("expected an error".into()),
             Err(e) => Ok(e.to_string()),
         }
@@ -856,14 +839,10 @@ mod tests {
     }
 
     #[test]
-    fn editor_hints_know_the_options_of_main_infer_and_child_run() {
+    fn editor_hints_know_the_options_of_main_and_infer() {
         for (class, fields) in [
             ("WispMainRole", MAIN_ROLE_FIELDS),
             ("WispInferOpts", crate::lua_bridge::sdk::INFER_OPTIONS),
-            (
-                "WispChildRunOpts",
-                crate::lua_bridge::sdk::CHILD_RUN_OPTIONS,
-            ),
         ] {
             let meta = wisp_lua::WISP_META_LUA;
             let start = meta.split(&format!("---@class {class}\n")).nth(1);
@@ -1047,7 +1026,7 @@ mod tests {
             },
             "roles": { "main": "coder", "reviewer": { "model": "big", "system_prompt": "review" } }
         });
-        let cfg = resolve(v.clone())?;
+        let cfg = resolve(v)?;
         let reviewer = cfg.roles.custom.get("reviewer").ok_or("no reviewer")?;
         assert_eq!(reviewer.model.as_deref(), Some("qwen-32b"));
         let ep = reviewer
@@ -1057,12 +1036,11 @@ mod tests {
         assert_eq!(ep.kind, BackendKind::OpenAi);
         assert_eq!(ep.effective_url(), "http://100.64.0.12:8000/v1");
 
-        let mut cfg = WispConfig::baseline();
-        let registered = BTreeMap::from([("assistant".to_string(), LuaRoleSpec::default())]);
-        let err = resolve_roles(&mut cfg, &overrides(v)?, &registered)
-            .err()
-            .ok_or("expected error")?;
-        assert!(err.to_string().contains("built-in role"));
+        // Without any models, a role that names none runs on the built-in endpoint.
+        let cfg = resolve(json!({ "roles": { "reviewer": { "system_prompt": "review" } } }))?;
+        let reviewer = cfg.roles.custom.get("reviewer").ok_or("no reviewer")?;
+        assert_eq!(reviewer.system_prompt.as_deref(), Some("review"));
+        assert!(reviewer.backend.is_none());
         Ok(())
     }
 

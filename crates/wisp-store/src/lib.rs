@@ -417,11 +417,11 @@ fn format_event_plain(ev: &AgentEvent) -> String {
             role, model, cwd, ..
         } => format!("role={role} model={model} cwd={cwd}"),
         AgentEvent::ProfileComputed { profile, .. } => format!(
-            "threads={} side_threads={} ctx={} gate={}",
+            "threads={} side_threads={} ctx={} build_jobs={}",
             profile.inference_threads,
             profile.side_threads,
             profile.max_num_ctx,
-            profile.concurrency_gate
+            profile.max_build_jobs
         ),
         AgentEvent::Delegated {
             role,

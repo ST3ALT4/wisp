@@ -1,8 +1,6 @@
 //! Hardware- and model-adaptive execution governor computing [`AdaptiveProfile`].
 
-use wisp_proto::{
-    AdaptiveProfile, BackendKind, ConcurrencyGate, HostCapabilities, ModelClass, ModelProfile,
-};
+use wisp_proto::{AdaptiveProfile, BackendKind, HostCapabilities, ModelClass, ModelProfile};
 
 use wisp_config::{ModeSpec, WispConfig};
 
@@ -71,10 +69,9 @@ pub fn compute_adaptive_profile(
         ));
     }
 
-    let (concurrency_gate, max_build_jobs) =
-        compute_concurrency_gate(host, mode_spec.concurrency_gate);
+    let max_build_jobs = compute_build_jobs(host, mode_spec.build_jobs);
     notes.push(format!(
-        "concurrency_gate={concurrency_gate}, max_build_jobs={max_build_jobs} (avail_ram={} MiB, reserve={} MiB, load_1m={:.2})",
+        "max_build_jobs={max_build_jobs} (avail_ram={} MiB, reserve={} MiB, load_1m={:.2})",
         host.available_ram_mib, reserve_mib, host.load_avg_1m
     ));
 
@@ -121,7 +118,6 @@ pub fn compute_adaptive_profile(
         max_build_jobs,
         max_num_ctx,
         max_tools_exposed,
-        concurrency_gate,
         selected_model: selected.map(|m| m.name.clone()),
         notes,
     }
@@ -159,36 +155,21 @@ fn compute_inference_threads(preferred_cores: usize, reserve_cores: usize) -> us
         .clamp(1, 16)
 }
 
-fn compute_concurrency_gate(
-    host: &HostCapabilities,
-    mode_gate: Option<ConcurrencyGate>,
-) -> (ConcurrencyGate, usize) {
-    let overloaded = host.load_avg_1m > (host.physical_cores.max(1) as f32) * 0.85;
-    if overloaded {
-        let jobs = (host.physical_cores / 2).clamp(1, 2);
-        return (ConcurrencyGate::MutualExclusion, jobs);
+/// Jobs for build tools: 1 on an overloaded host, else the mode's `build_jobs`, else what the
+/// host's cores and free RAM allow.
+fn compute_build_jobs(host: &HostCapabilities, mode_jobs: Option<usize>) -> usize {
+    let cores = host.physical_cores;
+    if host.load_avg_1m > (cores.max(1) as f32) * 0.85 {
+        return 1;
     }
-
-    if let Some(gate) = mode_gate {
-        let jobs = match gate {
-            ConcurrencyGate::MutualExclusion => (host.physical_cores / 2).clamp(1, 2),
-            ConcurrencyGate::ThrottledConcurrent => (host.physical_cores / 3).clamp(2, 4),
-            ConcurrencyGate::ParallelBudgeted => (host.physical_cores / 2).clamp(4, 12),
-        };
-        return (gate, jobs);
-    }
-
-    // A mode without `concurrency_gate`: decide from the host alone.
-    if host.available_ram_mib <= 8192 || host.physical_cores <= 4 {
-        let jobs = (host.physical_cores / 2).clamp(1, 2);
-        (ConcurrencyGate::MutualExclusion, jobs)
-    } else if host.available_ram_mib <= 20480 || host.physical_cores < 16 {
-        let jobs = (host.physical_cores / 3).clamp(2, 4);
-        (ConcurrencyGate::ThrottledConcurrent, jobs)
+    let from_host = if host.available_ram_mib <= 8192 || cores <= 4 {
+        1
+    } else if host.available_ram_mib <= 20480 || cores < 16 {
+        (cores / 3).clamp(2, 4)
     } else {
-        let jobs = (host.physical_cores / 2).clamp(4, 12);
-        (ConcurrencyGate::ParallelBudgeted, jobs)
-    }
+        (cores / 2).clamp(4, 12)
+    };
+    mode_jobs.unwrap_or(from_host).max(1)
 }
 
 /// Tools offered to a model of this size.

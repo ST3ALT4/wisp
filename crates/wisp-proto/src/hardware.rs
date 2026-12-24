@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::policy::{BackendKind, ConcurrencyGate, ModelClass};
+use crate::policy::{BackendKind, ModelClass};
 
 /// Live OS memory and page-cache pressure snapshot from `/proc/meminfo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -97,14 +97,12 @@ pub struct AdaptiveProfile {
     /// Thread count for `placement = "side"` model servers.
     #[serde(default)]
     pub side_threads: usize,
-    /// Maximum parallel jobs allowed for background build/check commands.
+    /// Parallel jobs given to build tools in commands and checks (`CARGO_BUILD_JOBS`, `make -j`).
     pub max_build_jobs: usize,
     /// Maximum active `num_ctx` requested from the backend.
     pub max_num_ctx: u32,
     /// Maximum number of tool schemas exposed in a single step.
     pub max_tools_exposed: usize,
-    /// Build-vs-inference concurrency gate.
-    pub concurrency_gate: ConcurrencyGate,
     /// Model the governor sized the profile for (smallest that fits, or the configured one).
     pub selected_model: Option<String>,
     /// Human-readable rationale lines surfaced by `wisp doctor`.

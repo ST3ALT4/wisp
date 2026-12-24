@@ -19,7 +19,7 @@ use self::paths::{collect_script_mtimes, resolve_script_paths, trusted_source};
 use self::state::{compute_hook_mask, parse_loaded_state};
 use crate::{
     Capability, CapabilitySet, HarnessDescriptor, HookEvent, LuaConfigOverrides, LuaModeSpec,
-    LuaRoleSpec, LuaRuntimeConfig, LuaRuntimeError, LuaSysInfo, LuaToolDescriptor, TrustRegistry,
+    LuaRuntimeConfig, LuaRuntimeError, LuaSysInfo, LuaToolDescriptor, TrustRegistry,
 };
 
 /// Snapshot of registered Lua extensions returned after loading scripts.
@@ -35,8 +35,6 @@ pub struct LoadedLuaState {
     pub tools: Vec<LuaToolDescriptor>,
     /// Registered custom Lua harnesses.
     pub harnesses: Vec<HarnessDescriptor>,
-    /// Custom roles registered with `wisp.register_role`.
-    pub roles: BTreeMap<String, LuaRoleSpec>,
     /// Custom or overridden machine mode specs (`setup.modes` + `wisp.register_mode`).
     pub modes: BTreeMap<String, LuaModeSpec>,
     /// Settings that have no effect, such as a switch for a plugin that does not exist.
@@ -46,7 +44,7 @@ pub struct LoadedLuaState {
 /// Host SDK callbacks exposed to Lua tools and custom harnesses (`wisp.infer`, `wisp.tool`, etc.).
 #[async_trait]
 pub trait HostSdkHandler: Send + Sync {
-    /// Handle one SDK RPC (`infer`, `tool`, `ide_snapshot`, `ide_propose_diff`, `truncate`, `estimate_tokens`, `ram_mib`, `cpus`, `erase_slot`, `emit`).
+    /// Handle one SDK RPC (`infer`, `tool`, `ide_snapshot`, `ide_propose_diff`, `truncate`, `estimate_tokens`, `sys_info`, `cpus`, `erase_slot`, `emit`).
     async fn handle_sdk_call(&self, method: &str, params: Value) -> Result<Value, LuaRuntimeError>;
 }
 
@@ -408,7 +406,6 @@ mod tests {
                         "tool_calls": []
                     }))
                 }
-                "ram_mib" => Ok(serde_json::json!(9800)),
                 "sys_info" => Ok(serde_json::json!({
                     "physical_cores": 8,
                     "preferred_cores": 8,
@@ -438,7 +435,7 @@ wisp.register_mode("gaming", function(sys)
     keep_free_ram_mib = math.floor(sys.total_ram_mib / 4),
     max_ram_pct = 50,
     nice_level = 15,
-    concurrency_gate = "mutual_exclusion",
+    build_jobs = 1,
   }
 end)
 
@@ -470,7 +467,7 @@ wisp.register_tool("echo_tool", { description = "Echoes input",
 wisp.register_harness("mini_custom", {
   description = "Test custom harness",
   run = function(ctx)
-    local ram = wisp.sys.ram_mib()
+    local ram = wisp.sys.info().available_ram_mib
     local res = wisp.infer({
       messages = { { role = "user", content = ctx.prompt } }
     })
@@ -528,7 +525,7 @@ wisp.register_harness("mini_custom", {
         assert_eq!(gaming.keep_free_ram_mib, Some(4096));
         assert_eq!(gaming.max_ram_pct, Some(55));
         assert_eq!(gaming.nice_level, Some(15));
-        assert_eq!(gaming.concurrency_gate.as_deref(), Some("mutual_exclusion"));
+        assert_eq!(gaming.build_jobs, Some(1));
 
         let (_, changed) = worker.reload_if_changed_with_sys(None).await?;
         assert!(!changed);
@@ -707,7 +704,7 @@ wisp.register_tool("probe", { description = "reports which escape routes are rea
         let init_lua = dir.path().join("init.lua");
         fs::write(
             &init_lua,
-            r#"wisp.on("on_route", function() return { model = wisp.sys.ram_mib() } end)"#,
+            r#"wisp.on("on_route", function() return { model = wisp.sys.info() } end)"#,
         )?;
         let worker = std::sync::Arc::new(LuaWorker::new(LuaRuntimeConfig {
             user_init_path: Some(init_lua),
@@ -1173,7 +1170,6 @@ local shared = { model = "small", max_tokens = 5 }
 wisp.setup({ machine = "max", roles = { main = "small", a = shared, b = shared }, tools = { sandbox = "required" } })
 wisp.setup({ machine = { max_ctx = 9000 }, roles = { main = { max_tokens = 9 }, a = "big" }, tools = { sandbox = { network = true } } })
 wisp.setup({ roles = { main = "big" } })
-wisp.register_role("fast", "tiny")
 "#;
         let (_, state) = worker_with(&dir, script).await?.ok_or("no worker")?;
         let cfg = serde_json::to_value(&state.config)?;
@@ -1189,8 +1185,6 @@ wisp.register_role("fast", "tiny")
         );
         assert_eq!(cfg["tools"]["sandbox"]["mode"], "required");
         assert_eq!(cfg["tools"]["sandbox"]["network"], true);
-        let fast = state.roles.get("fast").and_then(|r| r.model.as_deref());
-        assert_eq!(fast, Some("tiny"));
         Ok(())
     }
 
@@ -1200,6 +1194,12 @@ wisp.register_role("fast", "tiny")
         for (script, want) in [
             ("wisp.setup('max')", "expects a table"),
             ("wisp.setup()", "expects a table"),
+            (
+                "wisp.register_role('x', 'y')",
+                "wisp.register_role was removed; use wisp.setup",
+            ),
+            ("wisp.child.run({})", "use wisp.infer"),
+            ("wisp.sys.ram_mib()", "available_ram_mib"),
             ("wisp.setup({ modes = { x = 5 } })", "machine mode \"x\""),
             ("wisp.setup({ roles = { main = 5 } })", "roles.main must be"),
             (
@@ -1363,7 +1363,7 @@ end)
         fs::write(
             &init,
             r#"
-wisp.register_tool("slow", { execute = function() wisp.sys.ram_mib() return "slow" end })
+wisp.register_tool("slow", { execute = function() wisp.sys.info() return "slow" end })
 wisp.register_tool("quick", { execute = function() return "quick" end })
 "#,
         )?;

@@ -15,7 +15,7 @@ mod shell;
 use std::path::{Path, PathBuf};
 
 use wisp_ide::IdeBridge;
-use wisp_proto::{AdaptiveProfile, ConcurrencyGate};
+use wisp_proto::AdaptiveProfile;
 
 pub use git_guard::take_sandbox_notices;
 pub use sandbox::{sandbox_available, sandbox_warning};
@@ -102,7 +102,6 @@ pub fn build_tool_executor(
         cwd,
         harness_cpus.to_vec(),
         profile.max_build_jobs,
-        profile.concurrency_gate,
         auto_approve,
         nice_level,
         ToolPolicy {
@@ -127,7 +126,6 @@ pub struct ToolExecutor {
     cwd: PathBuf,
     harness_cpus: Vec<usize>,
     max_build_jobs: usize,
-    concurrency_gate: ConcurrencyGate,
     auto_approve: bool,
     nice_level: Option<i8>,
     enabled_tools: Option<Vec<String>>,
@@ -217,17 +215,9 @@ impl ToolExecutor {
         cwd: impl Into<PathBuf>,
         harness_cpus: Vec<usize>,
         max_build_jobs: usize,
-        concurrency_gate: ConcurrencyGate,
         auto_approve: bool,
     ) -> Self {
-        Self::with_nice(
-            cwd,
-            harness_cpus,
-            max_build_jobs,
-            concurrency_gate,
-            auto_approve,
-            Some(10),
-        )
+        Self::with_nice(cwd, harness_cpus, max_build_jobs, auto_approve, Some(10))
     }
 
     /// Construct a new tool executor with explicit `nice` priority for background spawns.
@@ -236,7 +226,6 @@ impl ToolExecutor {
         cwd: impl Into<PathBuf>,
         harness_cpus: Vec<usize>,
         max_build_jobs: usize,
-        concurrency_gate: ConcurrencyGate,
         auto_approve: bool,
         nice_level: Option<i8>,
     ) -> Self {
@@ -244,7 +233,6 @@ impl ToolExecutor {
             cwd,
             harness_cpus,
             max_build_jobs,
-            concurrency_gate,
             auto_approve,
             nice_level,
             ToolPolicy::default(),
@@ -257,7 +245,6 @@ impl ToolExecutor {
         cwd: impl Into<PathBuf>,
         harness_cpus: Vec<usize>,
         max_build_jobs: usize,
-        concurrency_gate: ConcurrencyGate,
         auto_approve: bool,
         nice_level: Option<i8>,
         policy: ToolPolicy,
@@ -266,7 +253,6 @@ impl ToolExecutor {
             cwd: cwd.into(),
             harness_cpus,
             max_build_jobs: max_build_jobs.max(1),
-            concurrency_gate,
             auto_approve,
             nice_level,
             enabled_tools: policy.enabled_tools,
@@ -478,13 +464,7 @@ mod tests {
         for name in ["c.rs", "a.rs", "b.rs"] {
             fs::write(dir.path().join(name), "x\n")?;
         }
-        let exec = ToolExecutor::new(
-            dir.path(),
-            Vec::new(),
-            1,
-            ConcurrencyGate::MutualExclusion,
-            true,
-        );
+        let exec = ToolExecutor::new(dir.path(), Vec::new(), 1, true);
 
         let grep = exec
             .execute(&call("grep_search", r#"{"pattern":"--verbose"}"#), None)
@@ -504,7 +484,7 @@ mod tests {
     }
 
     fn plain_executor(dir: &Path) -> ToolExecutor {
-        ToolExecutor::new(dir, Vec::new(), 1, ConcurrencyGate::MutualExclusion, true)
+        ToolExecutor::new(dir, Vec::new(), 1, true)
     }
 
     #[tokio::test]
@@ -611,13 +591,7 @@ mod tests {
         fs::create_dir(dir.path().join("src"))?;
         let wide = format!("needle {}\n", "x".repeat(1000));
         fs::write(dir.path().join("src/lib.rs"), &wide)?;
-        let exec = ToolExecutor::new(
-            dir.path(),
-            Vec::new(),
-            1,
-            ConcurrencyGate::MutualExclusion,
-            true,
-        );
+        let exec = ToolExecutor::new(dir.path(), Vec::new(), 1, true);
         let grep = exec
             .execute(&call("grep_search", r#"{"pattern":"needle"}"#), None)
             .await;
@@ -636,7 +610,6 @@ mod tests {
             dir,
             Vec::new(),
             1,
-            ConcurrencyGate::MutualExclusion,
             auto_approve,
             None,
             ToolPolicy {
@@ -711,7 +684,7 @@ mod tests {
         let ws = outer.path().join("ws");
         fs::create_dir_all(ws.join("src"))?;
         fs::write(outer.path().join("secret.txt"), "s")?;
-        let exec = ToolExecutor::new(&ws, Vec::new(), 1, ConcurrencyGate::MutualExclusion, true);
+        let exec = ToolExecutor::new(&ws, Vec::new(), 1, true);
 
         assert!(exec.resolve_workspace_path("src/lib.rs").is_ok());
         assert!(exec.resolve_workspace_path("new/dir/file.rs").is_ok());
@@ -732,7 +705,6 @@ mod tests {
             &ws,
             Vec::new(),
             1,
-            ConcurrencyGate::MutualExclusion,
             true,
             None,
             ToolPolicy {
@@ -751,13 +723,7 @@ mod tests {
         let file = dir.path().join("demo.rs");
         fs::write(&file, "fn greet() {\n    println!(\"old\");\n}\n")?;
 
-        let exec = ToolExecutor::new(
-            dir.path(),
-            Vec::new(),
-            2,
-            ConcurrencyGate::ThrottledConcurrent,
-            true,
-        );
+        let exec = ToolExecutor::new(dir.path(), Vec::new(), 2, true);
 
         let read_res = exec
             .execute(
@@ -816,7 +782,6 @@ mod tests {
             dir.path(),
             Vec::new(),
             1,
-            ConcurrencyGate::ThrottledConcurrent,
             true,
             None,
             ToolPolicy {
@@ -861,13 +826,7 @@ mod tests {
         fs::write(dir.path().join("a.txt"), "x\n")?;
         std::os::unix::fs::symlink(".", dir.path().join("loop"))?;
         std::os::unix::fs::symlink(outside.path(), dir.path().join("out"))?;
-        let exec = ToolExecutor::new(
-            dir.path(),
-            Vec::new(),
-            1,
-            ConcurrencyGate::MutualExclusion,
-            true,
-        );
+        let exec = ToolExecutor::new(dir.path(), Vec::new(), 1, true);
         let found = exec.execute(&call("find_files", "{}"), None).await;
         assert_eq!(found.output, "a.txt");
         let none = exec

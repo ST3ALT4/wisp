@@ -9,7 +9,6 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::timeout;
 use wisp_config::ShellPolicy;
 use wisp_ide::IdeBridge;
-use wisp_proto::ConcurrencyGate;
 
 use super::{ToolExecutionOutcome, ToolExecutor};
 use crate::ToolError;
@@ -181,12 +180,6 @@ impl ToolExecutor {
             }
         }
 
-        let jobs = match self.concurrency_gate {
-            ConcurrencyGate::MutualExclusion => 1,
-            ConcurrencyGate::ThrottledConcurrent | ConcurrencyGate::ParallelBudgeted => {
-                self.max_build_jobs
-            }
-        };
         let secs = args
             .timeout_secs
             .unwrap_or(self.command_timeout_secs)
@@ -196,7 +189,7 @@ impl ToolExecutor {
             &args.command,
             &self.harness_cpus,
             self.nice_level,
-            jobs,
+            self.max_build_jobs,
             secs,
             &self.shell,
         )

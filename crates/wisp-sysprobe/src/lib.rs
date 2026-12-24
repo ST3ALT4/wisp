@@ -13,9 +13,9 @@ pub use governor::{
     context_ceiling, context_steps, model_ram_budget_mib,
 };
 pub use memory::{
-    PressureLatch, PressureLevel, PressurePolicy, classify_pressure, fast_available_ram_mib,
-    parse_memlock_soft_bytes, parse_proc_meminfo_snapshot, parse_psi_some_avg10,
-    probe_memlock_soft_bytes, probe_memory_psi, probe_memory_snapshot,
+    PressureLatch, PressureLevel, PressurePolicy, classify_pressure, parse_memlock_soft_bytes,
+    parse_proc_meminfo_snapshot, parse_psi_some_avg10, probe_memlock_soft_bytes, probe_memory_psi,
+    probe_memory_snapshot,
 };
 pub use topology::{
     build_pinned_command, build_pinned_command_with_nice, can_pin, current_cpu_affinity_matches,
@@ -112,7 +112,7 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
 
 #[cfg(test)]
 mod tests {
-    use wisp_proto::{BackendKind, ConcurrencyGate, ModelClass, ModelProfile};
+    use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
     use super::topology::{
         CpuTopologySample, estimate_preferred_cores_from_samples, partition_cpu_samples,
@@ -155,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn constrained_laptop_selects_safe_single_model_and_mutual_exclusion() {
+    fn constrained_laptop_selects_safe_single_model_and_one_build_job() {
         let h = host(4, 4, 4096, 0.5);
         let models = vec![
             sample_model("tiny:1.5b", 1.5, 986),
@@ -165,13 +165,13 @@ mod tests {
         let profile = compute_adaptive_profile(&h, &models, &cfg, None);
 
         assert_eq!(profile.selected_model.as_deref(), Some("tiny:1.5b"));
-        assert_eq!(profile.concurrency_gate, ConcurrencyGate::MutualExclusion);
+        assert_eq!(profile.max_build_jobs, 1);
         assert_eq!(profile.max_num_ctx, 4096);
         assert_eq!(profile.max_tools_exposed, 4);
     }
 
     #[test]
-    fn workstation_picks_largest_fitting_model_and_parallel_budget_in_max_mode() {
+    fn workstation_picks_largest_fitting_model_and_many_build_jobs_in_max_mode() {
         let h = host(32, 32, 48000, 1.0);
         let models = vec![
             sample_model("small:3b", 3.0, 2200),
@@ -193,14 +193,19 @@ mod tests {
                 prefill_e_cores: Some(true),
                 nice_level: Some(0),
                 daemon_worker_threads: Some(2),
-                concurrency_gate: Some(ConcurrencyGate::ParallelBudgeted),
                 ..Default::default()
             },
         );
         let profile = compute_adaptive_profile(&h, &models, &cfg, None);
 
         assert_eq!(profile.selected_model.as_deref(), Some("coder:14b"));
-        assert_eq!(profile.concurrency_gate, ConcurrencyGate::ParallelBudgeted);
+        assert_eq!(profile.max_build_jobs, 12);
+        cfg.modes.entry("max".to_string()).or_default().build_jobs = Some(3);
+        let limited = compute_adaptive_profile(&h, &models, &cfg, None);
+        assert_eq!(limited.max_build_jobs, 3, "the mode wins over the host");
+        let busy = host(32, 32, 48000, 31.0);
+        let busy = compute_adaptive_profile(&busy, &models, &cfg, None);
+        assert_eq!(busy.max_build_jobs, 1, "an overloaded host gets one job");
         assert_eq!(profile.max_num_ctx, 32768, "not less for a smaller model");
         assert_eq!(profile.max_tools_exposed, 8);
 
@@ -458,7 +463,7 @@ mod tests {
                 prefill_e_cores: None,
                 nice_level: Some(15),
                 daemon_worker_threads: Some(1),
-                concurrency_gate: Some(ConcurrencyGate::MutualExclusion),
+                build_jobs: Some(1),
             },
         );
         assert_eq!(cfg.active_mode_name(), "gaming");

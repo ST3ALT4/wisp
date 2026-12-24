@@ -1,6 +1,6 @@
 //! On-demand role servers and their lifelines.
 //!
-//! When a turn (or `wisp.child.run`) lands on a role whose model wisp manages but is not running,
+//! When a turn (or `wisp.infer`) lands on a role whose model wisp manages but is not running,
 //! the server is started here. Afterwards the role's [`ChildLifelinePolicy`] (unload,
 //! keep warm, or keep) decides whether it stays warm; KV slots, Ollama weights, and the
 //! process are freed on release or under memory pressure.
@@ -46,7 +46,7 @@ pub struct ChildAcquireRequest<'a> {
     /// Run or session that holds the lease; [`ChildLifecycleManager::end_session`] frees it if the
     /// run ends without finishing the turn (error, interrupt).
     pub owner: &'a str,
-    /// Logical child identifier (`role:<name>`, or a `wisp.child.run` `child_id`).
+    /// Logical child identifier (`role:<name>`, or a `wisp.infer` `child_id`).
     pub child_id: &'a str,
     /// Role name.
     pub role: &'a str,

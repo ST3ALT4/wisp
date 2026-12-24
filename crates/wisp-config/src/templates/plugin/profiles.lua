@@ -23,47 +23,32 @@ wisp.register_mode("daily_driver", function(sys)
   local reserve_ram = total_ram > 0
     and clamp(math.floor(total_ram / 12), 1536, 4096)
     or 2048
-  local gate = (avail_ram <= 8192 or phys_cores <= 4)
-    and "mutual_exclusion"
-    or "throttled_concurrent"
+  local build_jobs = (avail_ram <= 8192 or phys_cores <= 4) and 1
+    or clamp(math.floor(phys_cores / 3), 2, 4)
 
   return {
-    description = "Balanced workstation/laptop default: reserves 1 physical core (+SMT) on >=6-core hosts for OS/editor/LSP, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, uses 1 daemon worker, and throttles concurrent builds.",
+    description = "Balanced workstation/laptop default: reserves 1 physical core (+SMT) on >=6-core hosts for OS/editor/LSP, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, uses 1 daemon worker, and limits build jobs.",
     reserve_cores = preferred >= 6 and 1 or 0,
     keep_free_ram_mib = reserve_ram,
     max_ram_pct = 65,
     max_threads = preferred >= 10 and math.max(1, preferred - 2) or 16,
     nice_level = 10,
     daemon_worker_threads = 1,
-    concurrency_gate = gate,
+    build_jobs = build_jobs,
   }
 end)
 
-wisp.register_mode("max", function(sys)
-  local avail_ram = sys.available_ram_mib or 0
-  local phys_cores = sys.physical_cores or 1
-  local gate
-  if avail_ram <= 8192 or phys_cores <= 4 then
-    gate = "mutual_exclusion"
-  elseif avail_ram <= 20480 or phys_cores < 16 then
-    gate = "throttled_concurrent"
-  else
-    gate = "parallel_budgeted"
-  end
-
-  return {
-    description = "Dedicated inference host: allocates all preferred physical cores (0 OS reserved), keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, runs tools at normal priority (nice 0), and uses 2 daemon workers.",
-    reserve_cores = 0,
-    keep_free_ram_mib = 1024,
-    max_ram_pct = 80,
-    max_threads = 16,
-    -- Prefill (prompt processing) also uses efficiency cores on hybrid CPUs.
-    prefill_e_cores = true,
-    nice_level = 0,
-    daemon_worker_threads = 2,
-    concurrency_gate = gate,
-  }
-end)
+wisp.register_mode("max", {
+  description = "Dedicated inference host: allocates all preferred physical cores (0 OS reserved), keeps a minimal 1024 MiB RAM reserve, allows up to 80% available RAM for models, runs tools at normal priority (nice 0), and uses 2 daemon workers.",
+  reserve_cores = 0,
+  keep_free_ram_mib = 1024,
+  max_ram_pct = 80,
+  max_threads = 16,
+  -- Prefill (prompt processing) also uses efficiency cores on hybrid CPUs.
+  prefill_e_cores = true,
+  nice_level = 0,
+  daemon_worker_threads = 2,
+})
 
 wisp.register_mode("eco", function(sys)
   local preferred = (sys.preferred_cores and sys.preferred_cores > 0)
@@ -76,7 +61,7 @@ wisp.register_mode("eco", function(sys)
     or 3072
 
   return {
-    description = "Battery & cool-and-quiet mode: reserves up to 2 physical cores (>=6c) or 1 core (>=4c), keeps >=2048-6144 MiB RAM free, caps model RAM at 55% and context at 4096 tokens, runs tools at nice 10, and forces mutual exclusion between builds and inference.",
+    description = "Battery & cool-and-quiet mode: reserves up to 2 physical cores (>=6c) or 1 core (>=4c), keeps >=2048-6144 MiB RAM free, caps model RAM at 55% and context at 4096 tokens, runs tools at nice 10, and builds with one job.",
     reserve_cores = reserve_cores,
     keep_free_ram_mib = reserve_ram,
     max_ram_pct = 55,
@@ -84,6 +69,6 @@ wisp.register_mode("eco", function(sys)
     max_ctx = 4096,
     nice_level = 10,
     daemon_worker_threads = 1,
-    concurrency_gate = "mutual_exclusion",
+    build_jobs = 1,
   }
 end)

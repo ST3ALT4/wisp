@@ -14,7 +14,6 @@ local state = {
   hooks = {},
   tools = {},
   harnesses = {},
-  roles = {},
   modes = {},
   -- Notices about hook answers already given since the last load.
   warned = {},
@@ -219,12 +218,6 @@ wisp = {
       run = spec.run,
     }
   end,
-  register_role = function(name, spec)
-    if type(name) ~= "string" or (type(spec) ~= "table" and type(spec) ~= "string") then
-      error("wisp.register_role(name, spec) requires a name and a model or a table", 2)
-    end
-    state.roles[name] = deep_copy(expand(name, spec, "model"))
-  end,
   register_mode = function(name, spec_or_fn)
     if type(name) ~= "string" then
       error("wisp.register_mode(name, spec_or_fn) requires string name", 2)
@@ -238,9 +231,6 @@ wisp = {
     return host_rpc("tool", { name = name, arguments = args or {} })
   end,
   child = {
-    run = function(opts)
-      return host_rpc("child_run", opts or {})
-    end,
     release = function(child_id)
       return host_rpc("child_release", { child_id = child_id })
     end,
@@ -294,9 +284,6 @@ wisp = {
       end
       return host_rpc("sys_info", {})
     end,
-    ram_mib = function()
-      return host_rpc("ram_mib", {})
-    end,
     cpus = function()
       return host_rpc("cpus", {})
     end,
@@ -313,6 +300,19 @@ wisp = {
     return host_rpc("notify", { text = tostring(text or "") })
   end,
 }
+
+-- Functions that are gone say what to use, instead of "attempt to call a nil value".
+local function gone(where, names)
+  return {
+    __index = function(_, k)
+      local use = names[k]
+      if use then error(where .. "." .. k .. " was removed; use " .. use, 2) end
+    end,
+  }
+end
+setmetatable(wisp, gone("wisp", { register_role = "wisp.setup({ roles = { <name> = ... } })" }))
+setmetatable(wisp.child, gone("wisp.child", { run = "wisp.infer" }))
+setmetatable(wisp.sys, gone("wisp.sys", { ram_mib = "wisp.sys.info().available_ram_mib" }))
 
 -- Sandbox for user scripts: config, hooks, tools and harnesses run in this environment, not
 -- in the runtime's globals. There is no `io`, `debug`, `package`, `ffi`, `dofile`,
@@ -553,7 +553,6 @@ local function list_metadata(plugins)
     registered_hooks = registered_hooks,
     tools = tools,
     harnesses = harnesses,
-    roles = state.roles,
     modes = state.modes,
     warnings = plugin_warnings(plugins),
   }
@@ -567,7 +566,6 @@ local function handle_request(req)
     state.hooks = {}
     state.tools = {}
     state.harnesses = {}
-    state.roles = {}
     state.modes = {}
     state.warned = {}
     state.sys_info = req.sys_info or {}

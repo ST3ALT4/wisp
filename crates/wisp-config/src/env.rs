@@ -4,7 +4,7 @@ use std::env;
 use std::path::PathBuf;
 
 use super::WispConfig;
-use super::parsers::{apply_profile_or_mode, parse_cpu_list, parse_ide_adapter};
+use super::parsers::{apply_profile_or_mode, parse_cpu_list};
 use super::types::MIN_FREE_RAM_MIB;
 
 impl WispConfig {
@@ -88,11 +88,19 @@ impl WispConfig {
                     .collect(),
             );
         }
-        if let Some(raw) = get("WISP_IDE_ADAPTER") {
-            match parse_ide_adapter(&raw) {
-                Ok(adapter) => self.ide.adapter = adapter,
-                Err(e) => errors.push(format!("WISP_IDE_ADAPTER: {e}")),
+        if let Some(raw) = get("WISP_IDE_ENABLED") {
+            match raw.to_ascii_lowercase().as_str() {
+                "true" | "1" => self.ide.enabled = true,
+                "false" | "0" => self.ide.enabled = false,
+                _ => errors.push(format!(
+                    "WISP_IDE_ENABLED = `{raw}`: must be `true` or `false`"
+                )),
             }
+        }
+        if get("WISP_IDE_ADAPTER").is_some() {
+            errors.push(
+                "WISP_IDE_ADAPTER is now called WISP_IDE_ENABLED (`true` or `false`)".to_string(),
+            );
         }
         if let Some(v) = get("WISP_IDE_SOCKET") {
             self.ide.socket = Some(v);
@@ -113,7 +121,7 @@ mod tests {
                 "WISP_OS_CORES" => "abc",
                 "WISP_MIN_AVAIL_RAM_MIB" => "1",
                 "WISP_HARNESS_CPUS" => "x",
-                "WISP_IDE_ADAPTER" => "nvim",
+                "WISP_IDE_ENABLED" => "nvim",
                 "WISP_MAX_SWAP_MIB" => "512",
                 _ => return None,
             };

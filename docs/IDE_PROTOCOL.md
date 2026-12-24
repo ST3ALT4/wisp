@@ -14,7 +14,7 @@ An editor takes part in wisp runs by listening on a Unix socket that `wisp` conn
    ```
    Entries whose `pid` is gone or whose socket is missing are skipped. The editor whose `cwd` is the deepest ancestor of the run's cwd wins; ties go to the newest file. So a plain `wisp run` in any tmux pane under the project attaches to the editor open on it.
 
-Editors should write the lockfile when the socket is ready, rewrite it on directory change, and delete it on exit. `ide.adapter = "none"` disables all of this.
+Editors should write the lockfile when the socket is ready, rewrite it on directory change, and delete it on exit. `ide.enabled = false` disables all of this.
 
 ## Wire Transport
 

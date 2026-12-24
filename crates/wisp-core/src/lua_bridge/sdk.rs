@@ -9,10 +9,7 @@ use tokio::sync::{Mutex, mpsc};
 use wisp_ide::DynIdeBridge;
 use wisp_lua::LuaRuntimeError;
 use wisp_lua::runtime::HostSdkHandler;
-use wisp_proto::{
-    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, DiffHunk, HostCapabilities, ReasoningEffort,
-    SamplingParams,
-};
+use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, DiffHunk, HostCapabilities};
 
 use crate::child_manager::{ChildAcquireRequest, ChildFinishOutcome, ChildLifecycleManager};
 use crate::config::WispConfig;
@@ -28,7 +25,7 @@ use crate::inference::{
     pre_serialize_tools,
 };
 use crate::routing::{MAIN_ROLE, ResolvedRole, RoleRegistry};
-use crate::sysprobe::{collect_lua_sys_info, fast_available_ram_mib};
+use crate::sysprobe::collect_lua_sys_info;
 use crate::tools::{ToolExecutor, run_bounded_shell, tool_schemas_filtered};
 
 /// Host SDK bridge servicing `wisp.infer`, `wisp.tool`, `wisp.ide`, `wisp.child`, and system primitives from Lua.
@@ -64,7 +61,6 @@ struct RoleLease {
     provider: Arc<dyn InferenceProvider>,
     model: String,
     threads: usize,
-    id_slot: i32,
     gate: Option<Gate>,
     child: Option<(String, ChildLifelinePolicy, bool)>,
 }
@@ -79,7 +75,6 @@ impl HostSdkHandler for CoreSdkBridge {
             "ide_propose_diff" => self.sdk_ide_propose_diff(params).await,
             "ide_approve" => self.sdk_ide_approve(params).await,
             "ide_reload" => self.sdk_ide_reload(params).await,
-            "child_run" => self.sdk_child_run(params).await,
             "child_release" => self.sdk_child_release(params).await,
             "child_status" => Ok(
                 serde_json::to_value(self.child_manager.list_children().await)
@@ -92,7 +87,6 @@ impl HostSdkHandler for CoreSdkBridge {
             "config_get" => Ok(self.sdk_config_get()),
             "truncate" => Ok(self.sdk_truncate(params)),
             "estimate_tokens" => self.sdk_estimate_tokens(&params),
-            "ram_mib" => Ok(serde_json::json!(fast_available_ram_mib())),
             "sys_info" => Ok(serde_json::to_value(collect_lua_sys_info()).unwrap_or(Value::Null)),
             "cpus" => Ok(serde_json::json!({ "harness_cpus": self.harness_cpus })),
             "erase_slot" => {
@@ -146,7 +140,7 @@ impl CoreSdkBridge {
     }
 
     /// Resolve `name` to a provider, starting its on-demand server when needed. A child lease is
-    /// taken for on-demand roles, or always when `child_id` is given (`wisp.child.run`).
+    /// taken for on-demand roles, and for others when `child_id` or `lifeline` asks for one.
     async fn lease_role(
         &self,
         name: &str,
@@ -156,12 +150,11 @@ impl CoreSdkBridge {
     ) -> Result<RoleLease, LuaRuntimeError> {
         let role = self.role(name)?;
         let id_slot = slot.unwrap_or(role.id_slot);
-        if role.on_demand.is_none() && child_id.is_none() {
+        if role.on_demand.is_none() && child_id.is_none() && lifeline.is_none() {
             return Ok(RoleLease {
                 provider: Arc::clone(&role.provider),
                 model: role.model.clone(),
                 threads: role.threads,
-                id_slot,
                 gate: role.gate.clone(),
                 child: None,
             });
@@ -208,7 +201,6 @@ impl CoreSdkBridge {
             provider: acq.provider,
             model: acq.model,
             threads: role.threads,
-            id_slot,
             gate: role.gate.clone(),
             child: Some((acq.child_id, lifeline, role.keep_on_error)),
         })
@@ -246,13 +238,16 @@ impl CoreSdkBridge {
     }
 
     async fn sdk_infer(&self, params: Value) -> Result<Value, LuaRuntimeError> {
-        check_options("wisp.infer", &params, INFER_OPTIONS)?;
+        check_infer_options(&params)?;
         let role_name = params
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or(MAIN_ROLE);
         let role = self.role(role_name)?;
-        let messages = parse_lua_messages(params.get("messages"))?;
+        let messages = infer_messages(&params, role)?;
+        let lifeline = after_from_lua(&params)
+            .map_err(|e| LuaRuntimeError::Runtime(format!("wisp.infer: {e}")))?;
+        let child_id = params.get("child_id").and_then(Value::as_str);
         let reasoning_effort = params
             .get("reasoning_effort")
             .and_then(Value::as_str)
@@ -263,13 +258,6 @@ impl CoreSdkBridge {
 
         // Same sampling as a routed turn on this role and effort, then the call's overrides.
         let mut sampling = self.roles.assign(role, reasoning_effort, 0).sampling;
-        if let Some(mt) = params
-            .get("max_tokens")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-        {
-            sampling.max_tokens = Some(mt);
-        }
         if let Some(samp) = params.get("sampling") {
             serde_json::from_value::<wisp_lua::LuaSamplingOverrides>(samp.clone())
                 .map_err(|e| LuaRuntimeError::Runtime(format!("invalid wisp.infer sampling: {e}")))?
@@ -312,7 +300,9 @@ impl CoreSdkBridge {
         } else {
             stop
         };
-        let lease = self.lease_role(role_name, None, None, id_slot).await?;
+        let lease = self
+            .lease_role(role_name, child_id, lifeline, id_slot)
+            .await?;
         let model = params
             .get("model")
             .and_then(Value::as_str)
@@ -472,7 +462,6 @@ impl CoreSdkBridge {
             "cwd": snap.cwd,
             "active_file": snap.active_file,
             "language_id": snap.language_id,
-            "filetype": snap.language_id,
             "cursor_line": snap.cursor_line,
             "diagnostics": snap.diagnostics,
             "diagnostics_text": diag_text,
@@ -550,88 +539,6 @@ impl CoreSdkBridge {
             .await
             .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
         Ok(serde_json::json!({ "ok": true }))
-    }
-
-    async fn sdk_child_run(&self, params: Value) -> Result<Value, LuaRuntimeError> {
-        check_options("wisp.child.run", &params, CHILD_RUN_OPTIONS)?;
-        let role_name = params
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or(MAIN_ROLE)
-            .to_string();
-        let role = self.role(&role_name)?;
-        let child_id = params
-            .get("child_id")
-            .and_then(Value::as_str)
-            .map_or_else(|| format!("role:{role_name}"), ToString::to_string);
-        let lifeline = after_from_lua(&params)
-            .map_err(|e| LuaRuntimeError::Runtime(format!("wisp.child.run: {e}")))?;
-        let slot = params
-            .get("id_slot")
-            .and_then(Value::as_i64)
-            .and_then(|n| i32::try_from(n).ok());
-
-        let messages = if params.get("messages").is_some() {
-            parse_lua_messages(params.get("messages"))?
-        } else {
-            let mut list = Vec::new();
-            if let Some(sys) = params
-                .get("system_prompt")
-                .and_then(Value::as_str)
-                .or(role.system_prompt.as_deref())
-            {
-                list.push(ChatMessage::system(sys));
-            }
-            let prompt = params.get("prompt").and_then(Value::as_str).unwrap_or("");
-            list.push(ChatMessage::user(prompt));
-            list
-        };
-        let reasoning_effort = role.reasoning_effort.or(Some(ReasoningEffort::Off));
-        let temperature = role.temperature.unwrap_or(0.3);
-        let max_tokens = params
-            .get("max_tokens")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .or(role.max_tokens);
-
-        let lease = self
-            .lease_role(&role_name, Some(&child_id), lifeline, slot)
-            .await?;
-        let model = params
-            .get("model")
-            .and_then(Value::as_str)
-            .map_or_else(|| lease.model.clone(), ToString::to_string);
-        let req = ChatRequest {
-            model,
-            messages: Arc::from(messages),
-            num_ctx: self.profile.max_num_ctx,
-            num_thread: lease.threads,
-            keep_alive: None,
-            id_slot: Some(lease.id_slot),
-            cache_prompt: true,
-            reasoning_effort,
-            preserve_thinking: false,
-            sampling: SamplingParams {
-                temperature,
-                max_tokens,
-                ..SamplingParams::default()
-            },
-            tools: Arc::new(Vec::new()),
-            tools_raw_json: None,
-            tool_choice: None,
-            response_format: params.get("response_format").cloned(),
-            grammar: params
-                .get("grammar")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            stop: self.config.prompt.stop.clone(),
-            chat_template_kwargs: self.config.prompt.chat_template_kwargs.clone(),
-        };
-        let res = self
-            .execute_stream_with_gate(Arc::clone(&lease.provider), lease.gate.clone(), req)
-            .await;
-        self.finish_lease(lease.child, res.is_err()).await;
-        res
     }
 
     async fn sdk_child_release(&self, params: Value) -> Result<Value, LuaRuntimeError> {
@@ -725,7 +632,7 @@ impl CoreSdkBridge {
             "inference_threads": self.profile.inference_threads,
             "roles": self.roles.names(),
             "verify_command": self.config.verify.command,
-            "ide_adapter": self.config.ide.adapter,
+            "ide_enabled": self.config.ide.enabled,
         })
     }
 
@@ -759,6 +666,8 @@ impl CoreSdkBridge {
 pub(super) const INFER_OPTIONS: &[&str] = &[
     "role",
     "model",
+    "prompt",
+    "system_prompt",
     "messages",
     "sampling",
     "id_slot",
@@ -769,40 +678,66 @@ pub(super) const INFER_OPTIONS: &[&str] = &[
     "grammar",
     "response_format",
     "stop",
-    "max_tokens",
-];
-
-/// Options of `wisp.child.run`.
-pub(super) const CHILD_RUN_OPTIONS: &[&str] = &[
     "child_id",
-    "role",
-    "model",
-    "prompt",
-    "system_prompt",
-    "messages",
     "after",
     "keep_warm_secs",
-    "id_slot",
-    "max_tokens",
-    "grammar",
-    "response_format",
 ];
 
 /// Refuse misspelled options, which would otherwise be ignored.
-fn check_options(call: &str, params: &Value, known: &[&str]) -> Result<(), LuaRuntimeError> {
-    let keys = params.as_object().into_iter().flat_map(|m| m.keys());
-    match keys.into_iter().find(|k| !known.contains(&k.as_str())) {
-        Some(k) => Err(LuaRuntimeError::Runtime(wisp_lua::explain_renamed(
-            format!("{call}: unknown field `{k}` (use {})", known.join(", ")),
-        ))),
-        None => Ok(()),
+fn check_infer_options(params: &Value) -> Result<(), LuaRuntimeError> {
+    let mut keys = params.as_object().into_iter().flat_map(|m| m.keys());
+    let Some(unknown) = keys.find(|k| !INFER_OPTIONS.contains(&k.as_str())) else {
+        return Ok(());
+    };
+    let known = INFER_OPTIONS.join(", ");
+    Err(LuaRuntimeError::Runtime(if unknown == "max_tokens" {
+        "wisp.infer: write `max_tokens` as `sampling = { max_tokens = ... }`".to_string()
+    } else {
+        wisp_lua::explain_renamed(format!(
+            "wisp.infer: unknown field `{unknown}` (use {known})"
+        ))
+    }))
+}
+
+/// The messages of a `wisp.infer` call: `messages`, or `prompt` after a system prompt
+/// (`system_prompt`, else the role's own).
+fn infer_messages(
+    params: &Value,
+    role: &ResolvedRole,
+) -> Result<Vec<ChatMessage>, LuaRuntimeError> {
+    let bad = |text: &str| LuaRuntimeError::Runtime(format!("wisp.infer: {text}"));
+    let text = |key: &str| match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(bad(&format!("`{key}` must be a string"))),
+    };
+    let (prompt, system) = (text("prompt")?, text("system_prompt")?);
+    let Some(prompt) = prompt else {
+        if system.is_some() {
+            return Err(bad(
+                "`system_prompt` goes with `prompt`; with `messages`, add a system message",
+            ));
+        }
+        if params.get("messages").is_none() {
+            return Err(bad("needs `prompt` or `messages`"));
+        }
+        return parse_lua_messages(params.get("messages"));
+    };
+    if params.get("messages").is_some() {
+        return Err(bad("set `prompt` or `messages`, not both"));
     }
+    let system = system.or(role.system_prompt.as_deref());
+    Ok(system
+        .map(ChatMessage::system)
+        .into_iter()
+        .chain([ChatMessage::user(prompt)])
+        .collect())
 }
 
 fn parse_lua_messages(val: Option<&Value>) -> Result<Vec<ChatMessage>, LuaRuntimeError> {
     let Some(arr) = val.and_then(Value::as_array) else {
         return Err(LuaRuntimeError::Runtime(
-            "wisp.infer requires a 'messages' array".to_string(),
+            "`messages` must be an array of { role, content } tables".to_string(),
         ));
     };
     let mut out = Vec::with_capacity(arr.len());

@@ -728,7 +728,6 @@ mod glob_tests {
 #[cfg(test)]
 mod grep_tests {
     use super::*;
-    use wisp_proto::ConcurrencyGate;
 
     #[tokio::test]
     async fn grep_fallback_uses_regex_and_skips_ignored_dirs()
@@ -744,7 +743,6 @@ mod grep_tests {
             dir.path(),
             Vec::new(),
             1,
-            ConcurrencyGate::MutualExclusion,
             false,
             None,
             crate::ToolPolicy {

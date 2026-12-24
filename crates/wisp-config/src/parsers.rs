@@ -1,6 +1,6 @@
 //! Canonical configuration string parsers shared across env vars and Lua overrides.
 
-use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ReasoningEffort};
+use wisp_proto::{BackendKind, ChildLifelinePolicy, ReasoningEffort};
 
 use serde_json::Value;
 
@@ -22,17 +22,6 @@ pub fn parse_backend_kind_strict(raw: &str) -> Option<BackendKind> {
 /// registered in Lua; see [`WispConfig::validate_mode`].
 pub fn apply_profile_or_mode(cfg: &mut WispConfig, raw: &str) {
     cfg.mode = Some(raw.trim().to_ascii_lowercase());
-}
-
-/// Parse a concurrency gate policy strictly (`mutual_exclusion`, `throttled_concurrent`, `parallel_budgeted`).
-#[must_use]
-pub fn parse_concurrency_gate_strict(raw: &str) -> Option<ConcurrencyGate> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "mutual_exclusion" => Some(ConcurrencyGate::MutualExclusion),
-        "throttled_concurrent" => Some(ConcurrencyGate::ThrottledConcurrent),
-        "parallel_budgeted" => Some(ConcurrencyGate::ParallelBudgeted),
-        _ => None,
-    }
 }
 
 /// Parse a reasoning effort level (`off`, `low`, `high`).
@@ -112,21 +101,6 @@ pub const fn after_words(policy: ChildLifelinePolicy) -> (&'static str, Option<u
         ChildLifelinePolicy::FreeImmediately => ("unload", None),
         ChildLifelinePolicy::IdleTtl { secs } => ("keep_warm", Some(secs)),
         ChildLifelinePolicy::WaitForUser => ("keep", None),
-    }
-}
-
-/// Parse an IDE adapter name.
-///
-/// # Errors
-/// Returns the reason when `raw` is not `auto`, `socket` or `none`.
-pub fn parse_ide_adapter(raw: &str) -> Result<String, String> {
-    let adapter = raw.trim().to_ascii_lowercase();
-    if matches!(adapter.as_str(), "auto" | "socket" | "none") {
-        Ok(adapter)
-    } else {
-        Err(format!(
-            "unknown `{adapter}` (use \"auto\", \"socket\" or \"none\")"
-        ))
     }
 }
 

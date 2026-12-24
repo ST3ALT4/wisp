@@ -10,8 +10,6 @@ pub mod types;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use wisp_proto::ConcurrencyGate;
-
 pub use error::ConfigError;
 pub use lua_init::{
     ConfigBundleWriteReport, InitLuaBootstrapSpec, STARTER_MODES, ensure_default_config_bundle,
@@ -20,8 +18,7 @@ pub use lua_init::{
 };
 pub use parsers::{
     after_from_lua, after_words, apply_profile_or_mode, format_cpu_list, normalize_http_url,
-    parse_after, parse_backend_kind_strict, parse_concurrency_gate_strict, parse_cpu_list,
-    parse_ide_adapter, parse_reasoning_effort,
+    parse_after, parse_backend_kind_strict, parse_cpu_list, parse_reasoning_effort,
 };
 pub use paths::{
     ConfigSupportPaths, default_config_dir, default_llama_unix_socket, default_lua_init_path,
@@ -51,7 +48,7 @@ pub const DEFAULT_MIN_AVAIL_RAM_MIB: u64 = 1536;
 pub const DEFAULT_MODE: &str = "daily_driver";
 
 /// Description of [`WispConfig::fallback_mode_spec`].
-const FALLBACK_MODE_DESCRIPTION: &str = "Built-in fallback (no machine mode registered in Lua): reserves 1 physical core on >=6-core hosts, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, 1 daemon worker, throttles concurrent builds.";
+const FALLBACK_MODE_DESCRIPTION: &str = "Built-in fallback (no machine mode registered in Lua): reserves 1 physical core on >=6-core hosts, keeps >=1536-4096 MiB RAM free, caps model RAM at 65%, runs tools at nice 10, 1 daemon worker, limits build jobs.";
 
 /// Default maximum swap usage (MiB) before triggering swap-thrashing memory pressure.
 pub const DEFAULT_MAX_SWAP_USED_MIB: u64 = 512;
@@ -225,10 +222,10 @@ impl WispConfig {
         } else {
             2048
         };
-        let gate = if available_ram_mib <= 8192 || phys <= 4 {
-            ConcurrencyGate::MutualExclusion
+        let build_jobs = if available_ram_mib <= 8192 || phys <= 4 {
+            1
         } else {
-            ConcurrencyGate::ThrottledConcurrent
+            (phys / 3).clamp(2, 4)
         };
         ModeSpec {
             description: Some(FALLBACK_MODE_DESCRIPTION.to_string()),
@@ -245,7 +242,7 @@ impl WispConfig {
             prefill_e_cores: None,
             nice_level: Some(10),
             daemon_worker_threads: Some(1),
-            concurrency_gate: Some(gate),
+            build_jobs: Some(build_jobs),
         }
     }
 
@@ -597,7 +594,7 @@ mod tests {
         cfg.validate_mode()?;
         let resolved = cfg.resolved_active_mode_spec(6, 6, 16384, 8192);
         assert_eq!(resolved.max_ram_pct, Some(80));
-        assert_eq!(resolved.concurrency_gate, None);
+        assert_eq!(resolved.build_jobs, None);
         assert_eq!(cfg.effective_max_ram_pct(), 80);
 
         // A chosen mode that Lua does not define is an error.

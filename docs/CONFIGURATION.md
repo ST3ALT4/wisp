@@ -87,7 +87,7 @@ Where models live: folders of GGUFs wisp runs itself, or servers that already ru
 | `kind` | `"llama_cpp"` (default), `"ollama"`, `"openai"` (vLLM, LM Studio, OpenRouter, …), `"mock"` |
 | `url` | `unix://`, `http://` or `https://` of a running server. Omit when wisp runs the models. |
 | `api_key_env` / `api_key` | Bearer token (prefer the env var) |
-| `headers`, `paths`, `capabilities` | Extra headers; endpoint path overrides; `supports_tools`, `send_llama_fields`, `send_reasoning_effort` |
+| `headers`, `paths`, `capabilities` | Extra headers; endpoint path overrides; `send_llama_fields`, `send_reasoning_effort` |
 | `exec` | Launcher for servers wisp can't start itself: `{ cmd, args, env, cwd, ready_timeout_secs, auto_start }` |
 
 wisp runs one `llama-server` per managed model on `unix://$XDG_RUNTIME_DIR/wisp-<model>.sock`, pinned to the right cores. `wisp server cmd` prints the exact command.
@@ -258,7 +258,7 @@ Only one model per role is loaded: the role's previous model is unloaded (unless
 | `verify` | `auto_verify` (`true`), `lsp_diagnostics` (`true`), `command` (e.g. `"cargo check --quiet"`), `timeout_secs` (30) |
 | `prompt` | `system` (replace), `append`, `user_prefix`, `user_suffix`, `chat_template_kwargs`, `stop`, `instruction_files`, `instructions_max_bytes` (32768). To decide per project or model, use the [`on_prefix`](LUA_GUIDE.md#hooks) hook |
 | `sampling` | Per reasoning effort: `off`, `low`, `high`, each `{ temperature, top_p, top_k, min_p, presence_penalty, repeat_penalty, max_tokens }` |
-| `ide` | `adapter` (`"auto"`, `"socket"`, `"none"`), `socket`, `max_diagnostics` (15), `interactive_approval` (`true`) |
+| `ide` | `enabled` (`true`), `socket`, `max_diagnostics` (15), `interactive_approval` (`true`: ask about commands in the editor, not the terminal) |
 | `lua` | What Lua scripts may use: `capabilities` (default `{ "fs_read", "ide_rpc", "infer" }`), `max_instructions_per_hook` (250000), `max_memory_kib` (16384) |
 
 Approval rules (`allow_commands`, `deny_commands`) are described in the [CLI reference](CLI_REFERENCE.md#approvals).
@@ -344,6 +344,6 @@ Models and backends are Lua-only. Environment variables cover machine policy and
 | `WISP_HARNESS` | Default Lua harness |
 | `WISP_LUA_INIT` | Path to `init.lua` |
 | `WISP_LUA_CAPS` | Lua sandbox capabilities, comma-separated |
-| `WISP_IDE_ADAPTER` / `WISP_IDE_SOCKET` | IDE bridge adapter / socket |
+| `WISP_IDE_ENABLED` / `WISP_IDE_SOCKET` | Connect to an editor (`true` or `false`) / its socket |
 | `WISP_SOCKET` | Daemon socket path |
 | `WISP_SESSIONS_DIR` | Session transcript directory |

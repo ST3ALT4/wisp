@@ -236,7 +236,7 @@ pub(crate) fn build_config_show_report(
         lsp_diagnostics: cfg.verify.lsp_diagnostics,
         verify_command: cfg.verify.command.clone(),
         verify_timeout_secs: cfg.verify.timeout_secs,
-        ide_adapter: cfg.ide.adapter.clone(),
+        ide_enabled: cfg.ide.enabled,
         ide_socket: cfg.ide.socket.clone(),
         ide_max_diagnostics: cfg.ide.max_diagnostics,
         ide_interactive_approval: cfg.ide.interactive_approval,
@@ -276,7 +276,7 @@ fn mode_view_from_spec(spec: &ModeSpec) -> ConfigModeView {
         max_ctx: spec.max_ctx,
         nice_level: spec.nice_level,
         daemon_worker_threads: spec.daemon_worker_threads,
-        concurrency_gate: spec.concurrency_gate.map(|g| g.to_string()),
+        build_jobs: spec.build_jobs,
     }
 }
 

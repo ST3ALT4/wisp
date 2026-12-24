@@ -24,6 +24,17 @@ First public release. Linux only; macOS is untested.
 - The hook `on_prefix` edits the static start of the prompt: system text, project instructions and tool descriptions. `roles.assistant.system_prompt` and `agent.compaction.system_prompt` replace the built-in prompts of the assistant and the summarizer.
 - `wisp-eval` (in the repository) measures how many of 30 coding tasks the agent solves.
 
+### Removed
+Old names are errors that say what to write instead (only `filetype` is just missing).
+- **`concurrency_gate` in a machine mode: use `build_jobs = n`.** `plugin/profiles.lua` from an earlier `wisp config init` sets it, so edit or regenerate that file. The gate never paused builds; it only chose the number of jobs.
+- `ide.adapter`: use `ide.enabled = true|false`. `WISP_IDE_ADAPTER` is now `WISP_IDE_ENABLED`.
+- `wisp.child.run`: use `wisp.infer`, which now takes `prompt`, `system_prompt`, `child_id`, `after` and `keep_warm_secs`. It uses your `sampling` settings instead of a fixed temperature of 0.3, and the role's or default reasoning effort instead of `"off"`.
+- `wisp.register_role`: use `roles.<name>` in `wisp.setup`.
+- `capabilities.supports_tools` on a backend: set `supports_tools` on the model.
+- `max_tokens` of `wisp.infer`: use `sampling = { max_tokens = n }`.
+- `wisp.sys.ram_mib()`: use `wisp.sys.info().available_ram_mib`.
+- `filetype` in `on_route` and `wisp.ide.snapshot()`: use `language_id`.
+
 ### Fixed
 - A model that hung while `llama-server` copied it from a memory-mapped file to the GPU ended up on the CPU after minutes. wisp notices sooner, loads it without mapping (`load_mode = "none"`) and says so.
 - Cloud models without a size in their name (`gpt-5`, `deepseek-chat`) were taken for tiny ones and got 3072 tokens of context and 5 tools. They now get the context the server reports, or 32768 with a notice, and all tools.

@@ -250,7 +250,7 @@ pub(crate) struct ConfigModeView {
     pub(crate) max_ctx: Option<u32>,
     pub(crate) nice_level: Option<i8>,
     pub(crate) daemon_worker_threads: Option<usize>,
-    pub(crate) concurrency_gate: Option<String>,
+    pub(crate) build_jobs: Option<usize>,
 }
 
 /// One role binding in `wisp config show`: the `models` key and its resolved endpoint.
@@ -343,7 +343,7 @@ pub(crate) struct ConfigShowReport {
     pub(crate) lsp_diagnostics: bool,
     pub(crate) verify_command: Option<String>,
     pub(crate) verify_timeout_secs: u64,
-    pub(crate) ide_adapter: String,
+    pub(crate) ide_enabled: bool,
     pub(crate) ide_socket: Option<String>,
     pub(crate) ide_max_diagnostics: usize,
     pub(crate) ide_interactive_approval: bool,

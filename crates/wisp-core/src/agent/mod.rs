@@ -694,7 +694,7 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
-    use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ModelClass, ModelProfile};
+    use wisp_proto::{BackendKind, ChildLifelinePolicy, ModelClass, ModelProfile};
 
     use super::*;
     use crate::inference::{MockProvider, MockTurn};
@@ -724,7 +724,6 @@ mod tests {
             max_build_jobs: 2,
             max_num_ctx: 8192,
             max_tools_exposed: 4,
-            concurrency_gate: ConcurrencyGate::ThrottledConcurrent,
             selected_model: Some("mock-think:4b".to_string()),
             notes: Vec::new(),
         }
@@ -1193,8 +1192,20 @@ wisp.register_harness("lua_editor", {
       id_slot = 0,
       reasoning_effort = "off",
       sampling = { top_k = 5 },
-      messages = { { role = "user", content = ctx.prompt .. " est=" .. est.tokens } },
+      after = "keep",
+      prompt = ctx.prompt .. " est=" .. est.tokens,
     })
+    local refused = {}
+    for _, opts in ipairs({
+      {}, { prompt = "a", messages = {} }, { prompt = "a", max_tokens = 5 },
+      { prompt = "a", after = "never" }, { messages = {}, system_prompt = "s" },
+    }) do
+      local ok, err = pcall(wisp.infer, opts)
+      assert(not ok, "accepted option set " .. #refused + 1)
+      refused[#refused + 1] = tostring(err)
+    end
+    assert(refused[3]:find("sampling = { max_tokens", 1, true), refused[3])
+    assert(#wisp.child.status() == 1, "`after` keeps the server leased")
     local tool_res = wisp.tool("edit_file", {
       path = "app.rs",
       blocks = { { search = "let v = 1;", replace = "let v = 99;" } }
@@ -1670,14 +1681,8 @@ end)
         let mut cfg = WispConfig::default();
         let worker = load_lua(&mut cfg, init_lua).await?;
         assert!(worker.has_hook(wisp_lua::HookEvent::OnApproval));
-        let exec = crate::tools::ToolExecutor::new(
-            dir.path(),
-            Vec::new(),
-            1,
-            wisp_proto::ConcurrencyGate::MutualExclusion,
-            false,
-        )
-        .with_approval_hook(Some(crate::tools::approval::ApprovalHook(worker)));
+        let exec = crate::tools::ToolExecutor::new(dir.path(), Vec::new(), 1, false)
+            .with_approval_hook(Some(crate::tools::approval::ApprovalHook(worker)));
         let call = |name: &str, args: serde_json::Value| ToolCall {
             id: "c".to_string(),
             name: name.to_string(),
@@ -1741,14 +1746,8 @@ end)
         )?;
         let mut cfg = WispConfig::default();
         let worker = load_lua(&mut cfg, init_lua).await?;
-        let exec = crate::tools::ToolExecutor::new(
-            dir.path(),
-            Vec::new(),
-            1,
-            wisp_proto::ConcurrencyGate::MutualExclusion,
-            true,
-        )
-        .with_approval_hook(Some(crate::tools::approval::ApprovalHook(worker)));
+        let exec = crate::tools::ToolExecutor::new(dir.path(), Vec::new(), 1, true)
+            .with_approval_hook(Some(crate::tools::approval::ApprovalHook(worker)));
         let mut outputs = Vec::new();
         for (name, args) in [
             ("write_file", r#"{"path":"secret.txt","content":"x"}"#),
@@ -1799,7 +1798,7 @@ end)
         fs::write(
             &init_lua,
             r#"
-wisp.on("on_route", function() return { model = wisp.sys.ram_mib() } end)
+wisp.on("on_route", function() return { model = wisp.sys.info() } end)
 wisp.on("on_approval", function() return { action = "deny", reason = "POLICY" } end)
 "#,
         )?;
@@ -1823,16 +1822,10 @@ wisp.on("on_approval", function() return { action = "deny", reason = "POLICY" } 
             });
             entered.notified().await;
 
-            let exec = crate::tools::ToolExecutor::new(
-                dir.path(),
-                Vec::new(),
-                1,
-                ConcurrencyGate::MutualExclusion,
-                true,
-            )
-            .with_approval_hook(Some(crate::tools::approval::ApprovalHook(
-                Arc::clone(&worker),
-            )));
+            let exec = crate::tools::ToolExecutor::new(dir.path(), Vec::new(), 1, true)
+                .with_approval_hook(Some(crate::tools::approval::ApprovalHook(Arc::clone(
+                    &worker,
+                ))));
             let call = ToolCall {
                 id: "c".to_string(),
                 name: name.to_string(),

@@ -59,8 +59,6 @@ pub struct LuaBackendPathsOverrides {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaBackendCapabilitiesOverrides {
-    /// Whether the backend/model supports OpenAI tool calling (default `true`).
-    pub supports_tools: Option<bool>,
     /// Forward `llama.cpp`-specific fields (`id_slot`, `cache_prompt`, `min_p`, `repeat_penalty`, `grammar`, `chat_template_kwargs`).
     pub send_llama_fields: Option<bool>,
     /// Forward `reasoning_effort` in OpenAI-compatible chat payloads (`None` = auto).
@@ -242,7 +240,7 @@ pub struct LuaCompaction {
     pub system_prompt: Option<String>,
 }
 
-/// Custom named role (`roles.<name> = {...}` or `wisp.register_role`).
+/// Custom named role (`roles.<name> = {...}`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaRoleSpec {
@@ -389,13 +387,13 @@ pub struct LuaVerifyOverrides {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaIdeOverrides {
-    /// Active IDE adapter (`"auto"`, `"socket"`, `"none"`).
-    pub adapter: Option<String>,
+    /// Connect to an editor when there is one (default `true`).
+    pub enabled: Option<bool>,
     /// Explicit IDE RPC socket (`--ide-socket`).
     pub socket: Option<String>,
     /// Maximum LSP diagnostics included per prompt turn.
     pub max_diagnostics: Option<usize>,
-    /// Prompt the IDE interactively before edits/commands when `!auto_approve`.
+    /// Ask in the editor (not the terminal) before running a command when `!auto_approve`.
     pub interactive_approval: Option<bool>,
 }
 
@@ -560,8 +558,8 @@ pub struct LuaModeSpec {
     pub nice_level: Option<i8>,
     /// Tokio daemon worker thread count (`1..=4`).
     pub daemon_worker_threads: Option<usize>,
-    /// Concurrency gate policy (`"mutual_exclusion"`, `"throttled_concurrent"`, `"parallel_budgeted"`).
-    pub concurrency_gate: Option<String>,
+    /// Parallel jobs for build tools (`CARGO_BUILD_JOBS`, `make -j`); unset = from the host.
+    pub build_jobs: Option<usize>,
 }
 
 /// What this machine is and how much of it wisp may use (`wisp.setup({ machine = ... })`).
@@ -649,7 +647,7 @@ pub struct LuaConfigOverrides {
     pub tools: Option<LuaToolsOverrides>,
     /// Verification pipeline overrides.
     pub verify: Option<LuaVerifyOverrides>,
-    /// IDE adapter and diagnostic limits.
+    /// Editor connection and diagnostic limits.
     pub ide: Option<LuaIdeOverrides>,
     /// Prompt formatting, template kwargs, and stop overrides.
     pub prompt: Option<LuaPromptOverrides>,
@@ -754,7 +752,7 @@ mod tests {
                     "api_key_env": "OPENAI_API_KEY",
                     "headers": { "X-Custom": "1" },
                     "paths": { "chat": "/chat/completions" },
-                    "capabilities": { "supports_tools": true },
+                    "capabilities": { "send_llama_fields": true },
                     "exec": { "cmd": "vllm", "args": {}, "auto_start": false }
                 }
             },

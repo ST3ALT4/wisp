@@ -37,16 +37,6 @@
 ---| "low" # Lightweight reasoning trace (default for coding turns).
 ---| "high" # Deep multi-step reasoning trace.
 
----@alias WispConcurrencyGate
----| "mutual_exclusion" # Pause heavy builds/checks while inference is active.
----| "throttled_concurrent" # Allow bounded concurrent verification builds alongside inference.
----| "parallel_budgeted" # Run parallel budgeted builds alongside inference on large hosts.
-
----@alias WispIdeAdapter
----| "auto" # Connect to `--ide-socket` or `ide.socket` when provided (default).
----| "socket" # Explicitly require socket IDE bridge (`wisp-ide`).
----| "none" # Disable IDE RPC integration.
-
 ---@alias WispCapability
 ---| "fs_read" # Allow reading workspace files via `wisp.tool`.
 ---| "fs_write" # Allow editing/writing workspace files via `wisp.tool`.
@@ -81,7 +71,6 @@
 ---@field health? string Health probe path override (default `"/health"` for `llama_cpp`, `"/api/tags"` for `ollama`, `models` path for `openai`).
 
 ---@class WispBackendCapabilities
----@field supports_tools? boolean Whether the backend/model supports OpenAI tool calling (default `true`).
 ---@field send_llama_fields? boolean Send `llama.cpp`-specific fields (`id_slot`, `cache_prompt`, `min_p`, `repeat_penalty`, `grammar`, `chat_template_kwargs`). `nil` = auto (`true` for `llama_cpp`, `false` for `openai`/`ollama`).
 ---@field send_reasoning_effort? boolean Send `reasoning_effort` in OpenAI-compatible requests (`nil` = auto).
 
@@ -247,10 +236,10 @@
 ---@field timeout_secs? integer Verification command timeout in seconds (`1..=300`, default `30`).
 
 ---@class WispIdeConfig
----@field adapter? WispIdeAdapter IDE bridge adapter selection (default `"auto"`).
+---@field enabled? boolean Connect to an editor when there is one (default `true`).
 ---@field socket? string Default IDE RPC Unix socket path (`--ide-socket` overrides).
 ---@field max_diagnostics? integer Max LSP diagnostics injected per turn (default `15`).
----@field interactive_approval? boolean Prompt connected IDE before edits/commands when `auto_approve == false` (default `true`).
+---@field interactive_approval? boolean Ask in the connected editor, not the terminal, before running a command (default `true`). Edits are always shown in the editor.
 
 ---@class WispPromptConfig
 ---@field system? string Replacement static system prompt (`nil` = built-in `DEFAULT_AGENT_SYSTEM_PROMPT`).
@@ -292,7 +281,7 @@
 ---@field prefill_e_cores? boolean Let llama-server prompt processing (prefill) also use efficiency cores on hybrid CPUs (default `false`).
 ---@field nice_level? integer OS `nice` priority applied to tool/build child processes (`-20..=19`).
 ---@field daemon_worker_threads? integer Tokio daemon worker thread count (`1..=4`).
----@field concurrency_gate? WispConcurrencyGate Build-vs-inference concurrency gate for this mode.
+---@field build_jobs? integer Parallel jobs for build tools in commands and checks (`CARGO_BUILD_JOBS`, `make -j`). Default: from cores and free RAM; always 1 while the machine is overloaded.
 
 ---@alias WispModeFactory fun(sys: WispSysInfo): WispModeSpec
 
@@ -363,8 +352,10 @@
 ---@class WispInferOpts
 ---@field role? string Role name (default `"main"`).
 ---@field model? string Explicit model override.
----@field messages WispChatMessage[] Ordered chat messages.
----@field sampling? WispSamplingOverride Sampling overrides.
+---@field prompt? string User message; the short form of `messages`.
+---@field system_prompt? string System prompt sent before `prompt` (default: the role's own).
+---@field messages? WispChatMessage[] Ordered chat messages, instead of `prompt`.
+---@field sampling? WispSamplingOverride Sampling overrides, `max_tokens` included.
 ---@field id_slot? integer KV cache slot ID.
 ---@field cache_prompt? boolean Reuse KV prompt prefix (default `true`).
 ---@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
@@ -373,7 +364,9 @@
 ---@field grammar? string Optional GBNF grammar string (`llama_cpp`).
 ---@field response_format? table Optional OpenAI-compatible `response_format`.
 ---@field stop? string[] Stop sequences.
----@field max_tokens? integer Max tokens to generate.
+---@field child_id? string Name for the model server this call uses, for `wisp.child.release` (default `"role:<role>"`).
+---@field after? WispAfter What happens to its server afterwards (default: the role's).
+---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"`.
 
 ---@class WispInferResult
 ---@field text string Generated answer text.
@@ -383,33 +376,17 @@
 ---@field stuck boolean The answer was stopped because the model kept repeating itself (`agent.stop_repeats`).
 ---@field cut_off boolean The answer hit the context or output token limit; it has no `tool_calls` then.
 
----@class WispChildRunOpts
----@field child_id? string Logical child identifier.
----@field role? string Role name.
----@field model? string Model identifier override.
----@field prompt? string User prompt for child task.
----@field system_prompt? string Optional system prompt.
----@field messages? WispChatMessage[] Full message list (overrides `prompt`/`system_prompt`).
----@field after? WispAfter What happens to its server afterwards (default: the role's).
----@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"`.
----@field id_slot? integer KV cache slot ID.
----@field max_tokens? integer Max tokens to generate.
----@field grammar? string Optional GBNF grammar string (`llama_cpp`).
----@field response_format? table Optional OpenAI-compatible `response_format`.
-
 ---@class WispIdeSnapshot
 ---@field connected boolean Whether an IDE bridge is attached.
 ---@field ide_name? string Connected editor name (e.g. `"nvim"`).
 ---@field cwd? string Editor working directory.
 ---@field active_file? string Active file path.
----@field language_id? string Buffer language ID / filetype.
----@field filetype? string Alias for `language_id`.
+---@field language_id? string Language of the buffer (its filetype).
 ---@field cursor_line? integer Current 1-based cursor line.
 ---@field diagnostics table[] Active LSP diagnostics list.
 ---@field diagnostics_text? string Formatted diagnostics summary.
 
 ---@class WispChildApi
----@field run fun(opts: WispChildRunOpts): WispInferResult Acquire and run a child worker turn.
 ---@field release fun(child_id?: string): { released: integer } Release one or all warm child workers immediately.
 ---@field status fun(): table[] List active or waiting child workers.
 
@@ -435,7 +412,6 @@
 
 ---@class WispSysApi
 ---@field info fun(): WispSysInfo Return numeric CPU/RAM/load snapshot.
----@field ram_mib fun(): integer Return live available RAM in MiB.
 ---@field cpus fun(): { harness_cpus: integer[] } Return pinned harness CPU IDs.
 
 ---@class WispJsonApi
@@ -448,7 +424,6 @@
 ---@field on fun(event: WispHookEvent, fn: fun(payload: table): any) Register a lifecycle hook callback. Several on one event run in order, each seeing the event with earlier answers merged in; a denial ends the chain. Return a table or nothing.
 ---@field register_tool fun(name: string, spec: WispToolSpec) Register a custom Lua tool exposed to the agent.
 ---@field register_harness fun(name: string, spec: WispHarnessSpec) Register a custom execution harness (`wisp run --harness`).
----@field register_role fun(name: string, spec: WispModelRef|WispRoleSpec) Register a custom role (same as `roles.<name>` in `wisp.setup`; `main`/`assistant` are reserved).
 ---@field register_mode fun(name: string, spec_or_fn: WispModeSpec|WispModeFactory) Register a machine mode (only registered modes can be chosen with `machine = "<name>"`).
 ---@field infer fun(opts: WispInferOpts): WispInferResult Execute a streaming inference turn via the Host SDK.
 ---@field tool fun(name: string, args?: table): { output: string, truncated: boolean, summary: string } Invoke a built-in Rust tool.

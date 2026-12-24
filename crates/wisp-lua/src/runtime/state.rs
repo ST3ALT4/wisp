@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::LoadedLuaState;
 use crate::renames::{explain_renamed, renamed};
 use crate::{
-    HarnessDescriptor, HookEvent, LuaConfigOverrides, LuaModeSpec, LuaRoleSpec, LuaRuntimeError,
+    HarnessDescriptor, HookEvent, LuaConfigOverrides, LuaModeSpec, LuaRuntimeError,
     LuaToolDescriptor,
 };
 
@@ -75,19 +75,6 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         .map_err(|e| load_error(format!("invalid Lua harness descriptor: {e}")))?
         .unwrap_or_default();
 
-    let mut roles = BTreeMap::new();
-    if let Some(extra_roles) = val
-        .get("roles")
-        .cloned()
-        .map(serde_json::from_value::<BTreeMap<String, LuaRoleSpec>>)
-        .transpose()
-        .map_err(|e| load_error(format!("invalid Lua role descriptor: {e}")))?
-    {
-        for (name, spec) in extra_roles {
-            roles.insert(name, spec);
-        }
-    }
-
     // The worker already merged every `setup({ modes })` and `register_mode` call.
     let modes: BTreeMap<String, LuaModeSpec> = val
         .get("modes")
@@ -111,7 +98,6 @@ pub(super) fn parse_loaded_state(val: &Value) -> Result<LoadedLuaState, LuaRunti
         hook_events,
         tools,
         harnesses,
-        roles,
         modes,
         warnings,
     })

@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
-use wisp_lua::{LuaBackendSpec, LuaConfigOverrides, LuaRoleSpec};
+use wisp_lua::{LuaBackendSpec, LuaConfigOverrides};
 use wisp_proto::BackendKind;
 
 use crate::config::parsers::parse_backend_kind_strict;
@@ -33,17 +33,13 @@ struct Found {
     path: PathBuf,
 }
 
-/// Rewrite the short forms in `over` (and model references in `registered` roles).
+/// Rewrite the short forms in `over`.
 ///
 /// # Errors
 /// Returns [`CoreError::Config`] for unreadable folders, duplicate names, ambiguous references,
 /// or `dirs` on a non-managed backend.
-pub(crate) fn desugar(
-    over: &LuaConfigOverrides,
-    registered: &BTreeMap<String, LuaRoleSpec>,
-) -> Result<(LuaConfigOverrides, BTreeMap<String, LuaRoleSpec>), CoreError> {
+pub(crate) fn desugar(over: &LuaConfigOverrides) -> Result<LuaConfigOverrides, CoreError> {
     let mut out = over.clone();
-    let mut registered = registered.clone();
     let found = scan_backend_dirs(&over.backends)?;
 
     // Full declarations first; tuning-only entries are applied once the found models exist.
@@ -117,18 +113,6 @@ pub(crate) fn desugar(
             _ => {}
         }
     }
-    if !resolver.models.is_empty() {
-        for (role, spec) in &mut registered {
-            if let Some(reference) = spec.model.clone()
-                && let Some(key) = resolver
-                    .resolve(&reference)
-                    .map_err(|e| cfg_err(format!("wisp.register_role(\"{role}\"): {e}")))?
-            {
-                spec.model = Some(key);
-            }
-        }
-    }
-
     // One model and no main: it is main.
     if !out.roles.contains_key("main")
         && models.len() == 1
@@ -138,7 +122,7 @@ pub(crate) fn desugar(
     }
 
     out.models = models;
-    Ok((out, registered))
+    Ok(out)
 }
 
 fn cfg_err(msg: String) -> CoreError {
@@ -340,12 +324,12 @@ mod tests {
 
     fn run(v: Value) -> Result<LuaConfigOverrides, Box<dyn std::error::Error>> {
         let over: LuaConfigOverrides = serde_json::from_value(v)?;
-        Ok(desugar(&over, &BTreeMap::new())?.0)
+        Ok(desugar(&over)?)
     }
 
     fn run_err(v: Value) -> Result<String, Box<dyn std::error::Error>> {
         let over: LuaConfigOverrides = serde_json::from_value(v)?;
-        match desugar(&over, &BTreeMap::new()) {
+        match desugar(&over) {
             Ok(_) => Err("expected an error".into()),
             Err(e) => Ok(e.to_string()),
         }
@@ -492,7 +476,7 @@ mod tests {
             "roles": { "main": "smal" }
         });
         let over: LuaConfigOverrides = serde_json::from_value(v)?;
-        let (out, _) = desugar(&over, &BTreeMap::new())?;
+        let out = desugar(&over)?;
         assert_eq!(out, over);
         Ok(())
     }
