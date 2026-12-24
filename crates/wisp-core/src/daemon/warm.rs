@@ -253,12 +253,16 @@ async fn ensure_warm_inner(
     let built = build_main_prefix(&PrefixInputs {
         config: &cfg,
         profile: &profile,
+        model: &model,
         cwd: &target.cwd,
         read_only: target.read_only,
         assistant_tool: assistant_tool_for(&cfg),
         lua_worker: Some(&lua_worker),
     })
     .await;
+    if let Some(problem) = built.hook_error {
+        tracing::warn!("{problem}");
+    }
     let prefix = built.prefix;
     let key = prefix_key(&prefix, &model, &cfg);
     // About 4 bytes per token: only for the ETA.

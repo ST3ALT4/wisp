@@ -73,6 +73,7 @@
 ---| "on_response" # After each model turn, before its tools run: `{ text, tool_calls, native_tool_calls, role, step }`; return `{ tool_calls?, text?, text_mode?, result_template? }` (see docs/examples/text_tools.lua).
 ---| "on_memory_pressure" # When memory runs short, once per episode: `{ level = "stall"|"low"|"critical", available_ram_mib, swap_used_mib, keep_free_ram_mib, session_id?, ctx? }` and wisp's plan `{ max_ctx?, compact, unload_idle, erase_slot }`; return the plan fields to change (`max_ctx = false` keeps the context). Without `session_id` it comes from the daemon between runs: only `unload_idle` and `erase_slot` count, and SDK calls are unavailable.
 ---| "on_server_start" # Before wisp starts a `llama-server`: `{ model, main, runs_on = "gpu"|"split"|"cpu", devices, dedicated, ctx? }`; return `{ speculative?, threads?, threads_batch?, llama? }` with the fields of `models.<key>`. What the model sets itself wins. Runs in a Lua state of its own (globals are not shared) from your files only, without SDK calls.
+---| "on_prefix" # When the static start of the prompt is built, for each run, ask and warm-up: `{ kind = "run"|"ask", cwd, model, ctx, read_only, system, instructions, tools }`; return `{ system?, instructions?, tools? = { [name] = { description = "..." } } }`. `instructions` follows `system`; return `""` to leave it out. Answer the same for the same event, or the model reads its prompt again. SDK calls are unavailable.
 
 ---@class WispBackendPaths
 ---@field chat? string Chat completion path override (default `"/v1/chat/completions"` or `"/chat/completions"` when base URL has a path; `"/api/chat"` for Ollama).
@@ -156,6 +157,7 @@
 ---@field max_tokens? integer Advice length cap (default `512`).
 ---@field reasoning_effort? WispReasoningEffort Assistant reasoning effort (default `"high"`).
 ---@field context_tokens? integer Transcript budget sent per consultation (default `4096`).
+---@field system_prompt? string Replaces the built-in brief: a thinker's whole system prompt, or what a worker is told after main's system prompt.
 
 ---@class WispRoleSpec
 ---@field model? WispModelRef The model this role uses (default: `roles.main`'s). Runs on that model's own backend; a wisp-run model that is not preloaded starts on demand.
@@ -211,6 +213,7 @@
 ---@field timeout_secs? integer Longest wait for `summarizer` before using the digest alone (`5..=900`, default `120`).
 ---@field keep_recent? integer Newest messages kept word for word (default `4`). Emergency compaction keeps 2.
 ---@field summarizer_on_main? boolean Let `summarizer` run on main's server (default `false`): better notes, but main may have to read its prompt again.
+---@field system_prompt? string Replaces the built-in system prompt of `summarizer`.
 
 ---@class WispCommandSandbox
 ---@field mode? "auto"|"required"|"off" `"auto"` (default) runs without a sandbox where `bwrap` does not work; `"required"` refuses instead.

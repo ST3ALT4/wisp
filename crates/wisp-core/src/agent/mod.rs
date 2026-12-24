@@ -4,7 +4,8 @@ mod assistant;
 mod repeat_calls;
 mod setup;
 pub(crate) use setup::{
-    PrefixInputs, assistant_tool_for, build_main_prefix, effective_max_steps, prefix_key,
+    PrefixInputs, assistant_tool_for, build_main_prefix, build_system_prompt, effective_max_steps,
+    prefix_key,
 };
 mod step;
 mod tools_dispatch;
@@ -712,6 +713,7 @@ mod tests {
             keep_on_error: false,
             works_as: wisp_proto::WorksAs::Thinker,
             max_steps: Some(8),
+            system_prompt: None,
         }
     }
 

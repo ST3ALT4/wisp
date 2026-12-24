@@ -43,11 +43,13 @@ pub enum HookEvent {
     OnMemoryPressure,
     /// Runs before wisp starts a `llama-server`, once it knows where the model will run.
     OnServerStart,
+    /// Runs when the static start of the prompt is built; may change its text and tool descriptions.
+    OnPrefix,
 }
 
 impl HookEvent {
     /// Every hook, in the order `wisp.on` documents them.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::OnSessionStart,
         Self::OnSessionEnd,
         Self::OnPrompt,
@@ -65,6 +67,7 @@ impl HookEvent {
         Self::OnResponse,
         Self::OnMemoryPressure,
         Self::OnServerStart,
+        Self::OnPrefix,
     ];
 
     /// Canonical snake_case event name used in `wisp.on(name, fn)` and JSON frames.
@@ -88,6 +91,7 @@ impl HookEvent {
             Self::OnResponse => "on_response",
             Self::OnMemoryPressure => "on_memory_pressure",
             Self::OnServerStart => "on_server_start",
+            Self::OnPrefix => "on_prefix",
         }
     }
 
@@ -123,6 +127,16 @@ impl HookEvent {
             Self::OnResponse => &["tool_calls", "text", "text_mode", "result_template"],
             Self::OnMemoryPressure => &["max_ctx", "compact", "unload_idle", "erase_slot"],
             Self::OnServerStart => &["speculative", "threads", "threads_batch", "llama"],
+            Self::OnPrefix => &["system", "instructions", "tools"],
+        }
+    }
+
+    /// Answer keys whose tables add up when several hooks set them; others are replaced.
+    #[must_use]
+    pub const fn merged_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::OnPrefix => &["tools"],
+            _ => &[],
         }
     }
 
@@ -157,6 +171,7 @@ impl HookEvent {
             Self::OnResponse => 1 << 14,
             Self::OnMemoryPressure => 1 << 15,
             Self::OnServerStart => 1 << 16,
+            Self::OnPrefix => 1 << 17,
         }
     }
 }

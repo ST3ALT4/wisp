@@ -215,15 +215,6 @@ pub fn instructions_event(
     }
 }
 
-/// Append rendered instructions to a system prompt (no-op when empty).
-pub fn append_to_system_prompt(system_prompt: &mut String, instructions: &ProjectInstructions) {
-    if instructions.text.is_empty() {
-        return;
-    }
-    system_prompt.push_str("\n\n");
-    system_prompt.push_str(instructions.text.trim_end());
-}
-
 fn first_existing(dir: &Path, names: &[String]) -> Option<(PathBuf, String)> {
     names.iter().find_map(|name| {
         let path = dir.join(name);

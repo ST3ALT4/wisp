@@ -355,7 +355,13 @@ mod tests {
             r#"wisp.setup({
   prompt = { instruction_files = { "AGENTS.md" } },
   verify = { auto_verify = false },
-})"#,
+})
+wisp.on("on_prefix", function(ev)
+  return {
+    system = ev.system .. "\nFROM LUA " .. ev.kind .. " " .. ev.model,
+    tools = { read_file = { description = "Lua says read." } },
+  }
+end)"#,
         )?;
         cfg.sandbox.init_path = Some(dir.path().join("init.lua"));
         let provider = Arc::new(MockProvider::sample(vec!["ok".to_string()]));
@@ -398,6 +404,8 @@ mod tests {
         };
         assert_eq!(first.messages[0].content, warmups[0].messages[0].content);
         assert!(first.messages[0].content.contains("Always run the tests."));
+        assert!(first.messages[0].content.contains("\nFROM LUA run "));
+        assert!(raw(first).is_some_and(|t| t.contains("Lua says read.")));
         assert_eq!(raw(first), raw(&warmups[0]));
         assert_eq!(first.id_slot, warmups[0].id_slot);
         assert_eq!(runtime.warm.status().state, KvPrefixState::Warm);
@@ -423,6 +431,68 @@ mod tests {
         let warmups = provider.recorded_warmups()?;
         assert_eq!(warmups.len(), 3);
         assert_ne!(raw(&warmups[2]), raw(&warmups[1]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_ask_uses_the_prompt_settings_and_on_prefix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut cfg = WispConfig {
+            socket_path: dir.path().join("wisp.sock"),
+            db_path: dir.path().join("sessions"),
+            ..Default::default()
+        };
+        let init = dir.path().join("init.lua");
+        cfg.sandbox.init_path = Some(init.clone());
+        let provider = Arc::new(MockProvider::sample(vec!["ok".to_string()]));
+        let store = EventStore::open(&cfg.db_path)?;
+        let sock = cfg.socket_path.clone();
+        let runtime = Arc::new(DaemonRuntime::new(cfg, provider.clone(), store, sock));
+
+        let setup = r#"wisp.setup({ prompt = { append = "APPENDED" } })"#;
+        for (n, (hook, ends_with, notices)) in [
+            (
+                r#"return { system = ev.system .. "|" .. ev.kind }"#,
+                "\nAPPENDED|ask",
+                0,
+            ),
+            // A broken hook is reported and the default prefix used.
+            (r#"error("broken")"#, "\nAPPENDED", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(
+                &init,
+                format!(r#"{setup} wisp.on("on_prefix", function(ev) {hook} end)"#),
+            )?;
+            runtime.reload_lua().await?;
+            let (client, server) = UnixStream::pair()?;
+            tokio::spawn(serve_single_stream(server, Arc::clone(&runtime)));
+            let req = RpcRequest::new(
+                "a",
+                RpcMethod::Ask(AskRequest {
+                    prompt: "hi".to_string(),
+                    stdin_context: None,
+                    model_override: None,
+                    cwd: dir.path().display().to_string(),
+                }),
+            );
+            let mut seen = 0;
+            call_unix_stream(client, &req, |ev| {
+                if let AgentEvent::Notice { text, .. } = ev
+                    && text.starts_with("on_prefix: ")
+                {
+                    seen += 1;
+                }
+                Ok(())
+            })
+            .await?;
+            let system = provider.recorded_requests()?[n].messages[0].content.clone();
+            assert!(system.ends_with(ends_with), "{system}");
+            assert_eq!(seen, notices);
+        }
         Ok(())
     }
 

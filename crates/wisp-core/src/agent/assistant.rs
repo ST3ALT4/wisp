@@ -294,15 +294,20 @@ impl Assistant {
     }
 
     /// System prompt for a worker: main's (tool rules, project) plus the worker brief.
-    pub(super) fn worker_system_prompt(main_system: &str) -> String {
-        format!("{main_system}\n\n{WORKER_SYSTEM_PROMPT}")
+    pub(super) fn worker_system_prompt(&self, main_system: &str) -> String {
+        format!("{main_system}\n\n{}", self.brief(WORKER_SYSTEM_PROMPT))
+    }
+
+    /// What the assistant is told to do: `roles.assistant.system_prompt`, else `built_in`.
+    fn brief<'a>(&'a self, built_in: &'a str) -> &'a str {
+        self.cfg.system_prompt.as_deref().unwrap_or(built_in)
     }
 
     /// Append the next thinker turn (append-only so the thinker's KV prefix stays valid).
     fn push_question(&mut self, transcript: &[ChatMessage], question: &str) {
         if self.history.is_empty() {
-            self.history
-                .push(ChatMessage::system(THINKER_SYSTEM_PROMPT));
+            let system = ChatMessage::system(self.brief(THINKER_SYSTEM_PROMPT));
+            self.history.push(system);
         }
         let start = self.seen.min(transcript.len());
         // Same chars-per-token assumption as the main context budget.
@@ -510,6 +515,7 @@ mod tests {
             keep_on_error: false,
             works_as: WorksAs::Thinker,
             max_steps: Some(8),
+            system_prompt: None,
         }
     }
 
@@ -614,6 +620,27 @@ mod tests {
         let own_ctx = Assistant::new(c, provider, false, 2, None, true);
         let req = own_ctx.worker_request(msgs, tools, 16384);
         assert_eq!(req.num_ctx, 4096);
+    }
+
+    #[tokio::test]
+    async fn a_configured_system_prompt_replaces_the_built_in_brief()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let provider = Arc::new(MockProvider::sample(vec!["ok".to_string()]));
+        let mut c = cfg(1);
+        let built_in = Assistant::new(c.clone(), provider.clone(), false, 1, None, true);
+        assert_eq!(
+            built_in.worker_system_prompt("MAIN"),
+            format!("MAIN\n\n{WORKER_SYSTEM_PROMPT}")
+        );
+        c.system_prompt = Some("MY BRIEF".to_string());
+        let mut own = Assistant::new(c, provider.clone(), false, 1, None, true);
+        assert_eq!(own.worker_system_prompt("MAIN"), "MAIN\n\nMY BRIEF");
+        own.advise("where?", &[]).await?;
+        assert_eq!(
+            provider.recorded_requests()?[0].messages[0].content,
+            "MY BRIEF"
+        );
+        Ok(())
     }
 
     #[test]

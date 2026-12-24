@@ -238,6 +238,8 @@ pub struct LuaCompaction {
     pub keep_recent: Option<usize>,
     /// Let `summarizer` run on main's server although that replaces main's KV cache.
     pub summarizer_on_main: Option<bool>,
+    /// Replaces the built-in system prompt of `summarizer`.
+    pub system_prompt: Option<String>,
 }
 
 /// Custom named role (`roles.<name> = {...}` or `wisp.register_role`).
@@ -301,6 +303,8 @@ pub struct LuaAssistantRole {
     pub works_as: Option<String>,
     /// Step cap for one delegated task (`worker` only, default 8).
     pub max_steps: Option<u32>,
+    /// Replaces the built-in brief of a thinker or worker.
+    pub system_prompt: Option<String>,
 }
 
 /// Tool exposure and execution policy overrides declared in `wisp.setup({ tools = ... })`.

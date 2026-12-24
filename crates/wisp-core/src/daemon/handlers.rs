@@ -26,16 +26,15 @@ use crate::tools::approval::SharedApprover;
 /// bounded with ample headroom.
 const RPC_EVENT_CAPACITY: usize = 1024;
 use super::runtime::{DaemonRuntime, RoleSwitch};
-use crate::agent::{AgentLoopContext, run_agent_loop};
+use crate::agent::{AgentLoopContext, build_system_prompt, run_agent_loop};
 use crate::config::WispConfig;
-use crate::context::instructions::{
-    append_to_system_prompt, instructions_event, load_session_instructions,
-};
+use crate::context::instructions::instructions_event;
 use crate::error::CoreError;
 use crate::gates::probe_model_devices;
 use crate::inference::llamacpp::take_start_notices;
 use crate::inference::sampling::sampling_for_effort;
 use crate::inference::{ChatMessage, ChatRequest, InferenceProvider, collect_stream_events};
+use crate::lua_bridge::PrefixTarget;
 use crate::routing::{MAIN_ROLE, default_effort};
 use crate::store::{ChatTurn, unix_epoch_secs};
 use crate::sysprobe::{
@@ -209,6 +208,10 @@ async fn send_result(
     send_frame(framed, &RpcResponse::Result { id, payload }).await
 }
 
+/// System prompt of `wisp ask`, which has no tools.
+const ASK_SYSTEM_PROMPT: &str =
+    "You are wisp, a concise, accurate coding assistant. Answer directly without fluff.";
+
 async fn handle_ask(
     rt: &Arc<DaemonRuntime>,
     req_id: &str,
@@ -271,13 +274,29 @@ async fn handle_ask(
 
     let effort = default_effort(None, cfg.roles.main_reasoning_effort, 0);
 
-    let mut sys_prompt = cfg.prompt.system.clone().unwrap_or_else(|| {
-        "You are wisp, a concise, accurate coding assistant. Answer directly without fluff."
-            .to_string()
-    });
-    // Answers should respect the project's conventions too (AGENTS.md / CLAUDE.md).
-    let instructions = load_session_instructions(&cfg, &ask.cwd, profile.max_num_ctx);
-    append_to_system_prompt(&mut sys_prompt, &instructions);
+    let built = build_system_prompt(
+        &cfg,
+        ASK_SYSTEM_PROMPT,
+        PrefixTarget {
+            kind: "ask",
+            cwd: &ask.cwd,
+            model: &model,
+            ctx: profile.max_num_ctx,
+            read_only: false,
+        },
+        Vec::new(),
+        Some(&rt.lua_worker),
+    )
+    .await;
+    if let Some(text) = built.hook_error {
+        let ev = AgentEvent::Notice {
+            session_id: session_id.clone(),
+            text,
+        };
+        send_event(framed, req_id, &ev).await?;
+        log_events.push(ev);
+    }
+    let instructions = built.instructions;
     if !instructions.sources.is_empty() {
         let ev = instructions_event(&session_id, &instructions);
         send_event(framed, req_id, &ev).await?;
@@ -287,7 +306,7 @@ async fn handle_ask(
     let chat_req = ChatRequest {
         model,
         messages: Arc::new(vec![
-            ChatMessage::system(sys_prompt),
+            ChatMessage::system(built.system),
             ChatMessage::user(formatted_user),
         ]),
         num_ctx: profile.max_num_ctx,

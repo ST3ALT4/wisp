@@ -21,6 +21,7 @@ First public release. Linux only; macOS is untested.
 - A run has no step limit unless you set one with `agent.max_steps` or `--max-steps`, and any number works. Before, runs stopped after 8 steps and could not go past 24.
 - `plugin/performance.lua` holds the choices between speed, KV cache and context (compaction, tool result sizes, what to give up when memory runs short, `llama-server` flags), so you can edit them in Lua. Run `wisp config init` to add it to an existing setup. It turns on `ngram-mod` speculative decoding for models on a dedicated GPU.
 - `wisp.defaults` sets values that `init.lua` can override. The hooks `on_server_start` and `on_memory_pressure` decide a model server's flags and what happens under memory pressure.
+- The hook `on_prefix` edits the static start of the prompt: system text, project instructions and tool descriptions. `roles.assistant.system_prompt` and `agent.compaction.system_prompt` replace the built-in prompts of the assistant and the summarizer.
 - `wisp-eval` (in the repository) measures how many of 30 coding tasks the agent solves.
 
 ### Fixed
@@ -28,6 +29,7 @@ First public release. Linux only; macOS is untested.
 - Cloud models without a size in their name (`gpt-5`, `deepseek-chat`) were taken for tiny ones and got 3072 tokens of context and 5 tools. They now get the context the server reports, or 32768 with a notice, and all tools.
 - A local model's context followed from free RAM and the model's size class, at most 4096 tokens for small models. It is now the largest that fits where the model runs, by the model's own cost per token, up to 32768 (`max_ctx`).
 - `tools.max_tools` was read but had no effect.
+- `wisp ask` ignored `prompt.append`.
 - A sandboxed command could leave a git hook in a new, nested or replaced repository, which then ran outside the sandbox on your next git command. Such hooks and settings are now disabled, and wisp tells you.
 - `git commit` failed in the sandbox when the workspace is a subfolder of the repository, a linked worktree or a submodule.
 - `read_file` left out the middle of anything over 65 lines. It now returns whole lines without a gap, as many as fit an eighth of the context window, and says where to continue.

@@ -292,6 +292,9 @@ fn apply_agent_overrides(cfg: &mut WispConfig, a: &LuaAgentOverrides) -> Result<
         if let Some(on_main) = c.summarizer_on_main {
             cfg.agent.compaction_summarizer_on_main = on_main;
         }
+        if let Some(ref text) = c.system_prompt {
+            cfg.agent.compaction_system_prompt = Some(text.clone());
+        }
     }
     if let Some(ref raw) = a.continue_with {
         cfg.agent.continue_with = match raw.trim() {
@@ -525,6 +528,7 @@ mod tests {
                 timeout_secs: Some(60),
                 keep_recent: Some(6),
                 summarizer_on_main: Some(true),
+                system_prompt: Some("NOTES ONLY".to_string()),
             }),
             continue_with: Some("full".to_string()),
             default_harness: Some("custom".to_string()),
@@ -567,6 +571,10 @@ mod tests {
         assert_eq!(cfg.agent.compaction_keep_recent, 6);
         assert_eq!(cfg.agent.compaction_trigger_pct, 60);
         assert!(cfg.agent.compaction_summarizer_on_main);
+        assert_eq!(
+            cfg.agent.compaction_system_prompt.as_deref(),
+            Some("NOTES ONLY")
+        );
         assert_eq!(cfg.agent.continue_with, ContinueWith::Full);
         assert_eq!(cfg.prompt.system.as_deref(), Some("Be concise."));
         assert!(cfg.prompt.instruction_file_names().is_empty());

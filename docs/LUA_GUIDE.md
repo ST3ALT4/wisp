@@ -77,6 +77,7 @@ Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max
 | `on_assistant` | `{ works_as, trigger, model, question, advice }` | `{ advice = "..." }` |
 | `on_compact` | `{ messages, digest, before_tokens, forced }` | `{ summary = "..." }`, `{ skip = true }`, `{ keep_recent = n }`. A `forced` one cannot be skipped or keep more |
 | `on_memory_pressure` | `{ level, available_ram_mib, swap_used_mib, keep_free_ram_mib, session_id?, ctx?, max_ctx?, compact, unload_idle, erase_slot }` once per episode | The plan fields to change: `{ max_ctx = n\|false, compact, unload_idle, erase_slot }` |
+| `on_prefix` | `{ kind = "run"\|"ask", cwd, model, ctx, read_only, system, instructions, tools }` when the static start of the prompt is built | `{ system, instructions, tools = { <name> = { description } } }` |
 | `on_server_start` | `{ model, main, runs_on = "gpu"\|"split"\|"cpu", devices, dedicated, ctx? }` before wisp starts a `llama-server` | `{ speculative, threads, threads_batch, llama = {...} }` |
 | `on_child_start` | `{ child_id, role, model, prompt, after, keep_warm_secs?, step }` | `{ cancel = true }` to run on main, or `{ model, after, keep_warm_secs }` |
 | `on_child_done` | `{ child_id, model, duration_ms, after, keep_warm_secs?, output }` | `{ after = "unload"\|"keep_warm"\|"keep", keep_warm_secs }` |
@@ -85,6 +86,21 @@ Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max
 Also: `on_session_start`, `on_prompt`, `on_context_pack`, `on_edit`, `on_verify`. `on_approval` cannot call the SDK and is not consulted inside custom harnesses. It also runs with `agent.auto_approve`, where a denial still counts. An "allow" for an edit inside `.git` still asks the user.
 
 Several hooks on one event run in order: each sees the event with earlier answers merged in, and a denial ends the chain. A hook returns a table or nothing; an unknown key in it is reported. A hook that fails is reported and skipped, except `on_tool_call` and `on_approval`: there the action is refused, also when the answer is unclear.
+
+`on_prefix` edits what every request starts with. The prompt is `system`, then `instructions` (your project's instruction files); return `instructions = ""` to leave them out or to place them yourself:
+
+```lua
+wisp.on("on_prefix", function(ev)
+  if ev.kind == "ask" then return end
+  return {
+    system = ev.instructions .. "\n\n" .. ev.system .. "\nRun tests with cargo nextest.",
+    instructions = "",
+    tools = { run_command = { description = "Run a shell command in the workspace." } },
+  }
+end)
+```
+
+It runs for each run, `wisp ask` and `wisp warm`. The model server keeps this text cached, so answer the same for the same event: with a date or a random value in it, the model reads its whole prompt again each time. Only descriptions of tools can change, not their parameters, and a tool that is not offered is skipped. SDK calls are unavailable. `wisp ask` runs only the hooks from your own files, not a project's.
 
 `on_server_start` chooses flags once wisp knows where a model will run. What `models.<key>` sets in `init.lua` wins, and if the server does not start with the hook's flags, wisp starts it without them:
 

@@ -114,6 +114,7 @@ pub fn resolve_roles(
                 "max_tokens",
                 "reasoning_effort",
                 "context_tokens",
+                "system_prompt",
             ],
         )?;
         let spec: LuaAssistantRole = role_table("assistant", raw)?;
@@ -655,6 +656,7 @@ fn assistant_from_spec(
         keep_on_error: parse_on_error("assistant", spec.on_error.as_deref())?,
         works_as,
         max_steps: at_least("roles.assistant.max_steps", spec.max_steps, 1)?,
+        system_prompt: spec.system_prompt.clone(),
     })
 }
 
@@ -1168,10 +1170,11 @@ mod tests {
 
         // works_as: a worker takes when = { "ask" }; "stuck" is for thinkers only.
         let mut v = base.clone();
-        v["roles"] = json!({ "main": "small", "assistant": { "model": "big", "works_as": "worker", "when": ["ask"], "max_steps": 5 } });
+        v["roles"] = json!({ "main": "small", "assistant": { "model": "big", "works_as": "worker", "when": ["ask"], "max_steps": 5, "system_prompt": "BRIEF" } });
         let cfg = resolve(v)?;
         let a = cfg.assistant.ok_or("assistant missing")?;
         assert_eq!(a.works_as, wisp_proto::WorksAs::Worker);
+        assert_eq!(a.system_prompt.as_deref(), Some("BRIEF"));
         assert!(a.on_ask && !a.on_stuck);
         assert_eq!(a.max_steps, Some(5));
 

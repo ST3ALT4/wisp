@@ -555,6 +555,8 @@ pub struct AgentPolicyConfig {
     pub compaction_keep_recent: usize,
     /// Run `compaction_summarizer` even on main's server, where it replaces main's KV cache.
     pub compaction_summarizer_on_main: bool,
+    /// Replaces the built-in system prompt of `compaction_summarizer`.
+    pub compaction_system_prompt: Option<String>,
     /// What a continued chat sends back to the model.
     pub continue_with: ContinueWith,
     /// Optional default custom Lua harness name or path (`WISP_HARNESS`).
@@ -573,6 +575,7 @@ impl Default for AgentPolicyConfig {
             compaction_timeout_secs: 120,
             compaction_keep_recent: 4,
             compaction_summarizer_on_main: false,
+            compaction_system_prompt: None,
             continue_with: ContinueWith::Answers,
             default_harness: None,
         }
@@ -692,6 +695,8 @@ pub struct AssistantConfig {
     pub works_as: WorksAs,
     /// Step cap for one delegated task (`worker` only; `None` = the run's own limit).
     pub max_steps: Option<u32>,
+    /// Replaces the built-in brief of a thinker or worker.
+    pub system_prompt: Option<String>,
 }
 
 impl AssistantConfig {
@@ -712,6 +717,7 @@ impl AssistantConfig {
             keep_on_error: false,
             works_as: WorksAs::Thinker,
             max_steps: None,
+            system_prompt: None,
         }
     }
 }

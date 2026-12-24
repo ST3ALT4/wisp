@@ -233,7 +233,11 @@ where
             sess.log_events.push(ev);
         }
     } else if allow_llm && let Some(role) = sess.compaction_summarizer.clone() {
-        let messages = summarizer_messages(&digest_text, &recent_agent_text);
+        let messages = summarizer_messages(
+            sess.compaction_system_prompt.as_deref(),
+            &digest_text,
+            &recent_agent_text,
+        );
         match run_summarizer(sess, &role, messages, emit).await? {
             Ok(notes) => {
                 digest.set_notes(&notes);
@@ -309,14 +313,14 @@ fn recent_assistant_text(middle: &[crate::inference::ChatMessage]) -> String {
 
 /// Chat messages for the summarizer: the digest plus recent agent prose, never the raw
 /// transcript, so the prompt stays around 1-2k tokens even on a full context.
-fn summarizer_messages(digest: &str, recent_agent_text: &str) -> Value {
+fn summarizer_messages(system: Option<&str>, digest: &str, recent_agent_text: &str) -> Value {
     let recent = if recent_agent_text.is_empty() {
         "(none)"
     } else {
         recent_agent_text
     };
     serde_json::json!([
-        { "role": "system", "content": SUMMARIZER_SYSTEM },
+        { "role": "system", "content": system.unwrap_or(SUMMARIZER_SYSTEM) },
         {
             "role": "user",
             "content": format!(

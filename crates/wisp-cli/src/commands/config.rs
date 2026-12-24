@@ -241,6 +241,11 @@ pub(crate) fn build_config_show_report(
         ide_max_diagnostics: cfg.ide.max_diagnostics,
         ide_interactive_approval: cfg.ide.interactive_approval,
         prompt_system_custom: cfg.prompt.system.is_some(),
+        assistant_prompt_custom: cfg
+            .assistant
+            .as_ref()
+            .is_some_and(|a| a.system_prompt.is_some()),
+        compaction_prompt_custom: cfg.agent.compaction_system_prompt.is_some(),
         prompt_append: cfg.prompt.append.clone(),
         prompt_user_prefix: cfg.prompt.user_prefix.clone(),
         prompt_user_suffix: cfg.prompt.user_suffix.clone(),

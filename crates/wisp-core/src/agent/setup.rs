@@ -18,13 +18,13 @@ use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
 use crate::context::budget::ContextBudgeter;
 use crate::context::instructions::{
-    ProjectInstructions, append_to_system_prompt, instructions_event, load_session_instructions,
+    ProjectInstructions, instructions_event, load_session_instructions,
 };
 use crate::context::prefix::{DEFAULT_AGENT_SYSTEM_PROMPT, PrefixManager};
 use crate::error::CoreError;
 use crate::gates::InferenceGates;
 use crate::inference::{ChatMessage, InferenceProvider};
-use crate::lua_bridge::CoreSdkBridge;
+use crate::lua_bridge::{CoreSdkBridge, PrefixParts, PrefixTarget, apply_prefix_hook};
 use crate::routing::{RoleRegistry, threads_for};
 use crate::store::ChatTurn;
 use crate::tools::{ToolExecutor, build_tool_executor, tool_schemas_filtered};
@@ -56,6 +56,8 @@ pub(super) struct PreparedSession {
     pub(super) compaction_keep_recent: usize,
     /// The summarizer may run on main's server.
     pub(super) compaction_summarizer_on_main: bool,
+    /// Replaces the summarizer's built-in system prompt.
+    pub(super) compaction_system_prompt: Option<String>,
     /// Acts on memory pressure once per episode instead of on every step.
     pub(super) mem_latch: crate::sysprobe::PressureLatch,
     /// Diagnostics last written into history, so an identical set is not repeated.
@@ -151,9 +153,11 @@ where
         prefix,
         lua_tool_names,
         instructions,
+        hook_error,
     } = build_main_prefix(&PrefixInputs {
         config,
         profile,
+        model: &roles.main().model,
         cwd: &req.cwd,
         read_only: req.read_only,
         assistant_tool: assistant
@@ -202,6 +206,14 @@ where
     });
 
     let mut log_events = Vec::new();
+    if let Some(text) = hook_error {
+        let ev = AgentEvent::Notice {
+            session_id: session_id.to_string(),
+            text,
+        };
+        emit(ev.clone())?;
+        log_events.push(ev);
+    }
 
     if let Some(worker) = lua_worker
         && worker.has_hook(HookEvent::OnSessionStart)
@@ -326,6 +338,7 @@ where
         compaction_timeout: std::time::Duration::from_secs(config.agent.compaction_timeout_secs),
         compaction_keep_recent: config.agent.compaction_keep_recent,
         compaction_summarizer_on_main: config.agent.compaction_summarizer_on_main,
+        compaction_system_prompt: config.agent.compaction_system_prompt.clone(),
         mem_latch: crate::sysprobe::PressureLatch::default(),
         last_diagnostics: suffix.diagnostics,
         summarizer_skip_noticed: false,
@@ -339,6 +352,8 @@ where
 pub(crate) struct PrefixInputs<'a> {
     pub(crate) config: &'a WispConfig,
     pub(crate) profile: &'a AdaptiveProfile,
+    /// Main's model name.
+    pub(crate) model: &'a str,
     /// Session working directory (selects project instructions).
     pub(crate) cwd: &'a str,
     /// Plan mode: no edit tools, and `run_command` only with an allow-list.
@@ -354,8 +369,10 @@ pub(crate) struct MainPrefix {
     pub(crate) prefix: PrefixManager,
     /// Custom Lua tools included in the schemas.
     pub(crate) lua_tool_names: BTreeSet<String>,
-    /// Project instructions appended to the system prompt.
+    /// Project instructions found for the session (`on_prefix` may have changed their text).
     pub(crate) instructions: ProjectInstructions,
+    /// Why the answer of `on_prefix` was not used.
+    pub(crate) hook_error: Option<String>,
 }
 
 /// The assistant tool main is offered under `config` alone (no per-run overrides).
@@ -372,6 +389,7 @@ pub(crate) async fn build_main_prefix(inp: &PrefixInputs<'_>) -> MainPrefix {
     let PrefixInputs {
         config,
         profile,
+        model,
         cwd,
         read_only,
         assistant_tool,
@@ -420,26 +438,84 @@ pub(crate) async fn build_main_prefix(inp: &PrefixInputs<'_>) -> MainPrefix {
         }
     }
 
-    let mut system_prompt = config
+    let target = PrefixTarget {
+        kind: "run",
+        cwd,
+        model,
+        ctx: profile.max_num_ctx,
+        read_only,
+    };
+    let built = build_system_prompt(
+        config,
+        DEFAULT_AGENT_SYSTEM_PROMPT,
+        target,
+        tools,
+        lua_worker.map(AsRef::as_ref),
+    )
+    .await;
+
+    MainPrefix {
+        prefix: PrefixManager::new(built.system, built.tools, config.models.primary_slot),
+        lua_tool_names,
+        instructions: built.instructions,
+        hook_error: built.hook_error,
+    }
+}
+
+/// The static text of a prompt and the tools that go with it.
+pub(crate) struct SystemPrompt {
+    pub(crate) system: String,
+    pub(crate) tools: Vec<Value>,
+    pub(crate) instructions: ProjectInstructions,
+    /// Why the answer of `on_prefix` was not used.
+    pub(crate) hook_error: Option<String>,
+}
+
+/// Build the system prompt from `prompt.system` (else `built_in`), `prompt.append` and the
+/// project instructions, after `on_prefix` had its say.
+pub(crate) async fn build_system_prompt(
+    config: &WispConfig,
+    built_in: &str,
+    target: PrefixTarget<'_>,
+    tools: Vec<Value>,
+    lua_worker: Option<&LuaWorker>,
+) -> SystemPrompt {
+    let mut system = config
         .prompt
         .system
         .clone()
-        .unwrap_or_else(|| DEFAULT_AGENT_SYSTEM_PROMPT.to_string());
+        .unwrap_or_else(|| built_in.to_string());
     if let Some(append) = config.prompt.append.as_deref()
         && !append.trim().is_empty()
     {
-        system_prompt.push('\n');
-        system_prompt.push_str(append.trim());
+        system.push('\n');
+        system.push_str(append.trim());
     }
     // Project instructions live in the static system prompt, so they stay in the KV prefix
     // for the whole session instead of being re-sent with every turn.
-    let instructions = load_session_instructions(config, cwd, profile.max_num_ctx);
-    append_to_system_prompt(&mut system_prompt, &instructions);
-
-    MainPrefix {
-        prefix: PrefixManager::new(system_prompt, tools, config.models.primary_slot),
-        lua_tool_names,
+    let instructions = load_session_instructions(config, target.cwd, target.ctx);
+    let mut parts = PrefixParts {
+        system,
+        instructions: instructions.text.trim_end().to_string(),
+        tools,
+    };
+    let mut hook_error = None;
+    if let Some(worker) = lua_worker
+        && let Err(e) = apply_prefix_hook(worker, target, &mut parts).await
+    {
+        hook_error = Some(format!("on_prefix: {e}; using the default prefix"));
+    }
+    if !parts.instructions.is_empty() {
+        if !parts.system.is_empty() {
+            parts.system.push_str("\n\n");
+        }
+        parts.system.push_str(&parts.instructions);
+    }
+    SystemPrompt {
+        system: parts.system,
+        tools: parts.tools,
         instructions,
+        hook_error,
     }
 }
 

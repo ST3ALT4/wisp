@@ -224,6 +224,7 @@ impl LuaWorker {
             "payload": payload,
             "fields": list(event.answer_fields()),
             "actions": list(event.answer_actions()),
+            "merged": list(event.merged_fields()),
         });
         let res = self.exec_worker_op(req, sdk).await?;
         if res.get("handled").and_then(Value::as_bool) == Some(true) {

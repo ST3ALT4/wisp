@@ -618,6 +618,13 @@ local function handle_request(req)
         check_answer(req, event, out)
         answer = answer or {}
         for k, v in pairs(out) do
+          for _, m in ipairs(req.merged or {}) do
+            if m == k and type(v) == "table" and type(event[k]) == "table" then
+              local sum = deep_copy(event[k])
+              deep_merge(sum, v)
+              v = sum
+            end
+          end
           answer[k] = v
           if type(event) == "table" then event[k] = v end
         end

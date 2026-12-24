@@ -348,6 +348,8 @@ pub(crate) struct ConfigShowReport {
     pub(crate) ide_max_diagnostics: usize,
     pub(crate) ide_interactive_approval: bool,
     pub(crate) prompt_system_custom: bool,
+    pub(crate) assistant_prompt_custom: bool,
+    pub(crate) compaction_prompt_custom: bool,
     pub(crate) prompt_append: Option<String>,
     pub(crate) prompt_user_prefix: Option<String>,
     pub(crate) prompt_user_suffix: Option<String>,

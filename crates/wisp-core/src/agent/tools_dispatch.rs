@@ -622,7 +622,7 @@ where
         brief.push_str(&files.join(", "));
     }
     let mut messages = vec![
-        ChatMessage::system(Assistant::worker_system_prompt(sess.prefix.system_prompt())),
+        ChatMessage::system(worker.worker_system_prompt(sess.prefix.system_prompt())),
         ChatMessage::user(brief),
     ];
     let mut stats = None;

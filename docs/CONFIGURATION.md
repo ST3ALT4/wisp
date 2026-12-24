@@ -217,7 +217,7 @@ Unset, a load onto a GPU that makes no progress is stopped and tried again with 
 | Role | Fields |
 | :--- | :--- |
 | `main` | A model, or `{ model, reasoning_effort, max_tokens, keep_thinking }`. Runs every step. Optional when only one model exists. `reasoning_effort`: `"off"`, `"low"` (default), `"high"`. `keep_thinking = false` drops thinking from history to save context. |
-| `assistant` | A second model main works with. `{ model, works_as, when, after, keep_warm_secs, on_error, max_calls (3), max_steps (the run's limit), max_tokens (512), reasoning_effort ("high"), context_tokens (4096) }`. Must run on its own server, not main's. |
+| `assistant` | A second model main works with. `{ model, works_as, when, after, keep_warm_secs, on_error, max_calls (3), max_steps (the run's limit), max_tokens (512), reasoning_effort ("high"), context_tokens (4096), system_prompt (replaces the built-in brief) }`. Must run on its own server, not main's. |
 | any other | `{ model, after, keep_warm_secs, on_error, system_prompt (added after the shared one), system_prompt_at (`"system"` or `"end"`), reasoning_effort, max_tokens, temperature, keep_thinking }` |
 
 **`works_as`** — how the assistant helps:
@@ -253,10 +253,10 @@ Only one model per role is loaded: the role's previous model is unloaded (unless
 
 | Section | Fields |
 | :--- | :--- |
-| `agent` | `max_steps` (no limit), `auto_approve` (`false`; apply edits and run commands without asking), `stop_repeats` (`true`; stop an answer once the model only repeats the same text, and a run once the same tool call gave the same result 8 times), `compaction` (`{ trigger_pct (75), trigger_tokens, keep_recent (4), summarizer, summarizer_on_main (false), timeout_secs (120) }`), `continue_with` (`"answers"` or `"full"`, see [Speed, cache or context](#speed-cache-or-context)), `default_harness` |
+| `agent` | `max_steps` (no limit), `auto_approve` (`false`; apply edits and run commands without asking), `stop_repeats` (`true`; stop an answer once the model only repeats the same text, and a run once the same tool call gave the same result 8 times), `compaction` (`{ trigger_pct (75), trigger_tokens, keep_recent (4), summarizer, summarizer_on_main (false), system_prompt (replaces the summarizer's), timeout_secs (120) }`), `continue_with` (`"answers"` or `"full"`, see [Speed, cache or context](#speed-cache-or-context)), `default_harness` |
 | `tools` | `output` (`{ max_pct (12.5), max_kib (8), read_max_kib (48) }`), `enabled`, `disabled`, `max_tools`, `command_timeout_secs` (30), `find_ignore`, `git_diff_context` (3), `allow_outside_workspace` (`false`), `allow_commands`, `deny_commands`, `keep_env`, `sandbox` (`"auto"`, or `{ mode, network, write, hide }`) |
 | `verify` | `auto_verify` (`true`), `lsp_diagnostics` (`true`), `command` (e.g. `"cargo check --quiet"`), `timeout_secs` (30) |
-| `prompt` | `system` (replace), `append`, `user_prefix`, `user_suffix`, `chat_template_kwargs`, `stop`, `instruction_files`, `instructions_max_bytes` (32768) |
+| `prompt` | `system` (replace), `append`, `user_prefix`, `user_suffix`, `chat_template_kwargs`, `stop`, `instruction_files`, `instructions_max_bytes` (32768). To decide per project or model, use the [`on_prefix`](LUA_GUIDE.md#hooks) hook |
 | `sampling` | Per reasoning effort: `off`, `low`, `high`, each `{ temperature, top_p, top_k, min_p, presence_penalty, repeat_penalty, max_tokens }` |
 | `ide` | `adapter` (`"auto"`, `"socket"`, `"none"`), `socket`, `max_diagnostics` (15), `interactive_approval` (`true`) |
 | `lua` | What Lua scripts may use: `capabilities` (default `{ "fs_read", "ide_rpc", "infer" }`), `max_instructions_per_hook` (250000), `max_memory_kib` (16384) |
