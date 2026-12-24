@@ -334,6 +334,7 @@
 ---@class WispHarnessContext
 ---@field session_id string Active session UUID.
 ---@field prompt string User prompt text.
+---@field system string System prompt a normal run would send: `prompt.*` settings, project instructions and `on_prefix` included.
 ---@field stdin_context? string Piped stdin context if supplied.
 ---@field cwd string Working directory.
 ---@field auto_approve boolean Effective auto-approve flag.

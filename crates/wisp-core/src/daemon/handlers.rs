@@ -220,6 +220,9 @@ async fn handle_ask(
 ) -> Result<(), CoreError> {
     rt.reload_if_config_changed().await?;
     let mut cfg = rt.config.read().await.clone();
+    let lua_worker = rt
+        .resolve_lua_worker_for_cwd(Path::new(&ask.cwd), &mut cfg)
+        .await?;
     // Settle roles before taking the inference permit: a swap waits for running sessions,
     // and those may be waiting for this permit.
     let roles = setup_roles(rt, &mut cfg, &BTreeMap::new(), &mut ask.model_override).await?;
@@ -285,7 +288,7 @@ async fn handle_ask(
             read_only: false,
         },
         Vec::new(),
-        Some(&rt.lua_worker),
+        Some(&lua_worker),
     )
     .await;
     if let Some(text) = built.hook_error {

@@ -493,6 +493,26 @@ end)"#,
             assert!(system.ends_with(ends_with), "{system}");
             assert_eq!(seen, notices);
         }
+
+        // The project's own init.lua counts, as in `wisp run`: here it is refused, not skipped,
+        // because nobody trusted it.
+        let project = dir.path().join("project");
+        fs::create_dir_all(project.join(".wisp"))?;
+        fs::write(project.join(".wisp/init.lua"), "wisp.setup({})")?;
+        let (client, server) = UnixStream::pair()?;
+        tokio::spawn(serve_single_stream(server, Arc::clone(&runtime)));
+        let req = RpcRequest::new(
+            "b",
+            RpcMethod::Ask(AskRequest {
+                prompt: "hi".to_string(),
+                stdin_context: None,
+                model_override: None,
+                cwd: project.display().to_string(),
+            }),
+        );
+        let refused = call_unix_stream(client, &req, |_| Ok(())).await;
+        let refused = refused.err().ok_or("the project file was ignored")?;
+        assert!(refused.to_string().contains("trust"), "{refused}");
         Ok(())
     }
 

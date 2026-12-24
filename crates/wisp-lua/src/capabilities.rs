@@ -136,6 +136,7 @@ impl HookEvent {
     pub const fn merged_fields(self) -> &'static [&'static str] {
         match self {
             Self::OnPrefix => &["tools"],
+            Self::OnServerStart => &["llama"],
             _ => &[],
         }
     }

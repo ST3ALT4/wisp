@@ -200,7 +200,25 @@ where
                 "custom harness '{harness_name}' requested but Lua runtime is disabled"
             ))
         })?;
-        let out = run_custom_lua_harness(
+        // The harness decides whether to send it, so it is only handed over.
+        let built = build_main_prefix(&PrefixInputs {
+            config,
+            profile,
+            model: &roles.main().model,
+            cwd: &req.cwd,
+            read_only: req.read_only,
+            assistant_tool: None,
+            lua_worker: Some(&worker),
+        })
+        .await;
+        let hook_problem = built.hook_error.map(|text| AgentEvent::Notice {
+            session_id: session_id.to_string(),
+            text,
+        });
+        if let Some(ref ev) = hook_problem {
+            emit(ev.clone())?;
+        }
+        let mut out = run_custom_lua_harness(
             CustomHarnessRequest {
                 session_id,
                 harness_name,
@@ -213,6 +231,7 @@ where
                 worker,
                 ide,
                 child_manager: child_mgr,
+                system: built.prefix.system_prompt().to_string(),
                 initial_snap: initial_snap.as_ref(),
                 approver: approver.clone(),
                 edit_journal: edit_journal.clone(),
@@ -220,6 +239,7 @@ where
             emit,
         )
         .await?;
+        out.log_events.splice(0..0, hook_problem);
         return Ok(AgentRunResult {
             steps: out.steps,
             complete: true,
@@ -1183,6 +1203,7 @@ mod tests {
         fs::write(
             &init_lua,
             r#"
+wisp.on("on_prefix", function(ev) return { system = ev.system .. "|" .. ev.kind } end)
 wisp.register_harness("lua_editor", {
   description = "Custom Lua harness editing via Rust SEARCH/REPLACE tool",
   run = function(ctx)
@@ -1193,6 +1214,7 @@ wisp.register_harness("lua_editor", {
       reasoning_effort = "off",
       sampling = { top_k = 5 },
       after = "keep",
+      system_prompt = ctx.system,
       prompt = ctx.prompt .. " est=" .. est.tokens,
     })
     local refused = {}
@@ -1217,6 +1239,7 @@ wisp.register_harness("lua_editor", {
         )?;
 
         let mut cfg = WispConfig::default();
+        cfg.prompt.append = Some("APPENDED".to_string());
         cfg.sandbox.init_path = Some(init_lua);
         let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None, true);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
@@ -1282,9 +1305,20 @@ wisp.register_harness("lua_editor", {
             crate::context::budget::DEFAULT_CHARS_PER_TOKEN,
         );
         assert!(
-            infer_req.messages[0]
+            infer_req.messages[1]
                 .content
                 .ends_with(&format!(" est={expected}"))
+        );
+        // `ctx.system` is the prompt a normal run sends: settings and `on_prefix` included.
+        let system = &infer_req.messages[0];
+        assert_eq!(system.role, "system");
+        assert!(
+            system
+                .content
+                .starts_with(crate::context::prefix::DEFAULT_AGENT_SYSTEM_PROMPT)
+                && system.content.ends_with("APPENDED|run"),
+            "{}",
+            system.content
         );
         assert!(
             events

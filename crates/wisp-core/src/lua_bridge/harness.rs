@@ -53,6 +53,8 @@ pub struct CustomHarnessRequest<'a> {
     pub ide: Arc<Mutex<Option<DynIdeBridge>>>,
     /// On-demand role servers.
     pub child_manager: Arc<ChildLifecycleManager>,
+    /// The static start of the prompt a normal run would send (`ctx.system`).
+    pub system: String,
     /// Initial editor snapshot captured at session start, if any.
     pub initial_snap: Option<&'a EditorSnapshot>,
     /// Terminal approver for edits and commands, same as the built-in loop.
@@ -114,6 +116,7 @@ where
         worker,
         ide,
         child_manager,
+        system,
         initial_snap,
         approver,
         edit_journal,
@@ -161,6 +164,7 @@ where
     let ctx_json = serde_json::json!({
         "session_id": session_id,
         "prompt": run_req.prompt,
+        "system": system,
         "stdin_context": run_req.stdin_context,
         "cwd": run_req.cwd,
         "auto_approve": run_req.auto_approve || config.agent.auto_approve,

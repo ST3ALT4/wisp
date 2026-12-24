@@ -40,9 +40,10 @@ impl LuaServerTuner {
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
             .await?;
         let event = serde_json::to_value(start)?;
-        Ok(worker
-            .call_hook(HookEvent::OnServerStart, event, &NoopSdkHandler)
-            .await?)
+        let answer = worker
+            .call_hook(HookEvent::OnServerStart, event.clone(), &NoopSdkHandler)
+            .await?;
+        Ok(answer.map(|answer| without_event(answer, &event)))
     }
 }
 
@@ -62,6 +63,23 @@ impl ServerTuner for LuaServerTuner {
             None => Ok(backend.llama.clone()),
         }
     }
+}
+
+/// `answer` without the event's own facts, which `return ev` hands back. A changed one stays and
+/// is refused: wisp decides those.
+fn without_event(mut answer: Value, event: &Value) -> Value {
+    if let Some(fields) = answer.as_object_mut() {
+        // An empty Lua table may come back as `{}` instead of `[]`.
+        let empty = |v: &Value| {
+            v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(|o| o.is_empty())
+        };
+        fields.retain(|key, value| {
+            !event
+                .get(key)
+                .is_some_and(|sent| sent == value || (empty(sent) && empty(value)))
+        });
+    }
+    answer
 }
 
 /// What the hook may return.
@@ -117,6 +135,45 @@ fn apply_answer(base: &LlamaServerConfig, answer: Value) -> Result<LlamaServerCo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn tune(lua: &str) -> Result<LlamaServerConfig, Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        std::fs::write(&init, lua)?;
+        let mut cfg = WispConfig::baseline();
+        cfg.sandbox.init_path = Some(init);
+        let start = ServerStart {
+            model: "m".to_string(),
+            main: true,
+            runs_on: "cpu",
+            devices: Vec::new(),
+            dedicated: false,
+            ctx: Some(4096),
+        };
+        Ok(LuaServerTuner::new(&cfg).tune(&cfg.backend, &start).await?)
+    }
+
+    #[tokio::test]
+    async fn several_hooks_add_up_and_may_return_the_event()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let next = tune(
+            r#"
+wisp.on("on_server_start", function() return { llama = { batch_size = 1024, ubatch_size = 256 } } end)
+wisp.on("on_server_start", function() return { llama = { ubatch_size = 128 } } end)
+wisp.on("on_server_start", function(ev) ev.threads = 3 return ev end)
+"#,
+        )
+        .await?;
+        assert_eq!(
+            (next.batch_size, next.ubatch_size, next.threads),
+            (Some(1024), Some(128), Some(3))
+        );
+        let moved =
+            tune(r#"wisp.on("on_server_start", function(ev) ev.runs_on = "gpu" return ev end)"#)
+                .await;
+        assert!(moved.is_err(), "the place is not the hook's to choose");
+        Ok(())
+    }
 
     #[test]
     fn the_models_own_settings_win() -> Result<(), CoreError> {

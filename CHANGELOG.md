@@ -36,6 +36,9 @@ Old names are errors that say what to write instead (only `filetype` is just mis
 - `filetype` in `on_route` and `wisp.ide.snapshot()`: use `language_id`.
 
 ### Fixed
+- `wisp ask` ignored the project's `.wisp/init.lua`.
+- Several `on_server_start` hooks add up their `llama` flags; the last one used to replace the others'. A hook may also `return ev`.
+- A Lua harness gets the system prompt of a normal run as `ctx.system`; it had no way to know it.
 - A model that hung while `llama-server` copied it from a memory-mapped file to the GPU ended up on the CPU after minutes. wisp notices sooner, loads it without mapping (`load_mode = "none"`) and says so.
 - Cloud models without a size in their name (`gpt-5`, `deepseek-chat`) were taken for tiny ones and got 3072 tokens of context and 5 tools. They now get the context the server reports, or 32768 with a notice, and all tools.
 - A local model's context followed from free RAM and the model's size class, at most 4096 tokens for small models. It is now the largest that fits where the model runs, by the model's own cost per token, up to 32768 (`max_ctx`).

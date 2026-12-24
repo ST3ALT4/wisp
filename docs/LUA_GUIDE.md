@@ -100,7 +100,7 @@ wisp.on("on_prefix", function(ev)
 end)
 ```
 
-It runs for each run, `wisp ask` and `wisp warm`. The model server keeps this text cached, so answer the same for the same event: with a date or a random value in it, the model reads its whole prompt again each time. Only descriptions of tools can change, not their parameters, and a tool that is not offered is skipped. SDK calls are unavailable. `wisp ask` runs only the hooks from your own files, not a project's.
+It runs for each run, `wisp ask` and `wisp warm`. The model server keeps this text cached, so answer the same for the same event: with a date or a random value in it, the model reads its whole prompt again each time. Only descriptions of tools can change, not their parameters, and a tool that is not offered is skipped. SDK calls are unavailable.
 
 `on_server_start` chooses flags once wisp knows where a model will run. What `models.<key>` sets in `init.lua` wins, and if the server does not start with the hook's flags, wisp starts it without them:
 
@@ -164,7 +164,7 @@ A role on main's server shares main's single KV slot and would evict its cached 
 
 - **Roles**: `roles.<name>` in `wisp.setup`, a model or a table. Every `setup` call adds to the earlier ones, so a plugin can add a role too.
 - **`wisp.register_tool(name, { description, parameters, capability, execute = function(args, ctx) ... end })`**: `parameters` is a JSON Schema; `execute` returns `{ output = "..." }`.
-- **`wisp.register_harness(name, { run = fn })`**: replaces the whole agent loop for `wisp run --harness <name>`. It drives the Host SDK: `wisp.infer`, `wisp.tool(name, args)` (built-in tools, with the same confinement, approvals and undo journal), `wisp.child.release` / `status`, `wisp.models.*`, `wisp.verify.run`, `wisp.http.get`, `wisp.config.get`, `wisp.context.*`, `wisp.sys.*`, `wisp.ide.*`, `wisp.notify`. A harness also replaces verify, compaction, routing and the assistant, so prefer a hook when you only need to change one step.
+- **`wisp.register_harness(name, { run = fn })`**: replaces the whole agent loop for `wisp run --harness <name>`. `ctx.system` is the system prompt a normal run would send. It drives the Host SDK: `wisp.infer`, `wisp.tool(name, args)` (built-in tools, with the same confinement, approvals and undo journal), `wisp.child.release` / `status`, `wisp.models.*`, `wisp.verify.run`, `wisp.http.get`, `wisp.config.get`, `wisp.context.*`, `wisp.sys.*`, `wisp.ide.*`, `wisp.notify`. A harness also replaces verify, compaction, routing and the assistant, so prefer a hook when you only need to change one step.
 
 `wisp.infer` asks any role's model and starts its server when needed:
 
