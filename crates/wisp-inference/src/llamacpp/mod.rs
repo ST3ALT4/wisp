@@ -19,10 +19,11 @@ pub use devices::{
 };
 pub use running::{RunsOn, runs_on, take_start_notices};
 pub use server::{
-    LlamaLaunchSpec, ManagedServer, SPEC_TYPES, ServerPlacement, ServerTarget, backend_healthy,
-    build_llama_server_argv, cpu_mask_hex, describe_placement, format_launch_command,
-    launch_spec_for, mlock_limit_warning, resolve_backend_launch_spec, resolve_placement,
-    server_log_path_for, server_log_stdio, start_managed_server,
+    LlamaLaunchSpec, ManagedServer, SPEC_TYPES, ServerPlacement, ServerStart, ServerTarget,
+    ServerTuner, backend_healthy, build_llama_server_argv, cpu_mask_hex, describe_placement,
+    format_launch_command, launch_spec_for, mlock_limit_warning, resolve_backend_launch_spec,
+    resolve_placement, server_log_path_for, server_log_stdio, start_managed_server,
+    tuned_launch_spec,
 };
 use wire::{LlamaModelsResponse, build_llama_payload};
 

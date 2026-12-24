@@ -127,7 +127,7 @@ Optional. An entry with only tuning fields tunes the model its key refers to; an
 | `ctx`, `threads`, `threads_batch` | `-c`, `-t` (decode), `-tb` (prefill). Defaults come from the machine: `ctx` is the largest that fits the memory where the model runs, up to `max_ctx`. It stays on a dedicated GPU if 8192 tokens or more fit there. For a cloud model it is what the server reports; if it reports nothing, wisp assumes 32768 and says so. `wisp server bench` measures the best thread counts. |
 | `device` | Where it runs: `"auto"` (default), `"cpu"`, or a device id ([GPU](#gpu)) |
 | `gpu_layers` | Layers to put on the GPU (default: as many as fit) |
-| `speculative` | `{ type, draft, max, min, p_min, threads, device }`. `type`: `ngram-mod`, `ngram-simple`, `ngram-cache` (no extra RAM) or `draft-simple` (needs `draft`). `device`: where the draft runs. `"auto"` (default) = where its model runs, `"cpu"`, or a device id. |
+| `speculative` | `{ type, draft, max, min, p_min, threads, device }`. Default: `ngram-mod` on a dedicated GPU, set in `plugin/performance.lua`; `{ type = "none" }` turns it off. `type`: `ngram-mod`, `ngram-simple`, `ngram-cache` (no extra RAM) or `draft-simple` (needs `draft`). `device`: where the draft runs. `"auto"` (default) = where its model runs, `"cpu"`, or a device id. |
 | `preload` | Start with the daemon (default: start on first use) |
 | `placement` | `"main"` (default) or `"side"`: a side model gets a reserved core so it can run next to main |
 | `supports_tools` | Model handles native tool calls (default `true`) |
@@ -218,7 +218,7 @@ Unset, a load onto a GPU that makes no progress is stopped and tried again with 
 | :--- | :--- |
 | `main` | A model, or `{ model, reasoning_effort, max_tokens, keep_thinking }`. Runs every step. Optional when only one model exists. `reasoning_effort`: `"off"`, `"low"` (default), `"high"`. `keep_thinking = false` drops thinking from history to save context. |
 | `assistant` | A second model main works with. `{ model, works_as, when, after, keep_warm_secs, on_error, max_calls (3), max_steps (the run's limit), max_tokens (512), reasoning_effort ("high"), context_tokens (4096) }`. Must run on its own server, not main's. |
-| any other | `{ model, after, keep_warm_secs, on_error, system_prompt (added after the shared one), reasoning_effort, max_tokens, temperature, keep_thinking }` |
+| any other | `{ model, after, keep_warm_secs, on_error, system_prompt (added after the shared one), system_prompt_at (`"system"` or `"end"`), reasoning_effort, max_tokens, temperature, keep_thinking }` |
 
 **`works_as`** — how the assistant helps:
 
@@ -253,8 +253,8 @@ Only one model per role is loaded: the role's previous model is unloaded (unless
 
 | Section | Fields |
 | :--- | :--- |
-| `agent` | `max_steps` (no limit), `auto_approve` (`false`; apply edits and run commands without asking), `stop_repeats` (`true`; stop an answer once the model only repeats the same text, and a run once the same tool call gave the same result 8 times), `compaction` (`{ trigger_tokens, summarizer, timeout_secs (120) }`), `default_harness` |
-| `tools` | `enabled`, `disabled`, `max_tools`, `command_timeout_secs` (30), `find_ignore`, `git_diff_context` (3), `allow_outside_workspace` (`false`), `allow_commands`, `deny_commands`, `keep_env`, `sandbox` (`"auto"`, or `{ mode, network, write, hide }`) |
+| `agent` | `max_steps` (no limit), `auto_approve` (`false`; apply edits and run commands without asking), `stop_repeats` (`true`; stop an answer once the model only repeats the same text, and a run once the same tool call gave the same result 8 times), `compaction` (`{ trigger_pct (75), trigger_tokens, keep_recent (4), summarizer, summarizer_on_main (false), timeout_secs (120) }`), `continue_with` (`"answers"` or `"full"`, see [Speed, cache or context](#speed-cache-or-context)), `default_harness` |
+| `tools` | `output` (`{ max_pct (12.5), max_kib (8), read_max_kib (48) }`), `enabled`, `disabled`, `max_tools`, `command_timeout_secs` (30), `find_ignore`, `git_diff_context` (3), `allow_outside_workspace` (`false`), `allow_commands`, `deny_commands`, `keep_env`, `sandbox` (`"auto"`, or `{ mode, network, write, hide }`) |
 | `verify` | `auto_verify` (`true`), `lsp_diagnostics` (`true`), `command` (e.g. `"cargo check --quiet"`), `timeout_secs` (30) |
 | `prompt` | `system` (replace), `append`, `user_prefix`, `user_suffix`, `chat_template_kwargs`, `stop`, `instruction_files`, `instructions_max_bytes` (32768) |
 | `sampling` | Per reasoning effort: `off`, `low`, `high`, each `{ temperature, top_p, top_k, min_p, presence_penalty, repeat_penalty, max_tokens }` |
@@ -297,15 +297,31 @@ Instruction files come from the repository and can carry prompt injection; revie
 
 ### Context compaction
 
-Near the context limit (about 75%, or `agent.compaction.trigger_tokens`), older turns fold into a deterministic digest built from the tool calls: files edited and read, commands with exit codes, open problems, the agent's latest notes. The task is carried forward word for word. No model is involved, so it is free and repeatable.
+Near the context limit (`agent.compaction.trigger_pct`, 75%, or a fixed `trigger_tokens`), older turns fold into a deterministic digest built from the tool calls: files edited and read, commands with exit codes, open problems, the agent's latest notes. The task is carried forward word for word. No model is involved, so it is free and repeatable.
 
-`agent.compaction = { summarizer = "fast" }` lets a role add a few lines of notes (decisions, plan) on top. That role must run on its own server; on main's server it would evict main's cached prompt, so wisp keeps the plain digest. An `on_compact` hook overrides both.
+`agent.compaction = { summarizer = "fast" }` lets a role add a few lines of notes (decisions, plan) on top. That role must run on its own server; on main's server it would evict main's cached prompt, so wisp keeps the plain digest unless you set `summarizer_on_main = true`. An `on_compact` hook overrides both, and can skip a compaction or change how many messages it keeps.
+
+### Speed, cache or context
+
+These choices trade reading speed, the KV cache and context against each other. The defaults are Lua too: `wisp config init` writes them to `plugin/performance.lua`, which is yours to edit. `init.lua` wins over that file. If it is missing, wisp uses the same values built in, but without speculative decoding. The defaults are listed first.
+
+| Choice | Options |
+| :--- | :--- |
+| `agent.continue_with` | `"answers"`: a continued chat holds prompts and final answers. Small, but the model reads files again. `"full"`: tool results and thinking too, so the model still has the files it read, but the context fills sooner. The server reuses its cache only if the chat template leaves earlier thinking in place. Qwen3.5's removes it, so there the first continued turn reads the last run's tool results again. |
+| `roles.<name>.system_prompt_at` | `"system"`: strongest effect, but a role on main's server reads the whole history again when it takes over. `"end"`: the cached history is reused. |
+| `agent.compaction.trigger_pct` | `75` percent of the window. Lower leaves more room for replies, but main reads its history again more often. `trigger_tokens` sets a fixed size instead. |
+| `tools.output` | `{ max_pct = 12.5, max_kib = 8, read_max_kib = 48 }`: how much one tool result, or one `read_file`, may add. Bigger results need fewer calls but fill the context sooner. |
+| `agent.compaction.keep_recent` | `4`. More keeps more detail; fewer leaves more room until the next compaction, after which main reads the history again. |
+| `agent.compaction.summarizer_on_main` | `false`: keep main's cache. `true`: better notes, but main may read its prompt again. |
+| `on_server_start`, `on_compact`, `on_memory_pressure` | Decide case by case in a [hook](LUA_GUIDE.md#hooks). |
+
+Per model: `speculative`, `threads_batch` and `llama.cache_reuse` ([`models`](#models)). Per machine mode: `prefill_e_cores`.
 
 ---
 
 ## `plugins`
 
-Every `plugin/**/*.lua` (and trusted `.wisp/plugin/**/*.lua`) loads after `init.lua`, sorted by path, named after its file. `wisp config init` writes `profiles.lua` (machine modes) and `ui.lua` (the run footer); they are yours to edit or delete, and `wisp config init --force` restores them. Turn one off by name:
+Every `plugin/**/*.lua` (and trusted `.wisp/plugin/**/*.lua`) loads after `init.lua`, sorted by path, named after its file. `wisp config init` writes `profiles.lua` (machine modes), `performance.lua` (speed, cache and context) and `ui.lua` (the run footer); they are yours to edit or delete, and `wisp config init --force` restores them. Turn one off by name:
 
 ```lua
 wisp.setup({ plugins = { ui = false } })

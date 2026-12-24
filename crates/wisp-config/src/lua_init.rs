@@ -1,5 +1,5 @@
 //! Starter config bundle: `init.lua`, the default plugins (`plugin/profiles.lua`,
-//! `plugin/ui.lua`) and the LuaLS support files (`.luarc.json` + `lua/wisp_meta.lua`).
+//! `plugin/performance.lua`, `plugin/ui.lua`) and the LuaLS support files (`.luarc.json` + `lua/wisp_meta.lua`).
 //!
 //! `init.lua` and the plugins belong to the user: they are written once and never touched
 //! again unless `wisp config init --force` asks for it, so deleting a mode or a plugin sticks.
@@ -20,10 +20,14 @@ use crate::paths::model_stem;
 const DEFAULT_INIT_LUA_TEMPLATE: &str = include_str!("../../../docs/init.lua.example");
 
 /// Default plugins written next to `init.lua`: (path relative to the config dir, source).
-const DEFAULT_PLUGINS: [(&str, &str); 2] = [
+const DEFAULT_PLUGINS: [(&str, &str); 3] = [
     (
         "plugin/profiles.lua",
         include_str!("templates/plugin/profiles.lua"),
+    ),
+    (
+        "plugin/performance.lua",
+        include_str!("templates/plugin/performance.lua"),
     ),
     ("plugin/ui.lua", include_str!("templates/plugin/ui.lua")),
 ];
@@ -260,7 +264,7 @@ pub fn ensure_default_config_bundle(
     Ok(ConfigBundleWriteReport { files })
 }
 
-/// Write the default plugins (`plugin/profiles.lua`, `plugin/ui.lua`) next to
+/// Write the default plugins (machine modes, performance policy, run footer) next to
 /// `init_path`: missing ones only, or all of them when `force` is `true`.
 pub fn write_default_plugins(
     init_path: &Path,

@@ -90,6 +90,8 @@ pub struct LlamaServerConfig {
     pub device: Option<String>,
     /// Layers to put on the GPU (`-ngl`); `None` = as many as fit.
     pub gpu_layers: Option<u32>,
+    /// Lua names of the fields the model's own config sets; `on_server_start` leaves them alone.
+    pub set_by_user: Vec<String>,
 }
 
 impl LlamaServerConfig {
@@ -146,6 +148,7 @@ impl LlamaServerConfig {
             side: false,
             device: None,
             gpu_layers: None,
+            set_by_user: Vec::new(),
         }
     }
 }
@@ -508,6 +511,28 @@ impl Default for ResourcePolicyConfig {
     }
 }
 
+/// What `--continue` sends back to the model (`agent.continue_with`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ContinueWith {
+    /// Prompts and final answers: a small context, but the model must read files again.
+    #[default]
+    Answers,
+    /// Everything as it was sent, tool results and thinking included: keeps what the model has
+    /// read, at the cost of context. Whether the KV cache still matches is up to the chat template.
+    Full,
+}
+
+impl ContinueWith {
+    /// The name used in Lua.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Answers => "answers",
+            Self::Full => "full",
+        }
+    }
+}
+
 /// Multi-turn agent execution defaults (`agent` in Lua).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPolicyConfig {
@@ -519,11 +544,19 @@ pub struct AgentPolicyConfig {
     pub stop_repeats: bool,
     /// Optional token threshold triggering rolling history compaction (`WISP_COMPACT_AT_TOKENS`).
     pub compaction_trigger_tokens: Option<u32>,
+    /// Share of the context window, in percent, that triggers it when no token count is set.
+    pub compaction_trigger_pct: u32,
     /// Role whose model adds short notes (decisions, plan) to the deterministic compaction
     /// digest. `None` (default) = deterministic digest only.
     pub compaction_summarizer: Option<String>,
     /// Longest wait for `compaction_summarizer` before falling back to the digest.
     pub compaction_timeout_secs: u64,
+    /// Newest messages compaction keeps word for word.
+    pub compaction_keep_recent: usize,
+    /// Run `compaction_summarizer` even on main's server, where it replaces main's KV cache.
+    pub compaction_summarizer_on_main: bool,
+    /// What a continued chat sends back to the model.
+    pub continue_with: ContinueWith,
     /// Optional default custom Lua harness name or path (`WISP_HARNESS`).
     pub default_harness: Option<String>,
 }
@@ -535,8 +568,12 @@ impl Default for AgentPolicyConfig {
             auto_approve: false,
             stop_repeats: true,
             compaction_trigger_tokens: None,
+            compaction_trigger_pct: 75,
             compaction_summarizer: None,
             compaction_timeout_secs: 120,
+            compaction_keep_recent: 4,
+            compaction_summarizer_on_main: false,
+            continue_with: ContinueWith::Answers,
             default_harness: None,
         }
     }
@@ -610,6 +647,8 @@ pub struct RoleConfig {
     pub keep_on_error: bool,
     /// Optional role-specific system prompt.
     pub system_prompt: Option<String>,
+    /// Put `system_prompt` after the newest message instead of after the shared system prompt.
+    pub system_prompt_at_end: bool,
     /// Reasoning effort level for this role.
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Optional maximum generation tokens.
@@ -727,9 +766,32 @@ pub struct ShellPolicy {
     pub sandbox_hide: Vec<String>,
 }
 
+/// How much of the context window one tool result may fill (`tools.output` in Lua).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolOutputLimits {
+    /// Share of the context window in percent.
+    pub max_pct: f64,
+    /// Upper limit in KiB, however big the window is.
+    pub max_kib: usize,
+    /// The same for `read_file`, so a model with a big context reads files in fewer calls.
+    pub read_max_kib: usize,
+}
+
+impl Default for ToolOutputLimits {
+    fn default() -> Self {
+        Self {
+            max_pct: 12.5,
+            max_kib: 8,
+            read_max_kib: 48,
+        }
+    }
+}
+
 /// Tool filtering and execution timeouts (configured via Lua `wisp.setup({ tools = ... })`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolPolicyConfig {
+    /// Size limits of tool results.
+    pub output: ToolOutputLimits,
     /// Optional explicit cap on built-in tools exposed to the model.
     pub max_tools: Option<usize>,
     /// Optional explicit allowlist of built-in tools.
@@ -755,6 +817,7 @@ pub struct ToolPolicyConfig {
 impl Default for ToolPolicyConfig {
     fn default() -> Self {
         Self {
+            output: ToolOutputLimits::default(),
             max_tools: None,
             enabled: None,
             disabled: Vec::new(),

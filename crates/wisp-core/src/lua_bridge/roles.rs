@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use wisp_lua::{
-    LlamaOverrides, LuaAssistantRole, LuaBackendSpec, LuaConfigOverrides, LuaModelSpec, LuaRoleSpec,
+    LlamaOverrides, LuaAssistantRole, LuaBackendSpec, LuaConfigOverrides, LuaModelSpec,
+    LuaRoleSpec, LuaSpeculativeSpec,
 };
 use wisp_proto::{BackendKind, ChildLifelinePolicy, ReasoningEffort, WorksAs};
 
@@ -462,18 +463,7 @@ fn resolve_model(
                 "models.{key}.speculative: only for wisp-managed llama_cpp models (`file = ...`)"
             )));
         }
-        endpoint.llama.speculative = Some(SpeculativeConfig {
-            kind: non_empty(sp.kind.as_deref()),
-            draft: sp.draft.as_deref().map(expand_home),
-            max: sp.max,
-            min: sp.min,
-            p_min: sp.p_min,
-            threads: sp.threads,
-            device: device_choice(
-                &format!("models.{key}.speculative.device"),
-                sp.device.as_deref(),
-            )?,
-        });
+        endpoint.llama.speculative = Some(speculative_from_spec(&field("speculative"), sp)?);
     }
     endpoint.llama.device = device_choice(&field("device"), spec.device.as_deref())?;
     endpoint.llama.gpu_layers = at_least(&field("gpu_layers"), spec.gpu_layers, 1)?;
@@ -508,10 +498,45 @@ fn resolve_model(
         in_range(&field("llama.poll"), llama.poll, 0, 100)?;
         apply_llama(&mut endpoint.llama, llama);
     }
+    endpoint.llama.set_by_user = fields_set(&spec)?;
     Ok(ResolvedModel { endpoint, preload })
 }
 
-fn apply_llama(dst: &mut LlamaServerConfig, src: &LlamaOverrides) {
+/// Names of the server settings `spec` sets itself (the fields of `llama` without a prefix).
+fn fields_set(spec: &LuaModelSpec) -> Result<Vec<String>, CoreError> {
+    let mut names: Vec<String> = [
+        ("speculative", spec.speculative.is_some()),
+        ("threads", spec.threads.is_some()),
+        ("threads_batch", spec.threads_batch.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, set)| *set)
+    .map(|(name, _)| name.to_string())
+    .collect();
+    if let Value::Object(llama) = serde_json::to_value(&spec.llama)? {
+        let is_set = |v: &Value| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty());
+        names.extend(llama.into_iter().filter(|(_, v)| is_set(v)).map(|(k, _)| k));
+    }
+    Ok(names)
+}
+
+/// Lower a `speculative` table; `field` names it in errors.
+pub(super) fn speculative_from_spec(
+    field: &str,
+    sp: &LuaSpeculativeSpec,
+) -> Result<SpeculativeConfig, CoreError> {
+    Ok(SpeculativeConfig {
+        kind: non_empty(sp.kind.as_deref()),
+        draft: sp.draft.as_deref().map(expand_home),
+        max: sp.max,
+        min: sp.min,
+        p_min: sp.p_min,
+        threads: sp.threads,
+        device: device_choice(&format!("{field}.device"), sp.device.as_deref())?,
+    })
+}
+
+pub(super) fn apply_llama(dst: &mut LlamaServerConfig, src: &LlamaOverrides) {
     if let Some(ref v) = src.bin {
         dst.bin.clone_from(v);
     }
@@ -647,6 +672,15 @@ fn custom_role(
         lifeline: role_after(name, spec.after.as_deref(), spec.keep_warm_secs)?,
         keep_on_error: parse_on_error(name, spec.on_error.as_deref())?,
         system_prompt: spec.system_prompt.clone(),
+        system_prompt_at_end: match spec.system_prompt_at.as_deref().map(str::trim) {
+            None | Some("system") => false,
+            Some("end") => true,
+            Some(other) => {
+                return Err(cfg_err(format!(
+                    "roles.{name}.system_prompt_at: unknown `{other}` (use \"system\" or \"end\")"
+                )));
+            }
+        },
         reasoning_effort: role_effort(name, "reasoning_effort", spec.reasoning_effort.as_deref())?,
         max_tokens: spec.max_tokens,
         temperature: spec.temperature,

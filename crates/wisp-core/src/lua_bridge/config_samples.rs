@@ -96,6 +96,82 @@ mod tests {
         Ok(())
     }
 
+    /// Rust keeps the same policy as `plugin/performance.lua` for when the file is missing.
+    #[tokio::test]
+    async fn performance_plugin_matches_the_built_in_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::config::BackendConfig;
+        use crate::inference::llamacpp::{ServerStart, ServerTuner};
+        use crate::pressure::PressurePlan;
+        use crate::sysprobe::{PressureLevel, probe_memory_snapshot};
+        use wisp_lua::HookEvent;
+        use wisp_lua::runtime::{LuaWorker, NoopSdkHandler};
+
+        let dir = tempfile::TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        write_default_plugins(&init, false)?;
+        fs::write(&init, "")?;
+        let cfg = load(&init).await?;
+        assert_eq!(cfg.agent, WispConfig::baseline().agent);
+        assert_eq!(cfg.tools.output, WispConfig::baseline().tools.output);
+
+        // init.lua wins over `wisp.defaults`, although it loads first.
+        fs::write(
+            &init,
+            "wisp.setup({ agent = { compaction = { keep_recent = 9 } }, tools = { output = { max_pct = 20 } } })",
+        )?;
+        let cfg = load(&init).await?;
+        assert_eq!(cfg.agent.compaction_keep_recent, 9);
+        assert_eq!(
+            (cfg.tools.output.max_pct, cfg.tools.output.max_kib),
+            (20.0, 8)
+        );
+
+        let worker = LuaWorker::new(crate::lua_bridge::build_lua_runtime_config(
+            &cfg, None, false,
+        ));
+        worker
+            .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+            .await?;
+        let mem = probe_memory_snapshot();
+        for level in [
+            PressureLevel::Stall,
+            PressureLevel::Low,
+            PressureLevel::Critical,
+        ] {
+            for ctx in [2048, 16384] {
+                let built_in = PressurePlan::for_level(level, ctx);
+                let event = built_in.payload(level, &mem, 1024, Some(("s", ctx)));
+                let answer = worker
+                    .call_hook(HookEvent::OnMemoryPressure, event, &NoopSdkHandler)
+                    .await?
+                    .ok_or("no answer")?;
+                let mut plan = PressurePlan::default();
+                plan.apply(&answer)?;
+                assert_eq!(plan, built_in, "{level:?} at {ctx}");
+            }
+        }
+
+        let tuner = crate::lua_bridge::LuaServerTuner::new(&cfg);
+        let backend = BackendConfig::primary_default();
+        let mut start = ServerStart {
+            model: "m".to_string(),
+            main: true,
+            runs_on: "cpu",
+            devices: Vec::new(),
+            dedicated: false,
+            ctx: Some(8192),
+        };
+        assert_eq!(tuner.tune(&backend, &start).await?, backend.llama);
+        (start.runs_on, start.dedicated) = ("gpu", true);
+        let on_gpu = tuner.tune(&backend, &start).await?;
+        assert_eq!(
+            on_gpu.speculative.and_then(|s| s.kind).as_deref(),
+            Some("ngram-mod")
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn documented_configs_are_accepted() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;

@@ -14,7 +14,7 @@ use wisp_proto::{ChildLifelinePolicy, ChildStatus};
 
 use crate::InferenceError;
 use crate::InferenceProvider;
-use crate::llamacpp::{ManagedServer, backend_healthy, start_managed_server};
+use crate::llamacpp::{ManagedServer, ServerTuner, backend_healthy, start_managed_server};
 use wisp_config::{BackendConfig, WispConfig};
 
 /// Child id of the assistant's on-demand server.
@@ -106,6 +106,8 @@ pub struct ChildLifecycleManager {
     entries: Mutex<BTreeMap<String, ChildEntry>>,
     /// Held while a child server starts.
     starting: Mutex<()>,
+    /// Adjusts the settings of the servers it starts.
+    tuner: Option<Arc<dyn ServerTuner>>,
 }
 
 impl ChildLifecycleManager {
@@ -113,6 +115,13 @@ impl ChildLifecycleManager {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Let `tuner` adjust the settings of the servers this manager starts.
+    #[must_use]
+    pub fn with_tuner(mut self, tuner: Arc<dyn ServerTuner>) -> Self {
+        self.tuner = Some(tuner);
+        self
     }
 
     /// Acquire `req.child_id` (starting its server if needed) and register a lease.
@@ -135,7 +144,7 @@ impl ChildLifecycleManager {
         let child_id = req.child_id;
         let managed = match req.backend {
             Some(b) if b.is_wisp_managed() && !backend_healthy(b).await => {
-                Some(start_managed_server(req.config, b).await?)
+                Some(start_managed_server(req.config, b, self.tuner.as_deref()).await?)
             }
             _ => None,
         };

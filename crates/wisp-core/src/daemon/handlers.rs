@@ -696,12 +696,14 @@ fn persist_interrupted_run(
     chat.push(ChatTurn {
         role: "user".to_string(),
         content: prompt.to_string(),
+        ..ChatTurn::default()
     });
     let partial = seen.partial_answer.trim();
     if !partial.is_empty() {
         chat.push(ChatTurn {
             role: "assistant".to_string(),
             content: format!("{partial}\n[interrupted]"),
+            ..ChatTurn::default()
         });
     }
     if let Err(e) = rt.store.save_chat(session_id, &chat) {

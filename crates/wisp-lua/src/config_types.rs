@@ -216,6 +216,8 @@ pub struct LuaAgentOverrides {
     pub stop_repeats: Option<bool>,
     /// When and how older history is folded into a digest.
     pub compaction: Option<LuaCompaction>,
+    /// What `--continue` sends back: `"answers"` (default) or `"full"`.
+    pub continue_with: Option<String>,
     /// Default custom harness name or script path.
     pub default_harness: Option<String>,
 }
@@ -226,10 +228,16 @@ pub struct LuaAgentOverrides {
 pub struct LuaCompaction {
     /// History size in tokens that triggers it.
     pub trigger_tokens: Option<u32>,
+    /// The same as a share of the context window, in percent; `trigger_tokens` wins.
+    pub trigger_pct: Option<u32>,
     /// Role (e.g. `"fast"`) that writes notes on top of the deterministic digest.
     pub summarizer: Option<String>,
     /// Seconds to wait for `summarizer` before using the digest alone.
     pub timeout_secs: Option<u64>,
+    /// Newest messages kept word for word (default 4).
+    pub keep_recent: Option<usize>,
+    /// Let `summarizer` run on main's server although that replaces main's KV cache.
+    pub summarizer_on_main: Option<bool>,
 }
 
 /// Custom named role (`roles.<name> = {...}` or `wisp.register_role`).
@@ -248,6 +256,9 @@ pub struct LuaRoleSpec {
     pub on_error: Option<String>,
     /// Extra system prompt text for this role, added after the shared one.
     pub system_prompt: Option<String>,
+    /// Where `system_prompt` goes: `"system"` (default) or `"end"` (after the newest message,
+    /// so the cached history before it is reused).
+    pub system_prompt_at: Option<String>,
     /// Reasoning effort (`"off"`, `"low"`, `"high"`).
     pub reasoning_effort: Option<String>,
     /// Generation cap in tokens.
@@ -293,9 +304,11 @@ pub struct LuaAssistantRole {
 }
 
 /// Tool exposure and execution policy overrides declared in `wisp.setup({ tools = ... })`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LuaToolsOverrides {
+    /// Size limits of tool results.
+    pub output: Option<LuaToolOutput>,
     /// Hard cap on built-in tools exposed to the model.
     pub max_tools: Option<usize>,
     /// Optional explicit allowlist of tool names.
@@ -324,6 +337,18 @@ pub struct LuaToolsOverrides {
     /// Command globs that are always refused.
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub deny_commands: Option<Vec<String>>,
+}
+
+/// Size limits of one tool result (`tools.output`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LuaToolOutput {
+    /// Share of the context window one result may fill, in percent.
+    pub max_pct: Option<f64>,
+    /// Upper limit in KiB, however big the window is.
+    pub max_kib: Option<usize>,
+    /// The same for `read_file`.
+    pub read_max_kib: Option<usize>,
 }
 
 /// OS sandbox for shell commands (`tools.sandbox`).
@@ -818,6 +843,7 @@ mod tests {
             ("WispAgentConfig", rust_fields::<LuaAgentOverrides>()),
             ("WispCompactionConfig", rust_fields::<LuaCompaction>()),
             ("WispToolsConfig", rust_fields::<LuaToolsOverrides>()),
+            ("WispToolOutput", rust_fields::<LuaToolOutput>()),
             ("WispCommandSandbox", rust_fields::<LuaCommandSandbox>()),
             ("WispVerifyConfig", rust_fields::<LuaVerifyOverrides>()),
             ("WispIdeConfig", rust_fields::<LuaIdeOverrides>()),

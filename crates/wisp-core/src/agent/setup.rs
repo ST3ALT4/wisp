@@ -52,6 +52,10 @@ pub(super) struct PreparedSession {
     pub(super) compaction_summarizer: Option<String>,
     /// Longest wait for the compaction summarizer.
     pub(super) compaction_timeout: std::time::Duration,
+    /// Newest messages an ordinary compaction keeps word for word.
+    pub(super) compaction_keep_recent: usize,
+    /// The summarizer may run on main's server.
+    pub(super) compaction_summarizer_on_main: bool,
     /// Acts on memory pressure once per episode instead of on every step.
     pub(super) mem_latch: crate::sysprobe::PressureLatch,
     /// Diagnostics last written into history, so an identical set is not repeated.
@@ -264,9 +268,8 @@ where
 
     // The tool schemas go out with every request, so they count against the window too.
     let schema_chars = prefix.tools_raw_json().map_or(0, |raw| raw.get().len());
-    let budgeter =
-        ContextBudgeter::new(profile.max_num_ctx, config.agent.compaction_trigger_tokens)
-            .with_fixed_overhead(schema_chars);
+    let budgeter = ContextBudgeter::new(profile.max_num_ctx, &config.agent, config.tools.output)
+        .with_fixed_overhead(schema_chars);
 
     let raw_prompt = match req.stdin_context.as_deref() {
         Some(ctx) if !ctx.trim().is_empty() => {
@@ -277,10 +280,7 @@ where
     let full_prompt = config.prompt.format_user_prompt(&raw_prompt);
     let mut messages = prefix.build_initial_messages(&full_prompt, &suffix);
     // Earlier turns of a continued chat go between the system prompt and this prompt.
-    let prior = prior_chat.iter().map(|t| match t.role.as_str() {
-        "assistant" => ChatMessage::assistant(t.content.clone(), None, Vec::new()),
-        _ => ChatMessage::user(t.content.clone()),
-    });
+    let prior = prior_chat.iter().map(super::message_from_turn);
     messages.splice(1..1, prior);
 
     if let Some(worker) = lua_worker
@@ -324,6 +324,8 @@ where
         log_events,
         compaction_summarizer: config.agent.compaction_summarizer.clone(),
         compaction_timeout: std::time::Duration::from_secs(config.agent.compaction_timeout_secs),
+        compaction_keep_recent: config.agent.compaction_keep_recent,
+        compaction_summarizer_on_main: config.agent.compaction_summarizer_on_main,
         mem_latch: crate::sysprobe::PressureLatch::default(),
         last_diagnostics: suffix.diagnostics,
         summarizer_skip_noticed: false,

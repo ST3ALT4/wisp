@@ -30,10 +30,10 @@ pub use paths::{
 };
 pub use types::{
     AgentPolicyConfig, AssistantConfig, BackendCapabilitiesConfig, BackendConfig,
-    BackendExecConfig, BackendPathsConfig, IdeConfig, LlamaServerConfig, MIN_FREE_RAM_MIB,
-    ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig, RoleConfig, RoleKeys, RolesConfig,
-    SamplingOverride, SamplingProfilesConfig, SandboxConfig, SandboxMode, ShellPolicy,
-    SpeculativeConfig, ToolPolicyConfig, VerifyConfig,
+    BackendExecConfig, BackendPathsConfig, ContinueWith, IdeConfig, LlamaServerConfig,
+    MIN_FREE_RAM_MIB, ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig, RoleConfig,
+    RoleKeys, RolesConfig, SamplingOverride, SamplingProfilesConfig, SandboxConfig, SandboxMode,
+    ShellPolicy, SpeculativeConfig, ToolOutputLimits, ToolPolicyConfig, VerifyConfig,
 };
 
 use self::paths::default_sessions_dir;

@@ -39,11 +39,15 @@ pub enum HookEvent {
     /// Runs after each model turn of the built-in loop, before its tool calls run; may return
     /// `{ tool_calls = {...}, text = "..." }` (e.g. parse tool calls written as plain text).
     OnResponse,
+    /// Runs when memory runs short; may choose what wisp gives up (context, idle models, KV cache).
+    OnMemoryPressure,
+    /// Runs before wisp starts a `llama-server`, once it knows where the model will run.
+    OnServerStart,
 }
 
 impl HookEvent {
     /// Every hook, in the order `wisp.on` documents them.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::OnSessionStart,
         Self::OnSessionEnd,
         Self::OnPrompt,
@@ -59,6 +63,8 @@ impl HookEvent {
         Self::OnCompact,
         Self::OnAssistant,
         Self::OnResponse,
+        Self::OnMemoryPressure,
+        Self::OnServerStart,
     ];
 
     /// Canonical snake_case event name used in `wisp.on(name, fn)` and JSON frames.
@@ -80,6 +86,8 @@ impl HookEvent {
             Self::OnCompact => "on_compact",
             Self::OnAssistant => "on_assistant",
             Self::OnResponse => "on_response",
+            Self::OnMemoryPressure => "on_memory_pressure",
+            Self::OnServerStart => "on_server_start",
         }
     }
 
@@ -110,9 +118,11 @@ impl HookEvent {
             Self::OnVerify => &["ok", "message"],
             Self::OnVerifyFail => &["consult", "question"],
             Self::OnApproval => &["action", "reason"],
-            Self::OnCompact => &["summary"],
+            Self::OnCompact => &["summary", "skip", "keep_recent"],
             Self::OnAssistant => &["advice"],
             Self::OnResponse => &["tool_calls", "text", "text_mode", "result_template"],
+            Self::OnMemoryPressure => &["max_ctx", "compact", "unload_idle", "erase_slot"],
+            Self::OnServerStart => &["speculative", "threads", "threads_batch", "llama"],
         }
     }
 
@@ -145,6 +155,8 @@ impl HookEvent {
             Self::OnCompact => 1 << 12,
             Self::OnAssistant => 1 << 13,
             Self::OnResponse => 1 << 14,
+            Self::OnMemoryPressure => 1 << 15,
+            Self::OnServerStart => 1 << 16,
         }
     }
 }

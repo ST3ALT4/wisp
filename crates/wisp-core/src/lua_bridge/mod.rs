@@ -7,6 +7,7 @@ mod harness;
 mod limits;
 mod roles;
 mod sdk;
+mod server_start;
 pub(crate) mod simple;
 
 pub use config_mapper::{apply_lua_state, build_lua_runtime_config};
@@ -14,3 +15,4 @@ pub use harness::{
     CustomHarnessOutput, CustomHarnessRequest, drain_sdk_events, run_custom_lua_harness,
 };
 pub use sdk::CoreSdkBridge;
+pub use server_start::LuaServerTuner;

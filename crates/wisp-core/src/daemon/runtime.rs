@@ -22,7 +22,7 @@ use crate::inference::llamacpp::{
     ManagedServer, backend_healthy, describe_placement, mlock_limit_warning, server_log_path_for,
     start_managed_server,
 };
-use crate::lua_bridge::{apply_lua_state, build_lua_runtime_config};
+use crate::lua_bridge::{LuaServerTuner, apply_lua_state, build_lua_runtime_config};
 use crate::store::EventStore;
 use crate::sysprobe::{compute_adaptive_profile, probe_host_for_config};
 
@@ -46,6 +46,8 @@ pub struct DaemonRuntime {
     provider: RwLock<Arc<dyn InferenceProvider>>,
     pub(super) child_manager: Arc<ChildLifecycleManager>,
     pub(super) lua_worker: Arc<LuaWorker>,
+    /// `on_server_start` for the servers started here and by `child_manager`.
+    server_tuner: Arc<LuaServerTuner>,
     workspace_workers: Mutex<WorkspaceWorkerCache>,
     model_cache: Mutex<ModelCache>,
     pub(super) store: EventStore,
@@ -85,10 +87,14 @@ impl DaemonRuntime {
     ) -> Self {
         let lua_cfg = build_lua_runtime_config(&config, None, true);
         let lua_worker = Arc::new(LuaWorker::new(lua_cfg));
+        let server_tuner = Arc::new(LuaServerTuner::new(&config));
         Self {
             config: RwLock::new(config),
             provider: RwLock::new(provider),
-            child_manager: Arc::new(ChildLifecycleManager::new()),
+            child_manager: Arc::new(
+                ChildLifecycleManager::new().with_tuner(Arc::clone(&server_tuner) as _),
+            ),
+            server_tuner,
             lua_worker,
             workspace_workers: Mutex::new(HashMap::new()),
             model_cache: Mutex::new(ModelCache::default()),
@@ -262,7 +268,7 @@ impl DaemonRuntime {
             return Ok(());
         }
         tracing::info!(endpoint = %backend.effective_url(), "starting main model on demand");
-        *guard = Some(start_managed_server(cfg, backend).await?);
+        *guard = Some(start_managed_server(cfg, backend, Some(&*self.server_tuner)).await?);
         Ok(())
     }
 
@@ -329,7 +335,7 @@ impl DaemonRuntime {
             .ok_or_else(|| CoreError::Config(format!("unknown model `{}`", switch.to)))?;
         if ep.is_wisp_managed() && !backend_healthy(ep).await {
             tracing::info!(role = %switch.role, model = %switch.to, "loading model");
-            let server = start_managed_server(cfg, ep).await?;
+            let server = start_managed_server(cfg, ep, Some(&*self.server_tuner)).await?;
             *slot.lock().await = Some(server);
         }
         Ok(())
@@ -414,12 +420,13 @@ impl DaemonRuntime {
                     .get(key)
                     .ok_or_else(|| CoreError::Config(format!("unknown model `{key}`")))?;
                 if ep.is_wisp_managed() && !backend_healthy(ep).await {
-                    *slot.lock().await = Some(start_managed_server(cfg, ep).await?);
+                    *slot.lock().await =
+                        Some(start_managed_server(cfg, ep, Some(&*self.server_tuner)).await?);
                 }
             } else if role == "main" {
-                Self::ensure_server_started(cfg, &cfg.backend, slot).await;
+                self.ensure_server_started(cfg, &cfg.backend, slot).await;
             } else if let (true, Some(adv)) = (assistant_wanted, cfg.assistant.as_ref()) {
-                Self::ensure_server_started(cfg, &adv.backend, slot).await;
+                self.ensure_server_started(cfg, &adv.backend, slot).await;
             }
         }
         Ok(())
@@ -552,14 +559,16 @@ impl DaemonRuntime {
     /// of custom roles (e.g. a side model another machine uses). Models no role uses never start.
     pub async fn ensure_primary_backend_started(&self) {
         let cfg = self.config.read().await.clone();
-        Self::ensure_server_started(&cfg, &cfg.backend, &self.managed_primary).await;
+        self.ensure_server_started(&cfg, &cfg.backend, &self.managed_primary)
+            .await;
         let assistant_key = cfg.assistant.as_ref().map(|a| a.model_key.as_str());
         if let Some(adv) = cfg.assistant.as_ref()
             && cfg.role_keys.main.as_deref() != assistant_key
             // With `after` set, the assistant's server starts per consultation instead.
             && adv.after.is_none()
         {
-            Self::ensure_server_started(&cfg, &adv.backend, &self.managed_assistant).await;
+            self.ensure_server_started(&cfg, &adv.backend, &self.managed_assistant)
+                .await;
         }
 
         let mut started = std::collections::BTreeSet::new();
@@ -573,11 +582,12 @@ impl DaemonRuntime {
                 continue;
             }
             let slot = slots.entry(key.to_string()).or_default();
-            Self::ensure_server_started(&cfg, backend, slot).await;
+            self.ensure_server_started(&cfg, backend, slot).await;
         }
     }
 
     async fn ensure_server_started(
+        &self,
         cfg: &WispConfig,
         backend: &crate::config::BackendConfig,
         slot: &Mutex<Option<ManagedServer>>,
@@ -591,7 +601,7 @@ impl DaemonRuntime {
         if guard.as_mut().is_some_and(ManagedServer::is_running) {
             return;
         }
-        match start_managed_server(cfg, backend).await {
+        match start_managed_server(cfg, backend, Some(&*self.server_tuner)).await {
             Ok(server) => {
                 tracing::info!(endpoint = %backend.effective_url(), "auto-started model server ready");
                 *guard = Some(server);

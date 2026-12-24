@@ -14,7 +14,8 @@ pub use config_types::{
     LuaBackendPathsOverrides, LuaBackendSpec, LuaCommandSandbox, LuaCompaction, LuaConfigOverrides,
     LuaIdeOverrides, LuaMachine, LuaMachineSpec, LuaModeSpec, LuaModelSpec, LuaPromptOverrides,
     LuaRoleSpec, LuaRuntimeConfig, LuaSamplingOverrides, LuaSamplingProfiles, LuaScriptLimits,
-    LuaSpeculativeSpec, LuaSysInfo, LuaToolDescriptor, LuaToolsOverrides, LuaVerifyOverrides,
+    LuaSpeculativeSpec, LuaSysInfo, LuaToolDescriptor, LuaToolOutput, LuaToolsOverrides,
+    LuaVerifyOverrides,
 };
 pub use error::LuaRuntimeError;
 pub use renames::explain_renamed;

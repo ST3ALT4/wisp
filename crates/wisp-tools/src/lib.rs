@@ -27,7 +27,7 @@ use crate::context::budget::{
     tool_output_cap_for, truncate_tool_output,
 };
 pub use error::ToolError;
-use wisp_config::{ShellPolicy, WispConfig};
+use wisp_config::{ShellPolicy, ToolOutputLimits, WispConfig};
 use wisp_inference::ToolCall;
 
 /// Result of executing one tool call.
@@ -66,6 +66,8 @@ pub struct ToolPolicy {
     pub allow_commands: Vec<String>,
     /// Command globs that are always refused.
     pub deny_commands: Vec<String>,
+    /// Size limits of tool results.
+    pub output: ToolOutputLimits,
 }
 
 impl Default for ToolPolicy {
@@ -81,6 +83,7 @@ impl Default for ToolPolicy {
             shell: ShellPolicy::default(),
             allow_commands: Vec::new(),
             deny_commands: Vec::new(),
+            output: ToolOutputLimits::default(),
         }
     }
 }
@@ -113,6 +116,7 @@ pub fn build_tool_executor(
             shell: config.tools.shell.clone(),
             allow_commands: config.tools.allow_commands.clone(),
             deny_commands: config.tools.deny_commands.clone(),
+            output: config.tools.output,
         },
     )
 }
@@ -140,6 +144,7 @@ pub struct ToolExecutor {
     approver: Option<approval::SharedApprover>,
     approval_hook: Option<approval::ApprovalHook>,
     journal: Option<wisp_store::journal::EditJournal>,
+    output: ToolOutputLimits,
     max_output_bytes: usize,
     max_read_bytes: usize,
 }
@@ -150,8 +155,8 @@ impl ToolExecutor {
     /// [`crate::context::budget::read_cap_for`].
     #[must_use]
     pub fn with_context_window(mut self, max_num_ctx: u32) -> Self {
-        self.max_output_bytes = tool_output_cap_for(max_num_ctx);
-        self.max_read_bytes = read_cap_for(max_num_ctx);
+        self.max_output_bytes = tool_output_cap_for(max_num_ctx, self.output);
+        self.max_read_bytes = read_cap_for(max_num_ctx, self.output);
         self
     }
 
@@ -278,6 +283,7 @@ impl ToolExecutor {
             approver: None,
             approval_hook: None,
             journal: None,
+            output: policy.output,
             max_output_bytes: DEFAULT_MAX_TOOL_BYTES,
             max_read_bytes: DEFAULT_MAX_TOOL_BYTES,
         }

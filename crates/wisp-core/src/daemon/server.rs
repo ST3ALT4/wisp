@@ -8,11 +8,15 @@ use std::time::Duration;
 
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+use wisp_lua::HookEvent;
+use wisp_lua::runtime::NoopSdkHandler;
+use wisp_proto::MemorySnapshot;
 
 use super::handlers::handle_connection;
 use super::runtime::DaemonRuntime;
 use crate::error::CoreError;
 use crate::lua_bridge::apply_lua_state;
+use crate::pressure::PressurePlan;
 use crate::sysprobe::{
     PressureLatch, PressureLevel, classify_pressure, probe_memory_psi, probe_memory_snapshot,
 };
@@ -150,10 +154,38 @@ async fn stop_leftovers() {
     }
 }
 
+/// The plan for a new pressure episode between runs, after asking `on_memory_pressure`.
+async fn pressure_plan(
+    rt: &DaemonRuntime,
+    level: PressureLevel,
+    mem: &MemorySnapshot,
+    floor_mib: u64,
+) -> PressurePlan {
+    // The hook may wait behind one that is waiting for a model; memory cannot.
+    const HOOK_WAIT: Duration = Duration::from_secs(2);
+    let mut plan = PressurePlan::for_level(level, 0);
+    (plan.max_ctx, plan.compact) = (None, false);
+    let payload = plan.payload(level, mem, floor_mib, None);
+    let asked = rt
+        .lua_worker
+        .call_hook(HookEvent::OnMemoryPressure, payload, &NoopSdkHandler);
+    let problem = match tokio::time::timeout(HOOK_WAIT, asked).await {
+        Ok(Ok(Some(answer))) => plan.apply(&answer).err(),
+        Ok(Ok(None)) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some("no answer in time".to_string()),
+    };
+    if let Some(problem) = problem {
+        tracing::warn!("on_memory_pressure: {problem}; using the default plan");
+    }
+    plan
+}
+
 fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch::Receiver<bool>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         let mut latch = PressureLatch::default();
+        let mut plan = PressurePlan::default();
         // Main's slot was erased for memory; re-warm it once the pressure is gone.
         let mut rewarm_after_pressure = false;
         loop {
@@ -172,6 +204,10 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                     let main_gate = rt_watch.gates.for_main(&cfg);
                     drop(cfg);
                     let level = classify_pressure(&mem, probe_memory_psi(), &policy);
+                    let admitted = latch.admit(level);
+                    if let Some(level) = admitted {
+                        plan = pressure_plan(&rt_watch, level, &mem, policy.floor_mib).await;
+                    }
                     if level == PressureLevel::None
                         && std::mem::take(&mut rewarm_after_pressure)
                         && let Some(target) = rt_watch.warm.target()
@@ -181,13 +217,14 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
 
                     for (cid, model, reason) in rt_watch
                         .child_manager
-                        .reap_idle_and_pressure(level >= PressureLevel::Stall)
+                        .reap_idle_and_pressure(level >= PressureLevel::Stall && plan.unload_idle)
                         .await
                     {
                         tracing::info!(child = %cid, model = %model, reason = %reason, "reaped child worker");
                     }
 
-                    if latch.admit(level) == Some(PressureLevel::Critical)
+                    if admitted.is_some()
+                        && plan.erase_slot
                         && let Some(_permit) = main_gate.try_acquire()
                     {
                         let provider = rt_watch.primary_provider().await;
@@ -198,14 +235,14 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
                                 tracing::warn!(
                                     avail_mib = mem.available_mib,
                                     swap_used_mib = mem.swap_used_mib,
-                                    "critical memory/swap pressure: erased primary KV slot"
+                                    "memory pressure: erased primary KV slot"
                                 );
                             }
                             // llama-server refuses slot actions without `--slot-save-path`.
                             Err(err) => tracing::warn!(
                                 avail_mib = mem.available_mib,
                                 error = %err,
-                                "critical memory/swap pressure: could not erase primary KV slot"
+                                "memory pressure: could not erase primary KV slot"
                             ),
                         }
                     }

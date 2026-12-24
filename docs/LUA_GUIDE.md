@@ -9,6 +9,7 @@ Rust provides the mechanisms (providers, KV slots, CPU placement, on-demand serv
 ├── init.lua           # wisp.setup({...}): settings only
 ├── plugin/            # every *.lua at any depth loads after init.lua
 │   ├── profiles.lua   # machine modes (written by `wisp config init`, yours)
+│   ├── performance.lua # speed, KV cache and context policy (written by `wisp config init`, yours)
 │   └── ui.lua         # run footer (written by `wisp config init`, yours)
 ├── lua/               # modules for require("...")
 │   └── wisp_meta.lua  # LuaLS type stubs (wisp keeps them current)
@@ -30,6 +31,7 @@ The API follows a few rules, so you can guess the rest:
 - `wisp.register_*(name, spec)`: the name first, then a table.
 - Hooks are named `on_*` and return a table or nothing. A decision is `{ action = "deny", reason = "..." }`.
 - A misspelled setting is an error. An old name is an error that tells you the new one.
+- A plugin that ships settings uses `wisp.defaults({...})`: the fields of `wisp.setup`, used only where `init.lua` sets nothing.
 - `init.lua` holds settings; hooks, tools and modes go in `plugin/`.
 
 ## Sandbox
@@ -73,7 +75,9 @@ Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max
 | `on_response` | `{ text, tool_calls, native_tool_calls, role, step }` after each model turn | `{ tool_calls = {...} }` and/or `{ text = "..." }` |
 | `on_verify_fail` | `{ diagnostics, failures, fail_streak }` | `{ consult = true, question }` to ask the thinker now, `{ consult = false }` to skip |
 | `on_assistant` | `{ works_as, trigger, model, question, advice }` | `{ advice = "..." }` |
-| `on_compact` | `{ messages, digest, before_tokens, forced }` | `{ summary = "..." }` |
+| `on_compact` | `{ messages, digest, before_tokens, forced }` | `{ summary = "..." }`, `{ skip = true }`, `{ keep_recent = n }`. A `forced` one cannot be skipped or keep more |
+| `on_memory_pressure` | `{ level, available_ram_mib, swap_used_mib, keep_free_ram_mib, session_id?, ctx?, max_ctx?, compact, unload_idle, erase_slot }` once per episode | The plan fields to change: `{ max_ctx = n\|false, compact, unload_idle, erase_slot }` |
+| `on_server_start` | `{ model, main, runs_on = "gpu"\|"split"\|"cpu", devices, dedicated, ctx? }` before wisp starts a `llama-server` | `{ speculative, threads, threads_batch, llama = {...} }` |
 | `on_child_start` | `{ child_id, role, model, prompt, after, keep_warm_secs?, step }` | `{ cancel = true }` to run on main, or `{ model, after, keep_warm_secs }` |
 | `on_child_done` | `{ child_id, model, duration_ms, after, keep_warm_secs?, output }` | `{ after = "unload"\|"keep_warm"\|"keep", keep_warm_secs }` |
 | `on_session_end` | `{ session_id, steps, stats, profile }` | — |
@@ -81,6 +85,28 @@ Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max
 Also: `on_session_start`, `on_prompt`, `on_context_pack`, `on_edit`, `on_verify`. `on_approval` cannot call the SDK and is not consulted inside custom harnesses. It also runs with `agent.auto_approve`, where a denial still counts. An "allow" for an edit inside `.git` still asks the user.
 
 Several hooks on one event run in order: each sees the event with earlier answers merged in, and a denial ends the chain. A hook returns a table or nothing; an unknown key in it is reported. A hook that fails is reported and skipped, except `on_tool_call` and `on_approval`: there the action is refused, also when the answer is unclear.
+
+`on_server_start` chooses flags once wisp knows where a model will run. What `models.<key>` sets in `init.lua` wins, and if the server does not start with the hook's flags, wisp starts it without them:
+
+```lua
+wisp.on("on_server_start", function(ev)
+  if ev.runs_on == "cpu" then
+    return { threads_batch = 8 }
+  end
+end)
+```
+
+It runs in a Lua state of its own, so it shares no globals with other hooks and cannot make SDK calls. Only your own files count, not a project's. `wisp server cmd` prints the resulting command.
+
+`on_memory_pressure` decides what to give up. This keeps main's cached prompt whatever happens:
+
+```lua
+wisp.on("on_memory_pressure", function(ev)
+  return { erase_slot = false, compact = ev.level == "critical" }
+end)
+```
+
+The default policy is the hook in `plugin/performance.lua`; edit it there, or add your own in another file. The daemon also calls it between runs, without `session_id`. Then only `unload_idle` and `erase_slot` count, SDK calls are unavailable, and hooks from a workspace's own Lua files do not run.
 
 `on_response` can turn tool calls written as text into real ones for models without native tool support; [`examples/text_tools.lua`](examples/text_tools.lua) does this for `<tool_call>{...}</tool_call>` blocks.
 

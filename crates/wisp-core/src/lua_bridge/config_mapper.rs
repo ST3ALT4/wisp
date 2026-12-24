@@ -14,7 +14,8 @@ use crate::config::parsers::{
     apply_profile_or_mode, parse_concurrency_gate_strict, parse_ide_adapter,
 };
 use crate::config::{
-    MIN_FREE_RAM_MIB, ModeSpec, SandboxMode, WispConfig, default_lua_init_path, default_trust_path,
+    ContinueWith, MIN_FREE_RAM_MIB, ModeSpec, SandboxMode, WispConfig, default_lua_init_path,
+    default_trust_path,
 };
 use crate::error::CoreError;
 use crate::lua_bridge::limits::{at_least, in_range};
@@ -275,6 +276,9 @@ fn apply_agent_overrides(cfg: &mut WispConfig, a: &LuaAgentOverrides) -> Result<
         if let Some(tok) = at_least("agent.compaction.trigger_tokens", c.trigger_tokens, 512)? {
             cfg.agent.compaction_trigger_tokens = Some(tok);
         }
+        if let Some(pct) = in_range("agent.compaction.trigger_pct", c.trigger_pct, 10, 95)? {
+            cfg.agent.compaction_trigger_pct = pct;
+        }
         if let Some(ref role) = c.summarizer {
             let role = role.trim();
             cfg.agent.compaction_summarizer = (!role.is_empty()).then(|| role.to_string());
@@ -282,6 +286,23 @@ fn apply_agent_overrides(cfg: &mut WispConfig, a: &LuaAgentOverrides) -> Result<
         if let Some(secs) = in_range("agent.compaction.timeout_secs", c.timeout_secs, 5, 900)? {
             cfg.agent.compaction_timeout_secs = secs;
         }
+        if let Some(n) = at_least("agent.compaction.keep_recent", c.keep_recent, 1)? {
+            cfg.agent.compaction_keep_recent = n;
+        }
+        if let Some(on_main) = c.summarizer_on_main {
+            cfg.agent.compaction_summarizer_on_main = on_main;
+        }
+    }
+    if let Some(ref raw) = a.continue_with {
+        cfg.agent.continue_with = match raw.trim() {
+            "answers" => ContinueWith::Answers,
+            "full" => ContinueWith::Full,
+            other => {
+                return Err(cfg_err(format!(
+                    "agent.continue_with: unknown `{other}` (use \"answers\" or \"full\")"
+                )));
+            }
+        };
     }
     if let Some(ref h) = a.default_harness {
         cfg.agent.default_harness = Some(h.clone());
@@ -315,6 +336,18 @@ fn apply_tools_overrides(
     }
     if let Some(ctx) = in_range("tools.git_diff_context", tools.git_diff_context, 0, 20)? {
         cfg.tools.git_diff_context = ctx;
+    }
+    if let Some(ref output) = tools.output {
+        let limits = &mut cfg.tools.output;
+        if let Some(pct) = in_range("tools.output.max_pct", output.max_pct, 1.0, 50.0)? {
+            limits.max_pct = pct;
+        }
+        if let Some(kib) = in_range("tools.output.max_kib", output.max_kib, 2, 1024)? {
+            limits.max_kib = kib;
+        }
+        if let Some(kib) = in_range("tools.output.read_max_kib", output.read_max_kib, 2, 1024)? {
+            limits.read_max_kib = kib;
+        }
     }
     if let Some(allow) = tools.allow_outside_workspace {
         cfg.tools.allow_outside_workspace = allow;
@@ -487,9 +520,13 @@ mod tests {
             auto_approve: Some(true),
             compaction: Some(wisp_lua::LuaCompaction {
                 trigger_tokens: Some(4096),
+                trigger_pct: Some(60),
                 summarizer: Some("fast".to_string()),
                 timeout_secs: Some(60),
+                keep_recent: Some(6),
+                summarizer_on_main: Some(true),
             }),
+            continue_with: Some("full".to_string()),
             default_harness: Some("custom".to_string()),
         });
         // Decoded the way Lua sends it: an empty Lua table arrives as `{}` and disables
@@ -527,6 +564,10 @@ mod tests {
         assert!(!cfg.agent.stop_repeats);
         assert_eq!(cfg.agent.compaction_summarizer.as_deref(), Some("fast"));
         assert_eq!(cfg.agent.compaction_timeout_secs, 60);
+        assert_eq!(cfg.agent.compaction_keep_recent, 6);
+        assert_eq!(cfg.agent.compaction_trigger_pct, 60);
+        assert!(cfg.agent.compaction_summarizer_on_main);
+        assert_eq!(cfg.agent.continue_with, ContinueWith::Full);
         assert_eq!(cfg.prompt.system.as_deref(), Some("Be concise."));
         assert!(cfg.prompt.instruction_file_names().is_empty());
         assert_eq!(cfg.prompt.instructions_byte_cap(), 4096);

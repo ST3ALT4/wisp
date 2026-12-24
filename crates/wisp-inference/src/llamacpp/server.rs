@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use tokio::process::Child;
 use wisp_proto::{BackendKind, HostCapabilities, ModelProfile};
 
@@ -40,6 +41,8 @@ pub struct LlamaLaunchSpec {
     pub endpoint: String,
     /// Where the model and its draft model go.
     pub plan: DevicePlan,
+    /// Context size in tokens (`None` for a custom command).
+    pub ctx: Option<u32>,
     /// Set when the RAM is too small for it.
     pub ram_warning: Option<String>,
     /// File the server's stdout and stderr go to (`None` = discarded).
@@ -168,7 +171,14 @@ pub fn resolve_backend_launch_spec(
     config: &WispConfig,
     target: ServerTarget<'_>,
 ) -> Result<LlamaLaunchSpec, InferenceError> {
-    let backend_cfg = match target {
+    launch_spec_for(config, target_backend(config, target)?)
+}
+
+fn target_backend<'a>(
+    config: &'a WispConfig,
+    target: ServerTarget<'_>,
+) -> Result<&'a BackendConfig, InferenceError> {
+    Ok(match target {
         ServerTarget::Model(key) if config.role_keys.main.as_deref() != Some(key) => {
             config.model_endpoints.get(key).ok_or_else(|| {
                 let have: Vec<&str> = config.model_endpoints.keys().map(String::as_str).collect();
@@ -183,8 +193,7 @@ pub fn resolve_backend_launch_spec(
             })?
         }
         _ => &config.backend,
-    };
-    launch_spec_for(config, backend_cfg)
+    })
 }
 
 /// Launch spec for one model endpoint (`exec.cmd`, or a pinned `llama-server` for `file = ...`).
@@ -216,6 +225,8 @@ struct Retry {
     no_draft: bool,
     /// Use no GPU at all.
     cpu_only: bool,
+    /// Start without what `on_server_start` chose.
+    no_tuning: bool,
     /// The build does not know `-ngl auto`.
     count_layers: bool,
     /// How to read the weights for a GPU.
@@ -401,6 +412,7 @@ fn launch_spec_with(
             args: backend_cfg.exec.args.clone(),
             endpoint: backend_cfg.effective_url(),
             plan: DevicePlan::default(),
+            ctx: None,
             ram_warning: None,
             log_path: Some(server_log_path_for(backend_cfg)),
         });
@@ -463,6 +475,7 @@ fn launch_spec_with(
         args,
         endpoint,
         plan,
+        ctx: Some(placement.ctx),
         ram_warning,
         log_path: Some(server_log_path_for(backend_cfg)),
     })
@@ -565,6 +578,129 @@ pub async fn backend_healthy(backend: &BackendConfig) -> bool {
         .is_ok()
 }
 
+/// What `on_server_start` learns about a server wisp is about to start.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ServerStart {
+    /// The model file's name without `.gguf`.
+    pub model: String,
+    /// Whether it serves `roles.main`.
+    pub main: bool,
+    /// `"gpu"` (all of it), `"split"` (a GPU and the CPU) or `"cpu"`.
+    pub runs_on: &'static str,
+    /// Device ids it uses.
+    pub devices: Vec<String>,
+    /// It uses only GPUs with memory of their own.
+    pub dedicated: bool,
+    /// Context size in tokens.
+    pub ctx: Option<u32>,
+}
+
+/// Chooses server settings that depend on where the model runs.
+#[async_trait]
+pub trait ServerTuner: Send + Sync {
+    /// The settings to start `backend` with, or why the choice cannot be used.
+    async fn tune(
+        &self,
+        backend: &BackendConfig,
+        start: &ServerStart,
+    ) -> Result<LlamaServerConfig, String>;
+}
+
+/// One attempt to start a server.
+struct Launch {
+    spec: LlamaLaunchSpec,
+    devices: Vec<GpuDevice>,
+    /// The backend with the tuner's settings.
+    backend: BackendConfig,
+    /// Why the tuner's settings were left out.
+    problem: Option<String>,
+}
+
+/// Plan a launch, let `tuner` adjust it for the hardware it lands on, and plan it again.
+async fn tuned_launch(
+    config: &WispConfig,
+    backend: &BackendConfig,
+    retry: &Retry,
+    tuner: Option<&dyn ServerTuner>,
+) -> Result<Launch, InferenceError> {
+    let plan = |backend: &BackendConfig, devices: Option<Vec<GpuDevice>>| {
+        let (config, backend, retry) = (config.clone(), backend.clone(), retry.clone());
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let devices = devices.unwrap_or_else(|| devices_of(&backend));
+                launch_spec_with(&config, &backend, &devices, &retry).map(|spec| (spec, devices))
+            })
+            .await
+            .map_err(|e| InferenceError::Backend(format!("GPU device probe failed: {e}")))?
+        }
+    };
+    let (spec, devices) = plan(backend, None).await?;
+    let mut launch = Launch {
+        spec,
+        devices,
+        backend: backend.clone(),
+        problem: None,
+    };
+    let Some(tuner) = tuner.filter(|_| backend.exec.cmd.is_none()) else {
+        return Ok(launch);
+    };
+    let gpu = launch.spec.plan.gpu.as_ref();
+    let start = ServerStart {
+        model: server_name(backend),
+        main: backend.same_server(&config.backend),
+        runs_on: match gpu {
+            Some(g) if g.whole => "gpu",
+            Some(_) => "split",
+            None => "cpu",
+        },
+        devices: gpu.map(|g| g.devices.clone()).unwrap_or_default(),
+        dedicated: launch.spec.plan.on_dedicated(&launch.devices),
+        ctx: launch.spec.ctx,
+    };
+    let mut tuned = backend.clone();
+    let planned = match tuner.tune(backend, &start).await {
+        Ok(llama) if llama == backend.llama => return Ok(launch),
+        Ok(llama) => {
+            tuned.llama = llama;
+            match check_model_files(&tuned.llama) {
+                Ok(()) => plan(&tuned, Some(launch.devices.clone())).await,
+                Err(e) => Err(e),
+            }
+            .map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e),
+    };
+    match planned {
+        // The answer was given for this placement; it may be wrong for another one.
+        Ok((spec, _)) if spec.plan.gpu != launch.spec.plan.gpu => {
+            launch.problem = Some(format!(
+                "on_server_start: its flags would move {} to other hardware; ignored",
+                start.model
+            ));
+        }
+        Ok((spec, _)) => (launch.spec, launch.backend) = (spec, tuned),
+        Err(e) => {
+            launch.problem = Some(format!("on_server_start for {}: {e}; ignored", start.model));
+        }
+    }
+    Ok(launch)
+}
+
+/// The launch `start_managed_server` would try first, and a warning when `tuner`'s settings were
+/// left out.
+///
+/// # Errors
+/// Returns [`InferenceError`] when the target cannot be started by wisp.
+pub async fn tuned_launch_spec(
+    config: &WispConfig,
+    target: ServerTarget<'_>,
+    tuner: &dyn ServerTuner,
+) -> Result<(LlamaLaunchSpec, Option<String>), InferenceError> {
+    let backend = target_backend(config, target)?;
+    let launch = tuned_launch(config, backend, &Retry::default(), Some(tuner)).await?;
+    Ok((launch.spec, launch.problem))
+}
+
 /// Start `backend`'s server and wait until it is healthy (see [`ready_timeout`]).
 ///
 /// A start that hangs with a GPU is tried again without memory-mapping the weights, which some
@@ -578,6 +714,7 @@ pub async fn backend_healthy(backend: &BackendConfig) -> bool {
 pub async fn start_managed_server(
     config: &WispConfig,
     backend: &BackendConfig,
+    tuner: Option<&dyn ServerTuner>,
 ) -> Result<ManagedServer, InferenceError> {
     /// One start at a time: each sees the GPU memory the one before it took.
     static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -594,7 +731,8 @@ pub async fn start_managed_server(
             .await
             .map_err(|failed| failed.error);
     }
-    check_model_files(&backend.llama)?;
+    let configured = backend;
+    check_model_files(&configured.llama)?;
     let _starting = STARTING.lock().await;
     let name = server_name(backend);
     let mut retry = Retry {
@@ -604,15 +742,17 @@ pub async fn start_managed_server(
     // Told only if a later try works; otherwise the last error says it all.
     let mut fallbacks = Vec::new();
     loop {
-        let (spec, devices) = {
-            let (config, backend, retry) = (config.clone(), backend.clone(), retry.clone());
-            tokio::task::spawn_blocking(move || {
-                let devices = devices_of(&backend);
-                launch_spec_with(&config, &backend, &devices, &retry).map(|spec| (spec, devices))
-            })
-            .await
-            .map_err(|e| InferenceError::Backend(format!("GPU device probe failed: {e}")))??
-        };
+        let asked = tuner.filter(|_| !retry.no_tuning);
+        let Launch {
+            spec,
+            devices,
+            backend: tuned,
+            problem,
+        } = tuned_launch(config, configured, &retry, asked).await?;
+        if let Some(problem) = problem.filter(|p| !fallbacks.contains(p)) {
+            fallbacks.push(problem);
+        }
+        let backend = &tuned;
         match spawn_until_healthy(backend, &spec).await {
             Ok(mut server) => {
                 let report = offload_report(&spec, !retry.no_draft && has_draft(&backend.llama));
@@ -678,6 +818,12 @@ pub async fn start_managed_server(
                          mapping"
                     ));
                     retry.load = Load::Unmapped;
+                } else if backend.llama != configured.llama && !retry.no_tuning {
+                    fallbacks.push(format!(
+                        "{name} did not start with the flags from on_server_start; trying without \
+                         them ({e})"
+                    ));
+                    retry.no_tuning = true;
                 } else if spec.plan.draft_device.is_some() {
                     fallbacks.push(format!(
                         "{name} did not start with its draft model on a GPU; trying without the \
@@ -1363,7 +1509,7 @@ mod tests {
             "echo 'error loading model: bad magic' >&2; exit 3".to_string(),
         ];
         backend.url = Some("http://127.0.0.1:1".to_string());
-        let err = match start_managed_server(&WispConfig::baseline(), &backend).await {
+        let err = match start_managed_server(&WispConfig::baseline(), &backend, None).await {
             Ok(_) => return Err("it cannot start".into()),
             Err(e) => e.to_string(),
         };
@@ -1611,6 +1757,7 @@ mod tests {
             ],
             endpoint: backend.effective_url(),
             plan: DevicePlan::default(),
+            ctx: None,
             ram_warning: None,
             log_path: Some(log.clone()),
         };
@@ -1817,7 +1964,7 @@ mod tests {
         backend.llama.model = Some(model.display().to_string());
         backend.llama.host = dir.path().join("s.sock").display().to_string();
         backend.llama.bin = bin.display().to_string();
-        let started = start_managed_server(&WispConfig::baseline(), &backend).await;
+        let started = start_managed_server(&WispConfig::baseline(), &backend, None).await;
         assert!(started.is_err());
         let tried = std::fs::read_to_string(tried)?;
         let ngl: Vec<&str> = tried
@@ -1915,7 +2062,7 @@ mod tests {
         backend.llama.bin = at("llama-server").display().to_string();
         edit(&mut backend);
         let answers = tokio::spawn(answer_when_ready(listener, at("ready")));
-        let started = start_managed_server(&WispConfig::baseline(), &backend).await;
+        let started = start_managed_server(&WispConfig::baseline(), &backend, None).await;
         answers.abort();
         // Named after the stand-in model; best effort.
         let _ = std::fs::remove_file(server_log_path_for(&backend));
@@ -2107,7 +2254,7 @@ mod tests {
             ),
         ] {
             backend.llama.model = Some(dir.path().join(file).display().to_string());
-            let err = start_managed_server(&WispConfig::baseline(), &backend).await;
+            let err = start_managed_server(&WispConfig::baseline(), &backend, None).await;
             let err = err.err().map(|e| e.to_string()).unwrap_or_default();
             assert!(err.contains(why), "{err}");
         }
@@ -2134,6 +2281,7 @@ mod tests {
             args: ["-c", "0", "llama-server", "-m"].map(String::from).to_vec(),
             endpoint: String::new(),
             plan: DevicePlan::default(),
+            ctx: None,
             ram_warning: None,
             log_path: None,
         };

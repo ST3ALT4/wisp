@@ -46,6 +46,8 @@ pub struct ResolvedRole {
     pub temperature: Option<f32>,
     /// Role system prompt.
     pub system_prompt: Option<String>,
+    /// Put `system_prompt` after the newest message instead of after the shared system prompt.
+    pub system_prompt_at_end: bool,
     /// What happens to an on-demand server after a turn.
     pub lifeline: ChildLifelinePolicy,
     /// Keep the server per `lifeline` even after a failed turn.
@@ -118,6 +120,7 @@ impl RoleRegistry {
             max_tokens: config.roles.main_max_tokens,
             temperature: None,
             system_prompt: None,
+            system_prompt_at_end: false,
             lifeline: ChildLifelinePolicy::default(),
             keep_on_error: false,
             on_demand: None,
@@ -177,6 +180,7 @@ impl RoleRegistry {
                     max_tokens: spec.max_tokens,
                     temperature: spec.temperature,
                     system_prompt: spec.system_prompt.clone(),
+                    system_prompt_at_end: spec.system_prompt_at_end,
                     lifeline: spec.lifeline.unwrap_or_default(),
                     keep_on_error: spec.keep_on_error,
                     on_demand,

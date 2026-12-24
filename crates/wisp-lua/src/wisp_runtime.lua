@@ -9,6 +9,8 @@ end
 
 local state = {
   config_overrides = {},
+  -- From `wisp.defaults`: used where `wisp.setup` sets nothing, whichever file loads first.
+  config_defaults = {},
   hooks = {},
   tools = {},
   harnesses = {},
@@ -163,6 +165,17 @@ end
 -- Public `wisp` Lua API exposed to init.lua and custom harnesses
 wisp = {
   json = json,
+  defaults = function(opts)
+    if type(opts) ~= "table" then
+      error("wisp.defaults expects a table, got " .. type(opts), 2)
+    end
+    if opts.modes ~= nil or opts.plugins ~= nil then
+      error("wisp.defaults: set `modes` and `plugins` with wisp.setup", 2)
+    end
+    opts = deep_copy(opts)
+    expand_short_forms(opts)
+    deep_merge(state.config_defaults, opts)
+  end,
   setup = function(opts)
     if type(opts) ~= "table" then
       error("wisp.setup expects a table, got " .. type(opts), 2)
@@ -532,8 +545,10 @@ local function list_metadata(plugins)
       description = h.description or "",
     }
   end
+  local config = deep_copy(state.config_defaults)
+  deep_merge(config, state.config_overrides)
   return {
-    config = state.config_overrides,
+    config = config,
     hook_count = hook_count,
     registered_hooks = registered_hooks,
     tools = tools,
@@ -548,6 +563,7 @@ local function handle_request(req)
   local op = req.op
   if op == "load" then
     state.config_overrides = {}
+    state.config_defaults = {}
     state.hooks = {}
     state.tools = {}
     state.harnesses = {}

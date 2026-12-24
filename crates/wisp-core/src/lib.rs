@@ -11,6 +11,7 @@ pub mod error;
 pub mod gates;
 pub mod ide_adapters;
 pub mod lua_bridge;
+mod pressure;
 pub mod routing;
 
 pub use wisp_config as config;

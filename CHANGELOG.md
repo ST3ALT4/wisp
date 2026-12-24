@@ -19,6 +19,8 @@ First public release. Linux only; macOS is untested.
 - Models on different hardware (each GPU, the CPU) can answer at the same time; before, all models wisp runs on the main cores took turns. Main goes next when it waits.
 - `wisp server bench` warns when other programs keep the machine busy.
 - A run has no step limit unless you set one with `agent.max_steps` or `--max-steps`, and any number works. Before, runs stopped after 8 steps and could not go past 24.
+- `plugin/performance.lua` holds the choices between speed, KV cache and context (compaction, tool result sizes, what to give up when memory runs short, `llama-server` flags), so you can edit them in Lua. Run `wisp config init` to add it to an existing setup. It turns on `ngram-mod` speculative decoding for models on a dedicated GPU.
+- `wisp.defaults` sets values that `init.lua` can override. The hooks `on_server_start` and `on_memory_pressure` decide a model server's flags and what happens under memory pressure.
 - `wisp-eval` (in the repository) measures how many of 30 coding tasks the agent solves.
 
 ### Fixed

@@ -161,7 +161,7 @@ wisp config show             # resolved machine, models and roles
 wisp config path             # config, trust, session and socket paths
 ```
 
-`init` writes `init.lua`, `plugin/profiles.lua`, `plugin/ui.lua`, and editor completion files (`.luarc.json`, `lua/wisp_meta.lua`, kept current by wisp). Without a terminal nothing is written; wisp runs on defaults.
+`init` writes `init.lua`, `plugin/profiles.lua`, `plugin/performance.lua`, `plugin/ui.lua`, and editor completion files (`.luarc.json`, `lua/wisp_meta.lua`, kept current by wisp). Without a terminal nothing is written; wisp runs on defaults.
 
 `prompt` prints the text and contacts no AI service ([AI_SETUP.md](AI_SETUP.md)); on a fresh machine it also writes the default `plugin/` files, which define the machine modes. `check` without a file covers what a run here would load: `.wisp/init.lua` in the current directory, then the installed `init.lua`. A project file is not run until you `wisp trust` it. With a file, only that file is checked. `check` exits non-zero on an error, prints `Warning` for things that will not work yet (an unset API key variable), and `Review` for settings to agree to first (a remote server, `auto_approve`).
 
@@ -198,7 +198,7 @@ Records the SHA-256 of a project `.wisp/*.lua` file so it may run. Changing the 
 
 | Tool | |
 | :--- | :--- |
-| `read_file` | A file, or a line range of it, as `N\|text`. One call returns up to an eighth of the context window, in whole lines, and says where to continue. |
+| `read_file` | A file, or a line range of it, as `N\|text`. One call returns up to an eighth of the context window (`tools.output`), in whole lines, and says where to continue. |
 | `edit_file` | `SEARCH/REPLACE` blocks, reviewed in the editor when one is attached |
 | `write_file` | Create or atomically overwrite a file |
 | `grep_search` | Regex search (ripgrep, else `grep -E`). Shows 40 matches (`max_matches`, up to 100) and says how many are left out and in which files |

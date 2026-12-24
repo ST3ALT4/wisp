@@ -461,7 +461,12 @@ pub async fn run_bench(
     let snippet = render_snippet(
         best_threads,
         best_threads_batch,
-        best_spec.as_deref(),
+        // `plugin/performance.lua` may turn speculation on, so say it when `none` won.
+        best_spec.as_deref().or_else(|| {
+            spec.iter()
+                .any(|r| r.decode_tps.is_some())
+                .then_some("none")
+        }),
         draft.as_deref(),
         draft_device.as_deref(),
     );

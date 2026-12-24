@@ -26,17 +26,17 @@ use self::step::{
 use self::tools_dispatch::{ToolDispatchInput, dispatch_tool_calls};
 use self::verify::{SdkDrain, call_hook_draining};
 use crate::child_manager::ChildLifecycleManager;
-use crate::config::WispConfig;
+use crate::config::{ContinueWith, WispConfig};
 use crate::context::budget::CONTINUE_PROMPT;
 use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
 use crate::gates::InferenceGates;
 use crate::ide_adapters::connect_ide_bridge;
 use crate::inference::sampling::strip_reasoning_from_history;
-use crate::inference::{ChatMessage, InferenceProvider};
+use crate::inference::{ChatMessage, InferenceProvider, ToolCall};
 use crate::lua_bridge::{CustomHarnessRequest, run_custom_lua_harness};
 use crate::routing::RoleRegistry;
-use crate::store::ChatTurn;
+use crate::store::{ChatToolCall, ChatTurn};
 use crate::sysprobe::probe_host_for_config;
 use crate::tools::take_sandbox_notices;
 
@@ -437,7 +437,9 @@ where
                 reasoning_opt,
                 Vec::new(),
             );
-            let _ = strip_reasoning_from_history(&mut sess.messages);
+            if config.agent.continue_with == ContinueWith::Answers {
+                let _ = strip_reasoning_from_history(&mut sess.messages);
+            }
             break;
         }
         was_cut_off = false;
@@ -557,7 +559,17 @@ where
         .get(first_new..)
         .filter(|m| !m.is_empty())
         .unwrap_or(&sess.messages);
-    let chat = chat_after(chat_before, &sent_prompt, Some(final_answer(run_part)));
+    let chat = match config.agent.continue_with {
+        ContinueWith::Answers => {
+            chat_after(chat_before, &sent_prompt, Some(final_answer(run_part)))
+        }
+        ContinueWith::Full => sess
+            .messages
+            .iter()
+            .skip(1)
+            .map(turn_from_message)
+            .collect(),
+    };
 
     Ok(AgentRunResult {
         steps: steps_taken,
@@ -570,6 +582,44 @@ where
     })
 }
 
+/// A message as a stored chat turn, with nothing left out.
+fn turn_from_message(m: &ChatMessage) -> ChatTurn {
+    ChatTurn {
+        role: m.role.clone(),
+        content: m.content.clone(),
+        reasoning: m.reasoning_content.clone(),
+        tool_calls: m
+            .tool_calls
+            .iter()
+            .map(|c| ChatToolCall {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                arguments: c.arguments.clone(),
+            })
+            .collect(),
+        tool_call_id: m.tool_call_id.clone(),
+    }
+}
+
+/// The message a stored chat turn came from.
+fn message_from_turn(t: &ChatTurn) -> ChatMessage {
+    ChatMessage {
+        role: t.role.clone(),
+        content: t.content.clone(),
+        reasoning_content: t.reasoning.clone(),
+        tool_call_id: t.tool_call_id.clone(),
+        tool_calls: t
+            .tool_calls
+            .iter()
+            .map(|c| ToolCall {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                arguments: c.arguments.clone(),
+            })
+            .collect(),
+    }
+}
+
 /// Turn model messages back into plain chat turns (tool traffic is dropped).
 fn chat_turns(messages: &[ChatMessage]) -> Vec<ChatTurn> {
     messages
@@ -579,6 +629,7 @@ fn chat_turns(messages: &[ChatMessage]) -> Vec<ChatTurn> {
         .map(|m| ChatTurn {
             role: m.role.clone(),
             content: m.content.clone(),
+            ..ChatTurn::default()
         })
         .collect()
 }
@@ -625,11 +676,13 @@ fn chat_after(mut before: Vec<ChatTurn>, prompt: &str, answer: Option<String>) -
     before.push(ChatTurn {
         role: "user".to_string(),
         content: prompt.to_string(),
+        ..ChatTurn::default()
     });
     if let Some(text) = answer.filter(|t| !t.trim().is_empty()) {
         before.push(ChatTurn {
             role: "assistant".to_string(),
             content: text,
+            ..ChatTurn::default()
         });
     }
     before
@@ -643,7 +696,7 @@ mod tests {
     use wisp_proto::{BackendKind, ChildLifelinePolicy, ConcurrencyGate, ModelClass, ModelProfile};
 
     use super::*;
-    use crate::inference::{MockProvider, MockTurn, ToolCall};
+    use crate::inference::{MockProvider, MockTurn};
 
     fn test_assistant_cfg(on_ask: bool) -> crate::config::AssistantConfig {
         crate::config::AssistantConfig {
@@ -1427,10 +1480,15 @@ wisp.register_harness("writer", {
 wisp.setup({
   backends = { here = { kind = "mock", url = "http://127.0.0.1:1" } },
   models = { coder = { backend = "here", name = "coder" } },
-  roles = { main = "coder", review = { system_prompt = "ROLE RULES" } },
+  roles = {
+    main = "coder",
+    review = { system_prompt = "ROLE RULES" },
+    late = { system_prompt = "ROLE RULES", system_prompt_at = "end" },
+  },
 })
 wisp.on("on_route", function(ev)
   if ev.prompt:match("review") then return { role = "review" } end
+  if ev.prompt:match("late") then return { role = "late" } end
 end)
 "#,
         )?;
@@ -1444,7 +1502,8 @@ end)
         crate::lua_bridge::apply_lua_state(&mut cfg, &state)?;
 
         let mut systems = Vec::new();
-        for prompt in ["review it", "write it"] {
+        let mut at_end = Vec::new();
+        for prompt in ["review it", "write it", "late it"] {
             let main = Arc::new(MockProvider::sample(vec!["ok".to_string()]));
             let req = RunRequest {
                 prompt: prompt.to_string(),
@@ -1474,10 +1533,18 @@ end)
             .await?;
             let reqs = main.recorded_requests()?;
             systems.push(reqs[0].messages[0].content.clone());
+            at_end = reqs[0].messages.to_vec();
         }
         assert!(systems[0].ends_with("\n\nROLE RULES"), "{}", systems[0]);
         assert!(!systems[1].contains("ROLE RULES"));
         assert!(systems[0].starts_with(&systems[1]), "main's prefix is kept");
+        // `system_prompt_at = "end"`: the rules follow the newest message instead.
+        assert_eq!(at_end[0].content, systems[1]);
+        assert!(
+            at_end
+                .last()
+                .is_some_and(|m| m.content.ends_with("\n\nROLE RULES"))
+        );
         Ok(())
     }
 
@@ -2230,6 +2297,132 @@ wisp.setup({
             .filter(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("evict")))
             .count();
         assert_eq!(notices, 1, "notice once per session");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lua_may_let_the_summarizer_use_mains_server() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.setup({
+  backends = { here = { kind = "mock", url = "http://127.0.0.1:1" } },
+  models = { coder = { backend = "here", name = "coder" } },
+  roles = { main = "coder", fast = "coder" },
+  agent = { compaction = { summarizer = "fast", summarizer_on_main = true } },
+})
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        cfg.agent.compaction_trigger_tokens = Some(1);
+        let (events, _) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("evict")))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn on_compact_can_skip_or_keep_more() -> Result<(), Box<dyn std::error::Error>> {
+        for (answer, folds) in [
+            ("{ skip = true }", false),
+            ("{ keep_recent = 100 }", false),
+            ("{ keep_recent = 2 }", true),
+        ] {
+            let dir = TempDir::new()?;
+            let init_lua = dir.path().join("init.lua");
+            fs::write(
+                &init_lua,
+                format!("wisp.on(\"on_compact\", function() return {answer} end)"),
+            )?;
+            let mut cfg = WispConfig::default();
+            let worker = load_lua(&mut cfg, init_lua).await?;
+            cfg.agent.compaction_trigger_tokens = Some(1);
+            let (events, _) = run_compacting(dir.path(), &cfg, Some(worker)).await?;
+            assert_eq!(!compacted_by(&events).is_empty(), folds, "{answer}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn continue_with_full_sends_the_same_messages_again()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("a.txt"), "file body\n")?;
+        let provider = Arc::new(MockProvider::scripted(
+            vec![],
+            vec![
+                MockTurn {
+                    reasoning_chunks: vec!["let me read".to_string()],
+                    tool_calls: vec![ToolCall {
+                        id: "c1".to_string(),
+                        name: "read_file".to_string(),
+                        arguments: r#"{"path":"a.txt"}"#.to_string(),
+                    }],
+                    ..MockTurn::default()
+                },
+                MockTurn {
+                    chunks: vec!["done".to_string()],
+                    ..MockTurn::default()
+                },
+                MockTurn {
+                    chunks: vec!["again".to_string()],
+                    ..MockTurn::default()
+                },
+            ],
+        ));
+        let mut cfg = WispConfig::default();
+        cfg.agent.continue_with = ContinueWith::Full;
+        cfg.resources.keep_free_ram_mib = Some(0);
+        cfg.resources.max_swap_used_mib = 0;
+        cfg.resources.max_mem_stall_pct = 0;
+        let store = crate::store::EventStore::open(&dir.path().join("sessions"))?;
+        let mut prior = Vec::new();
+        for prompt in ["read a.txt", "and now?"] {
+            let req = RunRequest {
+                prompt: prompt.to_string(),
+                cwd: dir.path().display().to_string(),
+                max_steps: 4,
+                ..RunRequest::default()
+            };
+            let res = run_agent_loop(
+                AgentLoopContext {
+                    session_id: "sess-full",
+                    req: &req,
+                    config: &cfg,
+                    profile: &sample_profile(),
+                    harness_cpus: &[],
+                    main_provider: provider.clone(),
+                    main_model: "mock".to_string(),
+                    gates: InferenceGates::default(),
+                    assistant_provider: None,
+                    lua_worker: None,
+                    child_manager: None,
+                    prior_chat: prior,
+                    approver: None,
+                    edit_journal: None,
+                },
+                |_| Ok(()),
+            )
+            .await?;
+            store.save_chat("sess-full", &res.chat)?;
+            prior = store.load_chat("sess-full")?;
+        }
+        let reqs = provider.recorded_requests()?;
+        let (before, continued) = (&reqs[1].messages, &reqs[2].messages);
+        assert_eq!(
+            continued.get(..before.len()),
+            Some(before.as_slice()),
+            "every earlier message is sent unchanged"
+        );
+        assert!(before.iter().any(|m| m.content.contains("file body")));
+        assert_eq!(continued.len(), before.len() + 2, "answer + new prompt");
         Ok(())
     }
 
@@ -3133,10 +3326,12 @@ end)
             ChatTurn {
                 role: "user".to_string(),
                 content: "where is the bug?".to_string(),
+                ..ChatTurn::default()
             },
             ChatTurn {
                 role: "assistant".to_string(),
                 content: "probably the lexer".to_string(),
+                ..ChatTurn::default()
             },
         ];
         let run = |compact: bool, prior: Vec<ChatTurn>| {

@@ -68,9 +68,11 @@
 ---| "on_verify" # After the built-in checks: `{ cwd, edited_files, diagnostics }`; return `{ ok = false, message = "..." }` to report a failure.
 ---| "on_verify_fail" # After a failed verification: `{ diagnostics, failures, fail_streak }`; return `{ consult = true|false, question? }` to force or skip asking the thinker assistant (default: ask after 2 failures in a row when `roles.assistant.when` has `"stuck"`).
 ---| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `{ action = "allow" }` or `{ action = "deny", reason }`; `nil` asks the user as usual, and anything else refuses the action. Runs with `agent.auto_approve` too: a denial counts, anything else goes ahead (edits inside `.git` still ask the user). SDK calls are unavailable here.
----| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary = "..." }` to replace the deterministic digest.
+---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary? = "...", skip? = true, keep_recent? }`: replace the deterministic digest, leave the history alone this time, or keep another number of newest messages. When `forced` it cannot be skipped or keep more.
 ---| "on_assistant" # After a thinker assistant answers: `{ works_as, trigger, question, advice, model }`; return `{ advice = "..." }` to replace it.
 ---| "on_response" # After each model turn, before its tools run: `{ text, tool_calls, native_tool_calls, role, step }`; return `{ tool_calls?, text?, text_mode?, result_template? }` (see docs/examples/text_tools.lua).
+---| "on_memory_pressure" # When memory runs short, once per episode: `{ level = "stall"|"low"|"critical", available_ram_mib, swap_used_mib, keep_free_ram_mib, session_id?, ctx? }` and wisp's plan `{ max_ctx?, compact, unload_idle, erase_slot }`; return the plan fields to change (`max_ctx = false` keeps the context). Without `session_id` it comes from the daemon between runs: only `unload_idle` and `erase_slot` count, and SDK calls are unavailable.
+---| "on_server_start" # Before wisp starts a `llama-server`: `{ model, main, runs_on = "gpu"|"split"|"cpu", devices, dedicated, ctx? }`; return `{ speculative?, threads?, threads_batch?, llama? }` with the fields of `models.<key>`. What the model sets itself wins. Runs in a Lua state of its own (globals are not shared) from your files only, without SDK calls.
 
 ---@class WispBackendPaths
 ---@field chat? string Chat completion path override (default `"/v1/chat/completions"` or `"/chat/completions"` when base URL has a path; `"/api/chat"` for Ollama).
@@ -161,6 +163,7 @@
 ---@field keep_warm_secs? integer Seconds to stay loaded when `after = "keep_warm"` (default `30`; setting it alone implies `"keep_warm"`).
 ---@field on_error? "unload"|"keep" What happens to its server when a turn fails (default `"unload"`: free it and its KV slot, so the next task starts on a clean server). `"keep"` follows `after` instead.
 ---@field system_prompt? string Extra system prompt text for this role, added after the shared one.
+---@field system_prompt_at? "system"|"end" Where `system_prompt` goes. `"system"` (default): after the shared one, so a role on main's server reads the whole history again when it takes over. `"end"`: after the newest message, so the cached history is reused; some models follow it less strictly.
 ---@field reasoning_effort? WispReasoningEffort Reasoning effort (`"off"`, `"low"`, `"high"`).
 ---@field max_tokens? integer Maximum generated tokens.
 ---@field temperature? number Sampling temperature.
@@ -198,12 +201,16 @@
 ---@field auto_approve? boolean Apply edits and run commands without asking (default `false`). Edits inside `.git` are always asked about.
 ---@field stop_repeats? boolean Stop an answer when the model only repeats itself, and a run when it makes the same tool call with the same result 8 times (default `true`).
 ---@field compaction? WispCompactionConfig When and how older history is folded into a digest.
+---@field continue_with? "answers"|"full" What `--continue` sends back. `"answers"` (default): prompts and final answers, a small context, but files must be read again. `"full"`: tool results and thinking too, so the model still has what it read; uses more context.
 ---@field default_harness? string Default custom Lua harness name or standalone `.lua` script path.
 
 ---@class WispCompactionConfig
----@field trigger_tokens? integer History size in tokens that triggers it, at least `512` (`nil` = auto from context budget).
+---@field trigger_tokens? integer History size in tokens that triggers it, at least `512` (`nil` = use `trigger_pct`).
+---@field trigger_pct? integer The same as a share of the context window in percent (`10..=95`, default `75`). Lower leaves more room for replies but folds history, and makes main read it again, more often.
 ---@field summarizer? string Role (e.g. `"fast"`) whose model adds a few lines of notes (decisions, current plan, what remains) to the deterministic digest. `nil` (default) = digest only. Never used for emergency compaction under memory pressure.
 ---@field timeout_secs? integer Longest wait for `summarizer` before using the digest alone (`5..=900`, default `120`).
+---@field keep_recent? integer Newest messages kept word for word (default `4`). Emergency compaction keeps 2.
+---@field summarizer_on_main? boolean Let `summarizer` run on main's server (default `false`): better notes, but main may have to read its prompt again.
 
 ---@class WispCommandSandbox
 ---@field mode? "auto"|"required"|"off" `"auto"` (default) runs without a sandbox where `bwrap` does not work; `"required"` refuses instead.
@@ -211,7 +218,13 @@
 ---@field write? string[] Paths outside the workspace that sandboxed commands may write, e.g. `{ "~/.cache/go-build" }`.
 ---@field hide? string[] More paths that sandboxed commands cannot read; `~/.ssh`, `~/.aws` and similar always are.
 
+---@class WispToolOutput
+---@field max_pct? number Share of the context window one tool result may fill, in percent (`1..=50`, default `12.5`). Never less than 2 KiB.
+---@field max_kib? integer Upper limit in KiB for a result, however big the window is (`2..=1024`, default `8`).
+---@field read_max_kib? integer The same for `read_file` (`2..=1024`, default `48`).
+
 ---@class WispToolsConfig
+---@field output? WispToolOutput Size limits of one tool result. Bigger ones need fewer calls but fill the context sooner.
 ---@field max_tools? integer Hard cap on built-in tools exposed to the model (`nil` = adaptive).
 ---@field enabled? string[] Optional explicit allowlist of built-in tool names.
 ---@field disabled? string[] Built-in tool names excluded from schemas and execution (default `{}`).
@@ -427,6 +440,7 @@
 ---@field decode fun(raw: string): any Decode JSON string to Lua value.
 
 ---@class WispApi
+---@field defaults fun(opts: WispSetupConfig) Same fields as `setup` (except `modes` and `plugins`), used only where no `setup` call sets them, whichever file loads first. For plugins.
 ---@field setup fun(opts: WispSetupConfig) Deep-merge declarative configuration into `wisp`. A short form and its table form (`machine = "max"` and `{ preset = "max" }`) merge too.
 ---@field on fun(event: WispHookEvent, fn: fun(payload: table): any) Register a lifecycle hook callback. Several on one event run in order, each seeing the event with earlier answers merged in; a denial ends the chain. Return a table or nothing.
 ---@field register_tool fun(name: string, spec: WispToolSpec) Register a custom Lua tool exposed to the agent.

@@ -1,5 +1,6 @@
 //! Context token budgeting, rolling history compaction, and head+tail tool-output truncation.
 
+use wisp_config::{AgentPolicyConfig, ToolOutputLimits};
 use wisp_inference::ChatMessage;
 
 /// Default head lines preserved when truncating verbose tool outputs.
@@ -17,28 +18,31 @@ pub const DEFAULT_CHARS_PER_TOKEN: f64 = 3.6;
 /// Smallest size a message is shrunk to by `ContextBudgeter::fit_to_window`.
 const MIN_SHRUNK_BYTES: usize = 512;
 
-/// Floor of [`tool_output_cap_for`]: enough for a useful error or a short file range.
+/// Floor of the tool result limits: enough for a useful error or a short file range.
 const MIN_TOOL_BYTES: usize = 2 * 1024;
 
-/// Byte cap for one tool result in a `max_num_ctx` window: about `1/8` of the window,
-/// clamped to `2 KiB..=8 KiB`, so a single result cannot eat half of a small window.
+/// Byte cap for one tool result in a `max_num_ctx` window, so that a single result cannot eat
+/// half of a small one.
 #[must_use]
-pub fn tool_output_cap_for(max_num_ctx: u32) -> usize {
-    let eighth_tokens = f64::from(max_num_ctx) / 8.0;
-    let bytes = (eighth_tokens * DEFAULT_CHARS_PER_TOKEN) as usize;
-    bytes.clamp(MIN_TOOL_BYTES, DEFAULT_MAX_TOOL_BYTES)
+pub fn tool_output_cap_for(max_num_ctx: u32, limits: ToolOutputLimits) -> usize {
+    share_of_window(max_num_ctx, limits.max_pct, limits.max_kib)
 }
 
-/// Largest single `read_file` result, however big the window is.
-const MAX_READ_BYTES: usize = 48 * 1024;
-
-/// Byte cap for one `read_file` result: the same `1/8` share as [`tool_output_cap_for`], but it
-/// keeps growing with the window, so a model with a big context reads files in fewer calls.
+/// Byte cap for one `read_file` result.
 #[must_use]
-pub fn read_cap_for(max_num_ctx: u32) -> usize {
-    let eighth_tokens = f64::from(max_num_ctx) / 8.0;
-    let bytes = (eighth_tokens * DEFAULT_CHARS_PER_TOKEN) as usize;
-    bytes.clamp(MIN_TOOL_BYTES, MAX_READ_BYTES)
+pub fn read_cap_for(max_num_ctx: u32, limits: ToolOutputLimits) -> usize {
+    share_of_window(max_num_ctx, limits.max_pct, limits.read_max_kib)
+}
+
+fn share_of_window(max_num_ctx: u32, pct: f64, max_kib: usize) -> usize {
+    let tokens = f64::from(max_num_ctx) * pct / 100.0;
+    let bytes = (tokens * DEFAULT_CHARS_PER_TOKEN) as usize;
+    bytes.min(max_kib * 1024).max(MIN_TOOL_BYTES)
+}
+
+/// `pct` percent of `tokens`.
+fn percent_of(tokens: u32, pct: u32) -> u32 {
+    u32::try_from(u64::from(tokens) * u64::from(pct) / 100).unwrap_or(u32::MAX)
 }
 
 /// Slice verbose tool output in a single pass without trial allocations, preserving `head_lines` + `tail_lines`.
@@ -168,6 +172,8 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
 pub struct ContextBudgeter {
     max_num_ctx: u32,
     compaction_trigger: u32,
+    trigger_pct: u32,
+    output: ToolOutputLimits,
     chars_per_token: f64,
     last_reported_prompt_tokens: u32,
     /// Characters sent with every request outside `messages` (the tool schemas).
@@ -175,16 +181,20 @@ pub struct ContextBudgeter {
 }
 
 impl ContextBudgeter {
-    /// Build a budgeter from `max_num_ctx` and optional explicit trigger override.
+    /// Build a budgeter for a `max_num_ctx` window from the compaction trigger in `policy` and
+    /// the tool result limits.
     #[must_use]
-    pub fn new(max_num_ctx: u32, trigger_override: Option<u32>) -> Self {
-        let default_trigger = ((u64::from(max_num_ctx) * 3) / 4).max(512) as u32;
-        let compaction_trigger = trigger_override
-            .unwrap_or(default_trigger)
+    pub fn new(max_num_ctx: u32, policy: &AgentPolicyConfig, output: ToolOutputLimits) -> Self {
+        let trigger_pct = policy.compaction_trigger_pct;
+        let compaction_trigger = policy
+            .compaction_trigger_tokens
+            .unwrap_or_else(|| percent_of(max_num_ctx, trigger_pct).max(512))
             .min(max_num_ctx.saturating_sub(256).max(256));
         Self {
             max_num_ctx,
             compaction_trigger,
+            trigger_pct,
+            output,
             chars_per_token: DEFAULT_CHARS_PER_TOKEN,
             last_reported_prompt_tokens: 0,
             fixed_overhead_chars: 0,
@@ -282,11 +292,10 @@ impl ContextBudgeter {
         seven_eighths.max(self.compaction_trigger)
     }
 
-    /// Hard per-item byte cap for one tool result or diagnostics block: about `1/8` of
-    /// the window, between `2 KiB` and [`DEFAULT_MAX_TOOL_BYTES`].
+    /// Hard per-item byte cap for one tool result or diagnostics block.
     #[must_use]
     pub fn tool_output_cap(&self) -> usize {
-        tool_output_cap_for(self.max_num_ctx)
+        tool_output_cap_for(self.max_num_ctx, self.output)
     }
 
     /// Current active context window limit.
@@ -300,7 +309,7 @@ impl ContextBudgeter {
         self.max_num_ctx = self.max_num_ctx.min(new_max.max(1024));
         self.compaction_trigger = self
             .compaction_trigger
-            .min(((u64::from(self.max_num_ctx) * 3) / 4) as u32);
+            .min(percent_of(self.max_num_ctx, self.trigger_pct));
     }
 }
 
@@ -469,6 +478,14 @@ fn summary_body(m: &ChatMessage) -> Option<&str> {
 mod tests {
     use super::*;
 
+    fn budgeter(max_num_ctx: u32) -> ContextBudgeter {
+        ContextBudgeter::new(
+            max_num_ctx,
+            &AgentPolicyConfig::default(),
+            ToolOutputLimits::default(),
+        )
+    }
+
     #[test]
     fn parses_llama_server_ctx_overflow() {
         let msg = r#"inference error: backend returned HTTP 400: {"error":{"code":400,"message":"request (4695 tokens) exceeds the available context size (4096 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":4695,"n_ctx":4096}}"#;
@@ -503,7 +520,7 @@ mod tests {
             ChatMessage::system("SYS"),
             ChatMessage::user(format!("explain this\n{big}")),
         ];
-        let b = ContextBudgeter::new(4096, None);
+        let b = budgeter(4096);
         assert!(b.estimate_tokens(&msgs) > 4096);
         assert_eq!(b.fit_to_window(&mut msgs), 1);
         assert!(b.estimate_tokens(&msgs) <= 4096 * 7 / 8);
@@ -524,7 +541,7 @@ mod tests {
             ChatMessage::user("task"),
             ChatMessage::tool("a", body.clone()),
         ];
-        let b = ContextBudgeter::new(4096, None);
+        let b = budgeter(4096);
         let est = b.estimate_tokens(&msgs);
         assert!(est > 4096 * 5 / 8 && est < 4096 * 3 / 4, "est = {est}");
         assert!(!b.should_compact(&msgs));
@@ -538,21 +555,45 @@ mod tests {
             ChatMessage::system("S"),
             ChatMessage::user("x".repeat(3600)),
         ];
-        let plain = ContextBudgeter::new(8192, None);
-        let with = ContextBudgeter::new(8192, None).with_fixed_overhead(3600);
+        let plain = budgeter(8192);
+        let with = budgeter(8192).with_fixed_overhead(3600);
         let extra = with.estimate_tokens(&msgs) - plain.estimate_tokens(&msgs);
         assert!((1000..=1001).contains(&extra), "extra = {extra}");
         // 7200 chars over 2000 reported tokens = 3.6 chars/token, not 1.8 (clamped).
-        let mut cal = ContextBudgeter::new(8192, None).with_fixed_overhead(3600);
+        let mut cal = budgeter(8192).with_fixed_overhead(3600);
         cal.record_backend_usage(2000, &msgs);
         assert!((cal.chars_per_token - 3.6).abs() < 0.01);
     }
 
     #[test]
     fn tool_output_cap_scales_with_the_window() {
-        assert_eq!(tool_output_cap_for(2048), MIN_TOOL_BYTES);
-        assert_eq!(tool_output_cap_for(8192), 3686);
-        assert_eq!(tool_output_cap_for(65_536), DEFAULT_MAX_TOOL_BYTES);
+        let limits = ToolOutputLimits::default();
+        assert_eq!(tool_output_cap_for(2048, limits), MIN_TOOL_BYTES);
+        assert_eq!(tool_output_cap_for(8192, limits), 3686);
+        assert_eq!(tool_output_cap_for(65_536, limits), DEFAULT_MAX_TOOL_BYTES);
+        assert_eq!(read_cap_for(65_536, limits), 29_491);
+        let bigger = ToolOutputLimits {
+            max_pct: 25.0,
+            max_kib: 64,
+            ..limits
+        };
+        assert_eq!(tool_output_cap_for(8192, bigger), 7372);
+    }
+
+    #[test]
+    fn compaction_trigger_follows_the_share_unless_tokens_are_set() {
+        let mut policy = AgentPolicyConfig::default();
+        let trigger = |p: &AgentPolicyConfig| {
+            ContextBudgeter::new(8192, p, ToolOutputLimits::default()).compaction_trigger
+        };
+        assert_eq!(trigger(&policy), 6144);
+        policy.compaction_trigger_pct = 50;
+        assert_eq!(trigger(&policy), 4096);
+        let mut shrunk = ContextBudgeter::new(8192, &policy, ToolOutputLimits::default());
+        shrunk.clamp_max_ctx(4096);
+        assert_eq!(shrunk.compaction_trigger, 2048);
+        policy.compaction_trigger_tokens = Some(3000);
+        assert_eq!(trigger(&policy), 3000);
     }
 
     #[test]

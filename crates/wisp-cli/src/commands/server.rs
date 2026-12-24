@@ -7,8 +7,9 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result};
 use wisp_core::config::WispConfig;
 use wisp_core::inference::llamacpp::{
-    ServerTarget, format_launch_command, resolve_backend_launch_spec, server_log_stdio,
+    LlamaLaunchSpec, ServerTarget, format_launch_command, server_log_stdio, tuned_launch_spec,
 };
+use wisp_core::lua_bridge::LuaServerTuner;
 
 use crate::cli::ServerAction;
 use crate::output::{BenchView, CliOutput, ServerCmdReport, ServerLifecycleReport};
@@ -17,7 +18,7 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOut
     match action {
         ServerAction::Cmd { model, raw } => {
             let label = target_label(config, model.as_deref());
-            let spec = resolve_backend_launch_spec(config, target(model.as_deref()))?;
+            let spec = launch_spec(config, model.as_deref())?;
             let command = format_launch_command(&spec.program, &spec.args);
             if raw && !out.as_json {
                 println!("{command}");
@@ -33,7 +34,7 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOut
         }
         ServerAction::Start { model } => {
             let label = target_label(config, model.as_deref());
-            let spec = resolve_backend_launch_spec(config, target(model.as_deref()))?;
+            let spec = launch_spec(config, model.as_deref())?;
             let (stdout, stderr) = server_log_stdio(spec.log_path.as_deref());
             let mut cmd = Command::new(&spec.program);
             cmd.args(&spec.args)
@@ -121,6 +122,17 @@ pub(crate) fn cmd_server(config: &WispConfig, action: ServerAction, out: &CliOut
             })
         }
     }
+}
+
+/// The command wisp would start the server with, `on_server_start` included.
+fn launch_spec(config: &WispConfig, model: Option<&str>) -> Result<LlamaLaunchSpec> {
+    let rt = crate::client::build_tokio_runtime(1)?;
+    let tuner = LuaServerTuner::new(config);
+    let (spec, warning) = rt.block_on(tuned_launch_spec(config, target(model), &tuner))?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    Ok(spec)
 }
 
 fn target(model: Option<&str>) -> ServerTarget<'_> {

@@ -17,6 +17,7 @@ use crate::context::budget::{apply_compaction, split_for_compaction, work_digest
 use crate::error::CoreError;
 use crate::inference::llamacpp::take_start_notices;
 use crate::inference::{ChatMessage, ChatRequest, CollectedTurn, collect_stream_events};
+use crate::pressure::PressurePlan;
 use crate::routing::{MAIN_ROLE, TurnAssignment};
 use crate::sysprobe::{PressureLevel, classify_pressure, probe_memory_psi, probe_memory_snapshot};
 
@@ -39,15 +40,46 @@ where
 
     // Occupied swap alone is not pressure; act once per episode, not on every step.
     if let Some(level) = sess.mem_latch.admit(level) {
+        let mut plan = PressurePlan::for_level(level, profile.max_num_ctx);
+        if let Some(worker) = lua_worker
+            && worker.has_hook(HookEvent::OnMemoryPressure)
+        {
+            let payload = plan.payload(
+                level,
+                &mem,
+                policy.floor_mib,
+                Some((session_id, profile.max_num_ctx)),
+            );
+            let mut drain = SdkDrain {
+                session_id,
+                rx: &mut sess.sdk_rx,
+                emit,
+                log_events: &mut sess.log_events,
+            };
+            if let Ok(Some(answer)) = call_hook_draining(
+                worker,
+                HookEvent::OnMemoryPressure,
+                payload,
+                sess.sdk_bridge.as_ref(),
+                &mut drain,
+            )
+            .await
+                && let Err(e) = plan.apply(&answer)
+            {
+                drain.notice(format!("on_memory_pressure: {e}; ignored"));
+            }
+        }
         let mut actions: Vec<String> = Vec::new();
-        if level >= PressureLevel::Low {
-            let cap = (profile.max_num_ctx / 2).max(2048);
+        if let Some(cap) = plan.max_ctx {
             sess.budgeter.clamp_max_ctx(cap);
+            actions.push(format!("clamp_ctx({cap})"));
+        }
+        if plan.compact {
             compact_history(session_id, lua_worker, sess, 2, true, false, emit).await?;
-            actions.push(format!("clamp_ctx({cap})+compact"));
+            actions.push("compact".to_string());
         }
         let mut reaped = 0usize;
-        for (cid, cmodel, reason) in child_mgr.reap_idle_and_pressure(true).await {
+        for (cid, cmodel, reason) in child_mgr.reap_idle_and_pressure(plan.unload_idle).await {
             reaped += 1;
             let ev_rel = AgentEvent::ChildReleased {
                 session_id: session_id.to_string(),
@@ -61,7 +93,7 @@ where
         if reaped > 0 {
             actions.push(format!("reap({reaped})"));
         }
-        if level == PressureLevel::Critical {
+        if plan.erase_slot {
             let main = sess.roles.main();
             let _ = main.provider.erase_slot(main.id_slot).await;
             actions.push("erase_slot".to_string());
@@ -86,7 +118,8 @@ where
         }
     }
 
-    compact_history(session_id, lua_worker, sess, 4, false, true, emit).await?;
+    let keep_recent = sess.compaction_keep_recent;
+    compact_history(session_id, lua_worker, sess, keep_recent, false, true, emit).await?;
     // Last line of defence: one oversized prompt or tool result must not exceed the window.
     let shrunk = sess.budgeter.fit_to_window(&mut sess.messages);
     if shrunk > 0 {
@@ -107,7 +140,7 @@ pub(super) async fn compact_history<F>(
     session_id: &str,
     lua_worker: Option<&Arc<LuaWorker>>,
     sess: &mut PreparedSession,
-    keep_recent: usize,
+    mut keep_recent: usize,
     force: bool,
     allow_llm: bool,
     emit: &mut F,
@@ -119,12 +152,12 @@ where
         return Ok(());
     }
     let before = sess.budgeter.estimate_tokens(&sess.messages);
-    let Some((_, middle, _)) = split_for_compaction(&sess.messages, keep_recent) else {
+    let Some((_, mut middle, _)) = split_for_compaction(&sess.messages, keep_recent) else {
         return Ok(());
     };
     let mut digest = work_digest(middle);
-    let digest_text = digest.render();
-    let recent_agent_text = recent_assistant_text(middle);
+    let mut digest_text = digest.render();
+    let mut recent_agent_text = recent_assistant_text(middle);
     let payload = serde_json::json!({
         "messages": middle
             .iter()
@@ -135,8 +168,7 @@ where
         "forced": force,
     });
 
-    let mut summary = digest_text.clone();
-    let mut source = "digest".to_string();
+    let mut lua_summary = None;
     if let Some(worker) = lua_worker
         && worker.has_hook(HookEvent::OnCompact)
         && let Ok(Some(patch)) = call_hook_draining(
@@ -152,12 +184,36 @@ where
             },
         )
         .await
-        && let Some(text) = patch.get("summary").and_then(Value::as_str)
-        && !text.trim().is_empty()
     {
-        summary = text.to_string();
+        // A forced compaction must free room, so Lua can neither skip it nor keep more.
+        if !force && patch.get("skip").and_then(Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        if let Some(n) = patch.get("keep_recent").and_then(Value::as_u64) {
+            let n = usize::try_from(n).unwrap_or(usize::MAX).max(1);
+            keep_recent = if force { n.min(keep_recent) } else { n };
+            let Some((_, fewer, _)) = split_for_compaction(&sess.messages, keep_recent) else {
+                return Ok(());
+            };
+            middle = fewer;
+            digest = work_digest(middle);
+            digest_text = digest.render();
+            recent_agent_text = recent_assistant_text(middle);
+        }
+        lua_summary = patch
+            .get("summary")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(ToString::to_string);
+    }
+
+    let mut summary = digest_text.clone();
+    let mut source = "digest".to_string();
+    if let Some(text) = lua_summary {
+        summary = text;
         source = "lua".to_string();
     } else if allow_llm
+        && !sess.compaction_summarizer_on_main
         && let Some(role) = sess.compaction_summarizer.as_deref()
         && sess.roles.get(role).is_some_and(|r| r.on_main_server)
     {
@@ -170,7 +226,7 @@ where
                 text: format!(
                     "agent.compaction.summarizer: role `{role}` runs on main's server, where it would evict \
                      main's KV cache; kept the deterministic digest. Point the role at a model on \
-                     its own server to get notes"
+                     its own server to get notes, or set `summarizer_on_main = true`"
                 ),
             };
             emit(ev.clone())?;
@@ -397,16 +453,22 @@ where
         sess.log_events.push(ev_del);
     }
 
-    // A role's own rules go after the shared system prompt, for this turn only: the text before
-    // them stays cached, and other roles never see them.
-    let shared_system_len = sess.messages.first().map_or(0, |m| m.content.len());
-    if let Some(rules) = roles
-        .get(&assignment.role)
-        .and_then(|r| r.system_prompt.as_deref())
-        && let Some(system) = sess.messages.first_mut().filter(|m| m.role == "system")
+    // A role's own rules are added for this turn only, so other roles never see them. After the
+    // system prompt they make the server read the history again; at the end it stays cached.
+    let mut added_to: Option<(usize, usize)> = None;
+    if let Some(role) = roles.get(&assignment.role)
+        && let Some(rules) = role.system_prompt.as_deref()
     {
-        system.content.push_str("\n\n");
-        system.content.push_str(rules.trim());
+        let at = if role.system_prompt_at_end {
+            sess.messages.len().checked_sub(1)
+        } else {
+            (sess.messages.first().is_some_and(|m| m.role == "system")).then_some(0)
+        };
+        if let Some((at, message)) = at.and_then(|at| Some((at, sess.messages.get_mut(at)?))) {
+            added_to = Some((at, message.content.len()));
+            message.content.push_str("\n\n");
+            message.content.push_str(rules.trim());
+        }
     }
 
     // Lend the history to the request instead of copying it every step; it comes back below.
@@ -444,7 +506,7 @@ where
         Err(e) => Err(e.into()),
     };
     drop(permit);
-    sess.messages = without_role_rules(reclaim_history(history), shared_system_len);
+    sess.messages = without_role_rules(reclaim_history(history), added_to);
     let collected = match streamed {
         Ok(c) => c,
         Err(e) => {
@@ -481,13 +543,15 @@ where
     Ok((assignment.role, collected))
 }
 
-/// Drop the role rules added to the system prompt for one turn.
+/// Drop the role rules added to a message for one turn.
 fn without_role_rules(
     mut messages: Vec<ChatMessage>,
-    shared_system_len: usize,
+    added_to: Option<(usize, usize)>,
 ) -> Vec<ChatMessage> {
-    if let Some(system) = messages.first_mut() {
-        system.content.truncate(shared_system_len);
+    if let Some((at, len)) = added_to
+        && let Some(message) = messages.get_mut(at)
+    {
+        message.content.truncate(len);
     }
     messages
 }

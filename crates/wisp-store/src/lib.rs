@@ -282,14 +282,34 @@ impl EventStore {
 
 /// One turn of a continuing chat: what the user asked or what the model answered.
 ///
-/// Tool calls are not kept turn by turn; the answer carries a one-line activity note instead,
-/// so a chat can move to another model (other chat template, other tool-call format) cleanly.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// With `agent.continue_with = "answers"` tool calls are not kept: the answer carries a one-line
+/// activity note instead. `"full"` fills the optional fields, so the chat is sent back as it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChatTurn {
-    /// `user` or `assistant` (a compaction summary is a `user` turn).
+    /// `user`, `assistant` or `tool` (a compaction summary is a `user` turn).
     pub role: String,
     /// Turn text.
     pub content: String,
+    /// The assistant's thinking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// Tools the assistant called.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ChatToolCall>,
+    /// The call a `tool` turn answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+/// One tool call of a [`ChatTurn`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatToolCall {
+    /// Id the matching `tool` turn refers to.
+    pub id: String,
+    /// Tool name.
+    pub name: String,
+    /// JSON-encoded arguments, exactly as the model wrote them.
+    pub arguments: String,
 }
 
 /// Return current Unix epoch seconds.
@@ -597,10 +617,12 @@ mod tests {
             ChatTurn {
                 role: "user".to_string(),
                 content: "why does parse()\nfail?".to_string(),
+                ..ChatTurn::default()
             },
             ChatTurn {
                 role: "assistant".to_string(),
                 content: "off-by-one".to_string(),
+                ..ChatTurn::default()
             },
         ];
         store.save_chat("s1", &turns)?;
