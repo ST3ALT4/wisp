@@ -134,4 +134,4 @@ The tests run offline. Conventions are in [AGENTS.md](AGENTS.md), and changes in
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+[MIT](LICENSE)

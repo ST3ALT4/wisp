@@ -56,10 +56,7 @@
           meta = {
             description = "CPU-first extensible Rust coding agent harness with LuaJIT hooks and universal IDE bridge";
             homepage = "https://github.com/ST3ALT4/wisp";
-            license = with pkgs.lib.licenses; [
-              mit
-              asl20
-            ];
+            license = pkgs.lib.licenses.mit;
             mainProgram = "wisp";
             platforms = supportedSystems;
           };

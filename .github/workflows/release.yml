@@ -29,7 +29,7 @@ jobs:
         run: |
           name="wisp-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp target/release/wisp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          cp target/release/wisp README.md CHANGELOG.md LICENSE "dist/$name/"
           cd dist
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
