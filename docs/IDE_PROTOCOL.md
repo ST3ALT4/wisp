@@ -4,7 +4,7 @@ An editor takes part in wisp runs by listening on a Unix socket that `wisp` conn
 
 ## Finding the Editor
 
-`wisp run` / `wisp ask` pick the socket in this order:
+`wisp run`, `wisp chat` and `wisp -t` pick the socket in this order (`wisp ask` does not use the editor):
 
 1. `--ide-socket <path>`
 2. `ide.socket` in `init.lua`, or `WISP_IDE_SOCKET` (editors export it to their embedded terminals)
@@ -12,7 +12,7 @@ An editor takes part in wisp runs by listening on a Unix socket that `wisp` conn
    ```json
    {"socket": "/run/user/1000/wisp-nvim-4242.sock", "cwd": "/home/me/proj", "pid": 4242, "ide_name": "nvim"}
    ```
-   Entries whose `pid` is gone or whose socket is missing are skipped. The editor whose `cwd` is the deepest ancestor of the run's cwd wins; ties go to the newest file. So a plain `wisp run` in any tmux pane under the project attaches to the editor open on it.
+   Entries whose `pid` is gone or whose socket is missing are skipped. The folder, the lockfile and the process listening on the socket must belong to your user. The editor whose `cwd` is the deepest ancestor of the run's cwd wins; ties go to the newest file. So a plain `wisp run` in any tmux pane under the project attaches to the editor open on it.
 
 Editors should write the lockfile when the socket is ready, rewrite it on directory change, and delete it on exit. `ide.enabled = false` disables all of this.
 
@@ -46,6 +46,7 @@ Editors should write the lockfile when the socket is ready, rewrite it on direct
 3. **`propose_diff`**
    - Params: `{"file": "<path>", "hunks": [DiffHunk...], "auto_approve": <bool>}`
    - Result: `{"applied": <bool>, "edited": <bool>}`. `edited` = the user changed the proposal before accepting; the editor writes the file itself.
+   - `start_line` counts from 1 in the saved file, for every hunk. Check `old_lines` against your buffer, which may have unsaved changes. If they differ, change nothing and answer `ok: false` with the reason; the model gets it. That is final, also with `auto_approve`: wisp does not write the file. Only when the connection is lost or the answer cannot be read does wisp go on without the editor.
    - wisp waits up to 10 minutes (a human is reviewing).
 4. **`request_approval`**
    - Params: `{"kind": "<str>", "summary": "<str>", "detail": "<str>"}`
@@ -54,7 +55,7 @@ Editors should write the lockfile when the socket is ready, rewrite it on direct
    - Params: `{"files": ["<path>", ...]}`
    - Result: `{"ok": true}`
 6. **`lsp_query`**
-   - Params: `{"action": "diagnostics"|"definition"|"references"|"hover"|"symbols", "path": "<opt>", "line": <opt u32>, "col": <opt u32>, "max_results": <usize>}`
+   - Params: `{"action": "diagnostics"|"definition"|"references"|"hover"|"symbols", "path": "<opt>", "line": <opt u32>, "col": <opt u32>, "max_results": <usize>}`. `line` and `col` count from 1.
    - Result: `{"output": "<compact formatted text>"}`
 
 7. **`event`** (only when the handshake declared `"events": true`)

@@ -20,6 +20,13 @@ wisp daemon    Start, stop or reload the background daemon
 
 Bare `wisp` in a terminal with no config starts first-run setup. The daemon starts automatically when a command needs it.
 
+| Exit status | |
+| :--- | :--- |
+| 0 | Done |
+| 1 | Error; also a `wisp undo` that had to leave some files as they are |
+| 2 | `wisp run` stopped before the model was done, for example at the step limit or because its answer was cut off. Bad arguments also exit 2, with a usage message on stderr |
+| 130 | Stopped with Ctrl-C |
+
 If `init.lua` is broken, `ask`, `run`, `chat`, `server` and `wisp -t` stop with the error; `doctor` prints its report first, then fails. `wisp config check` tests a fix.
 
 **Global:** `--json` (streaming commands emit one `AgentEvent` per line), `-h`, `-V`. Colors are automatic: on for terminals, off for pipes, `--json`, `TERM=dumb` or `NO_COLOR`.
@@ -30,7 +37,7 @@ If `init.lua` is broken, `ask`, `run`, `chat`, `server` and `wisp -t` stop with 
 
 ## `wisp ask [PROMPT...]`
 
-Single-turn answer. Piped stdin (up to 256 KiB) is added as context.
+Single-turn answer. Piped stdin (up to 256 KiB) is added as context: wisp reads it to the end, and says so on stderr when that takes more than 2 seconds.
 
 | Flag | |
 | :--- | :--- |
@@ -61,7 +68,7 @@ Without `--ide-socket`, `run` uses `ide.socket` / `WISP_IDE_SOCKET`, else the ed
 
 ### `@path` mentions
 
-`@src/lib.rs:42` or `@src/lib.rs:12-30` in a prompt attaches those lines. A bare `@src/lib.rs` attaches only its line count, so the model reads just the range it needs. Up to 8 mentions, 120 lines / 32 KiB each.
+`@src/lib.rs:42` or `@src/lib.rs:12-30` in a prompt attaches those lines. A bare `@src/lib.rs` attaches only its line count, so the model reads just the range it needs. Up to 8 mentions, 120 lines / 32 KiB each. Links that lead out of the working directory are not followed.
 
 ### Approvals
 
@@ -75,7 +82,7 @@ Without an editor, `run` asks in the terminal before each write or command:
   [y]es  [n]o  [a]lways allow edits this run >
 ```
 
-`y` applies it, anything else refuses it, `a` allows every later action of the same kind this run. Answers come from `/dev/tty`, so piped prompts still work. With `--json` or no terminal, edits are skipped and commands refused.
+`y` applies it, anything else refuses it, `a` allows every later action of the same kind this run. Ctrl-C stops the run. Keys typed before the question are thrown away. Characters that could hide or reorder text are shown escaped (`\r`, `\x1b`, `\u{202e}`). Answers come from `/dev/tty`, so piped prompts still work. With `--json` or no terminal, edits are skipped and commands refused.
 
 Edits inside `.git` are always asked about, because git runs what is in there (hooks, commands in its config) outside the sandbox.
 
@@ -95,7 +102,7 @@ wisp.setup({
 Other clients can opt in with `interactive_approval: true` in the `run` request, then answer each `approval_requested` event on the same connection:
 
 ```json
-{"id":"r1","version":1,"method":"approval_reply","params":{"approval_id":"a1","decision":"allow"}}
+{"id":"r1","version":2,"method":"approval_reply","params":{"approval_id":"a1","decision":"allow"}}
 ```
 
 `decision` is `allow`, `allow_always` or `deny`.
@@ -163,7 +170,7 @@ wisp config path             # config, trust, session and socket paths
 
 `init` writes `init.lua`, `plugin/profiles.lua`, `plugin/performance.lua`, `plugin/ui.lua`, and editor completion files (`.luarc.json`, `lua/wisp_meta.lua`, kept current by wisp). Without a terminal nothing is written; wisp runs on defaults.
 
-`prompt` prints the text and contacts no AI service ([AI_SETUP.md](AI_SETUP.md)); on a fresh machine it also writes the default `plugin/` files, which define the machine modes. `check` without a file covers what a run here would load: `.wisp/init.lua` in the current directory, then the installed `init.lua`. A project file is not run until you `wisp trust` it. With a file, only that file is checked. `check` exits non-zero on an error, prints `Warning` for things that will not work yet (an unset API key variable), and `Review` for settings to agree to first (a remote server, `auto_approve`).
+`prompt` prints the text and contacts no AI service ([AI_SETUP.md](AI_SETUP.md)); on a fresh machine it also writes the default `plugin/` files, which define the machine modes. `check` without a file covers what a run here would load: `.wisp/init.lua` in the current directory, then the installed `init.lua`. A project file is not run until you `wisp trust` it. With a file, only that file is checked. `check` exits non-zero on an error, prints `Warning` for things that will not work yet (an unset API key variable), and `Review` for settings to agree to first (a remote server, `auto_approve`, commands allowed without asking, a sandbox that is off or loosened, access outside the project, secrets passed to commands).
 
 ## `wisp sessions [--search Q] [--limit N] | show ID`
 
@@ -180,6 +187,8 @@ wisp server stop small
 wisp server bench [--quick]
 ```
 
+`start` fails if the server is already running or stops right away, and then quotes its log. It does not wait for the model to load. `stop` waits until the server is gone, and only ever stops the one that `start` launched.
+
 `bench` measures prefill and decode tok/s for each thread layout and speculation type, then prints a line to paste into `models.<key>` ([method](BENCHMARKS.md#tuning-wisp-server-bench)).
 
 ## `wisp trust <PATH>`
@@ -188,7 +197,15 @@ Records the SHA-256 of a project `.wisp/*.lua` file so it may run. Changing the 
 
 ## `wisp daemon <start [--detach] | stop | reload>`
 
-`reload` re-reads all Lua config and plugins and rebuilds backends whose URL changed.
+`reload` re-reads all Lua config and plugins and rebuilds backends whose URL changed. Changed models restart in the background; while a run uses the old ones, that waits until the run is done.
+
+`stop` ends running sessions, stops the model servers and returns when they are gone. It works on a daemon of any wisp version.
+
+A run that needs another model waits for the runs that use the loaded ones. If one of them is waiting for an approval, the new run fails at once and names it.
+
+A daemon that wisp starts by itself logs to `daemon.log` in the state directory, or to `<socket>.log` when it uses another socket. The log is replaced at each start. If the daemon cannot start, the error quotes it.
+
+After an upgrade, the next command that needs the daemon replaces the old one, if it is idle and wisp started it in the background. A busy one goes on serving, and so does one that you or a service manager started with `wisp daemon start`; wisp says so on stderr. A daemon too old to say whether it is busy has to be stopped with `wisp daemon stop`. `status`, `daemon stop` and `daemon reload` never replace it.
 
 ---
 

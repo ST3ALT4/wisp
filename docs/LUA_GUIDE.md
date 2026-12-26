@@ -17,6 +17,7 @@ Rust provides the mechanisms (providers, KV slots, CPU placement, on-demand serv
 ```
 
 - A plugin is named after its file (`plugin/git/router.lua` is `router`); `plugins = { router = false }` turns it off.
+- `init.lua` is optional: a wisp folder with only `plugin/` works too.
 - `wisp daemon reload` re-reads everything.
 - Project files in `.wisp/` (`init.lua`, `plugin/`, `lua/`) load only after `wisp trust <file>`, and run from the exact bytes that were hashed.
 - Open the folder in an editor with `lua-language-server` for completion and hover docs on every `wisp.*` call and config field.
@@ -36,7 +37,30 @@ The API follows a few rules, so you can guess the rest:
 
 ## Sandbox
 
-Scripts run without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile` or `os.execute`; `os.time`, `os.clock`, `os.date`, `os.difftime` and `os.getenv` remain, and `require` loads your `lua/` modules. Files, shells, models and the network are reached through the `wisp.*` SDK, gated by `lua.capabilities` (`wisp.http.get` needs `"net"`, off by default). Memory and instruction-count limits stop runaway scripts, and a failing hook is reported without stopping the agent. `print` goes to stderr.
+Scripts run without `io`, `debug`, `package`, `ffi`, `dofile`/`loadfile` or `os.execute`; `os.time`, `os.clock`, `os.date`, `os.difftime` and `os.getenv` remain, and `require` loads the modules in your wisp folder and its `lua/` (never from the current directory or `LUA_PATH`). `print` goes to stderr.
+
+Files, shells, models and the network are reached through the `wisp.*` SDK. Scripts may read files, talk to the editor and ask models; the rest you allow in your own `init.lua`, with the full list of what they may use:
+
+```lua
+wisp.setup({ lua = { capabilities = { "fs_read", "ide_rpc", "infer", "fs_write", "shell" } } })
+```
+
+| Capability | Allows | Default |
+|---|---|---|
+| `fs_read` | the reading tools of `wisp.tool` | yes |
+| `ide_rpc` | `wisp.ide.*` (`propose_diff` also needs `fs_write`) | yes |
+| `infer` | `wisp.infer`, `wisp.child`, `wisp.models`, `wisp.llama.erase_slot` | yes |
+| `fs_write` | `wisp.tool("edit_file")`, `wisp.tool("write_file")`, `wisp.ide.propose_diff` | no |
+| `shell` | `wisp.tool("run_command")`, `wisp.verify.run` | no |
+| `net` | `wisp.http.get` | no |
+
+In plan mode (`--plan`) scripts still run, but nothing they call writes a file, and only commands in `tools.allow_commands` run. `wisp.verify.run({ command = ... })` and `wisp.ide.propose_diff` follow the same rules and approvals as the built-in tools.
+
+A refused call names the capability it needs. A project's `.wisp/init.lua` runs with the capabilities of your own config; a list of its own does not change them.
+
+A hook, tool or script that uses too much memory or too many instructions is stopped, and `pcall` cannot catch that. A harness has no instruction limit; it is stopped when its run is cancelled. A failing hook is reported without stopping the agent.
+
+A reload starts from a clean Lua state. When a script fails to load, the previous ones stay active.
 
 ---
 
@@ -70,7 +94,7 @@ Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max
 | Hook | Receives | Return to change behaviour |
 | :--- | :--- | :--- |
 | `on_route` | `{ prompt, step, repair_attempt, role, model, reasoning_effort, roles, language_id, … }` before each turn | `{ role, model, reasoning_effort, sampling, after, keep_warm_secs }` |
-| `on_approval` | `{ kind = "edit"\|"shell", summary, detail }` before you are asked | `{ action = "allow" }`, `{ action = "deny", reason }`, or `nil` to ask |
+| `on_approval` | `{ kind = "edit"\|"shell", summary, detail }` before you are asked; `detail` is the command, or the diff with every changed line | `{ action = "allow" }`, `{ action = "deny", reason }`, or `nil` to ask |
 | `on_tool_call` | `{ id, name, arguments }` before each tool call | `{ action = "deny", reason }`, `{ action = "modify", arguments }`, or `nil` to go on to the approval |
 | `on_response` | `{ text, tool_calls, native_tool_calls, role, step }` after each model turn | `{ tool_calls = {...} }` and/or `{ text = "..." }` |
 | `on_verify_fail` | `{ diagnostics, failures, fail_streak }` | `{ consult = true, question }` to ask the thinker now, `{ consult = false }` to skip |
@@ -83,9 +107,9 @@ Fields: `description`, `reserve_cores`, `keep_free_ram_mib`, `max_ram_pct`, `max
 | `on_child_done` | `{ child_id, model, duration_ms, after, keep_warm_secs?, output }` | `{ after = "unload"\|"keep_warm"\|"keep", keep_warm_secs }` |
 | `on_session_end` | `{ session_id, steps, stats, profile }` | — |
 
-Also: `on_session_start`, `on_prompt`, `on_context_pack`, `on_edit`, `on_verify`. `on_approval` cannot call the SDK and is not consulted inside custom harnesses. It also runs with `agent.auto_approve`, where a denial still counts. An "allow" for an edit inside `.git` still asks the user.
+Also: `on_session_start`, `on_prompt`, `on_context_pack`, `on_edit`, `on_verify` (return `{ ok = false, message }` to report a failure; `message` is optional, and a hook that fails counts as a failure). `on_approval` cannot call the SDK and is not consulted inside custom harnesses. It also runs with `agent.auto_approve`, where a denial still counts. An "allow" for an edit inside `.git` still asks the user.
 
-Several hooks on one event run in order: each sees the event with earlier answers merged in, and a denial ends the chain. A hook returns a table or nothing; an unknown key in it is reported. A hook that fails is reported and skipped, except `on_tool_call` and `on_approval`: there the action is refused, also when the answer is unclear.
+Several hooks on one event run in order: each sees the event with earlier answers merged in, and a denial ends the chain. An "allow" keeps what an earlier hook modified. A hook returns a table or nothing; an unknown key in it is reported. A hook that fails is reported and skipped, except `on_tool_call` and `on_approval`: there the action is refused, also when the answer is unclear.
 
 `on_prefix` edits what every request starts with. The prompt is `system`, then `instructions` (your project's instruction files); return `instructions = ""` to leave them out or to place them yourself:
 

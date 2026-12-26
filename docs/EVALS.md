@@ -10,7 +10,7 @@ target/release/wisp-eval run --label after --runs 3
 target/release/wisp-eval compare target/evals/before.json target/evals/after.json
 ```
 
-It uses your `init.lua` (or `WISP_LUA_INIT`) with a private daemon and session store. It approves every edit and command itself, so it needs `bwrap` to contain them, and `python3`, `cargo` and `git` for the checks.
+It uses your `init.lua` (or `WISP_LUA_INIT`) with a private daemon and session store. It approves every edit and command itself, so whatever your config says, the sandbox is required and edits stay in the workspace. That needs `bwrap`; the checks need `python3`, `cargo` and `git`. Sandboxed commands cannot read the task folders, or the results and logs in the output folder.
 
 | Flag of `run` | |
 | :--- | :--- |

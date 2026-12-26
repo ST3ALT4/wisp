@@ -18,7 +18,7 @@ Every turn records `ttft_ms`, `prompt_tokens`, `prompt_eval_ms`, `decode_tokens`
 
 1. **Thread sweep (`llama-bench -o jsonl`):** pp512 and tg128 for three layouts taken from the probed topology: all P-cores, P-cores minus one, and P+E. LP-E cores (below 60% of the top core's max frequency) are never used. Each layout is pinned with `-C <mask>`.
 2. **Speculation A/B (`llama-server`):** one temporary server per `--spec-type` (`none`, `ngram-simple`, `ngram-mod`, `ngram-cache`, plus `draft-simple` if `speculative.draft` is set). Each gets a temperature-0 code-edit prompt where most of the output repeats the input. That is the common case for agent edits, and where speculation helps most. Decode tok/s and draft acceptance come from llama-server `timings`.
-3. **Suggestion:** decode threads = fastest tg, prefill threads = fastest pp (if different), speculation = fastest type only if it beats `none` by ≥ 5%. Paste the printed line into `models.<key>`.
+3. **Suggestion:** decode threads = fastest tg on P-cores (wisp never decodes on E-cores, so P+E only counts for prefill), prefill threads = fastest pp (if different), speculation = fastest type only if it beats a measured `none` by ≥ 5%. Paste the printed line into `models.<key>`.
 
 Why the default placement splits cores: decode is memory-bandwidth bound and waits for the slowest thread, so `-t` stays on P-cores. Prefill is compute bound, so with a mode that sets `prefill_e_cores = true` (`max` does) or an explicit `threads_batch`, `-tb`/`-Cb` add the E-cores.
 

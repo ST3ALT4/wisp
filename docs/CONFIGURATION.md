@@ -86,9 +86,10 @@ Where models live: folders of GGUFs wisp runs itself, or servers that already ru
 | `dirs` | Folders scanned for `*.gguf` (one level of subfolders too). wisp runs these. |
 | `kind` | `"llama_cpp"` (default), `"ollama"`, `"openai"` (vLLM, LM Studio, OpenRouter, …), `"mock"` |
 | `url` | `unix://`, `http://` or `https://` of a running server. Omit when wisp runs the models. |
+| `remote` | `true` / `false`: whether the server runs on another machine. wisp then does not wait for this machine's cores, sends Ollama no thread count unless the model sets `threads`, and does not size the context by this machine's memory: it uses the model's `ctx`, else what the server reports, else 32768. Default: told by the host in `url`; loopback addresses, `0.0.0.0`, Unix sockets and this machine's host name are local. Set it for an SSH tunnel on `localhost` (`true`) or for this machine's own network address (`false`). |
 | `api_key_env` / `api_key` | Bearer token (prefer the env var) |
 | `headers`, `paths`, `capabilities` | Extra headers; endpoint path overrides; `send_llama_fields`, `send_reasoning_effort` |
-| `exec` | Launcher for servers wisp can't start itself: `{ cmd, args, env, cwd, ready_timeout_secs, auto_start }` |
+| `exec` | Launcher for servers wisp can't start itself: `{ cmd, args, env, cwd, ready_timeout_secs, auto_start }`. wisp waits for a server to load as long as its model file suggests, 5 minutes at most; a longer `ready_timeout_secs` is used as it is |
 
 wisp runs one `llama-server` per managed model on `unix://$XDG_RUNTIME_DIR/wisp-<model>.sock`, pinned to the right cores. `wisp server cmd` prints the exact command.
 
@@ -259,7 +260,7 @@ Only one model per role is loaded: the role's previous model is unloaded (unless
 | `prompt` | `system` (replace), `append`, `user_prefix`, `user_suffix`, `chat_template_kwargs`, `stop`, `instruction_files`, `instructions_max_bytes` (32768). To decide per project or model, use the [`on_prefix`](LUA_GUIDE.md#hooks) hook |
 | `sampling` | Per reasoning effort: `off`, `low`, `high`, each `{ temperature, top_p, top_k, min_p, presence_penalty, repeat_penalty, max_tokens }` |
 | `ide` | `enabled` (`true`), `socket`, `max_diagnostics` (15), `interactive_approval` (`true`: ask about commands in the editor, not the terminal) |
-| `lua` | What Lua scripts may use: `capabilities` (default `{ "fs_read", "ide_rpc", "infer" }`), `max_instructions_per_hook` (250000), `max_memory_kib` (16384) |
+| `lua` | What Lua scripts may use: `capabilities` (default `{ "fs_read", "ide_rpc", "infer" }`), `max_instructions_per_hook` (250000), `max_memory_kib` (16384). The list replaces the default one; [what each allows](LUA_GUIDE.md#sandbox) |
 
 Approval rules (`allow_commands`, `deny_commands`) are described in the [CLI reference](CLI_REFERENCE.md#approvals).
 
@@ -268,7 +269,7 @@ Approval rules (`allow_commands`, `deny_commands`) are described in the [CLI ref
 On Linux with [bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) installed, every command wisp runs in the workspace is sandboxed: `run_command`, the git tools and `verify.command`, approved or not.
 
 - **Writes:** only the workspace and a private `/tmp` that is emptied after each command. Writes to `~/.cache` and `~/.cargo` go to a throwaway layer (bwrap 0.11 or newer; older versions keep them read-only).
-- **Git:** commits work, also from a subfolder, a linked worktree or a submodule, whose git folder is outside the workspace. Hooks and config are read-only, and `.git` cannot be replaced. Hooks and settings that could run a program are disabled when a command leaves them in a new or nested repository: they are renamed to `*.disabled-by-wisp`, and wisp tells you.
+- **Git:** commits work, also from a subfolder, a linked worktree or a submodule, whose git folder is outside the workspace. Hooks and config are read-only, and `.git` cannot be replaced. Hooks and settings that could run a program are disabled when a command leaves them in a new or nested repository: they are renamed to `*.disabled-by-wisp`, and wisp tells you. The same goes for files that would send git to another folder (`.git/commondir`, or a `.git` that names no repository in the workspace), and for hooks and settings in a folder that a command makes git use.
 - **Reads:** the rest of the system, except credentials and private data such as `~/.ssh`, `~/.aws`, `~/.config/gh`, browser profiles and wisp's own config and sessions.
 - **No network,** and no access to D-Bus, Docker, other processes or the wisp daemon.
 
@@ -291,7 +292,7 @@ What it does not cover: a command can still change any file in the workspace, in
 
 ### Project instructions
 
-With `prompt.instruction_files = { "AGENTS.md" }` (the starter config sets it), every `ask` and `run` adds to the system prompt `~/.config/wisp/AGENTS.md`, then one matching file per directory from the git root down to the working directory, most specific last. They sit in the cached prompt prefix, so they cost prefill once. The total is capped at `instructions_max_bytes` and a quarter of the context window; a cut file tells the model to `read_file` the rest.
+With `prompt.instruction_files = { "AGENTS.md" }` (the starter config sets it), every `ask` and `run` adds to the system prompt `~/.config/wisp/AGENTS.md`, then one matching file per directory from the git root down to the working directory, most specific last. They sit in the cached prompt prefix, so they cost prefill once. The total is capped at `instructions_max_bytes` and a quarter of the context window; a cut file tells the model to `read_file` the rest. A project file that links out of the project is skipped, unless `tools.allow_outside_workspace = true`.
 
 Instruction files come from the repository and can carry prompt injection; review them in untrusted checkouts before using `agent.auto_approve`.
 
@@ -343,7 +344,7 @@ Models and backends are Lua-only. Environment variables cover machine policy and
 | `WISP_COMPACT_AT_TOKENS` | Compaction trigger |
 | `WISP_HARNESS` | Default Lua harness |
 | `WISP_LUA_INIT` | Path to `init.lua` |
-| `WISP_LUA_CAPS` | Lua sandbox capabilities, comma-separated |
+| `WISP_LUA_CAPS` | `lua.capabilities`, comma-separated; `init.lua` wins |
 | `WISP_IDE_ENABLED` / `WISP_IDE_SOCKET` | Connect to an editor (`true` or `false`) / its socket |
 | `WISP_SOCKET` | Daemon socket path |
 | `WISP_SESSIONS_DIR` | Session transcript directory |

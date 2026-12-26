@@ -119,7 +119,7 @@ wisp.setup({
 - **Backend unreachable:** `wisp server cmd` prints the exact launch line; check that the GGUF path exists or the server URL answers. A server wisp starts logs to `~/.local/state/wisp/llama/<model>.log` (`wisp doctor` prints the path), and a failed start quotes its last lines.
 - **The first answer takes long, then wisp says a model hung on the GPU:** set `llama = { load_mode = "none" }` on that model ([details](docs/CONFIGURATION.md#load_mode)).
 - **Lua changes not applied:** `wisp daemon reload`. Project `.wisp/*.lua` files run only after `wisp trust <file>`.
-- **Broken `init.lua`:** wisp names the file and key and stops; it never falls back to built-in defaults. `wisp config check` tests a fix. A failed `wisp daemon reload` keeps the last good config.
+- **Broken `init.lua`:** wisp names the file and key and stops; it never falls back to built-in defaults. `wisp config check` tests a fix. After a failed `wisp daemon reload`, runs report the error until the file is fixed.
 - **RAM or swap pressure:** use `machine = "eco"`, or `after = "unload"` on extra roles.
 
 ## Contributing

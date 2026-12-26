@@ -36,6 +36,48 @@ Old names are errors that say what to write instead (only `filetype` is just mis
 - `filetype` in `on_route` and `wisp.ide.snapshot()`: use `language_id`.
 
 ### Fixed
+- Security:
+  - An edit could be sent outside the workspace by a symlink planted where wisp puts its temporary file.
+  - A sandboxed command could point `.git` at a prepared folder, or make a git config a link to a project file, and so run code on your next git command. Such links are now renamed to `*.disabled-by-wisp`. Edits to hooks and config in linked git folders (worktrees, submodules) ask first.
+  - Approval prompts show control and invisible characters escaped, so a command cannot hide a part of itself. Keys typed before the question are ignored. Model output can no longer send escape sequences to your terminal; pipes still get the exact text.
+  - `require` in Lua no longer searches the current directory or `LUA_PATH`, where a cloned repository could place a module.
+  - A Lua script over its instruction limit, or whose run was cancelled, always stops. It could go on in a coroutine or with `pcall`, and block Lua until the daemon was restarted.
+  - A failed reload of `init.lua` keeps the previous hooks; it used to remove `on_approval` and `on_tool_call` from runs in progress. An `allow` from one hook no longer undoes the `modify` of an earlier one.
+  - `--plan` also stops Lua scripts from writing files and running commands. `wisp.verify.run({ command = ... })` follows `tools.deny_commands` and asks for approval.
+  - Editors are found only when they run as your user.
+  - `git_diff` no longer sees API keys, and more variable names count as secret (`PGPASSWORD`, `*_PAT`, `TOKEN`).
+  - Instruction files and `@mentions` do not follow links out of the project. For an `AGENTS.md` linked from elsewhere, set `tools.allow_outside_workspace`.
+- Model servers:
+  - Roles on the same model share one server; the first to finish no longer stops it for the others. Two wisp processes no longer load the same model twice.
+  - Ollama honours `max_tokens`, `stop`, `min_p`, `repeat_penalty`, `presence_penalty` and `response_format`, which were dropped. Answers may change.
+  - Servers on another machine are no longer tuned for this one: no thread count unless you set `threads`, and no context sized by local memory. `backends.<name>.remote = true|false` overrides the detection, e.g. for an SSH tunnel.
+  - `exec.ready_timeout_secs` above 300 is honoured. A server that never answers fails after 15 minutes instead of hanging, and connection errors name their cause.
+  - Cancelling a run also stops a server that is still reading the prompt.
+  - wisp finds a GPU that became available after the daemon started, and older `llama-server` builds that take `-fa` without a value start again.
+  - ARM chips whose clusters look like separate sockets use their fast cores. A container at its memory limit counts as short of memory.
+  - `wisp server bench` no longer suggests more threads than wisp gives the model cores for.
+- Agent:
+  - Tool results were credited to the wrong call with Ollama, and compaction could forget edited files.
+  - `on_verify` returning `ok = false` without a message, or failing, counts as a failure. Editor warnings from before the run no longer make every check fail.
+  - Tool output with few but long lines keeps its end, where the error usually is.
+  - A file you save while its approval is open is not overwritten; the edit is refused. When the editor cannot show an edit or has gone, wisp asks in the terminal.
+  - Approval previews are a real diff, and `on_approval` gets all of it in `detail`.
+  - When the editor refuses an edit, for example because of unsaved changes, wisp no longer writes it to disk anyway with `auto_approve`.
+  - An `edit_file` call with several blocks sent an editor the wrong line numbers for the later ones, so Neovim could change the wrong lines.
+  - Edits made by Lua tools are verified and reach `on_edit`.
+  - Reading a named pipe no longer freezes the daemon, big logs are read in parts, and command timeouts work without a `kill` program.
+  - After a compaction, the assistant sees new messages again, and a custom `result_template` no longer makes wisp lose the task. A retry after a context overflow uses the size the server counted.
+- Daemon:
+  - Sessions are saved as they happen, so `--continue` works after the daemon was stopped or crashed.
+  - A client that stops reading (Ctrl-S, a pager) no longer keeps the model from everyone else, and `wisp ask` no longer locks up with a hook that calls `wisp.infer`.
+  - A run that waited behind a model switch used the model that had just been unloaded.
+  - The daemon answers and can be stopped while it loads a model. `wisp daemon stop` returns when the model servers are gone.
+  - After a broken `init.lua` reload, runs report the error until it is fixed, instead of using the old server.
+  - One damaged last line no longer makes `wisp undo` fail for the whole session.
+- `wisp server start` refuses a second start and says when the server stops at once; `stop` signals only the server it started.
+- When the daemon cannot start, the error quotes its log.
+- `wisp config check` lists loosened sandbox and approval settings under Review.
+- `plugin/` works without an `init.lua`, also in a project's `.wisp`, and `tools.disabled = {}` in a project clears your own list.
 - `wisp ask` ignored the project's `.wisp/init.lua`.
 - Several `on_server_start` hooks add up their `llama` flags; the last one used to replace the others'. A hook may also `return ev`.
 - A Lua harness gets the system prompt of a normal run as `ctx.system`; it had no way to know it.
@@ -91,6 +133,14 @@ Old names are errors that say what to write instead (only `filetype` is just mis
 - `wisp sessions show` and `wisp status --release` fail on an unknown id.
 
 ### Changed
+- **Lua scripts no longer get `fs_write` and `shell` by default**, as documented. List what yours need, e.g. `lua = { capabilities = { "fs_read", "ide_rpc", "infer", "shell" } }`; the error names what is missing. `wisp.ide.propose_diff` also needs `fs_write`, and its `auto_approve` no longer skips your approval.
+- `wisp run` exits with 2 when it stopped before the model was done, and `wisp undo` with 1 when it had to leave files as they are.
+- A model switch fails at once when a run using the loaded models waits for your approval. Otherwise it waits, and says for which run.
+- When a reload changes a model's server, it restarts once no run uses it.
+- After an upgrade, wisp replaces its background daemon when that is idle; a busy one goes on, with a note. Coming from an older build, run `wisp daemon stop` once, and `wisp server stop` before upgrading if you started servers that way.
+- An edit that matches despite different indentation is indented like the file.
+- `wisp.llama.erase_slot` raises an error when the server refuses.
+- `wisp-eval` always uses the sandbox and hides its tasks and results from the agent, so older results are not comparable.
 - LuaJIT is built in. `luajit` no longer has to be installed.
 - A broken `init.lua` stops every command that needs it, instead of running with defaults. `doctor` still reports, then exits with an error.
 - Without a terminal, a first run writes no config.
