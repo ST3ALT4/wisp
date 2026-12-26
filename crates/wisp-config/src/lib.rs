@@ -30,7 +30,7 @@ pub use types::{
     BackendExecConfig, BackendPathsConfig, ContinueWith, IdeConfig, LlamaServerConfig,
     MIN_FREE_RAM_MIB, ModeSpec, ModelsConfig, PromptConfig, ResourcePolicyConfig, RoleConfig,
     RoleKeys, RolesConfig, SamplingOverride, SamplingProfilesConfig, SandboxConfig, SandboxMode,
-    ShellPolicy, SpeculativeConfig, ToolOutputLimits, ToolPolicyConfig, VerifyConfig,
+    ShellPolicy, SpeculativeConfig, ToolOutputLimits, ToolPolicyConfig, VerifyConfig, url_is_local,
 };
 
 use self::paths::default_sessions_dir;

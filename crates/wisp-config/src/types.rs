@@ -215,6 +215,37 @@ impl Default for BackendExecConfig {
     }
 }
 
+/// Whether `url` names this machine. Told by its host alone; no name is looked up.
+#[must_use]
+pub fn url_is_local(url: &str) -> bool {
+    let own_name = std::fs::read_to_string("/proc/sys/kernel/hostname");
+    is_local_url(url, own_name.unwrap_or_default().trim())
+}
+
+/// Whether `url` names this machine, which is called `own_name` (empty = not known).
+fn is_local_url(url: &str, own_name: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.starts_with("unix:");
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return true;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let ip = ip.to_canonical();
+        // A server on all interfaces is written as 0.0.0.0.
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || (!own_name.is_empty() && host.eq_ignore_ascii_case(own_name))
+}
+
 /// One resolved model endpoint: backend protocol/auth plus its served model and managed server flags.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendConfig {
@@ -222,6 +253,8 @@ pub struct BackendConfig {
     pub kind: BackendKind,
     /// Optional explicit endpoint URL (`unix://...`, `http://...`, `https://...`).
     pub url: Option<String>,
+    /// Whether the server runs on another machine (`None` = [`Self::is_remote`] tells by the URL).
+    pub remote: Option<bool>,
     /// Optional default model identifier served by this backend.
     pub model: Option<String>,
     /// Optional literal Bearer API key (prefer `api_key_env`).
@@ -247,6 +280,7 @@ impl BackendConfig {
         Self {
             kind: BackendKind::LlamaCpp,
             url: None,
+            remote: None,
             model: None,
             api_key: None,
             api_key_env: None,
@@ -270,6 +304,14 @@ impl BackendConfig {
             BackendKind::OpenAi => DEFAULT_OPENAI_URL.to_string(),
             BackendKind::Mock => "mock://localhost".to_string(),
         }
+    }
+
+    /// Whether the server runs on another machine, so that this one's cores and memory say
+    /// nothing about it: `remote` if set, else by the host in the URL. No name is looked up.
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        self.remote
+            .unwrap_or_else(|| !url_is_local(&self.effective_url()))
     }
 
     /// Return `true` when the configured HTTP(S) URL already carries a non-empty base path (e.g., `/v1` or `/v1beta/openai`).
@@ -976,5 +1018,52 @@ impl Default for IdeConfig {
             max_diagnostics: 15,
             interactive_approval: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_is_told_by_the_url_unless_set() {
+        for url in [
+            "unix:///run/user/1000/wisp.sock",
+            "http://localhost:11434",
+            "http://LOCALHOST.:11434/v1",
+            "http://127.0.0.1:8080",
+            "http://127.1.2.3",
+            "http://[::1]:8080/v1",
+            "http://[::ffff:127.0.0.1]:8080",
+            "http://0.0.0.0:8080",
+            "https://user:pw@localhost/v1",
+            "http://Laptop:8080",
+            "mock://localhost",
+        ] {
+            assert!(is_local_url(url, "laptop"), "{url}");
+        }
+        for url in [
+            "http://100.64.0.12:8080",
+            "http://192.168.1.5",
+            "https://api.openai.com/v1",
+            "HTTPS://api.openai.com/v1",
+            "http://localhost.example.com",
+            "http://localhost@tower:8080",
+            "http://[fd7a::1]:8080",
+            "http://tower:11434",
+        ] {
+            assert!(!is_local_url(url, "laptop"), "{url}");
+            assert!(!is_local_url(url, ""), "{url}");
+        }
+
+        let mut ep = BackendConfig::primary_default();
+        assert!(!ep.is_remote(), "wisp's own server");
+        ep.kind = BackendKind::Ollama;
+        assert!(!ep.is_remote(), "the default address");
+        ep.remote = Some(true);
+        assert!(ep.is_remote(), "an SSH tunnel");
+        ep.url = Some("http://192.168.1.5:11434".to_string());
+        ep.remote = Some(false);
+        assert!(!ep.is_remote(), "this machine by its own address");
     }
 }

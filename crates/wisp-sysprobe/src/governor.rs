@@ -32,7 +32,7 @@ pub fn compute_adaptive_profile(
 
     let selected = select_model(
         &sorted_models,
-        safe_model_budget_mib,
+        (!config.backend.is_remote()).then_some(safe_model_budget_mib),
         config.main_model_override(),
         &mut notes,
     );
@@ -92,11 +92,17 @@ pub fn compute_adaptive_profile(
             notes.push(format!("max_num_ctx overridden to {ctx}"));
             ctx
         }
-        (None, None) if is_remote(active_model) => {
-            notes.push(format!(
-                "the server does not tell its context: {DEFAULT_MAX_CTX} assumed"
-            ));
-            DEFAULT_MAX_CTX
+        (None, None) if is_remote(active_model, config) => {
+            let loaded = active_model.and_then(|m| m.fits_ctx);
+            let ctx = loaded
+                .unwrap_or(DEFAULT_MAX_CTX)
+                .max(MIN_CTX)
+                .min(trained.unwrap_or(u32::MAX));
+            notes.push(match loaded {
+                Some(loaded) => format!("the server has the model loaded with {loaded}"),
+                None => format!("the server does not tell its context: {ctx} assumed"),
+            });
+            ctx
         }
         (None, None) => {
             let ceiling = context_ceiling(&mode_spec, trained);
@@ -123,10 +129,11 @@ pub fn compute_adaptive_profile(
     }
 }
 
-/// The configured model if discovered, else the largest one that fits the RAM budget, else the smallest.
+/// The configured model if discovered, else the largest one that fits the RAM budget, else the
+/// smallest. On another machine (no budget): one it has loaded, else the largest.
 fn select_model<'a>(
     sorted_models: &[&'a ModelProfile],
-    safe_budget_mib: u64,
+    safe_budget_mib: Option<u64>,
     configured: Option<&str>,
     notes: &mut Vec<String>,
 ) -> Option<&'a ModelProfile> {
@@ -139,10 +146,13 @@ fn select_model<'a>(
     configured
         .and_then(|name| sorted_models.iter().copied().find(|m| m.name == name))
         .or_else(|| {
-            sorted_models
-                .iter()
-                .copied()
-                .rfind(|m| m.size_mib <= safe_budget_mib)
+            let mut models = sorted_models.iter().copied();
+            match safe_budget_mib {
+                Some(budget) => models.rfind(|m| m.size_mib <= budget),
+                None => models
+                    .rfind(|m| m.fits_ctx.is_some())
+                    .or_else(|| sorted_models.last().copied()),
+            }
         })
         .or_else(|| sorted_models.first().copied())
 }
@@ -189,9 +199,13 @@ const MIN_CTX: u32 = 4096;
 /// Compute buffers of a model on top of its weights and context.
 const BUFFERS_MIB: u64 = 128;
 
-/// Whether the model runs on somebody else's server, which this machine's memory does not limit.
-fn is_remote(model: Option<&ModelProfile>) -> bool {
-    model.is_some_and(|m| m.backend == BackendKind::OpenAi)
+/// Whether main's model runs on another server, which this machine's memory does not limit.
+/// `model` may also be a file wisp is about to load for another role: that one is local.
+fn is_remote(model: Option<&ModelProfile>, config: &WispConfig) -> bool {
+    model.is_some_and(|m| {
+        m.backend == BackendKind::OpenAi
+            || (m.backend == config.backend.kind && config.backend.is_remote())
+    })
 }
 
 /// What to tell the user when the context of the model in use is only assumed.
@@ -202,13 +216,15 @@ pub fn assumed_context_notice(
     model: &str,
 ) -> Option<String> {
     let found = models.iter().find(|m| m.name == model);
-    (is_remote(found)
+    (is_remote(found, config)
         && config.models.num_ctx.is_none()
-        && found.is_some_and(|m| m.served_ctx.is_none()))
+        && found.is_some_and(|m| m.served_ctx.is_none() && m.fits_ctx.is_none()))
     .then(|| {
+        let trained = found.and_then(|m| m.max_ctx_trained);
+        let ctx = DEFAULT_MAX_CTX.min(trained.unwrap_or(u32::MAX));
         format!(
             "the server does not tell how long the context of {model} is; assuming \
-             {DEFAULT_MAX_CTX} tokens. Set `ctx` on the model in init.lua if it is different"
+             {ctx} tokens. Set `ctx` on the model in init.lua if it is different"
         )
     })
 }

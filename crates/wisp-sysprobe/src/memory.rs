@@ -198,10 +198,15 @@ pub fn classify_pressure(
     psi_some_avg10: Option<f32>,
     policy: &PressurePolicy,
 ) -> PressureLevel {
-    if mem.available_mib == 0 {
+    if mem.total_mib == 0 {
+        // Nothing could be read. (No memory left in a container is a real zero.)
         return PressureLevel::None;
     }
-    let critical_below = policy.floor_mib.saturating_sub(512).max(1024);
+    // 512 MiB under the floor, or two thirds of a small one.
+    let critical_below = policy
+        .floor_mib
+        .saturating_sub(512)
+        .max(policy.floor_mib * 2 / 3);
     if mem.available_mib < critical_below {
         return PressureLevel::Critical;
     }
@@ -367,9 +372,15 @@ mod tests {
 
     #[test]
     fn ram_levels() {
+        let small = policy(1024, 512, 10);
+        let level = |avail| classify_pressure(&snap(avail, 0), None, &small);
+        assert_eq!(level(900), PressureLevel::Low);
+        assert_eq!(level(600), PressureLevel::Critical);
+        // A small device may keep little free: having more than that is fine.
+        let tiny = policy(256, 0, 0);
         assert_eq!(
-            classify_pressure(&snap(900, 0), None, &policy(1024, 512, 10)),
-            PressureLevel::Critical
+            classify_pressure(&snap(900, 0), None, &tiny),
+            PressureLevel::None
         );
         let p = policy(2650, 512, 10);
         assert_eq!(
@@ -382,7 +393,13 @@ mod tests {
         );
         assert_eq!(
             classify_pressure(&snap(0, 9000), None, &p),
-            PressureLevel::None
+            PressureLevel::Critical,
+            "a container at its limit"
+        );
+        assert_eq!(
+            classify_pressure(&MemorySnapshot::default(), None, &p),
+            PressureLevel::None,
+            "unknown"
         );
     }
 

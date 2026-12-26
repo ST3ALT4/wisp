@@ -83,10 +83,12 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
             partition_cpu_samples(&topo.cpu_samples, os_reserved, reserve_side)
         };
 
-    if let Some(max) = topo.max_threads {
-        // More threads than the container's CPU time would only be stopped in turns.
-        compute_cpu_ids.truncate(max);
-    }
+    let mut efficiency_cpu_ids = efficiency_cpu_ids(&topo.cpu_samples);
+    limit_to_quota(
+        topo.max_threads,
+        &mut compute_cpu_ids,
+        &mut efficiency_cpu_ids,
+    );
 
     HostCapabilities {
         os: topo.os.clone(),
@@ -98,7 +100,7 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
         side_cpu_ids,
         harness_cpu_ids,
         os_cpu_ids,
-        efficiency_cpu_ids: efficiency_cpu_ids(&topo.cpu_samples),
+        efficiency_cpu_ids,
         total_ram_mib: if mem.total_mib > 0 {
             mem.total_mib
         } else {
@@ -107,6 +109,15 @@ pub fn probe_host_for_config(config: &WispConfig) -> HostCapabilities {
         available_ram_mib: mem.available_mib,
         load_avg_1m,
         simd_features: topo.simd_features.clone(),
+    }
+}
+
+/// Keep to the CPU time a container allows: more threads would only be stopped in turns. The
+/// efficiency cores join the compute cores for prompts, so both share it.
+fn limit_to_quota(quota: Option<usize>, compute: &mut Vec<usize>, efficiency: &mut Vec<usize>) {
+    if let Some(max) = quota {
+        compute.truncate(max);
+        efficiency.truncate(max - compute.len());
     }
 }
 
@@ -242,6 +253,43 @@ mod tests {
         cfg.models.num_ctx = None;
         m.served_ctx = Some(400_000);
         assert_eq!(ctx(&m, &cfg), (400_000, 12, false));
+    }
+
+    #[test]
+    fn a_server_on_another_machine_is_not_sized_by_this_one() {
+        let h = host(4, 4, 3000, 0.5);
+        for kind in [BackendKind::Ollama, BackendKind::LlamaCpp] {
+            let mut cfg = WispConfig::default();
+            cfg.backend.kind = kind;
+            cfg.backend.url = Some("http://192.0.2.1:11434".to_string());
+            let mut small = sample_model("small:3b", 3.0, 2000);
+            small.backend = kind;
+            small.ctx_mib_per_1k = Some(128.0);
+            let mut big = sample_model("big:70b", 70.0, 40_000);
+            big.backend = kind;
+            big.max_ctx_trained = Some(131_072);
+            let run = |models: &[ModelProfile], cfg: &WispConfig| {
+                let p = compute_adaptive_profile(&h, models, cfg, None);
+                let model = p.selected_model.unwrap_or_default();
+                let told = assumed_context_notice(models, cfg, &model).is_none();
+                (model, p.max_num_ctx, told)
+            };
+            let big_with = |ctx, told| ("big:70b".to_string(), ctx, told);
+            let both = [small.clone(), big.clone()];
+            assert_eq!(run(&both, &cfg), big_with(32768, false));
+            cfg.models.num_ctx = Some(65536);
+            assert_eq!(run(&both, &cfg), big_with(65536, true));
+            cfg.models.num_ctx = None;
+            // What it has loaded is known to fit there.
+            small.fits_ctx = Some(16384);
+            let both = [small, big];
+            assert_eq!(run(&both, &cfg), ("small:3b".to_string(), 16384, true));
+
+            // The same server through this machine's own address.
+            cfg.backend.remote = Some(false);
+            let (model, ctx, _) = run(&both[1..], &cfg);
+            assert_eq!((model.as_str(), ctx), ("big:70b", 4096));
+        }
     }
 
     #[test]
@@ -393,6 +441,49 @@ mod tests {
         assert_eq!(e, (12..20).collect::<Vec<_>>());
         let (pref, ..) = partition_cpu_samples(&samples, 0, false);
         assert_eq!(pref, 6);
+    }
+
+    #[test]
+    fn clusters_reported_as_packages_are_one_chip() {
+        // RK3588 on an older kernel: four slow cores in package 0, the fast ones in 1 and 2.
+        let sample = |id: usize, pkg_id: u32, score: u64| CpuTopologySample {
+            logical_id: id,
+            pkg_id,
+            core_id: id as u32,
+            score,
+        };
+        let chip = [0, 0, 0, 0, 1, 1, 2, 2].into_iter().enumerate();
+        let chip: Vec<_> = chip
+            .map(|(id, pkg)| sample(id, pkg, if pkg == 0 { 530 } else { 1024 }))
+            .collect();
+        let (preferred, compute, _, harness, _) = partition_cpu_samples(&chip, 0, false);
+        assert_eq!((preferred, compute), (4, vec![4, 5, 6, 7]));
+        assert_eq!(harness, vec![0, 1, 2, 3]);
+
+        // Two real sockets, one a little faster: still the first one only.
+        let sockets: Vec<_> = (0..8)
+            .map(|id| {
+                sample(
+                    id,
+                    (id / 4) as u32,
+                    if id < 4 { 3_600_000 } else { 3_700_000 },
+                )
+            })
+            .collect();
+        let (preferred, compute, ..) = partition_cpu_samples(&sockets, 0, false);
+        assert_eq!((preferred, compute), (4, vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn a_cpu_quota_covers_the_efficiency_cores_too() {
+        let limited = |quota| {
+            let (mut p, mut e) = (vec![0, 2], vec![4, 5, 6, 7]);
+            limit_to_quota(quota, &mut p, &mut e);
+            (p, e)
+        };
+        assert_eq!(limited(None), (vec![0, 2], vec![4, 5, 6, 7]));
+        assert_eq!(limited(Some(3)), (vec![0, 2], vec![4]));
+        assert_eq!(limited(Some(1)), (vec![0], vec![]));
     }
 
     #[cfg(target_os = "linux")]

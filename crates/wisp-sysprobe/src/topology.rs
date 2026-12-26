@@ -1,6 +1,6 @@
 //! Cached host CPU topology, hybrid core scoring, SIMD detection, and `taskset`/`nice` pinning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
@@ -383,15 +383,36 @@ fn read_linux_cpu_samples(cpu_root: &Path) -> Option<Vec<CpuTopologySample>> {
     Some(samples)
 }
 
+/// Packages whose cores run the model: the first socket of several, for its memory is near.
+///
+/// Sockets of one machine hold the same CPU. Packages of clearly different speed are the clusters
+/// of one ARM chip, which older kernels number like sockets, so they count as one.
+fn main_packages(samples: &[CpuTopologySample]) -> BTreeSet<u32> {
+    let mut best: BTreeMap<u32, u64> = BTreeMap::new();
+    for s in samples {
+        let score = best.entry(s.pkg_id).or_default();
+        *score = (*score).max(s.score);
+    }
+    let fastest = best.values().copied().max().unwrap_or(0);
+    let clusters = best.values().any(|score| *score < preferred_cut(fastest));
+    let count = if clusters { best.len() } else { 1 };
+    best.into_keys().take(count).collect()
+}
+
+/// Lowest score of a core that is as good as the fastest.
+const fn preferred_cut(fastest: u64) -> u64 {
+    (fastest * 85) / 100
+}
+
 pub(super) fn group_preferred_cores(
     samples: &[CpuTopologySample],
 ) -> (Vec<Vec<usize>>, Vec<usize>) {
-    let target_pkg = samples.iter().map(|s| s.pkg_id).min().unwrap_or(0);
+    let packages = main_packages(samples);
     let mut cores: BTreeMap<u32, (u64, Vec<usize>)> = BTreeMap::new();
     let mut extra_pkg_cpus = Vec::new();
 
     for s in samples {
-        if s.pkg_id != target_pkg {
+        if !packages.contains(&s.pkg_id) {
             extra_pkg_cpus.push(s.logical_id);
             continue;
         }
@@ -410,11 +431,7 @@ pub(super) fn group_preferred_cores(
     }
 
     let max_score = cores.values().map(|(sc, _)| *sc).max().unwrap_or(0);
-    let threshold = if max_score == 0 {
-        0
-    } else {
-        (max_score * 85) / 100
-    };
+    let threshold = preferred_cut(max_score);
 
     let mut preferred_cores = Vec::new();
     let mut secondary_cpus = extra_pkg_cpus;
@@ -433,21 +450,21 @@ pub(super) fn group_preferred_cores(
 /// Logical CPUs of the mid performance tier: below the preferred (P-core) cutoff but at least
 /// 60% of the fastest core. The slowest tier (e.g. Intel LP-E cores) is left out.
 pub(super) fn efficiency_cpu_ids(samples: &[CpuTopologySample]) -> Vec<usize> {
-    let target_pkg = samples.iter().map(|s| s.pkg_id).min().unwrap_or(0);
+    let packages = main_packages(samples);
     let max_score = samples
         .iter()
-        .filter(|s| s.pkg_id == target_pkg)
+        .filter(|s| packages.contains(&s.pkg_id))
         .map(|s| s.score)
         .max()
         .unwrap_or(0);
     if max_score == 0 {
         return Vec::new();
     }
-    let preferred_cut = (max_score * 85) / 100;
+    let preferred_cut = preferred_cut(max_score);
     let low_cut = (max_score * 60) / 100;
     let mut ids: Vec<usize> = samples
         .iter()
-        .filter(|s| s.pkg_id == target_pkg && s.score < preferred_cut && s.score >= low_cut)
+        .filter(|s| packages.contains(&s.pkg_id) && s.score < preferred_cut && s.score >= low_cut)
         .map(|s| s.logical_id)
         .collect();
     ids.sort_unstable();
