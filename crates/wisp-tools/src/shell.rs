@@ -12,11 +12,11 @@ use wisp_ide::IdeBridge;
 
 use super::{ToolExecutionOutcome, ToolExecutor};
 use crate::ToolError;
-use crate::git_guard::GitGuard;
+use crate::git_guard::{GitGuard, read_only_paths};
 use crate::sandbox::{build_command, failure_hint, writable_roots};
 
 /// Remove every secret-looking variable in `names` from `cmd`, except those in `keep`.
-fn scrub_secret_env(
+pub(crate) fn scrub_secret_env(
     cmd: &mut std::process::Command,
     names: impl Iterator<Item = String>,
     keep: &[String],
@@ -70,14 +70,18 @@ fn denies(pattern: &str, command: &str) -> bool {
 #[must_use]
 pub fn looks_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    const SUFFIXES: [&str; 9] = [
+    // Without a `_` where names also run together, as in `PGPASSWORD`, or stand alone.
+    const SUFFIXES: [&str; 12] = [
         "_KEY",
-        "_APIKEY",
-        "_TOKEN",
-        "_SECRET",
-        "_PASSWORD",
-        "_PASSWD",
+        "APIKEY",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
         "_PASS",
+        "_PWD",
+        "_PAT",
+        "_CREDS",
         "_CREDENTIALS",
         "_AUTH",
     ];
@@ -141,31 +145,50 @@ impl ToolExecutor {
         }
         let policy_allowed = policy == Some(super::approval::HookDecision::Allow);
         if !self.auto_approve && !allow_listed && !policy_allowed {
-            let approved = if self.interactive_approval
+            let mut answer = None;
+            let mut editor_error = None;
+            if self.interactive_approval
                 && let Some(bridge) = ide
                 && bridge.capabilities().approval_prompt
             {
-                bridge
+                match bridge
                     .request_approval(
                         "shell",
                         &format!("Allow command `{}`?", args.command),
                         &args.command,
                     )
                     .await
-                    .unwrap_or(false)
-            } else if let Some(approver) = &self.approver {
-                approver
-                    .0
-                    .approve(
-                        super::approval::APPROVAL_KIND_SHELL,
-                        &args.command,
-                        &args.command,
-                    )
-                    .await
-            } else {
-                return Err(ToolError::Config(
-                    "run_command requires auto_approve=true or IDE approval".to_string(),
-                ));
+                {
+                    Ok(approved) => answer = Some(approved),
+                    // Nobody answered, so this is no refusal: ask in the terminal instead.
+                    Err(e) => {
+                        tracing::warn!(error = %e, "the editor could not ask for approval");
+                        editor_error = Some(e);
+                    }
+                }
+            }
+            let approved = match (answer, &self.approver, editor_error) {
+                (Some(approved), ..) => approved,
+                (None, Some(approver), _) => {
+                    approver
+                        .0
+                        .approve(
+                            super::approval::APPROVAL_KIND_SHELL,
+                            &args.command,
+                            &args.command,
+                        )
+                        .await
+                }
+                (None, None, Some(e)) => {
+                    return Ok(refuse(format!(
+                        "it needs the user's approval, and the editor could not ask for it ({e})"
+                    )));
+                }
+                (None, None, None) => {
+                    return Err(ToolError::Config(
+                        "run_command requires auto_approve=true or IDE approval".to_string(),
+                    ));
+                }
             };
             if !approved {
                 return Ok(ToolExecutionOutcome {
@@ -209,14 +232,13 @@ struct GroupKill(Option<u32>);
 
 impl Drop for GroupKill {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            let _ = std::process::Command::new("kill")
-                .arg("-KILL")
-                .arg("--")
-                .arg(format!("-{pid}"))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        let group = self
+            .0
+            .and_then(|pid| i32::try_from(pid).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        if let Some(group) = group {
+            // It fails when the whole group is gone already, which is what is wanted.
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
     }
 }
@@ -228,6 +250,10 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|e| ToolError::Failed(format!("the git check of the sandbox failed: {e}")))
 }
+
+/// How long to wait for a killed command to be gone. One stuck in the kernel (a dead network
+/// mount) may never go.
+const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// Output kept from each end of a stream; the middle of anything longer is dropped.
 const KEEP_OUTPUT_BYTES: usize = 512 * 1024;
@@ -313,13 +339,8 @@ pub async fn run_bounded_shell(
     policy: &ShellPolicy,
 ) -> Result<(i32, String), ToolError> {
     let jobs = build_jobs.max(1);
+    let read_only = read_only_paths(&cwd.canonicalize()?);
     let (mut std_cmd, sandboxed) = build_command("sh", cwd, harness_cpus, nice_level, policy)?;
-    // The model chooses these commands, so never hand it the daemon's API keys and tokens.
-    scrub_secret_env(
-        &mut std_cmd,
-        std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
-        &policy.keep_env,
-    );
     std_cmd
         .arg("-c")
         .arg(command)
@@ -336,7 +357,7 @@ pub async fn run_bounded_shell(
     let guard = if sandboxed {
         let (cwd, policy) = (cwd.canonicalize()?, policy.clone());
         let roots = writable_roots(&cwd, &policy);
-        Some(blocking(move || GitGuard::new(cwd, roots, policy)).await?)
+        Some(blocking(move || GitGuard::new(cwd, roots, read_only, policy)).await?)
     } else {
         None
     };
@@ -360,7 +381,14 @@ pub async fn run_bounded_shell(
     if finished.is_err() {
         // Kill it now: nothing may write any more when the guard looks.
         drop(std::mem::replace(&mut group, GroupKill(None)));
-        child.wait().await?;
+        // In case the group could not be signalled; an error means that it has ended.
+        let _ = child.start_kill();
+        match timeout(KILL_WAIT, child.wait()).await {
+            Ok(status) => {
+                status?;
+            }
+            Err(_) => tracing::warn!("a timed-out command is still there after it was killed"),
+        }
     }
     let disabled = match guard {
         Some(guard) => blocking(move || guard.finish()).await?,
@@ -423,6 +451,11 @@ mod tests {
             "GITHUB_TOKEN",
             "AWS_SECRET_ACCESS_KEY",
             "DB_PASSWORD",
+            "PGPASSWORD",
+            "MYSQL_PWD",
+            "GITHUB_PAT",
+            "TOKEN",
+            "PASSWORD",
             "my_secret",
         ] {
             assert!(looks_secret(name), "{name}");
@@ -433,6 +466,9 @@ mod tests {
             "CARGO_TARGET_DIR",
             "MAKEFLAGS",
             "SSH_AUTH_SOCK",
+            "GIT_ASKPASS",
+            "PWD",
+            "OLDPWD",
             "TERM",
         ] {
             assert!(!looks_secret(name), "{name}");
@@ -466,6 +502,81 @@ mod tests {
             out.contains("PATH="),
             "ordinary variables must still be there"
         );
+        Ok(())
+    }
+
+    /// An editor that says it can ask for approval, with a fixed outcome.
+    struct Editor(Option<bool>);
+
+    #[async_trait::async_trait]
+    impl IdeBridge for Editor {
+        fn ide_name(&self) -> &str {
+            "test"
+        }
+        fn capabilities(&self) -> wisp_proto::IdeCapabilities {
+            wisp_proto::IdeCapabilities {
+                approval_prompt: true,
+                ..Default::default()
+            }
+        }
+        async fn fetch_snapshot(
+            &mut self,
+        ) -> Result<wisp_proto::EditorSnapshot, wisp_ide::IdeError> {
+            Err(wisp_ide::IdeError::Unsupported("snapshot".to_string()))
+        }
+        async fn propose_diff(
+            &mut self,
+            _: &str,
+            _: &[wisp_proto::DiffHunk],
+            _: bool,
+        ) -> Result<wisp_ide::DiffDecision, wisp_ide::IdeError> {
+            Ok(wisp_ide::DiffDecision::default())
+        }
+        async fn request_approval(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<bool, wisp_ide::IdeError> {
+            self.0
+                .ok_or_else(|| wisp_ide::IdeError::Connection("editor is gone".to_string()))
+        }
+    }
+
+    struct Terminal(bool);
+
+    #[async_trait::async_trait]
+    impl crate::approval::Approver for Terminal {
+        async fn approve(&self, _: &str, _: &str, _: &str) -> bool {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn an_editor_that_cannot_ask_is_no_refusal() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let run = async |editor: Option<bool>, terminal: Option<bool>| {
+            let approver =
+                terminal.map(|t| crate::approval::SharedApprover(std::sync::Arc::new(Terminal(t))));
+            ToolExecutor::new(dir.path(), Vec::new(), 1, false)
+                .with_approver(approver)
+                .exec_command(r#"{"command":"echo hi"}"#, Some(&mut Editor(editor)))
+                .await
+                .map(|o| o.output)
+        };
+        let out = run(None, Some(true)).await?;
+        assert!(
+            out.starts_with("exit=0\nhi"),
+            "the terminal is asked: {out}"
+        );
+        assert!(run(None, Some(false)).await?.contains("declined"));
+        let out = run(None, None).await?;
+        assert!(
+            out.contains("editor is gone") && !out.contains("declined"),
+            "{out}"
+        );
+        // The editor's own answer counts.
+        assert!(run(Some(false), Some(true)).await?.contains("declined"));
         Ok(())
     }
 

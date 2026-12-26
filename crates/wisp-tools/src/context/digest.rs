@@ -31,6 +31,8 @@ const MAX_NOTES: usize = 12;
 const MAX_LINE_CHARS: usize = 180;
 /// Prefix of problems that come from the latest diagnostics (replaced, not accumulated).
 const DIAG_PREFIX: &str = "diagnostic: ";
+/// Stands in for a diagnostics block identical to the one already in history.
+pub const UNCHANGED_DIAGNOSTICS: &str = "unchanged since the last check (see above)";
 
 /// Facts extracted from compacted history, ready to render or merge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,12 +65,10 @@ impl WorkDigest {
         is_prompt: impl Fn(&ChatMessage) -> bool,
     ) -> Self {
         let mut d = Self::default();
-        let calls: BTreeMap<&str, &ToolCall> = middle
-            .iter()
-            .flat_map(|m| m.tool_calls.iter())
-            .map(|tc| (tc.id.as_str(), tc))
-            .collect();
+        // The latest call with each id so far: some backends start again at `call_0` every turn.
+        let mut calls: BTreeMap<&str, &ToolCall> = BTreeMap::new();
         for msg in middle {
+            calls.extend(msg.tool_calls.iter().map(|tc| (tc.id.as_str(), tc)));
             if let Some(body) = summary_body(msg) {
                 d.absorb_rendered(body);
                 continue;
@@ -315,7 +315,8 @@ fn strip_context(content: &str) -> &str {
         .trim()
 }
 
-/// Diagnostic lines from the `lsp_diagnostics:` section of a `<context>` block.
+/// Diagnostic lines from the `lsp_diagnostics:` section of a `<context>` block; `None` also when
+/// it only says that nothing changed.
 fn diagnostics_block(content: &str) -> Option<Vec<String>> {
     let start = content.find("<context>\n")?;
     let block = &content[start..];
@@ -327,7 +328,7 @@ fn diagnostics_block(content: &str) -> Option<Vec<String>> {
         .filter(|l| !l.is_empty())
         .map(one_line)
         .collect();
-    (!lines.is_empty()).then_some(lines)
+    (!lines.is_empty() && lines != [UNCHANGED_DIAGNOSTICS]).then_some(lines)
 }
 
 /// `exit=N` on the first line of `run_command` output.
@@ -514,6 +515,29 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("- a.rs (2 hunks)"), "{text}");
+    }
+
+    #[test]
+    fn repeated_call_ids_and_unchanged_diagnostics() {
+        use serde_json::json;
+        let msgs = vec![
+            assistant(vec![call("call_0", "edit_file", json!({"path": "a.rs"}))]),
+            ChatMessage::tool(
+                "call_0",
+                "wrote 1 hunk(s) to a.rs\n\n<context>\nlsp_diagnostics:\nE a.rs:3 real error\n</context>",
+            ),
+            assistant(vec![call("call_0", "edit_file", json!({"path": "b.rs"}))]),
+            ChatMessage::tool(
+                "call_0",
+                format!(
+                    "wrote 2 hunk(s) to b.rs\n\n<context>\nlsp_diagnostics:\n{UNCHANGED_DIAGNOSTICS}\n</context>"
+                ),
+            ),
+        ];
+        let text = WorkDigest::from_messages(&msgs, summary_body, is_prompt).render();
+        assert!(text.contains("- a.rs (1 hunk)\n- b.rs (2 hunks)"), "{text}");
+        assert!(text.contains("diagnostic: E a.rs:3 real error"), "{text}");
+        assert!(!text.contains("unchanged since"), "{text}");
     }
 
     #[test]

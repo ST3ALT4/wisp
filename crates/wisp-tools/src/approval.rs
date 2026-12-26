@@ -20,8 +20,12 @@ pub const APPROVAL_KIND_GIT: &str = "git";
 /// Kind label for shell commands (`run_command`).
 pub const APPROVAL_KIND_SHELL: &str = "shell";
 
-/// Most diff lines shown in an approval preview.
+/// Most changed lines shown in an approval preview.
 const MAX_PREVIEW_LINES: usize = 200;
+/// Unchanged lines shown around a change.
+const CONTEXT_LINES: usize = 3;
+/// Largest line comparison table (old lines times new lines): 8 MiB.
+const MAX_DIFF_CELLS: usize = 2 * 1024 * 1024;
 
 /// Decides whether the agent may perform an edit or command.
 #[async_trait]
@@ -41,41 +45,148 @@ impl fmt::Debug for SharedApprover {
     }
 }
 
-/// Render hunks as a compact unified-style diff for an approval prompt.
+/// Render hunks as a compact unified-style diff for an approval prompt. A long one is cut, with
+/// room for both the removed and the added lines.
 #[must_use]
 pub fn render_diff_preview(display_path: &str, hunks: &[DiffHunk]) -> String {
-    let mut out = format!("--- {display_path}\n+++ {display_path}\n");
-    let mut lines = 0usize;
-    let mut omitted = 0usize;
-    for h in hunks {
-        let header = format!(
-            "@@ -{},{} +{},{} @@\n",
-            h.start_line,
-            h.old_lines.len(),
-            h.start_line,
-            h.new_lines.len()
-        );
-        let body = h
-            .old_lines
+    render_diff(display_path, hunks, MAX_PREVIEW_LINES)
+}
+
+/// Render hunks as a unified-style diff with every changed line.
+#[must_use]
+pub fn render_full_diff(display_path: &str, hunks: &[DiffHunk]) -> String {
+    render_diff(display_path, hunks, usize::MAX)
+}
+
+fn render_diff(display_path: &str, hunks: &[DiffHunk], max_changed: usize) -> String {
+    let diffs: Vec<_> = hunks
+        .iter()
+        .map(|h| (h.start_line as usize, line_diff(&h.old_lines, &h.new_lines)))
+        .collect();
+    let count = |tag: char| {
+        diffs
             .iter()
-            .map(|l| format!("-{l}\n"))
-            .chain(h.new_lines.iter().map(|l| format!("+{l}\n")));
-        if lines < MAX_PREVIEW_LINES {
-            out.push_str(&header);
+            .flat_map(|(_, ops)| ops)
+            .filter(|(t, _)| *t == tag)
+            .count()
+    };
+    let (removed, added) = (count('-'), count('+'));
+    let mut out = format!("--- {display_path}\n+++ {display_path}\n");
+    if removed + added == 0 {
+        out.push_str("[no line changes: at most line endings or the final newline differ]\n");
+        return out;
+    }
+    // Each side gets half, plus what the other one does not need.
+    let half = max_changed / 2;
+    let mut removed_left = removed.min(half.max(max_changed.saturating_sub(added)));
+    let mut added_left = added.min(max_changed - removed_left);
+    let omitted = (removed - removed_left, added - added_left);
+
+    for (start_line, ops) in &diffs {
+        let (mut old_no, mut new_no) = (*start_line, *start_line);
+        let mut i = 0;
+        while let Some(first) = ops[i..].iter().position(|(t, _)| *t != ' ') {
+            // A group runs until the next change is too far away to share context lines.
+            let change = i + first;
+            let from = change.saturating_sub(CONTEXT_LINES).max(i);
+            let mut last = change;
+            for (j, (tag, _)) in ops.iter().enumerate().skip(change) {
+                if *tag != ' ' {
+                    last = j;
+                } else if j - last > 2 * CONTEXT_LINES {
+                    break;
+                }
+            }
+            let to = (last + 1 + CONTEXT_LINES).min(ops.len());
+            old_no += from - i;
+            new_no += from - i;
+            let group = &ops[from..to];
+            let old_len = group.iter().filter(|(t, _)| *t != '+').count();
+            let new_len = group.iter().filter(|(t, _)| *t != '-').count();
+            if removed_left + added_left > 0 {
+                out.push_str(&format!("@@ -{old_no},{old_len} +{new_no},{new_len} @@\n"));
+            }
+            for (tag, line) in group {
+                let show = match tag {
+                    '-' => take_one(&mut removed_left),
+                    '+' => take_one(&mut added_left),
+                    _ => removed_left + added_left > 0 || omitted == (0, 0),
+                };
+                if show {
+                    out.push(*tag);
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+            old_no += old_len;
+            new_no += new_len;
+            i = to;
         }
-        for line in body {
-            if lines < MAX_PREVIEW_LINES {
-                out.push_str(&line);
-                lines += 1;
+    }
+    if omitted != (0, 0) {
+        out.push_str(&format!(
+            "[... {} more diff lines: {} removed, {} added]\n",
+            omitted.0 + omitted.1,
+            omitted.0,
+            omitted.1
+        ));
+    }
+    out
+}
+
+fn take_one(left: &mut usize) -> bool {
+    let any = *left > 0;
+    *left = left.saturating_sub(1);
+    any
+}
+
+/// Lines of `old` and `new` tagged `' '` (in both), `'-'` or `'+'`, in diff order. A part too big
+/// to compare line by line is all removed, then all added.
+fn line_diff<'a>(old: &'a [String], new: &'a [String]) -> Vec<(char, &'a str)> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (a, b) = (
+        &old[prefix..old.len() - suffix],
+        &new[prefix..new.len() - suffix],
+    );
+    let mut ops: Vec<(char, &str)> = old[..prefix].iter().map(|l| (' ', l.as_str())).collect();
+    let (mut i, mut j) = (0, 0);
+    if a.len().saturating_mul(b.len()) <= MAX_DIFF_CELLS {
+        // lcs[i * width + j]: length of the longest common subsequence of a[i..] and b[j..].
+        let width = b.len() + 1;
+        let mut lcs = vec![0u32; (a.len() + 1) * width];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                lcs[i * width + j] = if a[i] == b[j] {
+                    lcs[(i + 1) * width + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+                };
+            }
+        }
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                ops.push((' ', a[i].as_str()));
+                i += 1;
+                j += 1;
+            } else if lcs[(i + 1) * width + j] >= lcs[i * width + j + 1] {
+                ops.push(('-', a[i].as_str()));
+                i += 1;
             } else {
-                omitted += 1;
+                ops.push(('+', b[j].as_str()));
+                j += 1;
             }
         }
     }
-    if omitted > 0 {
-        out.push_str(&format!("[... {omitted} more diff lines]\n"));
-    }
-    out
+    ops.extend(a[i..].iter().map(|l| ('-', l.as_str())));
+    ops.extend(b[j..].iter().map(|l| ('+', l.as_str())));
+    ops.extend(old[old.len() - suffix..].iter().map(|l| (' ', l.as_str())));
+    ops
 }
 
 /// What a Lua `on_approval` handler decided.
@@ -190,6 +301,46 @@ mod tests {
             rationale: String::new(),
         };
         let out = render_diff_preview("b.rs", &[big]);
-        assert!(out.contains("[... 50 more diff lines]"));
+        assert!(out.contains("[... 50 more diff lines: 0 removed, 50 added]"));
+    }
+
+    fn hunk(old: Vec<String>, new: Vec<String>) -> DiffHunk {
+        DiffHunk {
+            file: "a".to_string(),
+            start_line: 1,
+            old_lines: old,
+            new_lines: new,
+            rationale: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_rewrite_shows_what_changes_on_both_sides() {
+        let old: Vec<String> = (1..=300).map(|i| format!("line {i}")).collect();
+        let mut new = old.clone();
+        new[9] = "changed".to_string();
+        new.insert(200, "inserted".to_string());
+        let out = render_diff_preview("a", &[hunk(old.clone(), new)]);
+        assert_eq!(
+            out,
+            "--- a\n+++ a\n\
+             @@ -7,7 +7,7 @@\n line 7\n line 8\n line 9\n-line 10\n+changed\n line 11\n line 12\n line 13\n\
+             @@ -198,6 +198,7 @@\n line 198\n line 199\n line 200\n+inserted\n line 201\n line 202\n line 203\n"
+        );
+
+        // Nothing in common: a share of both, and the hook's version has everything.
+        let new: Vec<String> = (1..=500).map(|i| format!("new {i}")).collect();
+        let hunks = [hunk(old.clone(), new)];
+        let out = render_diff_preview("a", &hunks);
+        assert!(out.contains("-line 100\n+new 1\n"), "{out}");
+        assert!(
+            out.ends_with("+new 100\n[... 600 more diff lines: 200 removed, 400 added]\n"),
+            "{out}"
+        );
+        let full = render_full_diff("a", &hunks);
+        assert!(full.contains("-line 300\n+new 1\n") && full.ends_with("+new 500\n"));
+
+        let same = render_diff_preview("a", &[hunk(old.clone(), old)]);
+        assert!(same.contains("no line changes"), "{same}");
     }
 }

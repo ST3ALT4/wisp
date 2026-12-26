@@ -6,11 +6,11 @@
 //!    first name in `prompt.instruction_files` that exists wins in each directory.
 //!
 //! Files are emitted general-to-specific, so rules closer to `cwd` come last and take
-//! precedence. Without a git root only `cwd` itself is searched. The total size is capped
+//! precedence. Without a git root only `cwd` itself is searched. A link in the project that leads
+//! out of it is skipped: a cloned repository must not put private files into the prompt. The total size is capped
 //! (and further scaled to the model's context window); the budget goes to the most specific
 //! files first, and a cut file tells the model where to `read_file` the rest.
 
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +61,8 @@ pub struct InstructionSearch<'a> {
     pub global_dir: Option<&'a Path>,
     /// Byte budget for all instruction text.
     pub max_bytes: usize,
+    /// Follow links that lead out of the project (`tools.allow_outside_workspace`).
+    pub allow_outside: bool,
 }
 
 /// Scale the configured byte cap to the model's context window: instructions may use at most
@@ -94,7 +96,7 @@ pub fn load_project_instructions(search: &InstructionSearch<'_>) -> ProjectInstr
     // General to specific: global, then git root down to cwd.
     let mut found: Vec<(String, PathBuf, String)> = Vec::new();
     if let Some(global_dir) = search.global_dir
-        && let Some((path, text)) = first_existing(global_dir, search.file_names)
+        && let Some((path, text)) = first_existing(global_dir, search.file_names, None)
     {
         let display = dirs::home_dir()
             .and_then(|h| {
@@ -118,8 +120,9 @@ pub fn load_project_instructions(search: &InstructionSearch<'_>) -> ProjectInstr
         None => vec![cwd.clone()],
     };
     let base = root.as_deref().unwrap_or(&cwd);
+    let inside = (!search.allow_outside).then_some(base);
     for dir in &dirs {
-        if let Some((path, text)) = first_existing(dir, search.file_names) {
+        if let Some((path, text)) = first_existing(dir, search.file_names, inside) {
             // The global dir can coincide with a repo dir (e.g. editing ~/.config/wisp).
             if found.iter().any(|(_, p, _)| *p == path) {
                 continue;
@@ -191,6 +194,7 @@ pub fn load_session_instructions(
         file_names: &names,
         global_dir: Some(&global_dir),
         max_bytes: budget_for_context(config.prompt.instructions_byte_cap(), max_num_ctx),
+        allow_outside: config.tools.allow_outside_workspace,
     })
 }
 
@@ -215,14 +219,21 @@ pub fn instructions_event(
     }
 }
 
-fn first_existing(dir: &Path, names: &[String]) -> Option<(PathBuf, String)> {
+/// The first file in `dir` with text in it; with `inside`, only if it really lies in there.
+fn first_existing(
+    dir: &Path,
+    names: &[String],
+    inside: Option<&Path>,
+) -> Option<(PathBuf, String)> {
     names.iter().find_map(|name| {
         let path = dir.join(name);
-        if !path.is_file() {
+        let real = path.canonicalize().ok()?;
+        if inside.is_some_and(|root| !real.starts_with(root)) {
+            tracing::warn!(file = %path.display(), "instruction file skipped: it links out of the project");
             return None;
         }
         let mut buf = Vec::new();
-        fs::File::open(&path)
+        crate::fs::open_regular(&real)
             .ok()?
             .take(MAX_FILE_READ_BYTES)
             .read_to_end(&mut buf)
@@ -241,6 +252,8 @@ fn floor_boundary(s: &str, mut idx: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn names() -> Vec<String> {
@@ -267,6 +280,7 @@ mod tests {
             file_names: &names,
             global_dir: Some(&global),
             max_bytes: DEFAULT_INSTRUCTIONS_MAX_BYTES,
+            allow_outside: false,
         });
         let g = got.text.find("global rules").ok_or("global missing")?;
         let r = got.text.find("root rules").ok_or("root missing")?;
@@ -275,6 +289,41 @@ mod tests {
         assert!(!got.text.contains("ABOVE ROOT"));
         assert!(got.text.contains("## crates/core/AGENTS.md"));
         assert_eq!(got.sources.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn links_out_of_the_project_are_not_followed() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new()?;
+        let repo = tmp.path().join("repo");
+        let sub = repo.join("sub");
+        let global = tmp.path().join("global");
+        fs::create_dir_all(repo.join(".git"))?;
+        fs::create_dir_all(&sub)?;
+        fs::create_dir_all(&global)?;
+        fs::write(tmp.path().join("private"), "SECRET")?;
+        fs::write(tmp.path().join("dotfile"), "global rules")?;
+        fs::write(repo.join("RULES.md"), "shared rules")?;
+        symlink(tmp.path().join("private"), repo.join("AGENTS.md"))?;
+        symlink("../RULES.md", sub.join("AGENTS.md"))?;
+        symlink(tmp.path().join("dotfile"), global.join("AGENTS.md"))?;
+        let names = names();
+        let load = |allow_outside| {
+            load_project_instructions(&InstructionSearch {
+                cwd: &sub,
+                file_names: &names,
+                global_dir: Some(&global),
+                max_bytes: 1024,
+                allow_outside,
+            })
+            .text
+        };
+        let text = load(false);
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("shared rules"), "links inside work: {text}");
+        assert!(text.contains("global rules"), "the user's own file: {text}");
+        assert!(load(true).contains("SECRET"));
         Ok(())
     }
 
@@ -295,6 +344,7 @@ mod tests {
             file_names: &names,
             global_dir: None,
             max_bytes: 350,
+            allow_outside: false,
         });
         assert_eq!(
             got.sources[1].included_bytes, 300,
@@ -320,6 +370,7 @@ mod tests {
             file_names: &names,
             global_dir: None,
             max_bytes: 1024,
+            allow_outside: false,
         });
         assert!(got.text.contains("here") && !got.text.contains("parent"));
 
@@ -328,6 +379,7 @@ mod tests {
             file_names: &[],
             global_dir: None,
             max_bytes: 1024,
+            allow_outside: false,
         });
         assert!(off.text.is_empty() && off.sources.is_empty());
         Ok(())

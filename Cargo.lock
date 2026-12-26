@@ -2099,6 +2099,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "dirs",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

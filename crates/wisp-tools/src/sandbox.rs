@@ -14,6 +14,7 @@ use wisp_sysprobe::build_pinned_command_with_nice;
 
 use crate::ToolError;
 use crate::git_guard::{PROTECTED, repo_dirs};
+use crate::shell::scrub_secret_env;
 
 /// Credentials and private data under `$HOME` that no command gets to read.
 const HIDDEN_IN_HOME: &[&str] = &[
@@ -127,8 +128,9 @@ pub fn sandbox_warning(policy: &ShellPolicy) -> Option<String> {
     })
 }
 
-/// Build the command that runs `program` in `cwd` under `policy`: pinned, niced, and sandboxed
-/// when the policy asks for it. The flag tells whether it is sandboxed.
+/// Build the command that runs `program` in `cwd` under `policy`: pinned, niced, without
+/// secret-looking variables, and sandboxed when the policy asks for it. The flag tells whether
+/// it is sandboxed.
 pub(crate) fn build_command(
     program: &str,
     cwd: &Path,
@@ -150,6 +152,7 @@ pub(crate) fn build_command(
     let Some(found) = found else {
         let mut cmd = build_pinned_command_with_nice(OsStr::new(program), harness_cpus, nice_level);
         cmd.current_dir(cwd);
+        drop_secrets(&mut cmd, policy);
         return Ok((cmd, false));
     };
     let cwd = cwd.canonicalize()?;
@@ -158,7 +161,18 @@ pub(crate) fn build_command(
         .arg("--")
         .arg(program)
         .current_dir(&cwd);
+    drop_secrets(&mut cmd, policy);
     Ok((cmd, true))
+}
+
+/// The model chooses these commands, or the project says what they run (git's config), so they
+/// never get the daemon's API keys and tokens.
+fn drop_secrets(cmd: &mut Command, policy: &ShellPolicy) {
+    scrub_secret_env(
+        cmd,
+        std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()),
+        &policy.keep_env,
+    );
 }
 
 /// Folders a sandboxed command in `cwd` can write to for good.
@@ -398,6 +412,38 @@ mod tests {
         let pid = std::process::id();
         let cmd = format!("test -e /proc/{pid}/environ && echo VISIBLE || echo GONE");
         assert!(sh(ws.path(), &cmd, &required()).await?.1.contains("GONE"));
+        Ok(())
+    }
+
+    /// Runs itself again with a secret in the environment, which a test cannot set for itself.
+    #[test]
+    fn every_command_is_built_without_secrets() -> TestResult {
+        const CHILD: &str = "WISP_TEST_BUILD_COMMAND";
+        if std::env::var_os(CHILD).is_none() {
+            let out = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "sandbox::tests::every_command_is_built_without_secrets",
+                ])
+                .env(CHILD, "1")
+                .env("WISP_TEST_TOKEN", "TOPSECRET")
+                .env("WISP_TEST_KEPT_TOKEN", "x")
+                .output()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+            return Ok(());
+        }
+        for sandbox in [SandboxMode::Off, SandboxMode::Auto] {
+            let policy = ShellPolicy {
+                sandbox,
+                keep_env: vec!["WISP_TEST_KEPT_TOKEN".to_string()],
+                ..ShellPolicy::default()
+            };
+            let (cmd, _) = build_command("git", &std::env::temp_dir(), &[], None, &policy)?;
+            let removed: Vec<_> = cmd.get_envs().filter(|(_, v)| v.is_none()).collect();
+            assert!(removed.iter().any(|(k, _)| *k == "WISP_TEST_TOKEN"));
+            assert!(!removed.iter().any(|(k, _)| *k == "WISP_TEST_KEPT_TOKEN"));
+        }
         Ok(())
     }
 

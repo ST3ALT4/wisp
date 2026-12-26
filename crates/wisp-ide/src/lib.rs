@@ -25,6 +25,10 @@ pub enum IdeError {
     #[error("IDE protocol error: {0}")]
     Protocol(String),
 
+    /// The editor understood the request and answered that it will not do it, and why.
+    #[error("{0}")]
+    Refused(String),
+
     /// Connected IDE adapter does not support the requested capability.
     #[error("IDE capability unsupported: {0}")]
     Unsupported(String),

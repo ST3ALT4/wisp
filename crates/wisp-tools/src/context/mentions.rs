@@ -1,7 +1,7 @@
 //! `@path:L-R` mentions in prompts: `@src/lib.rs:42`, `@src/lib.rs:12-30`. A bare `@path` gets only a size header.
 //!
 //! Each mention of an existing file (inside `cwd`) is appended as a fenced snippet, so a range sent
-//! from the editor (`:WispSend`) reaches the model verbatim. Unknown paths stay plain text.
+//! from the editor (`:WispSend`) reaches the model verbatim. Unknown paths, and links that lead out of `cwd`, stay plain text.
 
 use std::path::{Component, Path};
 
@@ -92,20 +92,27 @@ fn parse_token(token: &str) -> Option<Mention> {
 /// Expand mentions of readable files under `cwd` into fenced snippets appended to the prompt.
 #[must_use]
 pub fn expand_mentions(prompt: &str, cwd: &Path) -> String {
+    let mentions = parse_mentions(prompt);
+    let Ok(root) = cwd.canonicalize() else {
+        return prompt.to_string();
+    };
     let mut blocks = Vec::new();
-    for m in parse_mentions(prompt).into_iter().take(MAX_MENTIONS) {
+    for m in mentions.into_iter().take(MAX_MENTIONS) {
         let rel = Path::new(&m.path);
         if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
             continue;
         }
-        let full = cwd.join(rel);
-        let Ok(meta) = std::fs::metadata(&full) else {
+        let Ok(full) = root.join(rel).canonicalize() else {
             continue;
         };
-        if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+        if !full.starts_with(&root) {
+            tracing::warn!(path = %m.path, "mention skipped: it links out of the workspace");
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&full) else {
+        let Some(text) = crate::fs::read_whole(&full)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
             continue;
         };
         if let Some(block) = render_snippet(&m, &text) {
@@ -206,6 +213,23 @@ mod tests {
             whole, "@a.rs\n\n@a.rs: 10 lines (grep_search it or read_file a range)",
             "a bare mention attaches only a size header, never the file"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn links_out_of_the_workspace_are_not_followed() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir()?;
+        let ws = outer.path().join("ws");
+        std::fs::create_dir(&ws)?;
+        std::fs::write(outer.path().join("private"), "SECRET\n")?;
+        std::fs::write(ws.join("real.txt"), "fine\n")?;
+        symlink("../private", ws.join("notes.txt"))?;
+        symlink("..", ws.join("up"))?;
+        symlink("real.txt", ws.join("link.txt"))?;
+        let prompt = "@notes.txt:1 @up/private:1";
+        assert_eq!(expand_mentions(prompt, &ws), prompt);
+        assert!(expand_mentions("@link.txt:1", &ws).contains("fine"));
         Ok(())
     }
 

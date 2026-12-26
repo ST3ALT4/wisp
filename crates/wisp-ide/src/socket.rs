@@ -46,12 +46,30 @@ pub struct SocketIdeBridge {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
     next_id: u64,
+    /// Request bytes not written yet.
+    unsent: Vec<u8>,
+    /// Start of a response line whose end has not arrived.
+    partial: Vec<u8>,
+    /// In the middle of a line that was too long.
+    skipping: bool,
 }
 
 impl SocketIdeBridge {
     /// Connect to an external IDE Unix Domain Socket and perform capability handshake.
     pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self, IdeError> {
-        let path = socket_path.as_ref();
+        Self::connect_checked(socket_path.as_ref(), None).await
+    }
+
+    /// Like [`connect`](Self::connect), but only to an editor that runs as the user `uid`: for a
+    /// socket that was found rather than named by the user.
+    pub async fn connect_to_user(
+        socket_path: impl AsRef<Path>,
+        uid: u32,
+    ) -> Result<Self, IdeError> {
+        Self::connect_checked(socket_path.as_ref(), Some(uid)).await
+    }
+
+    async fn connect_checked(path: &Path, uid: Option<u32>) -> Result<Self, IdeError> {
         let stream = timeout(Duration::from_secs(3), UnixStream::connect(path))
             .await
             .map_err(|_| {
@@ -61,6 +79,19 @@ impl SocketIdeBridge {
                 IdeError::Connection(format!("failed connecting to {}: {e}", path.display()))
             })?;
 
+        if let Some(uid) = uid {
+            let peer = stream
+                .peer_cred()
+                .map_err(|e| IdeError::Connection(e.to_string()))?
+                .uid();
+            if peer != uid {
+                return Err(IdeError::Connection(format!(
+                    "{} belongs to another user (uid {peer})",
+                    path.display()
+                )));
+            }
+        }
+
         let (read_half, write_half) = stream.into_split();
         let mut bridge = Self {
             ide_name: default_ide_name(),
@@ -68,6 +99,9 @@ impl SocketIdeBridge {
             reader: BufReader::new(read_half),
             writer: write_half,
             next_id: 1,
+            unsent: Vec::new(),
+            partial: Vec::new(),
+            skipping: false,
         };
 
         let hs_val = bridge
@@ -96,37 +130,27 @@ impl SocketIdeBridge {
             "method": method,
             "params": params,
         });
-        let mut line = serde_json::to_vec(&req).map_err(|e| IdeError::Protocol(e.to_string()))?;
-        line.push(b'\n');
+        let line = serde_json::to_vec(&req).map_err(|e| IdeError::Protocol(e.to_string()))?;
+        self.unsent.extend(line);
+        self.unsent.push(b'\n');
 
         timeout(wait, async {
-            self.writer
-                .write_all(&line)
-                .await
-                .map_err(|e| IdeError::Connection(e.to_string()))?;
-            self.writer
-                .flush()
-                .await
-                .map_err(|e| IdeError::Connection(e.to_string()))?;
-
-            let mut raw = Vec::new();
-            loop {
-                raw.clear();
+            // A call that times out part-way must not cut a line in two: what is left of it goes
+            // out first next time.
+            while !self.unsent.is_empty() {
                 let n = self
-                    .reader
-                    .read_until(b'\n', &mut raw)
+                    .writer
+                    .write(&self.unsent)
                     .await
                     .map_err(|e| IdeError::Connection(e.to_string()))?;
                 if n == 0 {
-                    return Err(IdeError::Connection(
-                        "IDE socket closed before response".to_string(),
-                    ));
+                    return Err(IdeError::Connection("IDE socket closed".to_string()));
                 }
-                if raw.len() > MAX_IDE_LINE_BYTES {
-                    return Err(IdeError::Protocol(format!(
-                        "IDE response line exceeded {MAX_IDE_LINE_BYTES} bytes"
-                    )));
-                }
+                self.unsent.drain(..n);
+            }
+
+            loop {
+                let raw = self.read_line().await?;
                 let text = std::str::from_utf8(&raw)
                     .map_err(|e| IdeError::Protocol(e.to_string()))?
                     .trim();
@@ -143,7 +167,7 @@ impl SocketIdeBridge {
                 if resp.ok {
                     return Ok(resp.result);
                 }
-                return Err(IdeError::Protocol(
+                return Err(IdeError::Refused(
                     resp.error
                         .unwrap_or_else(|| format!("IDE RPC '{method}' failed")),
                 ));
@@ -151,6 +175,40 @@ impl SocketIdeBridge {
         })
         .await
         .map_err(|_| IdeError::Connection(format!("IDE RPC '{method}' timed out")))?
+    }
+
+    /// Read one line. When cancelled, the part that arrived is kept for the next call.
+    async fn read_line(&mut self) -> Result<Vec<u8>, IdeError> {
+        loop {
+            let chunk = self
+                .reader
+                .fill_buf()
+                .await
+                .map_err(|e| IdeError::Connection(e.to_string()))?;
+            if chunk.is_empty() {
+                return Err(IdeError::Connection(
+                    "IDE socket closed before response".to_string(),
+                ));
+            }
+            let end = chunk.iter().position(|b| *b == b'\n');
+            let used = end.map_or(chunk.len(), |i| i + 1);
+            let fits = self.partial.len() + used <= MAX_IDE_LINE_BYTES;
+            if fits && !self.skipping {
+                self.partial.extend_from_slice(&chunk[..used]);
+            }
+            self.reader.consume(used);
+            if !fits && !self.skipping {
+                // Drop the rest of the line as it comes, so later responses stay readable.
+                self.partial = Vec::new();
+                self.skipping = end.is_none();
+                return Err(IdeError::Protocol(format!(
+                    "IDE response line exceeded {MAX_IDE_LINE_BYTES} bytes"
+                )));
+            }
+            if end.is_some() && !std::mem::take(&mut self.skipping) {
+                return Ok(std::mem::take(&mut self.partial));
+            }
+        }
     }
 }
 
@@ -279,6 +337,98 @@ mod tests {
 
     use super::*;
     use crate::LspQueryKind;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// A bridge without a handshake, and the editor's end of the socket.
+    fn pair() -> std::io::Result<(SocketIdeBridge, UnixStream)> {
+        let (ours, editor) = UnixStream::pair()?;
+        let (read_half, writer) = ours.into_split();
+        let bridge = SocketIdeBridge {
+            ide_name: String::new(),
+            capabilities: IdeCapabilities::default(),
+            reader: BufReader::new(read_half),
+            writer,
+            next_id: 1,
+            unsent: Vec::new(),
+            partial: Vec::new(),
+            skipping: false,
+        };
+        Ok((bridge, editor))
+    }
+
+    #[tokio::test]
+    async fn a_response_cut_by_a_timeout_does_not_break_the_next_call() -> TestResult {
+        let (mut bridge, mut editor) = pair()?;
+        editor.write_all(b"{\"id\":1,\"ok\":true,").await?;
+        let first = bridge.call("a", json!({}), Duration::from_millis(50)).await;
+        assert!(matches!(first, Err(IdeError::Connection(_))), "{first:?}");
+        editor
+            .write_all(b"\"result\":1}\n{\"id\":2,\"ok\":true,\"result\":2}\n")
+            .await?;
+        let second = bridge.call("b", json!({}), Duration::from_secs(5)).await?;
+        assert_eq!(second, json!(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_request_cut_by_a_timeout_is_finished_by_the_next_call() -> TestResult {
+        let (mut bridge, editor) = pair()?;
+        // More than a socket buffers, and nobody reads yet.
+        let big = json!({ "text": "x".repeat(4 * 1024 * 1024) });
+        let first = bridge.call("a", big, Duration::from_millis(50)).await;
+        assert!(first.is_err());
+        let editor = tokio::spawn(async move {
+            let (read_half, mut write_half) = editor.into_split();
+            let mut lines = BufReader::new(read_half).lines();
+            let mut ids = Vec::new();
+            while let Some(line) = lines.next_line().await? {
+                let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                ids.push(req["id"].clone());
+                let resp = format!("{}\n", json!({ "id": req["id"], "ok": true }));
+                write_half.write_all(resp.as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(ids)
+        });
+        bridge.call("b", json!({}), Duration::from_secs(20)).await?;
+        drop(bridge);
+        assert_eq!(editor.await??, [json!(1), json!(2)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_endless_response_line_is_refused_early_and_skipped() -> TestResult {
+        let (mut bridge, mut editor) = pair()?;
+        let writer = tokio::spawn(async move {
+            editor
+                .write_all(&vec![b'x'; 3 * MAX_IDE_LINE_BYTES])
+                .await?;
+            editor
+                .write_all(b"\n{\"id\":2,\"ok\":true,\"result\":2}\n")
+                .await?;
+            Ok::<_, std::io::Error>(editor)
+        });
+        let first = bridge.call("a", json!({}), Duration::from_secs(20)).await;
+        assert!(matches!(first, Err(IdeError::Protocol(_))), "{first:?}");
+        assert!(bridge.partial.is_empty());
+        let second = bridge.call("b", json!({}), Duration::from_secs(20)).await?;
+        assert_eq!(second, json!(2));
+        writer.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_found_socket_of_another_user_is_refused() -> TestResult {
+        let dir = tempfile::TempDir::new()?;
+        let path = dir.path().join("ide.sock");
+        let _listener = UnixListener::bind(&path)?;
+        let me = UnixStream::pair()?.0.peer_cred()?.uid();
+        let Err(err) = SocketIdeBridge::connect_to_user(&path, me.wrapping_add(1)).await else {
+            return Err("connected to another user".into());
+        };
+        assert!(err.to_string().contains("another user"), "{err}");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn socket_ide_bridge_handles_handshake_snapshot_diff_lsp_and_reload()

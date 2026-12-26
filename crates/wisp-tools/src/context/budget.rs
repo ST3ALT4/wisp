@@ -2,6 +2,7 @@
 
 use wisp_config::{AgentPolicyConfig, ToolOutputLimits};
 use wisp_inference::ChatMessage;
+use wisp_proto::MessageOrigin;
 
 /// Default head lines preserved when truncating verbose tool outputs.
 pub const DEFAULT_HEAD_LINES: usize = 25;
@@ -63,11 +64,16 @@ pub fn truncate_tool_output(
     let tail_start = find_tail_start(bytes, tail_lines);
 
     if head_end >= tail_start {
-        let cut = floor_char_boundary(raw, max_bytes.saturating_sub(48));
-        let mut out = String::with_capacity(cut + 48);
-        out.push_str(&raw[..cut]);
-        out.push_str("\n[... output truncated to byte limit ...]");
-        return (out, true);
+        // Few but long lines: cut by bytes. The end gets more, since errors come last.
+        let banner = format!("\n[... cut to fit; {} total bytes ...]\n", raw.len());
+        let budget = max_bytes.saturating_sub(banner.len());
+        if budget == 0 {
+            let start = ceil_char_boundary(raw, raw.len().saturating_sub(max_bytes));
+            return (raw[start..].to_string(), true);
+        }
+        let head = &raw[..floor_char_boundary(raw, budget / 3)];
+        let tail = &raw[ceil_char_boundary(raw, raw.len().saturating_sub(budget - head.len()))..];
+        return (format!("{head}{banner}{tail}"), true);
     }
 
     let middle = &bytes[head_end..tail_start];
@@ -223,7 +229,7 @@ impl ContextBudgeter {
             .saturating_add(self.fixed_overhead_chars);
         if total_chars > 200 {
             let ratio = (total_chars as f64) / f64::from(prompt_tokens);
-            self.chars_per_token = ratio.clamp(2.2, 5.5);
+            self.chars_per_token = ratio.clamp(1.0, 5.5);
         }
     }
 
@@ -390,10 +396,9 @@ pub fn split_for_compaction(
 /// prompt, or the task carried by an earlier compaction summary.
 fn carried_task(middle: &[ChatMessage]) -> Option<&str> {
     middle.iter().rev().find_map(|m| {
-        if m.role != "user" {
-            return None;
-        }
-        if let Some(rest) = m.content.strip_prefix(TASK_HEADER) {
+        if m.origin == MessageOrigin::Summary
+            && let Some(rest) = m.content.strip_prefix(TASK_HEADER)
+        {
             return Some(
                 rest.split("\n\n[Compacted Earlier History")
                     .next()
@@ -406,13 +411,22 @@ fn carried_task(middle: &[ChatMessage]) -> Option<&str> {
 
 /// A user-written prompt, as opposed to an injected assistant note or a compaction summary.
 fn is_plain_prompt(m: &ChatMessage) -> bool {
-    m.role == "user"
-        && !m.content.starts_with(HISTORY_HEADER)
-        && !m.content.starts_with(TASK_HEADER)
-        && !m.content.starts_with("[assistant]")
-        && m.content != CONTINUE_PROMPT
-        // Tool results fed back as text (`on_response` text mode) are not prompts.
-        && !m.content.starts_with("<tool_response")
+    m.role == "user" && m.origin.is_plain()
+}
+
+/// The origin of a `user` message from a chat that was saved without one, told by the texts wisp
+/// wrote at that time.
+#[must_use]
+pub fn origin_of_older_text(content: &str) -> MessageOrigin {
+    if content.starts_with(HISTORY_HEADER) || content.starts_with(TASK_HEADER) {
+        MessageOrigin::Summary
+    } else if content.starts_with("[assistant]") || content == CONTINUE_PROMPT {
+        MessageOrigin::Note
+    } else if content.starts_with("<tool_response") {
+        MessageOrigin::ToolResults
+    } else {
+        MessageOrigin::Plain
+    }
 }
 
 /// Apply a produced compaction summary back onto `messages`, returning count of dropped messages.
@@ -444,10 +458,13 @@ pub fn apply_compaction(
         .unwrap_or_default();
     let mut compacted = Vec::with_capacity(2 + tail.len());
     compacted.push(system_msg.clone());
-    compacted.push(ChatMessage::user(format!(
-        "{task_section}{HISTORY_HEADER} ({dropped} messages)]\n{}",
-        summary_text.trim()
-    )));
+    compacted.push(
+        ChatMessage::user(format!(
+            "{task_section}{HISTORY_HEADER} ({dropped} messages)]\n{}",
+            summary_text.trim()
+        ))
+        .with_origin(MessageOrigin::Summary),
+    );
     compacted.extend_from_slice(tail);
     *messages = compacted;
     dropped
@@ -466,7 +483,7 @@ pub fn work_digest(middle: &[ChatMessage]) -> super::digest::WorkDigest {
 
 /// The summary text of an earlier compaction message (after its header line).
 fn summary_body(m: &ChatMessage) -> Option<&str> {
-    if m.role != "user" {
+    if m.origin != MessageOrigin::Summary {
         return None;
     }
     let pos = m.content.find(HISTORY_HEADER)?;
@@ -509,6 +526,23 @@ mod tests {
         assert!(sliced.contains("135 lines"));
         assert!(sliced.contains("log line 161\n"));
         assert!(sliced.ends_with("log line 200"));
+    }
+
+    #[test]
+    fn few_long_lines_keep_their_start_and_the_final_error() {
+        let mut raw: String = (0..60)
+            .map(|i| format!("{i} {}\n", "é".repeat(200)))
+            .collect();
+        raw.push_str("error: the build failed");
+        for max in [0, 10, 100, 101, 102, 4096] {
+            let (cut, truncated) = truncate_tool_output(&raw, 25, 40, max);
+            assert!(truncated && cut.len() <= max, "{max}: {}", cut.len());
+            if max >= 100 {
+                assert!(cut.starts_with("0 é"), "{cut}");
+                assert!(cut.ends_with("error: the build failed"), "{cut}");
+                assert!(cut.len() + 4 >= max, "uses the whole limit");
+            }
+        }
     }
 
     #[test]
@@ -566,6 +600,21 @@ mod tests {
     }
 
     #[test]
+    fn dense_text_is_shrunk_to_what_the_server_counted() {
+        // Digits and hex: 1.5 characters per token.
+        let mut msgs = vec![
+            ChatMessage::system("S"),
+            ChatMessage::user("7".repeat(9000)),
+        ];
+        let mut b = budgeter(4096);
+        b.record_backend_usage(6000, &msgs);
+        assert!(b.estimate_tokens(&msgs) >= 6000);
+        b.fit_to_window(&mut msgs);
+        let real_tokens = msgs[1].content.len() * 2 / 3;
+        assert!(real_tokens <= 4096 * 7 / 8, "{real_tokens}");
+    }
+
+    #[test]
     fn tool_output_cap_scales_with_the_window() {
         let limits = ToolOutputLimits::default();
         assert_eq!(tool_output_cap_for(2048, limits), MIN_TOOL_BYTES);
@@ -619,6 +668,37 @@ mod tests {
             id: id.to_string(),
             name: "read_file".to_string(),
             arguments: "{}".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_task_is_told_by_origin_not_by_text() {
+        let results = |text: &str| ChatMessage::user(text).with_origin(MessageOrigin::ToolResults);
+        // A prompt may look like something wisp writes, and results may look like anything.
+        let task = "[assistant] in a prompt is just text";
+        let mut msgs = vec![
+            ChatMessage::system("S"),
+            ChatMessage::user(task),
+            ChatMessage::assistant("call", None, Vec::new()),
+            results("RESULT write_file: ok"),
+            ChatMessage::assistant("call", None, Vec::new()),
+            results("RESULT run_command: ok"),
+        ];
+        let digest = work_digest(&msgs[1..]).render();
+        assert!(digest.contains(task), "{digest}");
+        assert!(!digest.contains("RESULT"), "{digest}");
+        for _ in 0..2 {
+            apply_compaction(&mut msgs, "- digest", 2);
+            assert!(
+                msgs[1]
+                    .content
+                    .starts_with(&format!("{TASK_HEADER}{task}\n")),
+                "{}",
+                msgs[1].content
+            );
+            assert_eq!(msgs[1].origin, MessageOrigin::Summary);
+            msgs.push(ChatMessage::assistant("call", None, Vec::new()));
+            msgs.push(results("RESULT read_file: ok"));
         }
     }
 

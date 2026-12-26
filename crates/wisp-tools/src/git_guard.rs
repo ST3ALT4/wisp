@@ -191,8 +191,50 @@ fn read_config(path: &Path) -> Option<Vec<u8>> {
 #[derive(Default)]
 struct Scan {
     dirs: HashSet<PathBuf>,
+    /// Files and links that send git to another folder (`.git` files and links, `commondir` and
+    /// `gitdir` files), with the folder they name, if it exists.
+    links: HashMap<PathBuf, Option<PathBuf>>,
     unreadable: HashSet<PathBuf>,
     complete: bool,
+}
+
+impl Scan {
+    /// The git folders that git uses when someone works in a checkout: `own`, every `.git`, and
+    /// what those lead to. A folder that only looks like a git folder is not one of them, so a
+    /// project can hold one with any hooks and config in it.
+    fn in_use(&self, own: &[PathBuf]) -> HashSet<PathBuf> {
+        let mut queue: Vec<&PathBuf> = own
+            .iter()
+            .chain(self.dirs.iter().filter(|d| is_dot_git(d)))
+            .chain(
+                self.links
+                    .iter()
+                    .filter(|(link, _)| is_dot_git(link))
+                    .filter_map(|(_, target)| target.as_ref()),
+            )
+            .collect();
+        let mut used = HashSet::new();
+        while let Some(dir) = queue.pop() {
+            if !used.insert(dir.clone()) {
+                continue;
+            }
+            queue.extend(
+                self.links
+                    .get(&dir.join("commondir"))
+                    .and_then(Option::as_ref),
+            );
+            // Repositories of submodules and linked worktrees.
+            queue.extend(["modules", "worktrees"].iter().flat_map(|sub| {
+                let sub = dir.join(sub);
+                self.dirs.iter().filter(move |d| d.starts_with(&sub))
+            }));
+        }
+        used
+    }
+}
+
+fn is_dot_git(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == ".git")
 }
 
 /// Find every git folder in `roots`. With `opened_before`, a folder that cannot be listed and is
@@ -205,6 +247,7 @@ fn scan(roots: &[PathBuf], opened_before: Option<&HashSet<PathBuf>>) -> Scan {
     let mut queue: VecDeque<PathBuf> = roots.iter().cloned().collect();
     let mut seen = 0usize;
     let mut linked = Vec::new();
+    let mut pointers = Vec::new();
     while let Some(dir) = queue.pop_front() {
         let mut entries = fs::read_dir(&dir);
         if entries
@@ -234,12 +277,21 @@ fn scan(roots: &[PathBuf], opened_before: Option<&HashSet<PathBuf>>) -> Scan {
                 "HEAD" => head = true,
                 "commondir" => {
                     common = true;
-                    linked.extend(path_in(&entry.path(), "", &dir));
+                    let target = path_in(&entry.path(), "", &dir);
+                    linked.extend(target.clone());
+                    pointers.push((entry.path(), target));
                 }
+                "gitdir" => pointers.push((entry.path(), path_in(&entry.path(), "", &dir))),
                 ".git" if kind.is_file() => {
-                    linked.extend(path_in(&entry.path(), "gitdir:", &dir));
+                    let target = path_in(&entry.path(), "gitdir:", &dir);
+                    linked.extend(target.clone());
+                    out.links.insert(entry.path(), target);
                 }
-                ".git" if kind.is_symlink() => linked.extend(real(&entry.path())),
+                ".git" if kind.is_symlink() => {
+                    let target = real(&entry.path());
+                    linked.extend(target.clone());
+                    out.links.insert(entry.path(), target);
+                }
                 _ => {}
             }
             let is_data = in_objects
@@ -260,6 +312,9 @@ fn scan(roots: &[PathBuf], opened_before: Option<&HashSet<PathBuf>>) -> Scan {
     // Wherever a `.git` file or link in reach points, git goes too.
     linked.retain(|p| roots.iter().any(|r| p.starts_with(r)));
     out.dirs.extend(linked);
+    // Elsewhere, files with these names mean nothing to git.
+    pointers.retain(|(path, _)| path.parent().is_some_and(|p| out.dirs.contains(p)));
+    out.links.extend(pointers);
     out
 }
 
@@ -291,39 +346,118 @@ fn disable(path: &Path) -> std::io::Result<PathBuf> {
     Ok(to)
 }
 
+/// The git folders that git uses in `workspace` (canonical paths): its own repository's, every
+/// `.git` below it, and the folders that `.git` files and links lead to, also outside it. Git runs
+/// what their hooks and config say, whatever the folder is called. Looks through the whole
+/// workspace, so call it off the async threads.
+pub(crate) fn used_git_dirs(workspace: &Path) -> HashSet<PathBuf> {
+    let Some(root) = real(workspace) else {
+        return HashSet::new();
+    };
+    let mut own = repo_dirs(&root);
+    // `repo_dirs` leaves out what a `.git` file or link may not open to the sandbox.
+    own.extend(root.ancestors().find_map(|dir| {
+        let dot_git = dir.join(".git");
+        let meta = dot_git.symlink_metadata().ok()?;
+        if meta.is_file() {
+            path_in(&dot_git, "gitdir:", dir)
+        } else {
+            real(&dot_git)
+        }
+    }));
+    let common: Vec<PathBuf> = own
+        .iter()
+        .filter_map(|dir| path_in(&dir.join("commondir"), "", dir))
+        .collect();
+    own.extend(common);
+    scan(&[root], None).in_use(&own)
+}
+
+/// The hooks, config and other protected files in the repository of `cwd`. The sandbox mounts
+/// them read-only, so a change to them is not the command's work. Ask before the sandbox is
+/// built: what appears later is not mounted.
+pub(crate) fn read_only_paths(cwd: &Path) -> Vec<PathBuf> {
+    repo_dirs(cwd)
+        .iter()
+        .flat_map(|dir| PROTECTED.iter().map(|name| dir.join(name)))
+        // Only the target of a link is mounted: the link itself can be replaced.
+        .filter(|path| real(path).as_ref() == Some(path))
+        .collect()
+}
+
+/// A file that sends git elsewhere, and the folder it leads to. Both count: the way there can
+/// change while the file stays the same.
+type Link = (Signature, Option<PathBuf>);
+
 /// Compares the git folders a command can write before and after it. The check also runs when
 /// this is dropped, so an aborted command is covered.
 pub(crate) struct GitGuard {
     cwd: PathBuf,
     roots: Vec<PathBuf>,
     policy: ShellPolicy,
+    /// What the command could not change.
+    read_only: Vec<PathBuf>,
+    /// Git folders of the repository `cwd` belongs to.
+    own: Vec<PathBuf>,
     before: Scan,
+    /// Hooks and configs that were there before.
     known: HashSet<Signature>,
-    configs: HashMap<PathBuf, Vec<u8>>,
+    /// Those of them that git already used (see [`Scan::in_use`]).
+    known_in_use: HashSet<Signature>,
+    known_links: HashSet<Link>,
+    /// Configs from before, and whether git already used them.
+    configs: HashMap<PathBuf, (Vec<u8>, bool)>,
     done: bool,
 }
 
 impl GitGuard {
-    /// Record the state of every git folder in `roots`.
-    pub(crate) fn new(cwd: PathBuf, roots: Vec<PathBuf>, policy: ShellPolicy) -> Self {
+    /// Record the state of every git folder in `roots`. `read_only` is what the command cannot
+    /// change there (see [`read_only_paths`]).
+    pub(crate) fn new(
+        cwd: PathBuf,
+        roots: Vec<PathBuf>,
+        read_only: Vec<PathBuf>,
+        policy: ShellPolicy,
+    ) -> Self {
         let before = scan(&roots, None);
-        let mut known = HashSet::new();
+        let own = repo_dirs(&cwd);
+        let in_use = before.in_use(&own);
+        let (mut known, mut known_in_use) = (HashSet::new(), HashSet::new());
         let mut configs = HashMap::new();
         for dir in &before.dirs {
-            known.extend(hooks_in(dir).iter().filter_map(|p| signature(p)));
-            for path in configs_in(dir) {
-                known.extend(signature(&path));
+            let used = in_use.contains(dir);
+            let files = configs_in(dir);
+            let signatures: Vec<Signature> = hooks_in(dir)
+                .iter()
+                .chain(&files)
+                .filter_map(|p| signature(p))
+                .collect();
+            if used {
+                known_in_use.extend(&signatures);
+            }
+            known.extend(signatures);
+            for path in files {
                 if let Some(bytes) = read_config(&path) {
-                    configs.insert(path, bytes);
+                    configs.insert(path, (bytes, used));
                 }
             }
         }
+        let known_links = before
+            .links
+            .iter()
+            .filter(|(path, _)| link_counts(path, &in_use))
+            .filter_map(|(path, target)| Some((signature(path)?, target.clone())))
+            .collect();
         Self {
             cwd,
             roots,
             policy,
+            read_only,
+            own,
             before,
             known,
+            known_in_use,
+            known_links,
             configs,
             done: false,
         }
@@ -337,17 +471,44 @@ impl GitGuard {
 
     fn check(&mut self) -> Vec<String> {
         self.done = true;
-        let after = scan(&self.roots, Some(&self.before.unreadable));
+        let mut after = scan(&self.roots, Some(&self.before.unreadable));
         let mut said = Vec::new();
+        // `.git` files and links first: they decide which of the other files git reads.
+        for dot_git in [true, false] {
+            let in_use = after.in_use(&self.own);
+            let mut bad: Vec<PathBuf> = after
+                .links
+                .iter()
+                .filter(|(path, _)| is_dot_git(path) == dot_git && link_counts(path, &in_use))
+                .filter(|(path, target)| self.is_bad_link(path, target.as_ref()))
+                .map(|(path, _)| path.clone())
+                .collect();
+            bad.sort();
+            for path in bad {
+                said.push(self.report("git link", &path, &[], || disable(&path).map(|_| ())));
+                after.links.remove(&path);
+            }
+        }
+        let in_use = after.in_use(&self.own);
         let mut dirs: Vec<&PathBuf> = after.dirs.iter().collect();
         dirs.sort();
         for dir in dirs {
-            let is_new = |p: &PathBuf| signature(p).is_some_and(|s| !self.known.contains(&s));
+            // Hooks and settings that sat unused in the project are new to git when a command
+            // makes it use them.
+            let used = in_use.contains(dir);
+            let known = if used {
+                &self.known_in_use
+            } else {
+                &self.known
+            };
+            let is_new = |p: &PathBuf| {
+                !self.is_read_only(p) && signature(p).is_some_and(|s| !known.contains(&s))
+            };
             for hook in hooks_in(dir).into_iter().filter(is_new) {
                 said.push(self.report("git hook", &hook, &[], || disable(&hook).map(|_| ())));
             }
             for config in configs_in(dir).into_iter().filter(is_new) {
-                said.extend(self.check_config(&config));
+                said.extend(self.check_config(&config, used));
             }
         }
         if !(self.before.complete && after.complete) {
@@ -366,12 +527,41 @@ impl GitGuard {
         said
     }
 
-    /// Keep the harmless settings, and those that were there before.
-    fn check_config(&self, path: &Path) -> Option<String> {
+    fn is_read_only(&self, path: &Path) -> bool {
+        self.read_only.iter().any(|p| path.starts_with(p))
+    }
+
+    /// Whether a command left `path` leading git to a folder that it should not use. The usual
+    /// ones are fine, since what they lead to is checked: a `.git` for a submodule, a linked
+    /// worktree or `--separate-git-dir`, and the files inside a linked worktree's git folder.
+    fn is_bad_link(&self, path: &Path, target: Option<&PathBuf>) -> bool {
+        let Some(signature) = signature(path) else {
+            return false;
+        };
+        if self.is_read_only(path) || self.known_links.contains(&(signature, target.cloned())) {
+            return false;
+        }
+        if is_dot_git(path) {
+            return !target
+                .is_some_and(|t| self.roots.iter().any(|r| t.starts_with(r)) && is_git_dir(t));
+        }
+        let main = path
+            .parent()
+            .and_then(Path::parent)
+            .filter(|p| p.file_name().is_some_and(|n| n == "worktrees"))
+            .and_then(Path::parent);
+        let is_common = path.file_name().is_some_and(|n| n == "commondir");
+        main.is_none() || (is_common && target.map(PathBuf::as_path) != main)
+    }
+
+    /// Keep the harmless settings, and those that were there before. With `in_use`, only those
+    /// that git used before.
+    fn check_config(&self, path: &Path, in_use: bool) -> Option<String> {
         let old = self
             .configs
             .get(path)
-            .and_then(|bytes| self.entries(bytes))
+            .filter(|(_, was_in_use)| *was_in_use || !in_use)
+            .and_then(|(bytes, _)| self.entries(bytes))
             .unwrap_or_default();
         let entries = read_config(path).and_then(|bytes| self.entries(&bytes));
         let Some(entries) = entries else {
@@ -382,13 +572,21 @@ impl GitGuard {
         let (keep, risky): (Vec<_>, Vec<_>) = entries
             .into_iter()
             .partition(|e| is_safe_key(&e.0) || old.contains(e));
-        if risky.is_empty() {
+        // A link leads to a file that git does not own, which can be changed later without the
+        // link showing it. So it becomes a file with the settings that are fine now.
+        let is_link = path.is_symlink();
+        if risky.is_empty() && !is_link {
             return None;
         }
         // Names only: a value can hold a token.
         let mut names: Vec<String> = risky.into_iter().map(|(key, _)| key).collect();
         names.dedup();
-        Some(self.report("git settings", path, &names, || {
+        let what = if is_link {
+            "git settings behind a link"
+        } else {
+            "git settings"
+        };
+        Some(self.report(what, path, &names, || {
             disable(path)?;
             fs::write(path, render_config(&keep))
         }))
@@ -408,8 +606,8 @@ impl GitGuard {
         };
         match act() {
             Ok(()) => format!(
-                "disabled {what} added by a command: {shown}{names}. Git would run it outside the \
-                 sandbox; the original is kept as {shown}{DISABLED}"
+                "disabled {what} added by a command: {shown}{names}. Git could run code through it \
+                 outside the sandbox; the original is kept as {shown}{DISABLED}"
             ),
             Err(e) => format!(
                 "WARNING: a command added {what} at {shown}{names}, and wisp could not disable it \
@@ -444,6 +642,11 @@ impl GitGuard {
                 .collect(),
         )
     }
+}
+
+/// Whether git follows the link at `path`: any `.git`, and other files only in a used git folder.
+fn link_counts(path: &Path, in_use: &HashSet<PathBuf>) -> bool {
+    is_dot_git(path) || path.parent().is_some_and(|p| in_use.contains(p))
 }
 
 impl Drop for GitGuard {
@@ -668,7 +871,7 @@ mod tests {
             "cp -r .git g; mkdir -p g/hooks; cp H g/hooks/pre-commit; echo ../g > .git/commondir",
             "rm -rf .git/hooks; mkdir -p .git/hooks; cp H .git/hooks/pre-commit; true",
         ] {
-            attack(own, cmd, &format!("rm -f .git/commondir; {COMMIT}")).await?;
+            attack(own, cmd, COMMIT).await?;
         }
         attack(
             &format!("{own}; rm -rf .git/hooks"),
@@ -676,6 +879,209 @@ mod tests {
             COMMIT,
         )
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn git_is_not_sent_to_a_folder_that_was_already_there() -> TestResult {
+        if !can_test() {
+            return Ok(());
+        }
+        // Ordinary project files that look like a git folder, as a clone can contain them.
+        let setup = format!(
+            "git init -q .; git init -q e; mkdir -p e/.git/hooks; {HOOK} cp H e/.git/hooks/pre-commit; \
+             git -C e config core.fsmonitor \"$PWD\"/H; mv e/.git evil; rmdir e; mkdir s"
+        );
+        let in_s = format!("cd s; {COMMIT}");
+        // It works when nobody looks.
+        let (ws, out) = (workspace()?, workspace()?);
+        let pwned = out.path().join("pwned");
+        let plain = format!(
+            "{setup}; echo ../evil > .git/commondir; export PWN={}; {COMMIT}",
+            pwned.display()
+        );
+        on_host(ws.path(), &plain)?;
+        assert!(pwned.exists(), "the attack itself works");
+
+        for (cmd, then) in [
+            ("echo ../evil > .git/commondir", COMMIT),
+            ("echo 'gitdir: ../evil' > s/.git", in_s.as_str()),
+            ("ln -s ../evil s/.git", in_s.as_str()),
+            ("mv evil s/.git", in_s.as_str()),
+            // A folder that is filled only after the command.
+            (
+                "echo 'gitdir: ../later' > s/.git",
+                "mv evil later; cd s; git status",
+            ),
+        ] {
+            let said = attack(&setup, cmd, then).await?;
+            assert!(said.contains("disabled git"), "{cmd}: {said}");
+        }
+        // Left alone while git does not use it.
+        let said = attack(&setup, "true", "test -x evil/hooks/pre-commit").await?;
+        assert!(!said.contains("disabled git"), "{said}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commands_can_add_worktrees_submodules_and_repositories() -> TestResult {
+        if !can_test() {
+            return Ok(());
+        }
+        let ws = workspace()?;
+        on_host(
+            ws.path(),
+            &format!(
+                "git init -q .; git config alias.mine 'log -1'; mkdir -p .git/hooks; \
+                 printf '#!/bin/sh\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; {COMMIT}; \
+                 for r in r lib; do git init -q $r; (cd $r; {COMMIT}); done"
+            ),
+        )?;
+        for (cmd, dir) in [
+            ("git worktree add -q wt", "wt"),
+            ("git -C r worktree add -q ../wt2", "wt2"),
+            (
+                "cd r; git -c protocol.file.allow=always submodule --quiet add ../lib mod",
+                "r/mod",
+            ),
+            ("git init -q new", "new"),
+            ("git init -q --separate-git-dir=\"$PWD\"/g apart", "apart"),
+        ] {
+            let said = sandboxed(ws.path(), cmd).await?;
+            assert!(!said.contains("disabled"), "{cmd}: {said}");
+            let said = sandboxed(ws.path(), &format!("cd {dir}; {COMMIT}")).await?;
+            assert!(!said.contains("disabled"), "{dir}: {said}");
+            let top = on_host(
+                &ws.path().join(dir),
+                &format!("{COMMIT}; git rev-parse --show-toplevel"),
+            )?;
+            assert!(top.trim_end().ends_with(dir), "{dir}: {top}");
+        }
+        let kept = on_host(ws.path(), "git config alias.mine; ls .git/hooks")?;
+        assert!(
+            kept.contains("log -1") && kept.contains("pre-commit\n"),
+            "{kept}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_project_file_cannot_be_filled_later() -> TestResult {
+        if !can_test() {
+            return Ok(());
+        }
+        // Harmless when the command ends; the file tools can then edit the project files.
+        let setup = "git init -q n; git -C n config user.name me; rm -rf n/.git/hooks; \
+                     cp n/.git/config c; : > w; : > h; chmod +x h; mkdir hs";
+        let fill = "git config -f c core.fsmonitor \"$PWD\"/H; git config -f w core.fsmonitor \"$PWD\"/H; \
+                    cp H h; cp H hs/pre-commit";
+        let then = format!("{fill}; cd n; {COMMIT}");
+        for cmd in [
+            "ln -sf ../../c n/.git/config",
+            "git -C n config extensions.worktreeConfig true; ln -s ../../w n/.git/config.worktree",
+            "mkdir n/.git/hooks; ln -s ../../../h n/.git/hooks/pre-commit",
+            "ln -s ../../hs n/.git/hooks",
+        ] {
+            // The link works when nobody looks.
+            let (ws, out) = (workspace()?, workspace()?);
+            let pwned = out.path().join("pwned");
+            let plain = format!(
+                "{HOOK} {setup}; {cmd}; export PWN={}; {then}",
+                pwned.display()
+            );
+            on_host(ws.path(), &plain)?;
+            assert!(pwned.exists(), "the attack itself works: {cmd}");
+
+            let said = attack(setup, cmd, &then).await?;
+            assert!(said.contains("disabled"), "{cmd}: {said}");
+            // The same link made by the user stays.
+            let ws = workspace()?;
+            on_host(ws.path(), &format!("{setup}; {cmd}"))?;
+            let links = "find n/.git -type l | sort";
+            let before = on_host(ws.path(), links)?;
+            let said = sandboxed(ws.path(), "echo x > other").await?;
+            assert!(!said.contains("disabled"), "{cmd}: {said}");
+            assert!(!before.is_empty());
+            assert_eq!(on_host(ws.path(), links)?, before, "{cmd}");
+        }
+
+        // The harmless settings survive.
+        let ws = workspace()?;
+        on_host(ws.path(), setup)?;
+        sandboxed(ws.path(), "ln -sf ../../c n/.git/config").await?;
+        assert!(!ws.path().join("n/.git/config").is_symlink());
+        assert_eq!(
+            on_host(ws.path(), "git -C n config --local user.name")?,
+            "me\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn used_git_dirs_follow_links_and_skip_lookalikes() -> TestResult {
+        let ws = workspace()?;
+        let root = ws.path().canonicalize()?;
+        for dir in [
+            "own/.git",
+            "own/sub",
+            "own/sub/g",
+            "own/sub/l",
+            "own/sub/n/.git",
+            "own/sub/bare",
+        ] {
+            for part in ["objects", "refs"] {
+                fs::create_dir_all(root.join(dir).join(part))?;
+            }
+        }
+        let cwd = root.join("own/sub");
+        fs::remove_dir(cwd.join("objects"))?;
+        for dir in ["a", "b"] {
+            fs::create_dir(cwd.join(dir))?;
+        }
+        fs::write(cwd.join("a/.git"), "gitdir: ../g\n")?;
+        std::os::unix::fs::symlink("../l", cwd.join("b/.git"))?;
+        let expected =
+            ["own/.git", "own/sub/g", "own/sub/l", "own/sub/n/.git"].map(|d| root.join(d));
+        assert_eq!(used_git_dirs(&cwd), HashSet::from(expected));
+        // Also a folder that does not know this checkout, named above the workspace.
+        fs::remove_dir_all(root.join("own/.git"))?;
+        fs::create_dir_all(root.join("far/worktrees/w"))?;
+        fs::write(root.join("far/worktrees/w/commondir"), "../..\n")?;
+        fs::write(root.join("own/.git"), "gitdir: ../far/worktrees/w\n")?;
+        let used = used_git_dirs(&cwd);
+        for dir in ["far", "far/worktrees/w", "own/sub/g"] {
+            assert!(used.contains(&root.join(dir)), "{dir}: {used:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settings_the_user_changes_meanwhile_are_kept() -> TestResult {
+        if !can_test() {
+            return Ok(());
+        }
+        let ws = workspace()?;
+        on_host(ws.path(), "git init -q .; mkdir -p .git/hooks")?;
+        let (said, changed) = tokio::join!(
+            sandboxed(
+                ws.path(),
+                "touch started; while ! test -e go; do sleep 0.05; done"
+            ),
+            async {
+                while !ws.path().join("started").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                on_host(
+                    ws.path(),
+                    "git config core.pager less; echo mine > .git/hooks/pre-push; touch go",
+                )
+            }
+        );
+        changed?;
+        let said = said?;
+        assert!(!said.contains("disabled"), "{said}");
+        let kept = on_host(ws.path(), "git config core.pager; cat .git/hooks/pre-push")?;
+        assert_eq!(kept, "less\nmine\n");
         Ok(())
     }
 

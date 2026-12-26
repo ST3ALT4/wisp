@@ -324,12 +324,12 @@ impl ToolExecutor {
         }
 
         let result = match call.name.as_str() {
-            "read_file" => self.exec_read_file(&call.arguments),
+            "read_file" => self.exec_read_file(&call.arguments).await,
             "grep_search" => self.exec_grep(&call.arguments).await,
             "edit_file" => self.exec_edit_file(&call.arguments, ide).await,
             "write_file" => self.exec_write_file(&call.arguments, ide).await,
             "run_command" => self.exec_command(&call.arguments, ide).await,
-            "find_files" => self.exec_find_files(&call.arguments),
+            "find_files" => self.exec_find_files(&call.arguments).await,
             "lsp_query" => self.exec_lsp_query(&call.arguments, ide).await,
             "git_status" => self.exec_git_status(&call.arguments).await,
             "git_diff" => self.exec_git_diff(&call.arguments).await,
@@ -392,13 +392,31 @@ fn lines_that_fit<S: AsRef<str>>(lines: &[S], cap: usize) -> usize {
         .count()
 }
 
-/// Whether `path` is or lies in a `.git`, links followed.
-fn inside_git_dir(path: &Path) -> bool {
+/// Whether `path` is or lies in a `.git`, links followed, or is one of the files in another git
+/// folder of the workspace `cwd` that make git run something. May look through the whole
+/// workspace, so call it off the async threads.
+fn inside_git_dir(path: &Path, cwd: &Path) -> bool {
     let is_git = |p: &Path| {
         p.components()
             .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
     };
-    is_git(path) || resolve_through_existing(&normalize_lexically(path)).is_ok_and(|p| is_git(&p))
+    if is_git(path) {
+        return true;
+    }
+    let Ok(real) = resolve_through_existing(&normalize_lexically(path)) else {
+        return false;
+    };
+    // The names are checked first, since finding the git folders takes a scan.
+    let may_run = real.components().any(|c| {
+        git_guard::PROTECTED
+            .iter()
+            .any(|name| c.as_os_str().eq_ignore_ascii_case(name))
+    });
+    is_git(&real)
+        || (may_run
+            && git_guard::used_git_dirs(cwd)
+                .iter()
+                .any(|dir| real.starts_with(dir)))
 }
 
 /// Remove `.` and fold `..` components without touching the filesystem.
@@ -847,6 +865,41 @@ mod tests {
             }
             self.0
         }
+    }
+
+    #[tokio::test]
+    async fn edits_in_linked_git_folders_are_asked_about() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        for git_dir in ["store", "linked", "lookalike"] {
+            for part in ["objects", "refs", "hooks"] {
+                fs::create_dir_all(root.join(git_dir).join(part))?;
+            }
+        }
+        fs::create_dir_all(root.join("sub"))?;
+        fs::create_dir_all(root.join("src/hooks"))?;
+        fs::write(root.join(".git"), "gitdir: store\n")?;
+        std::os::unix::fs::symlink("../linked", root.join("sub/.git"))?;
+        let exec = ruled_executor(root, true, false);
+        for (path, asks) in [
+            ("store/hooks/pre-commit", true),
+            ("store/config", true),
+            ("linked/hooks/pre-commit", true),
+            ("lookalike/hooks/pre-commit", false),
+            ("src/hooks/use_state.js", false),
+            ("config", false),
+        ] {
+            let args = serde_json::json!({ "path": path, "content": "x\n" }).to_string();
+            let out = exec.execute(&call("write_file", &args), None).await.output;
+            assert_eq!(
+                out.contains("need the user's approval"),
+                asks,
+                "{path}: {out}"
+            );
+            assert_eq!(root.join(path).exists(), !asks, "{path}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
