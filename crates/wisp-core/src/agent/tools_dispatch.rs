@@ -5,9 +5,11 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use wisp_ide::DynIdeBridge;
-use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
-use wisp_proto::{AdaptiveProfile, AgentEvent, ChildLifelinePolicy, InferenceStats, WorksAs};
+use wisp_lua::{HookEvent, LuaRuntimeError};
+use wisp_proto::{
+    AdaptiveProfile, AgentEvent, ChildLifelinePolicy, InferenceStats, MessageOrigin, WorksAs,
+};
 
 use super::assistant::{
     ASK_ASSISTANT_TOOL, AdviceTrigger, Assistant, AssistantOutcome, AssistantTask, DELEGATE_TOOL,
@@ -23,6 +25,7 @@ use crate::child_manager::{
 };
 use crate::config::WispConfig;
 use crate::context::budget::{DEFAULT_HEAD_LINES, DEFAULT_TAIL_LINES, truncate_tool_output};
+use crate::context::digest::UNCHANGED_DIAGNOSTICS;
 use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
 use crate::inference::llamacpp::take_start_notices;
@@ -144,15 +147,27 @@ where
         } else if sess.lua_tool_names.contains(&active_call.name)
             && let Some(worker) = input.lua_worker
         {
-            let args_val: Value = serde_json::from_str(&active_call.arguments)
-                .unwrap_or_else(|_| Value::Object(Default::default()));
-            let tool_fut = worker.call_tool(
-                &active_call.name,
-                args_val,
-                serde_json::json!({ "cwd": input.cwd }),
-                sess.sdk_bridge.as_ref(),
-            );
-            match drain_sdk_events(tool_fut, &mut sess.sdk_rx, emit, &mut sess.log_events).await {
+            let events_before = sess.log_events.len();
+            let result = match lua_tool_arguments(&active_call.arguments) {
+                Ok(args) => {
+                    let tool_fut = worker.call_tool(
+                        &active_call.name,
+                        args,
+                        serde_json::json!({ "cwd": input.cwd }),
+                        sess.sdk_bridge.as_ref(),
+                    );
+                    drain_sdk_events(tool_fut, &mut sess.sdk_rx, emit, &mut sess.log_events).await
+                }
+                Err(e) => Err(e),
+            };
+            // Edits the tool made through `wisp.tool` count like the model's own, also when the
+            // tool failed afterwards.
+            let edits = applied_edits(sess.log_events.get(events_before..).unwrap_or_default());
+            for (file, hunks) in edits {
+                edited_files.push(file.clone());
+                run_edit_hook(&input, &file, hunks, sess, emit).await;
+            }
+            match result {
                 Ok(res) => {
                     let out = res
                         .get("output")
@@ -196,27 +211,8 @@ where
                 emit(ev_edit.clone())?;
                 sess.log_events.push(ev_edit);
 
-                if applied
-                    && let Some(worker) = input.lua_worker
-                    && worker.has_hook(HookEvent::OnEdit)
-                {
-                    // A failing hook must not stop the run; it is reported, not swallowed.
-                    if let Err(e) = call_hook_draining(
-                        worker,
-                        HookEvent::OnEdit,
-                        serde_json::json!({ "file": file, "hunks": hunks }),
-                        sess.sdk_bridge.as_ref(),
-                        &mut SdkDrain {
-                            session_id: input.session_id,
-                            rx: &mut sess.sdk_rx,
-                            emit,
-                            log_events: &mut sess.log_events,
-                        },
-                    )
-                    .await
-                    {
-                        tracing::warn!("on_edit hook failed: {e}");
-                    }
+                if applied {
+                    run_edit_hook(&input, &file, hunks, sess, emit).await;
                 }
             }
             (outcome.output, outcome.truncated, outcome.summary)
@@ -257,7 +253,8 @@ where
     }
     if !text_batch.is_empty() {
         // One user message for the whole turn keeps strict user/assistant alternation.
-        sess.messages.push(ChatMessage::user(text_batch.join("\n")));
+        sess.messages
+            .push(ChatMessage::user(text_batch.join("\n")).with_origin(MessageOrigin::ToolResults));
     }
 
     // Verify once per turn, after every call has run, and report on the newest tool result.
@@ -270,7 +267,6 @@ where
                 harness_cpus: input.harness_cpus,
                 nice_level: sess.nice_level,
                 edited_files: &edited_files,
-                prior_has_lsp_diagnostics: sess.has_lsp_diagnostics,
                 prior_fail_streak: sess.verify_fail_streak,
                 ide: input.ide,
                 lua_worker: input.lua_worker,
@@ -337,15 +333,72 @@ where
         };
         let out = run_assistant(&input, task, sess, emit).await?;
         if out.ran {
-            sess.messages
-                .push(ChatMessage::user(format!("[assistant] {}", out.text)));
+            sess.messages.push(
+                ChatMessage::user(format!("[assistant] {}", out.text))
+                    .with_origin(MessageOrigin::Note),
+            );
         }
     }
     Ok(())
 }
 
-/// Stands in for a diagnostics block identical to the one already in history.
-const UNCHANGED_DIAGNOSTICS: &str = "unchanged since the last check (see above)";
+/// Arguments for a Lua tool. A model may leave them out, but text that is not JSON must not turn
+/// into a call without arguments.
+fn lua_tool_arguments(raw: &str) -> Result<Value, CoreError> {
+    if raw.trim().is_empty() {
+        return Ok(Value::Object(Default::default()));
+    }
+    serde_json::from_str(raw).map_err(|e| {
+        LuaRuntimeError::Runtime(format!("the arguments are not valid JSON: {e}")).into()
+    })
+}
+
+/// Files and hunk counts of the applied edits among `events`.
+fn applied_edits(events: &[AgentEvent]) -> Vec<(String, usize)> {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            AgentEvent::EditProposed {
+                file,
+                hunks,
+                applied: true,
+                ..
+            } => Some((file.clone(), *hunks)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Tell Lua's `on_edit` about an applied edit. A failing hook does not stop the run; the user is
+/// told about it.
+async fn run_edit_hook<F>(
+    input: &ToolDispatchInput<'_>,
+    file: &str,
+    hunks: usize,
+    sess: &mut PreparedSession,
+    emit: &mut F,
+) where
+    F: FnMut(AgentEvent) -> Result<(), CoreError>,
+{
+    if let Some(worker) = input.lua_worker
+        && worker.has_hook(HookEvent::OnEdit)
+        && let Err(e) = call_hook_draining(
+            worker,
+            HookEvent::OnEdit,
+            serde_json::json!({ "file": file, "hunks": hunks }),
+            sess.sdk_bridge.as_ref(),
+            &mut SdkDrain {
+                session_id: input.session_id,
+                rx: &mut sess.sdk_rx,
+                emit,
+                log_events: &mut sess.log_events,
+            },
+        )
+        .await
+    {
+        tracing::warn!("on_edit hook failed: {e}");
+    }
+}
 
 /// Start the assistant's own server for this call when `after` asks for on-demand loading.
 /// Returns the lifeline to apply afterwards (`None` = it stays loaded as usual).
@@ -714,27 +767,8 @@ where
                 if applied && !edited_files.contains(&file) {
                     edited_files.push(file.clone());
                 }
-                if applied
-                    && let Some(worker) = input.lua_worker
-                    && worker.has_hook(HookEvent::OnEdit)
-                {
-                    // A failing hook must not stop the run; it is reported, not swallowed.
-                    if let Err(e) = call_hook_draining(
-                        worker,
-                        HookEvent::OnEdit,
-                        serde_json::json!({ "file": file, "hunks": hunks }),
-                        sess.sdk_bridge.as_ref(),
-                        &mut SdkDrain {
-                            session_id: input.session_id,
-                            rx: &mut sess.sdk_rx,
-                            emit,
-                            log_events: &mut sess.log_events,
-                        },
-                    )
-                    .await
-                    {
-                        tracing::warn!("on_edit hook failed: {e}");
-                    }
+                if applied {
+                    run_edit_hook(input, &file, hunks, sess, emit).await;
                 }
                 let ev = AgentEvent::EditProposed {
                     session_id: input.session_id.to_string(),

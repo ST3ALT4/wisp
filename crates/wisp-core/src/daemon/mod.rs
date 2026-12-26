@@ -1,12 +1,21 @@
 //! Unix Domain Socket NDJSON-RPC daemon server, cached discovery/Lua workers, watchdog, and sync/async clients.
 
 pub mod approval;
+mod client;
 mod handlers;
+mod identity;
 mod ipc;
+mod life;
+mod outbox;
+mod runs;
 mod runtime;
 mod server;
+#[cfg(test)]
+mod session_tests;
+mod transcript;
 mod warm;
 
+pub use identity::build_id;
 #[cfg(test)]
 use ipc::call_unix_stream;
 pub use ipc::{call_unix_stream_replying, call_unix_stream_sync, call_unix_stream_sync_replying};

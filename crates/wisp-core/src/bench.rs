@@ -25,6 +25,9 @@ pub const GPU_SUFFIX: &str = "@gpu";
 /// Speculation types tried when no draft model is configured (they need no extra RAM).
 const NGRAM_SPECS: &[&str] = &["none", "ngram-simple", "ngram-mod", "ngram-cache"];
 
+/// Label of the candidate that adds the efficiency cores. wisp uses those for prompts only.
+const WITH_E_CORES: &str = "P+E";
+
 /// A speculative type must beat `none` by this factor to be suggested.
 const SPEC_MIN_GAIN: f64 = 1.05;
 
@@ -164,7 +167,7 @@ pub fn thread_candidates(compute: &[usize], efficiency: &[usize]) -> Vec<ThreadC
         cpus.sort_unstable();
         cpus.dedup();
         out.push(ThreadCandidate {
-            label: "P+E".to_string(),
+            label: WITH_E_CORES.to_string(),
             threads: cpus.len(),
             cpus,
         });
@@ -212,8 +215,8 @@ pub fn parse_server_timings(body: &Value) -> SpecResult {
     }
 }
 
-/// Pick suggested settings: fastest decode threads, fastest prefill threads, and the fastest
-/// speculative type if it beats `none` by at least 5%.
+/// Pick suggested settings: fastest decode threads (on the cores wisp decodes on), fastest prefill
+/// threads, and the fastest speculative type if it beats a measured `none` by at least 5%.
 #[must_use]
 pub fn pick_winners(
     threads: &[ThreadResult],
@@ -226,7 +229,7 @@ pub fn pick_winners(
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, t)| t)
     };
-    let decode = best_by(|r| r.decode_tps);
+    let decode = best_by(|r| r.decode_tps.filter(|_| r.candidate.label != WITH_E_CORES));
     let prefill = best_by(|r| r.prefill_tps).filter(|tb| Some(*tb) != decode);
 
     let baseline = spec
@@ -238,7 +241,7 @@ pub fn pick_winners(
         .filter(|r| r.spec != "none")
         .filter_map(|r| r.decode_tps.map(|v| (v, r.spec.clone())))
         .max_by(|a, b| a.0.total_cmp(&b.0))
-        .filter(|(v, _)| baseline.is_none_or(|b| *v >= b * SPEC_MIN_GAIN))
+        .filter(|(v, _)| baseline.is_some_and(|b| *v >= b * SPEC_MIN_GAIN))
         .map(|(_, s)| s);
     (decode, prefill, best_spec)
 }
@@ -333,13 +336,18 @@ pub async fn run_bench(
         }
     }
 
+    // Size the server as main's: main itself may run on another machine.
+    let main = endpoint.same_server(&config.backend);
+    let config = &WispConfig {
+        backend: endpoint.clone(),
+        ..config.clone()
+    };
     let host = probe_host_for_config(config);
     let bin = llama.bin.clone();
     let devices = tokio::task::spawn_blocking(move || refresh_devices(&bin))
         .await
         .map_err(|e| CoreError::Internal(format!("GPU device probe failed: {e}")))?;
     // Measure the model where wisp would run it.
-    let main = endpoint.same_server(&config.backend);
     let plan = DevicePlan {
         draft_device: None,
         ..plan_devices(&llama, &devices, main, &[])?
@@ -464,7 +472,7 @@ pub async fn run_bench(
         // `plugin/performance.lua` may turn speculation on, so say it when `none` won.
         best_spec.as_deref().or_else(|| {
             spec.iter()
-                .any(|r| r.decode_tps.is_some())
+                .any(|r| r.spec == "none" && r.decode_tps.is_some())
                 .then_some("none")
         }),
         draft.as_deref(),
@@ -726,6 +734,16 @@ not json"#;
 
         let (_, _, s) = pick_winners(&threads, &[sr("none", 20.0), sr("ngram-mod", 20.5)]);
         assert_eq!(s, None);
+        // Nothing to compare with: no suggestion.
+        let mut failed = sr("none", 0.0);
+        failed.decode_tps = None;
+        assert_eq!(
+            pick_winners(&threads, &[failed, sr("ngram-mod", 26.0)]).2,
+            None
+        );
+        // Two P-cores and eight E-cores: wisp would run all ten threads on the two.
+        let small = [tr("P", 2, 50.0, 8.0), tr("P+E", 10, 120.0, 14.0)];
+        assert_eq!(pick_winners(&small, &[]), (Some(2), Some(10), None));
 
         assert_eq!(
             render_snippet(Some(5), Some(14), Some("ngram-mod"), None, None),

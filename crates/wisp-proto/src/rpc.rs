@@ -182,6 +182,12 @@ pub struct DaemonStatus {
     pub protocol_version: u32,
     /// Daemon uptime in seconds.
     pub uptime_secs: u64,
+    /// Which program file the daemon runs; changes with every upgrade (empty = unknown).
+    #[serde(default)]
+    pub build: String,
+    /// Requests that use a model, or wait for one or for their user.
+    #[serde(default)]
+    pub active_runs: u32,
     /// Latest host probe snapshot.
     pub host: HostCapabilities,
     /// Active adaptive profile.
@@ -445,6 +451,8 @@ pub enum AgentEvent {
 pub enum RpcMethod {
     /// Check daemon health, latency, and RSS.
     Ping,
+    /// Which build the daemon is and whether it is busy. Answered at once, without probing.
+    Build,
     /// Run live host probe + backend model discovery + adaptive policy report.
     Doctor,
     /// Execute a streaming `ask` turn.
@@ -467,8 +475,12 @@ pub enum RpcMethod {
         /// Optional specific child ID to release (`None` = release all).
         child_id: Option<String>,
     },
-    /// Gracefully stop the daemon after replying.
+    /// Stop the daemon and its model servers, whatever runs. Every daemon accepts it, also one
+    /// of another protocol version. Answered once the servers are gone.
     Shutdown,
+    /// Like [`RpcMethod::Shutdown`], but only when nothing runs ([`RpcPayload::NotIdle`]
+    /// otherwise). Once agreed, no new run is accepted.
+    ShutdownIfIdle,
     /// Answer an [`AgentEvent::ApprovalRequested`] on the connection running the session.
     ApprovalReply {
         /// The `approval_id` being answered.
@@ -526,9 +538,14 @@ impl RpcRequest {
     /// Construct a versioned RPC request envelope.
     #[must_use]
     pub fn new(id: impl Into<String>, call: RpcMethod) -> Self {
+        /// Daemons of this version accept no other, and a daemon of any version must be stoppable.
+        const FIRST_VERSION: u32 = 1;
         Self {
             id: id.into(),
-            version: PROTOCOL_VERSION,
+            version: match call {
+                RpcMethod::Shutdown => FIRST_VERSION,
+                _ => PROTOCOL_VERSION,
+            },
             call,
         }
     }
@@ -573,8 +590,20 @@ pub enum RpcPayload {
     Sessions(Vec<SessionSummary>),
     /// Result of `ListChildren` or `ReleaseChild`.
     Children(Vec<ChildStatus>),
-    /// Result of `Shutdown`; the daemon stops after sending it.
+    /// Result of `Shutdown` or `ShutdownIfIdle`; the daemon stops after sending it.
     ShuttingDown,
+    /// Result of `ShutdownIfIdle` when something runs; the daemon goes on.
+    NotIdle {
+        /// Requests in progress.
+        active_runs: u32,
+    },
+    /// Result of `Build`.
+    Build {
+        /// See [`DaemonStatus::build`].
+        build: String,
+        /// See [`DaemonStatus::active_runs`].
+        active_runs: u32,
+    },
     /// Result of `Warm`.
     KvPrefix(KvPrefixStatus),
 }
@@ -625,7 +654,7 @@ mod tests {
     #[test]
     fn approval_reply_wire_format_is_stable() -> Result<(), serde_json::Error> {
         // Documented in docs/CLI_REFERENCE.md for third-party clients.
-        let line = r#"{"id":"r","version":1,"method":"approval_reply","params":{"approval_id":"a1","decision":"allow_always"}}"#;
+        let line = r#"{"id":"r","version":2,"method":"approval_reply","params":{"approval_id":"a1","decision":"allow_always"}}"#;
         let req: RpcRequest = serde_json::from_str(line)?;
         assert_eq!(
             req.call,
@@ -673,6 +702,18 @@ mod tests {
         let frame_json = serde_json::to_string(&frame)?;
         let decoded_frame: RpcResponse = serde_json::from_str(&frame_json)?;
         assert_eq!(decoded_frame, frame);
+        Ok(())
+    }
+
+    #[test]
+    fn a_daemon_of_any_version_can_be_stopped() -> Result<(), serde_json::Error> {
+        let stop = serde_json::to_string(&RpcRequest::new("s", RpcMethod::Shutdown))?;
+        assert_eq!(stop, r#"{"id":"s","version":1,"method":"shutdown"}"#);
+        let idle = serde_json::to_string(&RpcRequest::new("s", RpcMethod::ShutdownIfIdle))?;
+        assert_eq!(
+            idle,
+            r#"{"id":"s","version":2,"method":"shutdown_if_idle"}"#
+        );
         Ok(())
     }
 

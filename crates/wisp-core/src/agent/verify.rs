@@ -65,7 +65,6 @@ pub(super) struct VerifyContext<'a> {
     pub harness_cpus: &'a [usize],
     pub nice_level: Option<i8>,
     pub edited_files: &'a [String],
-    pub prior_has_lsp_diagnostics: bool,
     /// Consecutive failed verifications on main before this one (`fail_streak` for Lua).
     pub prior_fail_streak: u32,
     pub ide: &'a Arc<Mutex<Option<DynIdeBridge>>>,
@@ -241,7 +240,8 @@ pub(super) async fn verify_after_edits<F>(
 where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
-    let mut has_lsp_diagnostics = ctx.prior_has_lsp_diagnostics;
+    // Only what this check finds counts, never what an earlier one left behind.
+    let mut has_lsp_diagnostics = false;
     let mut verify_snap: Option<EditorSnapshot> = None;
     let mut verify_failures = Vec::new();
     {
@@ -251,17 +251,16 @@ where
             if caps.buffer_reload {
                 let _ = bridge.reload_buffers(ctx.edited_files).await;
             }
-            if ctx.config.verify.lsp_diagnostics
-                && caps.diagnostics
-                && let Ok(snap) = bridge.fetch_snapshot().await
-            {
-                // Only errors fail verification: warnings and hints are advisory and would
-                // otherwise drive needless repair loops and effort escalation.
-                has_lsp_diagnostics = snap
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.severity == EditorDiagnosticSeverity::Error);
-                verify_snap = Some(snap);
+            if ctx.config.verify.lsp_diagnostics && caps.diagnostics {
+                match bridge.fetch_snapshot().await {
+                    Ok(snap) => {
+                        has_lsp_diagnostics = has_errors(&snap);
+                        verify_snap = Some(snap);
+                    }
+                    Err(e) => drain.notice(format!(
+                        "verify: no diagnostics from the editor ({e}); this edit was not checked by LSP"
+                    )),
+                }
             }
         }
     }
@@ -297,7 +296,8 @@ where
 
     if let Some(worker) = ctx.lua_worker
         && worker.has_hook(HookEvent::OnVerify)
-        && let Ok(Some(vres)) = call_hook_draining(
+    {
+        let answer = call_hook_draining(
             worker,
             HookEvent::OnVerify,
             serde_json::json!({
@@ -308,11 +308,20 @@ where
             ctx.sdk,
             drain,
         )
-        .await
-        && vres.get("ok").and_then(Value::as_bool) == Some(false)
-        && let Some(msg) = vres.get("message").and_then(Value::as_str)
-    {
-        verify_failures.push(msg.to_string());
+        .await;
+        match answer {
+            Ok(Some(res)) if res.get("ok").and_then(Value::as_bool) == Some(false) => {
+                let message = res
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or("the on_verify hook reported a failure without a message");
+                verify_failures.push(message.to_string());
+            }
+            Ok(_) => {}
+            // A check that broke did not pass.
+            Err(e) => verify_failures.push(format!("the on_verify hook did not complete: {e}")),
+        }
     }
 
     let (mut consult, mut consult_question) = (None, None);
@@ -373,6 +382,14 @@ where
         consult,
         consult_question,
     }
+}
+
+/// Whether the editor reports errors. Warnings and hints are advisory: counting them would drive
+/// needless repair loops and effort escalation.
+pub(super) fn has_errors(snap: &EditorSnapshot) -> bool {
+    snap.diagnostics
+        .iter()
+        .any(|d| d.severity == EditorDiagnosticSeverity::Error)
 }
 
 pub(super) fn build_suffix(

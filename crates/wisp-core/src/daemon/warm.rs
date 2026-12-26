@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use wisp_proto::{KvPrefixState, KvPrefixStatus, ReasoningEffort, SamplingParams, WarmRequest};
 
-use super::handlers::{role_switch_pending, setup_roles};
+use super::handlers::{Settled, settle};
 use super::runtime::DaemonRuntime;
 use crate::agent::{PrefixInputs, assistant_tool_for, build_main_prefix, prefix_key};
 use crate::error::CoreError;
@@ -204,8 +204,11 @@ pub(crate) fn spawn_warm(
     tokio::spawn(async move {
         // Dropping the sender on any early return also resolves the receiver.
         let mut decided = Some(decided_tx);
-        if let Err(err) = ensure_warm_inner(&rt, &target, &mut decided).await {
-            tracing::warn!(error = %err, cwd = %target.cwd, "KV prefix warm-up failed");
+        tokio::select! {
+            done = ensure_warm_inner(&rt, &target, &mut decided) => if let Err(err) = done {
+                tracing::warn!(error = %err, cwd = %target.cwd, "KV prefix warm-up failed");
+            },
+            () = rt.life.stopping() => {}
         }
     });
     decided_rx
@@ -229,20 +232,21 @@ async fn ensure_warm_inner(
     target: &WarmRequest,
     decided: &mut Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), CoreError> {
-    rt.reload_if_config_changed().await?;
-    let mut cfg = rt.config.read().await.clone();
-    if !cfg.models.warmup {
+    let wanted = rt.config_for(Path::new(&target.cwd), None).await?.cfg;
+    if !wanted.models.warmup {
         return Ok(());
     }
     rt.warm.set_target(target.clone());
-    let lua_worker = rt
-        .resolve_lua_worker_for_cwd(Path::new(&target.cwd), &mut cfg)
-        .await?;
-    if role_switch_pending(rt, &cfg, &target.roles).await? {
+    let settled = settle(rt, &target.cwd, &target.roles, &mut None, false, None).await?;
+    let Some(Settled {
+        cfg,
+        lua_worker,
+        roles,
+    }) = settled
+    else {
         tracing::debug!("warm-up skipped: the next run switches models");
         return Ok(());
-    }
-    let roles = setup_roles(rt, &mut cfg, &target.roles, &mut None).await?;
+    };
     let host = probe_host_for_config(&cfg);
     let profile = compute_adaptive_profile(&host, &roles.models, &cfg, None);
     let model = profile
@@ -290,7 +294,7 @@ async fn ensure_warm_inner(
             ChatMessage::user("ready"),
         ]),
         num_ctx: profile.max_num_ctx,
-        num_thread: Some(profile.inference_threads),
+        num_thread: crate::routing::main_threads(&cfg, &profile),
         keep_alive: None,
         id_slot: Some(cfg.models.primary_slot),
         cache_prompt: true,

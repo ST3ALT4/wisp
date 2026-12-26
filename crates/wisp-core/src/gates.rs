@@ -23,6 +23,9 @@ enum Hardware {
     MainCores,
     SideCores,
     Gpu(String),
+    /// A server on another machine, by its URL: it uses nothing here, and main's requests to it
+    /// still take turns.
+    Remote(String),
 }
 
 #[derive(Debug)]
@@ -84,7 +87,7 @@ impl Shared {
 #[derive(Debug, Clone)]
 pub struct Gate {
     shared: Arc<Shared>,
-    /// `None` = a server wisp does not run, taken to use the main cores.
+    /// `None` = a server on this machine that wisp does not run, taken to use the main cores.
     endpoint: Option<Arc<BackendConfig>>,
     first: bool,
 }
@@ -201,6 +204,9 @@ impl Gate {
         let Some(ep) = self.endpoint.as_deref() else {
             return BTreeSet::from([Hardware::MainCores]);
         };
+        if ep.is_remote() {
+            return BTreeSet::from([Hardware::Remote(ep.effective_url())]);
+        }
         let cores = if ep.llama.side {
             Hardware::SideCores
         } else {
@@ -255,15 +261,12 @@ impl InferenceGates {
     }
 
     /// Hardware of main's server, for main's own requests (others on it use [`Gate::in_line`]).
-    /// A server wisp does not run still counts as the main cores: it may well be one the user
-    /// started on this machine.
+    /// A server on this machine that wisp does not run counts as the main cores.
     #[must_use]
     pub fn for_main(&self, config: &WispConfig) -> Gate {
         Gate {
             shared: Arc::clone(&self.0),
-            endpoint: config
-                .backend
-                .is_wisp_managed()
+            endpoint: (config.backend.is_wisp_managed() || config.backend.is_remote())
                 .then(|| Arc::new(config.backend.clone())),
             first: true,
         }
@@ -373,6 +376,12 @@ mod tests {
         remote.llama.model = None;
         assert!(gates.for_endpoint(&remote).is_none());
         cfg.backend = remote;
+        let main = gates.for_main(&cfg);
+        assert!(!main.shares_hardware(&cpu_gate));
+        // Main's own requests to it still take turns.
+        assert!(main.shares_hardware(&main.in_line()));
+        // One the user started on this machine uses its cores.
+        cfg.backend.url = Some("http://127.0.0.1:8080".to_string());
         assert!(gates.for_main(&cfg).shares_hardware(&cpu_gate));
         Ok(())
     }

@@ -35,6 +35,10 @@ pub enum CoreError {
     #[error("daemon unavailable: {0}")]
     DaemonUnavailable(String),
 
+    /// The models needed are in use by a run that will not end by itself.
+    #[error("{0}")]
+    Busy(String),
+
     /// An error the daemon already described in full.
     #[error("{0}")]
     Remote(String),
@@ -64,6 +68,7 @@ impl CoreError {
             Self::Json(_) => "json_error",
             Self::Io(_) => "io_error",
             Self::DaemonUnavailable(_) => "daemon_unavailable",
+            Self::Busy(_) => "busy",
             Self::Remote(_) => "remote_error",
             Self::Internal(_) => "internal_error",
             Self::Lua(_) => "lua_error",

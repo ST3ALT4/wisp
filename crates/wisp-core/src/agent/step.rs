@@ -40,7 +40,19 @@ where
 
     // Occupied swap alone is not pressure; act once per episode, not on every step.
     if let Some(level) = sess.mem_latch.admit(level) {
-        let mut plan = PressurePlan::for_level(level, profile.max_num_ctx);
+        // A model on another machine uses none of this one's memory: giving up its context or
+        // cache frees nothing here, whatever a hook answers.
+        let spare_remote_main = |plan: PressurePlan| {
+            if config.backend.is_remote() {
+                PressurePlan {
+                    unload_idle: plan.unload_idle,
+                    ..PressurePlan::default()
+                }
+            } else {
+                plan
+            }
+        };
+        let mut plan = spare_remote_main(PressurePlan::for_level(level, profile.max_num_ctx));
         if let Some(worker) = lua_worker
             && worker.has_hook(HookEvent::OnMemoryPressure)
         {
@@ -68,6 +80,7 @@ where
             {
                 drain.notice(format!("on_memory_pressure: {e}; ignored"));
             }
+            plan = spare_remote_main(plan);
         }
         let mut actions: Vec<String> = Vec::new();
         if let Some(cap) = plan.max_ctx {
@@ -95,8 +108,13 @@ where
         }
         if plan.erase_slot {
             let main = sess.roles.main();
-            let _ = main.provider.erase_slot(main.id_slot).await;
-            actions.push("erase_slot".to_string());
+            match main.provider.erase_slot(main.id_slot).await {
+                Ok(()) => actions.push("erase_slot".to_string()),
+                // llama-server refuses slot actions without `--slot-save-path`.
+                Err(err) => {
+                    tracing::warn!(error = %err, "memory pressure: could not erase main's slot")
+                }
+            }
         }
         if !actions.is_empty() {
             let trigger = match (level, psi) {
@@ -261,6 +279,13 @@ where
     if dropped == 0 {
         return Ok(());
     }
+    // The full diagnostics may be gone from history, so the next failure must repeat them.
+    sess.last_diagnostics = None;
+    sess.compacted = true;
+    sess.run_start = index_after_compaction(sess.run_start, dropped);
+    if let Some(assistant) = sess.assistant.as_mut() {
+        assistant.transcript_compacted(dropped);
+    }
     let ev = AgentEvent::ContextCompacted {
         session_id: session_id.to_string(),
         before_tokens: before,
@@ -272,6 +297,16 @@ where
     emit(ev.clone())?;
     sess.log_events.push(ev);
     Ok(())
+}
+
+/// Where the message at `index` is once the `dropped` messages after the system prompt became one
+/// summary (at 1): on the summary when it was among them.
+pub(super) fn index_after_compaction(index: usize, dropped: usize) -> usize {
+    if index > dropped {
+        index - dropped + 1
+    } else {
+        index.min(1)
+    }
 }
 
 /// Most recent assistant prose sent to the compaction summarizer.
@@ -476,12 +511,18 @@ where
     }
 
     // Lend the history to the request instead of copying it every step; it comes back below.
+    let num_ctx = sess.sdk_bridge.context_for(
+        &assignment.role,
+        &assignment.model,
+        sess.budgeter.max_num_ctx(),
+        sess.budgeter.estimate_tokens(&sess.messages),
+    );
     let history = Arc::new(std::mem::take(&mut sess.messages));
     let chat_req = ChatRequest {
         model: assignment.model.clone(),
         messages: Arc::clone(&history),
-        num_ctx: sess.budgeter.max_num_ctx(),
-        num_thread: Some(assignment.num_thread),
+        num_ctx,
+        num_thread: assignment.num_thread,
         keep_alive: None,
         id_slot: assignment.id_slot,
         cache_prompt: true,

@@ -26,7 +26,7 @@ use crate::inference::{
 };
 use crate::routing::{MAIN_ROLE, ResolvedRole, RoleRegistry};
 use crate::sysprobe::collect_lua_sys_info;
-use crate::tools::{ToolExecutor, run_bounded_shell, tool_schemas_filtered};
+use crate::tools::{ToolExecutionOutcome, ToolExecutor, run_bounded_shell, tool_schemas_filtered};
 
 /// Host SDK bridge servicing `wisp.infer`, `wisp.tool`, `wisp.ide`, `wisp.child`, and system primitives from Lua.
 pub struct CoreSdkBridge {
@@ -54,13 +54,16 @@ pub struct CoreSdkBridge {
     pub event_tx: mpsc::Sender<AgentEvent>,
     /// Optional OS nice level passed to background commands.
     pub nice_level: Option<i8>,
+    /// Plan mode: nothing may write files, and only `tools.allow_commands` may run. Must match
+    /// `executor`.
+    pub read_only: bool,
 }
 
 /// A role's provider for one SDK call, plus the child lease to finish afterwards.
 struct RoleLease {
     provider: Arc<dyn InferenceProvider>,
     model: String,
-    threads: usize,
+    threads: Option<usize>,
     gate: Option<Gate>,
     child: Option<(String, ChildLifelinePolicy, bool)>,
 }
@@ -95,7 +98,12 @@ impl HostSdkHandler for CoreSdkBridge {
                     .and_then(Value::as_i64)
                     .and_then(|n| i32::try_from(n).ok())
                     .unwrap_or(self.roles.main().id_slot);
-                let _ = self.roles.main().provider.erase_slot(slot).await;
+                self.roles
+                    .main()
+                    .provider
+                    .erase_slot(slot)
+                    .await
+                    .map_err(|e| LuaRuntimeError::Runtime(format!("wisp.llama.erase_slot: {e}")))?;
                 Ok(serde_json::json!({ "erased": slot }))
             }
             "emit" => {
@@ -237,6 +245,24 @@ impl CoreSdkBridge {
         let _ = self.event_tx.send(ev).await;
     }
 
+    /// Context size to ask for when `role` runs `model`: the configured `ctx` of a role on a
+    /// server of its own, else main's. When `needed` tokens do not fit with room for a reply it
+    /// is not below main's, which the history is kept within; following the history instead
+    /// would make Ollama reload the model on every step.
+    pub(crate) fn context_for(&self, role: &str, model: &str, main_ctx: u32, needed: u32) -> u32 {
+        let own = self
+            .roles
+            .get(role)
+            .filter(|r| !r.on_main_server && r.model == model)
+            .and_then(|_| self.config.roles.custom.get(role)?.backend.as_ref())
+            .and_then(|backend| backend.llama.ctx_size);
+        match own {
+            Some(own) if needed <= own / 8 * 7 => own,
+            Some(own) => own.max(main_ctx),
+            None => main_ctx,
+        }
+    }
+
     async fn sdk_infer(&self, params: Value) -> Result<Value, LuaRuntimeError> {
         check_infer_options(&params)?;
         let role_name = params
@@ -307,11 +333,17 @@ impl CoreSdkBridge {
             .get("model")
             .and_then(Value::as_str)
             .map_or_else(|| lease.model.clone(), ToString::to_string);
+        let num_ctx = self.context_for(
+            role_name,
+            &model,
+            self.profile.max_num_ctx,
+            estimate_tokens_at(&messages, DEFAULT_CHARS_PER_TOKEN),
+        );
         let req = ChatRequest {
             model,
             messages: Arc::from(messages),
-            num_ctx: self.profile.max_num_ctx,
-            num_thread: Some(lease.threads),
+            num_ctx,
+            num_thread: lease.threads,
             keep_alive: None,
             id_slot,
             cache_prompt,
@@ -406,18 +438,7 @@ impl CoreSdkBridge {
         };
         let mut ide_guard = self.ide.lock().await;
         let outcome = self.executor.execute(&call, ide_guard.as_deref_mut()).await;
-        if let Some((file, hunks, applied)) = outcome.edit_info {
-            let _ = self
-                .event_tx
-                .send(AgentEvent::EditProposed {
-                    session_id: self.session_id.clone(),
-                    file,
-                    hunks,
-                    applied,
-                    summary: outcome.summary.clone(),
-                })
-                .await;
-        }
+        self.report_edit(&outcome).await;
         let _ = self
             .event_tx
             .send(AgentEvent::ToolResult {
@@ -434,6 +455,23 @@ impl CoreSdkBridge {
             "truncated": outcome.truncated,
             "summary": outcome.summary,
         }))
+    }
+
+    /// Send what an edit did to the client. The agent loop also verifies what it finds here.
+    async fn report_edit(&self, outcome: &ToolExecutionOutcome) {
+        if let Some((file, hunks, applied)) = outcome.edit_info.clone() {
+            // The receiver is gone only when the run is over.
+            let _ = self
+                .event_tx
+                .send(AgentEvent::EditProposed {
+                    session_id: self.session_id.clone(),
+                    file,
+                    hunks,
+                    applied,
+                    summary: outcome.summary.clone(),
+                })
+                .await;
+        }
     }
 
     async fn sdk_ide_snapshot(&self) -> Result<Value, LuaRuntimeError> {
@@ -492,11 +530,27 @@ impl CoreSdkBridge {
             .map_err(|e| LuaRuntimeError::Runtime(format!("invalid hunks: {e}")))?
             .unwrap_or_default();
 
-        let decision = bridge
-            .propose_diff(&file, &hunks, auto_approve)
-            .await
-            .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
-        Ok(serde_json::json!({ "applied": decision.applied, "edited": decision.edited }))
+        let outcome = self
+            .executor
+            .propose_hunks(&file, &hunks, auto_approve, Some(bridge))
+            .await;
+        drop(guard);
+        self.report_edit(&outcome).await;
+        match outcome.edit_info {
+            Some((_, _, true)) => Ok(serde_json::json!({
+                "applied": true,
+                "edited": outcome.output.contains("with the user's own changes"),
+            })),
+            Some(_) => Ok(serde_json::json!({
+                "applied": false,
+                "edited": false,
+                "reason": outcome.output,
+            })),
+            None => Err(LuaRuntimeError::Runtime(format!(
+                "wisp.ide.propose_diff: {}",
+                outcome.output
+            ))),
+        }
     }
 
     async fn sdk_ide_approve(&self, params: Value) -> Result<Value, LuaRuntimeError> {
@@ -598,15 +652,19 @@ impl CoreSdkBridge {
     }
 
     async fn sdk_verify_run(&self, params: Value) -> Result<Value, LuaRuntimeError> {
-        let cmd = params
-            .get("command")
-            .and_then(Value::as_str)
+        let given = params.get("command").and_then(Value::as_str);
+        let cmd = given
             .or(self.config.verify.command.as_deref())
             .ok_or_else(|| LuaRuntimeError::Runtime("no verify command configured".to_string()))?;
         let timeout_secs = params
             .get("timeout_secs")
             .and_then(Value::as_u64)
             .unwrap_or(self.config.verify.timeout_secs);
+        // The user configured `verify.command`, so it needs no approval. A script's own command
+        // does, and plan mode runs neither unless it is in `tools.allow_commands`.
+        if given.is_some() || self.read_only {
+            return self.run_checked_command(cmd, timeout_secs).await;
+        }
         let (code, output) = run_bounded_shell(
             Path::new(&self.cwd),
             cmd,
@@ -619,6 +677,40 @@ impl CoreSdkBridge {
         .await
         .map_err(|e| LuaRuntimeError::Runtime(e.to_string()))?;
         Ok(serde_json::json!({ "ok": code == 0, "exit_code": code, "output": output }))
+    }
+
+    /// Run `command` like the `run_command` tool: deny and allow lists, plan mode and approval.
+    /// A command that was not run is an error, so it cannot be taken for a failed check.
+    async fn run_checked_command(
+        &self,
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<Value, LuaRuntimeError> {
+        let call = ToolCall {
+            id: "lua_verify_run".to_string(),
+            name: "run_command".to_string(),
+            arguments: serde_json::json!({ "command": command, "timeout_secs": timeout_secs })
+                .to_string(),
+        };
+        let mut ide = self.ide.lock().await;
+        let outcome = self.executor.execute(&call, ide.as_deref_mut()).await;
+        // Only a command that ran has an exit code at the end of its summary.
+        let code = outcome
+            .summary
+            .strip_prefix("sh '")
+            .and_then(|s| s.rsplit_once(" -> exit "))
+            .and_then(|(_, code)| code.parse::<i32>().ok());
+        match code {
+            Some(code) => Ok(serde_json::json!({
+                "ok": code == 0,
+                "exit_code": code,
+                "output": outcome.output,
+            })),
+            None => Err(LuaRuntimeError::Runtime(format!(
+                "wisp.verify.run: {}",
+                outcome.output
+            ))),
+        }
     }
 
     fn sdk_config_get(&self) -> Value {
@@ -762,11 +854,9 @@ fn parse_lua_messages(val: Option<&Value>) -> Result<Vec<ChatMessage>, LuaRuntim
             .map(ToString::to_string);
         out.push(ChatMessage {
             role,
-            content,
             reasoning_content,
             tool_call_id,
-            tool_calls: Vec::new(),
-            origin: wisp_proto::MessageOrigin::default(),
+            ..ChatMessage::user(content)
         });
     }
     Ok(out)

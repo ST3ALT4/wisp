@@ -2,16 +2,21 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, RwLock, Semaphore};
-use wisp_lua::runtime::LuaWorker;
+use futures_util::FutureExt;
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
+use wisp_lua::runtime::{LuaWorker, has_scripts};
 use wisp_proto::{
     BackendKind, DaemonStatus, DoctorReport, ModelPlacement, ModelProfile, PROTOCOL_VERSION,
 };
 
+use super::life::Life;
+use super::runs::{ActiveRuns, Notes};
 use crate::build_provider;
 use crate::child_manager::{ASSISTANT_CHILD_ID, ChildLifecycleManager};
 use crate::config::WispConfig;
@@ -19,7 +24,7 @@ use crate::error::CoreError;
 use crate::gates::InferenceGates;
 use crate::inference::InferenceProvider;
 use crate::inference::llamacpp::{
-    ManagedServer, backend_healthy, describe_placement, mlock_limit_warning, server_log_path_for,
+    ManagedServer, describe_placement, mlock_limit_warning, server_log_path_for,
     start_managed_server,
 };
 use crate::lua_bridge::{LuaServerTuner, apply_lua_state, build_lua_runtime_config};
@@ -38,11 +43,50 @@ pub(super) struct ModelCache {
     models: Vec<ModelProfile>,
 }
 
-type WorkspaceWorkerCache = HashMap<PathBuf, (Option<SystemTime>, Arc<LuaWorker>)>;
+/// Reloaded settings, ready to take effect.
+#[derive(Clone)]
+struct NextConfig {
+    config: WispConfig,
+    /// Main's provider, when its endpoint changed.
+    provider: Option<Arc<dyn InferenceProvider>>,
+    roles_changed: bool,
+}
+
+#[derive(Default)]
+struct Reload {
+    /// The scripts on disk may say something that is not in force: load them again.
+    stale: bool,
+    /// Loaded, but it restarts model servers that runs still use.
+    postponed: Option<NextConfig>,
+}
+
+/// The settings of one request.
+pub(super) struct Snapshot {
+    pub(super) cfg: WispConfig,
+    /// Tells whether other settings took their place since.
+    pub(super) epoch: u64,
+    pub(super) lua_worker: Arc<LuaWorker>,
+}
+
+/// Answer to a request for certain models.
+pub(super) enum Models {
+    /// Loaded, and nobody replaces them while the guard is held.
+    Ready(OwnedRwLockReadGuard<()>, Vec<RoleSwitch>),
+    /// The settings changed meanwhile: start over with the new ones.
+    Outdated,
+    /// Needs another model, which the caller did not want loaded.
+    NeedsSwitch,
+}
+
+type WorkspaceWorkerCache = HashMap<PathBuf, Arc<LuaWorker>>;
 
 /// Shared daemon state handling RPC connections, warm-up, watchdog, and cached workers.
 pub struct DaemonRuntime {
     pub(super) config: RwLock<WispConfig>,
+    /// Counts the changes of `config`; changed while that is locked.
+    config_epoch: AtomicU64,
+    /// Held while settings are loaded or looked up, so a request never gets half of a change.
+    reload: Mutex<Reload>,
     provider: RwLock<Arc<dyn InferenceProvider>>,
     pub(super) child_manager: Arc<ChildLifecycleManager>,
     pub(super) lua_worker: Arc<LuaWorker>,
@@ -65,15 +109,21 @@ pub struct DaemonRuntime {
     role_models: Mutex<HashMap<String, String>>,
     /// Runs hold it shared; swapping a role's server takes it exclusively, so a swap waits for
     /// in-flight runs instead of stopping a server under them.
-    swap_lock: RwLock<()>,
+    pub(super) swap_lock: Arc<RwLock<()>>,
+    /// Sessions that hold `swap_lock`.
+    pub(super) runs: ActiveRuns,
     /// Milliseconds since `started_at` of the last run or ask (and of the last check that found one in flight).
-    last_activity_ms: std::sync::atomic::AtomicU64,
+    last_activity_ms: AtomicU64,
     /// Managed servers were stopped for being idle; the next request starts them again.
-    idle_unloaded: std::sync::atomic::AtomicBool,
+    idle_unloaded: AtomicBool,
     /// What main's KV slot holds (warm-up and eviction tracking).
     pub(super) warm: super::warm::WarmTracker,
-    /// Signalled by the `Shutdown` RPC to stop `serve_until_shutdown`.
-    pub(super) shutdown_signal: tokio::sync::Notify,
+    /// Requests in progress, and the end of the daemon.
+    pub(super) life: Life,
+    /// [`super::build_id`] when it started: the file may be another one by now.
+    pub(super) build: String,
+    /// Device and inode of the socket this daemon listens on.
+    socket_id: OnceLock<(u64, u64)>,
 }
 
 impl DaemonRuntime {
@@ -85,11 +135,18 @@ impl DaemonRuntime {
         store: EventStore,
         socket_path: PathBuf,
     ) -> Self {
-        let lua_cfg = build_lua_runtime_config(&config, None);
+        // The worker takes `lua.*` from its scripts at every load, so only the environment counts
+        // here: what is removed from init.lua must not stay in force.
+        let mut lua_base = config.clone();
+        lua_base.sandbox = WispConfig::from_env().sandbox;
+        lua_base.sandbox.init_path = config.sandbox.init_path.clone();
+        let lua_cfg = build_lua_runtime_config(&lua_base, None);
         let lua_worker = Arc::new(LuaWorker::new(lua_cfg));
         let server_tuner = Arc::new(LuaServerTuner::new(&config));
         Self {
             config: RwLock::new(config),
+            config_epoch: AtomicU64::new(0),
+            reload: Mutex::new(Reload::default()),
             provider: RwLock::new(provider),
             child_manager: Arc::new(
                 ChildLifecycleManager::new().with_tuner(Arc::clone(&server_tuner) as _),
@@ -108,10 +165,13 @@ impl DaemonRuntime {
             managed_assistant: Mutex::new(None),
             managed_roles: Mutex::new(HashMap::new()),
             role_models: Mutex::new(HashMap::new()),
-            swap_lock: RwLock::new(()),
-            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
-            idle_unloaded: std::sync::atomic::AtomicBool::new(false),
-            shutdown_signal: tokio::sync::Notify::new(),
+            swap_lock: Arc::new(RwLock::new(())),
+            runs: ActiveRuns::default(),
+            last_activity_ms: AtomicU64::new(0),
+            idle_unloaded: AtomicBool::new(false),
+            life: Life::default(),
+            build: super::build_id(),
+            socket_id: OnceLock::new(),
             warm: super::warm::WarmTracker::default(),
         }
     }
@@ -121,46 +181,85 @@ impl DaemonRuntime {
         Arc::clone(&*self.provider.read().await)
     }
 
-    /// Rebuild the main provider when its endpoint changes.
-    pub async fn rebuild_providers_if_changed(
-        &self,
-        prev: &WispConfig,
-        next: &WispConfig,
-    ) -> Result<(), CoreError> {
-        if prev.backend != next.backend {
-            let fresh = build_provider(next)?;
-            *self.provider.write().await = fresh;
-            self.warm.lost("main backend changed");
-        }
-        Ok(())
-    }
-
     /// On-demand role servers shared by every run.
     #[must_use]
     pub fn child_manager(&self) -> &Arc<ChildLifecycleManager> {
         &self.child_manager
     }
 
-    /// Reload everything when `init.lua` (or a module next to it) changed on disk, so a run never
-    /// mixes new settings with connections built from the old ones.
+    fn epoch(&self) -> u64 {
+        self.config_epoch.load(Ordering::Acquire)
+    }
+
+    /// The settings a request in `cwd` runs with. What changed on disk is loaded first, and what
+    /// an earlier reload postponed takes effect now if nothing uses the models. `notes` tells
+    /// the client when that still has to wait.
     ///
     /// # Errors
-    /// Returns [`CoreError`] when the changed config is broken.
-    pub(super) async fn reload_if_config_changed(&self) -> Result<(), CoreError> {
-        let changed = self
-            .lua_worker
-            .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
-            .await?
-            .1;
-        if changed {
-            tracing::info!("init.lua changed; reloading");
-            self.reload_lua().await?;
+    /// Returns [`CoreError`] when the config is broken, until it is fixed.
+    pub(super) async fn config_for(
+        self: &Arc<Self>,
+        cwd: &Path,
+        notes: Option<&Notes>,
+    ) -> Result<Snapshot, CoreError> {
+        let mut reload = self.reload.lock().await;
+        self.reload_if_changed(&mut reload).await?;
+        self.apply_postponed(&mut reload).await;
+        let postponed = reload.postponed.is_some();
+        if let (true, Some(notes)) = (postponed, notes) {
+            notes.say(self.postponed_text());
         }
+        let (mut cfg, epoch) = {
+            let config = self.config.read().await;
+            (config.clone(), self.epoch())
+        };
+        let lua_worker = self
+            .resolve_lua_worker_for_cwd(cwd, &mut cfg, postponed)
+            .await?;
+        Ok(Snapshot {
+            cfg,
+            epoch,
+            lua_worker,
+        })
+    }
+
+    /// Reload everything when `init.lua` (or a module next to it) changed on disk, so a run never
+    /// mixes new settings with connections built from the old ones.
+    async fn reload_if_changed(self: &Arc<Self>, reload: &mut Reload) -> Result<(), CoreError> {
+        if !reload.stale {
+            // Until it is known to be in force: a request may be given up at any point.
+            reload.stale = true;
+            let changed = self
+                .lua_worker
+                .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+                .await?
+                .1;
+            if !changed {
+                reload.stale = false;
+                return Ok(());
+            }
+        }
+        tracing::info!("init.lua changed; reloading");
+        self.reload_now(reload).await?;
         Ok(())
     }
 
-    /// Load or hot-reload Lua scripts and environment configuration, clearing caches and updating providers.
-    pub async fn reload_lua(&self) -> Result<(usize, usize, Vec<String>), CoreError> {
+    /// Load or hot-reload Lua scripts and environment configuration, clearing caches and updating
+    /// providers. Changed models are loaded in the background, once no run uses the old ones
+    /// ([`Self::postponed_note`]). Nothing changes when the new config is broken.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] when the config is broken.
+    pub async fn reload_lua(self: &Arc<Self>) -> Result<(usize, usize, Vec<String>), CoreError> {
+        let mut reload = self.reload.lock().await;
+        self.reload_now(&mut reload).await
+    }
+
+    async fn reload_now(
+        self: &Arc<Self>,
+        reload: &mut Reload,
+    ) -> Result<(usize, usize, Vec<String>), CoreError> {
+        reload.stale = true;
         let prev = self.config.read().await.clone();
         let mut next = WispConfig::from_env();
         let defaults = WispConfig::default();
@@ -174,9 +273,6 @@ impl DaemonRuntime {
             next.db_path = prev.db_path.clone();
         }
 
-        *self.model_cache.lock().await = ModelCache::default();
-        self.workspace_workers.lock().await.clear();
-
         let state = self
             .lua_worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
@@ -186,8 +282,10 @@ impl DaemonRuntime {
         let tools = state.tools.len();
         let harnesses = state.harnesses.into_iter().map(|h| h.name).collect();
 
-        self.rebuild_providers_if_changed(&prev, &next).await?;
-        let backend_launch_changed = prev.backend.llama != next.backend.llama
+        let provider = (prev.backend != next.backend)
+            .then(|| build_provider(&next))
+            .transpose()?;
+        let launch_changed = prev.backend.llama != next.backend.llama
             || prev.backend.exec != next.backend.exec
             || prev
                 .assistant
@@ -198,58 +296,296 @@ impl DaemonRuntime {
                     .as_ref()
                     .map(|a| (&a.backend.llama, &a.backend.exec))
             || prev.model_endpoints != next.model_endpoints;
-        let roles_changed = prev.roles != next.roles;
-        *self.config.write().await = next;
-        if roles_changed {
-            let _ = self
-                .child_manager
-                .release_child(None, "config_reloaded")
-                .await;
-        }
-        if backend_launch_changed {
-            // Wait for in-flight runs instead of stopping a server under them.
-            let _exclusive = self.swap_lock.write().await;
-            self.stop_managed_primary().await;
-            self.warm.lost("config reload restarted the servers");
-            self.ensure_primary_backend_started().await;
+        let next = NextConfig {
+            roles_changed: prev.roles != next.roles,
+            config: next,
+            provider,
+        };
+        if !launch_changed {
+            self.publish(reload, next, None).await;
+        } else if let Ok(exclusive) = Arc::clone(&self.swap_lock).try_write_owned() {
+            self.publish(reload, next, Some(exclusive)).await;
+        } else {
+            // Neither stop a server under a run, nor hold up the runs after it.
+            tracing::info!("{}", self.postponed_text());
+            if prev.sandbox != next.config.sandbox {
+                // What Lua may do changes at once, also in projects.
+                self.workspace_workers.lock().await.clear();
+            }
+            reload.postponed = Some(next);
+            reload.stale = false;
         }
         Ok((hooks, tools, harnesses))
+    }
+
+    /// Put `next` in force. With the models to itself (`exclusive`), it also restarts them.
+    async fn publish(
+        self: &Arc<Self>,
+        reload: &mut Reload,
+        next: NextConfig,
+        exclusive: Option<OwnedRwLockWriteGuard<()>>,
+    ) {
+        // All locks first: a request that is given up here must not leave half a change.
+        let mut config = self.config.write().await;
+        let mut provider = self.provider.write().await;
+        let mut models = self.model_cache.lock().await;
+        let mut workers = self.workspace_workers.lock().await;
+        *config = next.config;
+        self.config_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(fresh) = next.provider {
+            *provider = fresh;
+            self.warm.lost("main backend changed");
+        }
+        *models = ModelCache::default();
+        workers.clear();
+        reload.postponed = None;
+        reload.stale = false;
+        if let Some(exclusive) = exclusive {
+            self.spawn_loading(exclusive, true);
+        } else if next.roles_changed {
+            let rt = Arc::clone(self);
+            tokio::spawn(async move {
+                rt.child_manager
+                    .release_child(None, "config_reloaded")
+                    .await;
+            });
+        }
+    }
+
+    /// Settings loaded before the daemon serves. Without a `provider` the first request reports
+    /// what is wrong with it.
+    pub(super) async fn start_with(
+        &self,
+        config: WispConfig,
+        provider: Option<Arc<dyn InferenceProvider>>,
+    ) {
+        match provider {
+            Some(fresh) => *self.provider.write().await = fresh,
+            None => self.reload.lock().await.stale = true,
+        }
+        *self.config.write().await = config;
+    }
+
+    async fn apply_postponed(self: &Arc<Self>, reload: &mut Reload) {
+        // Taken out only once it is in force, in case the request is given up.
+        let Some(next) = reload.postponed.clone() else {
+            return;
+        };
+        if let Ok(exclusive) = Arc::clone(&self.swap_lock).try_write_owned() {
+            tracing::info!("the models are free: applying the changed init.lua");
+            self.publish(reload, next, Some(exclusive)).await;
+        }
+    }
+
+    /// Restart the models an earlier reload changed, once no run uses them (watchdog).
+    pub(super) async fn apply_postponed_reload(self: &Arc<Self>) {
+        // A request that has it applies the change itself.
+        if let Ok(mut reload) = self.reload.try_lock() {
+            self.apply_postponed(&mut reload).await;
+        }
+    }
+
+    /// For the client of a reload that has to wait for running sessions.
+    pub(super) async fn postponed_note(&self) -> Option<String> {
+        let waits = self.reload.lock().await.postponed.is_some();
+        waits.then(|| self.postponed_text())
+    }
+
+    fn postponed_text(&self) -> String {
+        format!(
+            "init.lua changed the models; that takes effect when {} is done. Until then the \
+             loaded ones are used",
+            self.users_of_models()
+        )
+    }
+
+    /// Who holds `swap_lock`, in words.
+    fn users_of_models(&self) -> String {
+        self.runs
+            .names()
+            .unwrap_or_else(|| "the loading of the models".to_string())
+    }
+
+    /// Take the models over, to load some at the start of the daemon. `None` when a request has
+    /// them already.
+    pub(super) fn take_models(&self) -> Option<OwnedRwLockWriteGuard<()>> {
+        Arc::clone(&self.swap_lock).try_write_owned().ok()
+    }
+
+    /// Load the preloaded models in the background; requests that need a model wait for that.
+    /// With `restart`, the servers that run are stopped first. Given up when the daemon stops.
+    pub(super) fn spawn_loading(
+        self: &Arc<Self>,
+        exclusive: OwnedRwLockWriteGuard<()>,
+        restart: bool,
+    ) {
+        let rt = Arc::clone(self);
+        tokio::spawn(async move {
+            let load = async {
+                if restart {
+                    rt.child_manager
+                        .release_child(None, "config_reloaded")
+                        .await;
+                    rt.stop_managed_primary().await;
+                    rt.warm.lost("config reload restarted the servers");
+                } else {
+                    super::server::stop_leftovers().await;
+                }
+                rt.idle_unloaded.store(false, Ordering::Release);
+                rt.ensure_primary_backend_started().await;
+                rt.touch();
+            };
+            tokio::select! {
+                () = load => {}
+                () = rt.life.stopping() => return,
+            }
+            drop(exclusive);
+            if !restart && rt.config.read().await.models.warmup {
+                // Best guess until a client opens a session and warms its own cwd.
+                let cwd = std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                // Nobody waits for the outcome here.
+                drop(super::warm::spawn_warm(
+                    &rt,
+                    wisp_proto::WarmRequest {
+                        cwd,
+                        start: true,
+                        ..Default::default()
+                    },
+                ));
+            }
+        });
+    }
+
+    /// Note which socket file this daemon serves.
+    pub(super) fn claim_socket(&self) {
+        if let Ok(file) = fs::metadata(&self.socket_path) {
+            // Set once: a daemon serves one socket.
+            let _ = self.socket_id.set((file.dev(), file.ino()));
+        }
+    }
+
+    /// Remove the socket file, unless another daemon has put its own there.
+    pub(super) fn release_socket(&self) {
+        let now = fs::metadata(&self.socket_path)
+            .ok()
+            .map(|f| (f.dev(), f.ino()));
+        if now.is_some()
+            && now.as_ref() == self.socket_id.get()
+            && let Err(e) = fs::remove_file(&self.socket_path)
+        {
+            tracing::warn!("cannot remove {}: {e}", self.socket_path.display());
+        }
     }
 
     /// Make sure each switchable role (`main`, `assistant`) runs on the wanted `models` key.
     ///
     /// When a role's model differs, its previous server is stopped first (unless another role
-    /// still uses that model) and the new one started, so one model per role is loaded. The
-    /// returned guard is held for the whole run: a later swap waits until the run finishes.
+    /// still uses that model) and the new one started, so one model per role is loaded. That
+    /// waits for the runs in progress; `notes` tells the client about it. The guard returned is
+    /// held for the whole run: a later swap waits until the run finishes.
+    ///
+    /// `cfg` are the settings of `epoch`. Without `may_switch` no other model is loaded.
     ///
     /// # Errors
-    /// Returns an error when the new model is unknown or its server cannot start.
+    /// Returns an error when the new model is unknown or its server cannot start, and
+    /// [`CoreError::Busy`] when a run that waits for its user keeps the old model.
     pub(super) async fn ensure_role_models(
         &self,
         cfg: &WispConfig,
+        epoch: u64,
         want: &[(&str, String)],
-    ) -> Result<(tokio::sync::RwLockReadGuard<'_, ()>, Vec<RoleSwitch>), CoreError> {
-        self.touch();
-        self.resume_after_idle(cfg).await?;
-        if self.pending_switches(cfg, want).await.is_empty() {
-            let read = self.swap_lock.read().await;
-            self.start_main_on_demand(cfg).await?;
-            return Ok((read, Vec::new()));
-        }
-        let write = self.swap_lock.write().await;
-        // Recheck: another client may have swapped while this one waited.
-        let mut done = Vec::new();
-        for switch in self.pending_switches(cfg, want).await {
-            self.swap_role_server(cfg, want, &switch).await?;
-            let mut current = self.role_models.lock().await;
-            if cfg.role_model_key(&switch.role) == Some(switch.to.as_str()) {
-                current.remove(&switch.role);
-            } else {
-                current.insert(switch.role.clone(), switch.to.clone());
+        may_switch: bool,
+        notes: Option<&Notes>,
+    ) -> Result<Models, CoreError> {
+        loop {
+            self.touch();
+            self.resume_after_idle(cfg, epoch).await?;
+            if self.pending_switches(cfg, want).await.is_empty() {
+                let shared = self.share_models(notes).await;
+                if self.epoch() != epoch {
+                    return Ok(Models::Outdated);
+                }
+                // Another request may have switched, or idle models were stopped, while this one
+                // waited.
+                if self.idle_unloaded.load(Ordering::Acquire)
+                    || !self.pending_switches(cfg, want).await.is_empty()
+                {
+                    continue;
+                }
+                self.start_main_on_demand(cfg).await?;
+                return Ok(Models::Ready(shared, Vec::new()));
             }
-            done.push(switch);
+            if !may_switch {
+                return Ok(Models::NeedsSwitch);
+            }
+            let exclusive = self.take_models_for_switch(notes).await?;
+            if self.epoch() != epoch {
+                return Ok(Models::Outdated);
+            }
+            let mut done = Vec::new();
+            for switch in self.pending_switches(cfg, want).await {
+                self.swap_role_server(cfg, want, &switch).await?;
+                let mut current = self.role_models.lock().await;
+                if cfg.role_model_key(&switch.role) == Some(switch.to.as_str()) {
+                    current.remove(&switch.role);
+                } else {
+                    current.insert(switch.role.clone(), switch.to.clone());
+                }
+                done.push(switch);
+            }
+            return Ok(Models::Ready(exclusive.downgrade(), done));
         }
-        Ok((write.downgrade(), done))
+    }
+
+    /// Use the loaded models together with other runs.
+    async fn share_models(&self, notes: Option<&Notes>) -> OwnedRwLockReadGuard<()> {
+        if let Ok(shared) = Arc::clone(&self.swap_lock).try_read_owned() {
+            return shared;
+        }
+        if let Some(notes) = notes {
+            notes.say("waiting: the models are being loaded or switched".to_string());
+        }
+        Arc::clone(&self.swap_lock).read_owned().await
+    }
+
+    /// Wait until no run uses the models.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Busy`] as soon as one of them waits for its user: that has no end,
+    /// and every later request would wait behind this one.
+    async fn take_models_for_switch(
+        &self,
+        notes: Option<&Notes>,
+    ) -> Result<OwnedRwLockWriteGuard<()>, CoreError> {
+        let mut runs = self.runs.watch();
+        let exclusive = Arc::clone(&self.swap_lock).write_owned();
+        tokio::pin!(exclusive);
+        let mut told = false;
+        loop {
+            if let Some(run) = self.runs.awaiting_approval() {
+                return Err(CoreError::Busy(format!(
+                    "cannot switch models: {run} uses the loaded ones and waits for your \
+                     approval. Answer or stop it, or run without switching"
+                )));
+            }
+            if let Some(free) = exclusive.as_mut().now_or_never() {
+                return Ok(free);
+            }
+            if let (false, Some(notes)) = (told, notes) {
+                notes.say(format!(
+                    "waiting for {} to finish before switching models",
+                    self.users_of_models()
+                ));
+                told = true;
+            }
+            tokio::select! {
+                free = &mut exclusive => return Ok(free),
+                // Fails only when `runs` is gone, and `self` holds it.
+                _ = runs.changed() => {}
+            }
+        }
     }
 
     /// Start main's wisp-run server on first use when it is not preloaded (or has exited).
@@ -264,11 +600,14 @@ impl DaemonRuntime {
             .as_deref()
             .and_then(|key| cfg.model_endpoints.get(key))
             .unwrap_or(&cfg.backend);
-        if !backend.is_wisp_managed() || backend_healthy(backend).await {
+        if !backend.is_wisp_managed() {
             return Ok(());
         }
-        tracing::info!(endpoint = %backend.effective_url(), "starting main model on demand");
-        *guard = Some(start_managed_server(cfg, backend, Some(&*self.server_tuner)).await?);
+        let server = start_managed_server(cfg, backend, Some(&*self.server_tuner)).await?;
+        if server.newly_started() {
+            tracing::info!(endpoint = %backend.effective_url(), "started main model on demand");
+        }
+        *guard = Some(server);
         Ok(())
     }
 
@@ -316,16 +655,22 @@ impl DaemonRuntime {
             .values()
             .any(|r| r.model_key.as_deref() == Some(from))
             || want.iter().any(|(r, k)| *r != switch.role && k == from);
+        // Both locks first: a request that is given up here must not lose a server.
+        let mut kept = self.managed_roles.lock().await;
         let previous = slot.lock().await.take();
-        if let Some(server) = previous {
-            if still_used {
-                // Keep it running for the other role; it just leaves this role's slot.
-                self.managed_roles
-                    .lock()
-                    .await
-                    .insert(from.to_string(), Mutex::new(Some(server)));
-            } else {
+        if still_used {
+            // Keep it running for the other role; it just leaves this role's slot.
+            if let Some(server) = previous {
+                kept.insert(from.to_string(), Mutex::new(Some(server)));
+            }
+            drop(kept);
+        } else {
+            // Also when it was kept for a role that uses another model by now.
+            let kept_before = kept.remove(from).and_then(Mutex::into_inner);
+            drop(kept);
+            for server in previous.into_iter().chain(kept_before) {
                 tracing::info!(role = %switch.role, model = %from, "unloading previous model");
+                // Dropped when it takes longer, which kills it.
                 let _ = tokio::time::timeout(Duration::from_secs(5), server.stop()).await;
             }
         }
@@ -333,7 +678,7 @@ impl DaemonRuntime {
             .model_endpoints
             .get(&switch.to)
             .ok_or_else(|| CoreError::Config(format!("unknown model `{}`", switch.to)))?;
-        if ep.is_wisp_managed() && !backend_healthy(ep).await {
+        if ep.is_wisp_managed() {
             tracing::info!(role = %switch.role, model = %switch.to, "loading model");
             let server = start_managed_server(cfg, ep, Some(&*self.server_tuner)).await?;
             *slot.lock().await = Some(server);
@@ -347,7 +692,7 @@ impl DaemonRuntime {
     }
 
     /// Stop every managed model server, keeping which model each switchable role was set to.
-    async fn stop_managed_servers(&self) {
+    pub(super) async fn stop_managed_servers(&self) {
         let roles: Vec<Mutex<Option<ManagedServer>>> = self
             .managed_roles
             .lock()
@@ -368,8 +713,7 @@ impl DaemonRuntime {
 
     fn touch(&self) {
         let ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.last_activity_ms
-            .store(ms, std::sync::atomic::Ordering::Relaxed);
+        self.last_activity_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Stop the managed model servers once nothing has run for `machine.idle_unload_secs`.
@@ -377,7 +721,6 @@ impl DaemonRuntime {
     /// Called by the watchdog. A run holds `swap_lock` shared for its whole length, so a held
     /// lock means work is in flight: that refreshes the idle clock instead of unloading.
     pub(super) async fn unload_if_idle(&self) {
-        use std::sync::atomic::Ordering;
         let secs = self.config.read().await.resources.idle_unload_secs;
         if secs == 0 || self.idle_unloaded.load(Ordering::Acquire) {
             return;
@@ -398,13 +741,12 @@ impl DaemonRuntime {
     }
 
     /// Start the servers again after an idle unload, honouring models a client switched to.
-    async fn resume_after_idle(&self, cfg: &WispConfig) -> Result<(), CoreError> {
-        use std::sync::atomic::Ordering;
+    async fn resume_after_idle(&self, cfg: &WispConfig, epoch: u64) -> Result<(), CoreError> {
         if !self.idle_unloaded.load(Ordering::Acquire) {
             return Ok(());
         }
         let _exclusive = self.swap_lock.write().await;
-        if !self.idle_unloaded.swap(false, Ordering::AcqRel) {
+        if self.epoch() != epoch || !self.idle_unloaded.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
         tracing::info!("loading model servers after idle unload");
@@ -419,7 +761,7 @@ impl DaemonRuntime {
                     .model_endpoints
                     .get(key)
                     .ok_or_else(|| CoreError::Config(format!("unknown model `{key}`")))?;
-                if ep.is_wisp_managed() && !backend_healthy(ep).await {
+                if ep.is_wisp_managed() {
                     *slot.lock().await =
                         Some(start_managed_server(cfg, ep, Some(&*self.server_tuner)).await?);
                 }
@@ -453,33 +795,39 @@ impl DaemonRuntime {
         Ok(models)
     }
 
-    pub(super) async fn resolve_lua_worker_for_cwd(
+    /// The Lua worker for `cwd`, whose project settings are applied to `cfg`. While a reload is
+    /// `postponed`, only a project loaded before that can be used: loading one brings in the new
+    /// `init.lua`, which `cfg` does not follow yet.
+    async fn resolve_lua_worker_for_cwd(
         &self,
         cwd: &Path,
         cfg: &mut WispConfig,
+        postponed: bool,
     ) -> Result<Arc<LuaWorker>, CoreError> {
         let ws_init = cwd.join(".wisp").join("init.lua");
-        if !ws_init.is_file() {
-            let (state, _) = self
-                .lua_worker
-                .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
-                .await?;
-            apply_lua_state(cfg, &state)?;
+        if !has_scripts(&ws_init) {
+            // `cfg` has what its scripts say.
             return Ok(Arc::clone(&self.lua_worker));
         }
 
-        let mtime = fs::metadata(&ws_init).ok().and_then(|m| m.modified().ok());
-        {
-            let cache = self.workspace_workers.lock().await;
-            if let Some((saved_mtime, cached)) = cache.get(cwd)
-                && *saved_mtime == mtime
-            {
-                let (state, _) = cached
-                    .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
-                    .await?;
-                apply_lua_state(cfg, &state)?;
-                return Ok(Arc::clone(cached));
-            }
+        let cached = self.workspace_workers.lock().await.get(cwd).cloned();
+        if postponed {
+            let Some(cached) = cached else {
+                return Err(CoreError::Busy(format!(
+                    "this project's .wisp/init.lua cannot be loaded yet: {}",
+                    self.postponed_text()
+                )));
+            };
+            apply_lua_state(cfg, &cached.loaded_state().await)?;
+            return Ok(cached);
+        }
+        if let Some(cached) = cached {
+            // Notices every file that was added, changed or removed.
+            let (state, _) = cached
+                .reload_if_changed_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
+                .await?;
+            apply_lua_state(cfg, &state)?;
+            return Ok(cached);
         }
 
         let lua_cfg = build_lua_runtime_config(cfg, Some(cwd));
@@ -490,7 +838,7 @@ impl DaemonRuntime {
         apply_lua_state(cfg, &state)?;
 
         let mut cache = self.workspace_workers.lock().await;
-        cache.insert(cwd.to_path_buf(), (mtime, Arc::clone(&worker)));
+        cache.insert(cwd.to_path_buf(), Arc::clone(&worker));
         Ok(worker)
     }
 
@@ -545,6 +893,8 @@ impl DaemonRuntime {
         DaemonStatus {
             pid: std::process::id(),
             rss_mib: current_process_rss_mib(),
+            build: self.build.clone(),
+            active_runs: self.life.active(),
             socket_path: self.socket_path.display().to_string(),
             protocol_version: PROTOCOL_VERSION,
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -594,7 +944,7 @@ impl DaemonRuntime {
     ) {
         let should_auto = backend.exec.auto_start
             || (backend.kind == BackendKind::LlamaCpp && backend.llama.auto_start);
-        if !should_auto || !backend.is_wisp_managed() || backend_healthy(backend).await {
+        if !should_auto || !backend.is_wisp_managed() {
             return;
         }
         let mut guard = slot.lock().await;
@@ -603,7 +953,9 @@ impl DaemonRuntime {
         }
         match start_managed_server(cfg, backend, Some(&*self.server_tuner)).await {
             Ok(server) => {
-                tracing::info!(endpoint = %backend.effective_url(), "auto-started model server ready");
+                if server.newly_started() {
+                    tracing::info!(endpoint = %backend.effective_url(), "auto-started model server ready");
+                }
                 *guard = Some(server);
             }
             Err(err) => tracing::warn!(error = %err, "cannot auto-start model server"),
@@ -645,11 +997,12 @@ fn placements(cfg: &WispConfig) -> (Vec<ModelPlacement>, Vec<String>) {
 pub fn current_process_rss_mib() -> f64 {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(statm) = fs::read_to_string("/proc/self/statm")
-            && let Some(rss_pages_str) = statm.split_whitespace().nth(1)
-            && let Ok(rss_pages) = rss_pages_str.parse::<u64>()
+        // In kB, whatever the page size is.
+        if let Ok(status) = fs::read_to_string("/proc/self/status")
+            && let Some(rss) = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))
+            && let Some(Ok(kib)) = rss.split_whitespace().next().map(str::parse::<u32>)
         {
-            return (rss_pages * 4096) as f64 / (1024.0 * 1024.0);
+            return f64::from(kib) / 1024.0;
         }
     }
 
@@ -717,10 +1070,23 @@ mod tests {
         Ok((rt, cfg))
     }
 
+    async fn ready(
+        rt: &DaemonRuntime,
+        cfg: &WispConfig,
+        want: &[(&str, String)],
+    ) -> Result<(OwnedRwLockReadGuard<()>, Vec<RoleSwitch>), CoreError> {
+        match rt
+            .ensure_role_models(cfg, rt.epoch(), want, true, None)
+            .await?
+        {
+            Models::Ready(guard, switches) => Ok((guard, switches)),
+            _ => Err(CoreError::Internal("not ready".to_string())),
+        }
+    }
+
     #[tokio::test]
     async fn idle_unload_waits_for_inflight_runs_then_flags_a_reload()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::atomic::Ordering;
         let dir = TempDir::new()?;
         let (rt, mut cfg) = runtime(&dir)?;
         cfg.resources.idle_unload_secs = 1;
@@ -732,9 +1098,7 @@ mod tests {
 
         // A run in flight (shared lock) blocks the unload and restarts the idle clock.
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        let (guard, _) = rt
-            .ensure_role_models(&cfg, &[("main", "coder-3b".to_string())])
-            .await?;
+        let (guard, _) = ready(&rt, &cfg, &[("main", "coder-3b".to_string())]).await?;
         rt.unload_if_idle().await;
         assert!(!rt.idle_unloaded.load(Ordering::Acquire));
         drop(guard);
@@ -743,9 +1107,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1100)).await;
         rt.unload_if_idle().await;
         assert!(rt.idle_unloaded.load(Ordering::Acquire));
-        let (guard, _) = rt
-            .ensure_role_models(&cfg, &[("main", "coder-3b".to_string())])
-            .await?;
+        let (guard, _) = ready(&rt, &cfg, &[("main", "coder-3b".to_string())]).await?;
         drop(guard);
         assert!(!rt.idle_unloaded.load(Ordering::Acquire));
 
@@ -764,9 +1126,7 @@ mod tests {
         let dir = TempDir::new()?;
         let (rt, cfg) = runtime(&dir)?;
 
-        let (guard, switches) = rt
-            .ensure_role_models(&cfg, &[("main", "coder-14b".to_string())])
-            .await?;
+        let (guard, switches) = ready(&rt, &cfg, &[("main", "coder-14b".to_string())]).await?;
         drop(guard);
         assert_eq!(
             switches,
@@ -778,24 +1138,18 @@ mod tests {
         );
 
         // Same choice again: nothing to do.
-        let (guard, switches) = rt
-            .ensure_role_models(&cfg, &[("main", "coder-14b".to_string())])
-            .await?;
+        let (guard, switches) = ready(&rt, &cfg, &[("main", "coder-14b".to_string())]).await?;
         drop(guard);
         assert!(switches.is_empty());
 
         // A client on the config default swaps back, and the override is forgotten.
-        let (guard, switches) = rt
-            .ensure_role_models(&cfg, &[("main", "coder-3b".to_string())])
-            .await?;
+        let (guard, switches) = ready(&rt, &cfg, &[("main", "coder-3b".to_string())]).await?;
         drop(guard);
         assert_eq!(switches.len(), 1);
         assert!(rt.role_models.lock().await.is_empty());
 
         // An assistant that init.lua does not define can still be loaded.
-        let (guard, switches) = rt
-            .ensure_role_models(&cfg, &[("assistant", "tiny".to_string())])
-            .await?;
+        let (guard, switches) = ready(&rt, &cfg, &[("assistant", "tiny".to_string())]).await?;
         drop(guard);
         assert_eq!(switches[0].from, "");
         Ok(())
@@ -814,7 +1168,7 @@ mod tests {
         cfg.role_keys.main = Some("local".to_string());
 
         let main = [("main", "local".to_string())];
-        let Err(err) = rt.ensure_role_models(&cfg, &main).await else {
+        let Err(err) = ready(&rt, &cfg, &main).await else {
             return Err("the server was never started".into());
         };
         assert!(err.to_string().contains("cannot start"), "{err}");
@@ -825,7 +1179,258 @@ mod tests {
             .kill_on_drop(true)
             .spawn()?;
         *rt.managed_primary.lock().await = Some(ManagedServer::from_child(child));
-        assert!(rt.ensure_role_models(&cfg, &main).await?.1.is_empty());
+        assert!(ready(&rt, &cfg, &main).await?.1.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_queued_behind_a_switch_gets_its_own_model()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (rt, cfg) = runtime(&dir)?;
+        let rt = Arc::new(rt);
+        let start = |key: &str| {
+            let (rt, cfg, key) = (Arc::clone(&rt), cfg.clone(), key.to_string());
+            tokio::spawn(async move { ready(&rt, &cfg, &[("main", key)]).await })
+        };
+        let (running, _) = start("coder-3b").await??;
+        let switches = start("tiny");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let default = start("coder-3b");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(running);
+        let (switched, done) = switches.await??;
+        assert_eq!(done.len(), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!default.is_finished(), "its model is not loaded");
+        drop(switched);
+        let (_guard, done) = default.await??;
+        assert_eq!(done[0].to, "coder-3b");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_switch_is_refused_while_a_run_waits_for_its_user()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (rt, cfg) = runtime(&dir)?;
+        let rt = Arc::new(rt);
+        let main = |key: &str| [("main", key.to_string())];
+        let _run = rt.runs.start("s1", "fix the parser");
+        let (_running, _) = ready(&rt, &cfg, &main("coder-3b")).await?;
+
+        // Queued while the run works, refused as soon as it asks.
+        let (rt2, cfg2, tiny) = (Arc::clone(&rt), cfg.clone(), main("tiny"));
+        let queued = tokio::spawn(async move { ready(&rt2, &cfg2, &tiny).await.map(drop) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!queued.is_finished());
+        let approval = rt.runs.wait_for_approval("s1");
+        let refused = tokio::time::timeout(Duration::from_secs(5), queued).await??;
+        let refused = refused.err().ok_or("switched under a run")?;
+        assert_eq!(refused.code(), "busy");
+        let text = refused.to_string();
+        assert!(
+            text.contains("s1") && text.contains("fix the parser"),
+            "{text}"
+        );
+
+        let refused = ready(&rt, &cfg, &main("tiny")).await.err();
+        assert!(matches!(refused, Some(CoreError::Busy(_))));
+        // Runs that need no switch go on.
+        let same = main("coder-3b");
+        let shared = ready(&rt, &cfg, &same);
+        drop(tokio::time::timeout(Duration::from_secs(5), shared).await??);
+        drop(approval);
+        assert_eq!(rt.runs.awaiting_approval(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_gives_up_its_switch() -> Result<(), Box<dyn std::error::Error>> {
+        use futures_util::StreamExt;
+        use tokio_util::codec::{Framed, LinesCodec};
+        use wisp_proto::{RpcMethod, RpcRequest, RunRequest};
+
+        let dir = TempDir::new()?;
+        let (rt, mut cfg) = runtime(&dir)?;
+        let init = dir.path().join("init.lua");
+        fs::write(&init, "")?;
+        cfg.sandbox.init_path = Some(init);
+        let store = EventStore::open(&dir.path().join("sessions"))?;
+        let provider = Arc::new(MockProvider::new(Vec::new(), Vec::new()));
+        drop(rt);
+        let socket = dir.path().join("wisp.sock");
+        let rt = Arc::new(DaemonRuntime::new(cfg.clone(), provider, store, socket));
+        // Load the scripts, then use the models of this test.
+        rt.lua_worker.load_configured_scripts().await?;
+
+        let main = [("main", "coder-3b".to_string())];
+        let (_running, _) = ready(&rt, &cfg, &main).await?;
+        let (client, server) = tokio::net::UnixStream::pair()?;
+        let served = tokio::spawn(super::super::handlers::handle_connection(
+            server,
+            Arc::clone(&rt),
+        ));
+        let mut client = Framed::new(client, LinesCodec::new());
+        let run = RunRequest {
+            prompt: "hi".to_string(),
+            cwd: dir.path().display().to_string(),
+            roles: [("main".to_string(), "tiny".to_string())].into(),
+            ..RunRequest::default()
+        };
+        let req = serde_json::to_string(&RpcRequest::new("r", RpcMethod::Run(run)))?;
+        futures_util::SinkExt::send(&mut client, req).await?;
+        let told = tokio::time::timeout(Duration::from_secs(5), client.next()).await?;
+        let told = told.ok_or("closed")??;
+        assert!(told.contains("before switching models"), "{told}");
+        assert_eq!(rt.life.active(), 1);
+
+        drop(client);
+        // An error: nobody is left to answer.
+        let ended = tokio::time::timeout(Duration::from_secs(5), served).await??;
+        assert!(ended.is_err());
+        assert_eq!(rt.life.active(), 0);
+        let next = ready(&rt, &cfg, &main);
+        drop(tokio::time::timeout(Duration::from_secs(5), next).await??);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_model_kept_for_another_role_is_unloaded_after_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (rt, cfg) = runtime(&dir)?;
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().ok_or("no pid")?;
+        *rt.managed_primary.lock().await = Some(ManagedServer::from_child(child));
+        let want = |main: &str, assistant: &str| {
+            [
+                ("main", main.to_string()),
+                ("assistant", assistant.to_string()),
+            ]
+        };
+        drop(ready(&rt, &cfg, &want("coder-3b", "coder-3b")).await?);
+        drop(ready(&rt, &cfg, &want("coder-14b", "coder-3b")).await?);
+        let process = PathBuf::from(format!("/proc/{pid}"));
+        assert!(process.exists(), "the assistant still uses it");
+        drop(ready(&rt, &cfg, &want("coder-14b", "tiny")).await?);
+        assert!(rt.managed_roles.lock().await.is_empty());
+        assert!(!process.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_plugins_are_noticed_and_must_be_trusted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        fs::write(&init, "")?;
+        let mut cfg = WispConfig::default();
+        cfg.sandbox.init_path = Some(init);
+        let store = EventStore::open(&dir.path().join("sessions"))?;
+        let provider = Arc::new(MockProvider::new(Vec::new(), Vec::new()));
+        let socket = dir.path().join("wisp.sock");
+        let rt = Arc::new(DaemonRuntime::new(cfg.clone(), provider, store, socket));
+
+        // A project with nothing but a plugin.
+        let project = dir.path().join("project");
+        let plugins = project.join(".wisp/plugin");
+        fs::create_dir_all(&plugins)?;
+        let first = plugins.join("a.lua");
+        fs::write(&first, "wisp.setup({ prompt = { append = 'A' } })")?;
+        let refused = rt.config_for(&project, None).await.err();
+        let refused = refused.ok_or("the plugin was ignored")?.to_string();
+        assert!(refused.contains("trust"), "{refused}");
+
+        // Trusted here only, not in the user's list.
+        let trust_path = dir.path().join("trusted");
+        let trust = wisp_lua::TrustRegistry::new(trust_path.clone());
+        trust.trust_file(&first)?;
+        let mut lua_cfg = build_lua_runtime_config(&cfg, Some(&project));
+        lua_cfg.trust_path = Some(trust_path);
+        let worker = Arc::new(LuaWorker::new(lua_cfg));
+        rt.workspace_workers
+            .lock()
+            .await
+            .insert(project.clone(), worker);
+        let appended = async || {
+            let cfg = rt.config_for(&project, None).await?.cfg;
+            Ok::<_, CoreError>(cfg.prompt.append)
+        };
+        assert_eq!(appended().await?.as_deref(), Some("A"));
+
+        let second = plugins.join("b.lua");
+        fs::write(&second, "wisp.setup({ prompt = { append = 'B' } })")?;
+        assert!(appended().await.is_err(), "added, but nobody trusts it");
+        trust.trust_file(&second)?;
+        assert_eq!(appended().await?.as_deref(), Some("B"));
+        fs::remove_file(&second)?;
+        assert_eq!(appended().await?.as_deref(), Some("A"));
+        fs::remove_file(&first)?;
+        assert_eq!(appended().await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_capability_taken_out_of_init_lua_is_gone_after_a_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        let uses_shell = "wisp.register_harness('h', { run = function()
+              return wisp.tool('run_command', {}) end })";
+        let write =
+            |setup: &str| fs::write(&init, format!("wisp.setup({{ {setup} }}) {uses_shell}"));
+        let granting = "lua = { capabilities = { 'fs_read', 'shell' } }";
+        write(granting)?;
+        let mut cfg = WispConfig::default();
+        cfg.sandbox.init_path = Some(init.clone());
+        // As the CLI starts it: with the settings of init.lua.
+        cfg.sandbox.capabilities = Some(vec!["fs_read".to_string(), "shell".to_string()]);
+        let store = EventStore::open(&dir.path().join("sessions"))?;
+        let provider = Arc::new(MockProvider::new(Vec::new(), Vec::new()));
+        let socket = dir.path().join("wisp.sock");
+        let rt = Arc::new(DaemonRuntime::new(cfg, provider, store, socket));
+        let project = dir.path().join("project");
+        // What the user's worker may do, and what a project loaded now would get.
+        let shell = async || {
+            let cfg = rt.config_for(&project, None).await?.cfg;
+            let project = build_lua_runtime_config(&cfg, Some(&project)).capabilities;
+            let sdk = wisp_lua::runtime::NoopSdkHandler;
+            let ran = rt
+                .lua_worker
+                .run_harness("h", serde_json::Value::Null, &sdk);
+            let refused = ran
+                .await
+                .is_err_and(|e| e.to_string().contains("needs the"));
+            Ok::<_, CoreError>((!refused, project.allows(wisp_lua::Capability::Shell)))
+        };
+        let keep_a_project = async || {
+            let lua_cfg = build_lua_runtime_config(&WispConfig::default(), None);
+            let worker = Arc::new(LuaWorker::new(lua_cfg));
+            let mut kept = rt.workspace_workers.lock().await;
+            kept.insert(project.clone(), worker);
+        };
+        assert_eq!(shell().await?, (true, true));
+        keep_a_project().await;
+        write("")?;
+        assert_eq!(shell().await?, (false, false));
+        assert!(rt.workspace_workers.lock().await.is_empty());
+
+        // Also when the rest of the change has to wait for a run.
+        write(granting)?;
+        assert_eq!(shell().await?, (true, true));
+        keep_a_project().await;
+        let _running = Arc::clone(&rt.swap_lock).read_owned().await;
+        write(
+            "models = { m = { backend = 'o', name = 'm' } }, roles = { main = 'm' },
+             backends = { o = { kind = 'ollama', url = 'http://127.0.0.1:9' } }",
+        )?;
+        assert!(!shell().await?.0);
+        assert!(rt.postponed_note().await.is_some());
+        assert!(rt.workspace_workers.lock().await.is_empty());
         Ok(())
     }
 
@@ -834,13 +1439,11 @@ mod tests {
         let dir = TempDir::new()?;
         let (rt, cfg) = runtime(&dir)?;
         let rt = Arc::new(rt);
-        let (running, _) = rt
-            .ensure_role_models(&cfg, &[("main", "coder-3b".to_string())])
-            .await?;
+        let (running, _) = ready(&rt, &cfg, &[("main", "coder-3b".to_string())]).await?;
         let rt2 = Arc::clone(&rt);
         let cfg2 = cfg.clone();
         let swap = tokio::spawn(async move {
-            rt2.ensure_role_models(&cfg2, &[("main", "tiny".to_string())])
+            ready(&rt2, &cfg2, &[("main", "tiny".to_string())])
                 .await
                 .map(|(_, s)| s.len())
         });

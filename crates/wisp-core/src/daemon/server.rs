@@ -55,7 +55,8 @@ fn peer_allowed(stream: &UnixStream, owner_uid: Option<u32>) -> bool {
     }
 }
 
-/// Serve UDS RPC connections until `shutdown_rx` signals `true`, then remove the socket file.
+/// Serve UDS RPC connections until `shutdown_rx` signals `true` or a client asks to stop, then
+/// remove the socket file and stop the model servers. Preloaded models load meanwhile.
 pub async fn serve_until_shutdown(
     listener: UnixListener,
     runtime: Arc<DaemonRuntime>,
@@ -70,31 +71,21 @@ pub async fn serve_until_shutdown(
     let prev = runtime.config.read().await.clone();
     let mut next = prev.clone();
     apply_lua_state(&mut next, &state)?;
-    if let Err(err) = runtime.rebuild_providers_if_changed(&prev, &next).await {
-        tracing::warn!(error = %err, "failed updating providers from Lua startup config");
+    let provider = if prev.backend == next.backend {
+        Some(runtime.primary_provider().await)
+    } else {
+        crate::build_provider(&next)
+            .inspect_err(|e| tracing::warn!(error = %e, "cannot use the main model's backend"))
+            .ok()
+    };
+    runtime.start_with(next, provider).await;
+    runtime.claim_socket();
+
+    // Taken before the first request can come, so that none starts a server of its own.
+    if let Some(models) = runtime.take_models() {
+        runtime.spawn_loading(models, false);
     }
-    *runtime.config.write().await = next;
-
-    stop_leftovers().await;
-    runtime.ensure_primary_backend_started().await;
-
-    if runtime.config.read().await.models.warmup {
-        // Best guess until a client opens a session and warms its own cwd.
-        let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        // Nobody waits for the outcome here.
-        drop(super::warm::spawn_warm(
-            &runtime,
-            wisp_proto::WarmRequest {
-                cwd,
-                start: true,
-                ..Default::default()
-            },
-        ));
-    }
-
-    spawn_memory_watchdog(Arc::clone(&runtime), shutdown_rx.clone());
+    spawn_memory_watchdog(Arc::clone(&runtime));
     let owner_uid = fs::metadata(&runtime.socket_path).map(|m| m.uid()).ok();
 
     loop {
@@ -104,12 +95,20 @@ pub async fn serve_until_shutdown(
                     break;
                 }
             }
-            () = runtime.shutdown_signal.notified() => {
+            () = runtime.life.stopping() => {
                 tracing::info!("shutdown requested over RPC");
                 break;
             }
             accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+                let stream = match accepted {
+                    Ok((stream, _)) => stream,
+                    // Such as no file descriptor left: the sessions that run may free some.
+                    Err(e) => {
+                        tracing::warn!("cannot accept a connection: {e}");
+                        tokio::time::sleep(ACCEPT_PAUSE).await;
+                        continue;
+                    }
+                };
                 if !peer_allowed(&stream, owner_uid) {
                     tracing::warn!("rejected a connection from another user");
                     continue;
@@ -129,12 +128,47 @@ pub async fn serve_until_shutdown(
         }
     }
 
-    runtime.child_manager.shutdown_all().await;
-    if runtime.socket_path.exists() {
-        let _ = fs::remove_file(&runtime.socket_path);
-    }
+    shut_down(listener, &runtime).await;
     Ok(())
 }
+
+/// Pause after a failed accept, which would fail again at once.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// End the sessions, then the model servers. The next daemon can take the socket at once; it
+/// should wait for the answer to `Shutdown` before it loads the same models.
+async fn shut_down(listener: UnixListener, runtime: &DaemonRuntime) {
+    const SESSIONS_END: Duration = Duration::from_secs(3);
+    const REPLIES_SENT: Duration = Duration::from_secs(1);
+
+    runtime.life.stop();
+    runtime.release_socket();
+    drop(listener);
+    if tokio::time::timeout(SESSIONS_END, runtime.life.idle())
+        .await
+        .is_err()
+    {
+        tracing::warn!("some sessions did not end in time");
+    }
+    let servers = async {
+        tokio::join!(
+            runtime.child_manager.shutdown_all(),
+            runtime.stop_managed_servers()
+        );
+    };
+    if tokio::time::timeout(SERVERS_STOP, servers).await.is_err() {
+        tracing::warn!("some model servers did not stop in time; killing them");
+    }
+    runtime.life.set_stopped();
+    // A client that does not read must not keep the process alive.
+    let _ = tokio::time::timeout(REPLIES_SENT, runtime.life.replied()).await;
+}
+
+/// Longest a stopping daemon waits for its model servers.
+const SERVERS_STOP: Duration = Duration::from_secs(10);
+
+/// Longest a `Shutdown` waits for its answer: more than all steps of the end together.
+pub(super) const SHUTDOWN_WAIT: Duration = Duration::from_secs(20);
 
 /// Serve a single connected Unix socket stream (used by `--no-daemon` in-process mode).
 pub async fn serve_single_stream(
@@ -146,7 +180,7 @@ pub async fn serve_single_stream(
 }
 
 /// Stop model servers of a wisp that crashed, before anything could take them for its own.
-async fn stop_leftovers() {
+pub(super) async fn stop_leftovers() {
     match tokio::task::spawn_blocking(crate::inference::stop_leftover_servers).await {
         Ok(0) => {}
         Ok(n) => tracing::info!("stopped {n} model server(s) left by a crashed wisp"),
@@ -181,7 +215,7 @@ async fn pressure_plan(
     plan
 }
 
-fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch::Receiver<bool>) {
+fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         let mut latch = PressureLatch::default();
@@ -190,23 +224,23 @@ fn spawn_memory_watchdog(rt_watch: Arc<DaemonRuntime>, mut watch_shutdown: watch
         let mut rewarm_after_pressure = false;
         loop {
             tokio::select! {
-                _ = watch_shutdown.changed() => {
-                    if *watch_shutdown.borrow() {
-                        break;
-                    }
-                }
+                () = rt_watch.life.stopping() => break,
                 _ = interval.tick() => {
+                    rt_watch.apply_postponed_reload().await;
                     rt_watch.unload_if_idle().await;
                     let mem = probe_memory_snapshot();
                     let cfg = rt_watch.config.read().await;
                     let policy = crate::sysprobe::PressurePolicy::from_config(&cfg, mem.total_mib);
                     let slot = cfg.models.primary_slot;
                     let main_gate = rt_watch.gates.for_main(&cfg);
+                    // Its slot takes no memory of this machine.
+                    let remote_main = cfg.backend.is_remote();
                     drop(cfg);
                     let level = classify_pressure(&mem, probe_memory_psi(), &policy);
                     let admitted = latch.admit(level);
                     if let Some(level) = admitted {
                         plan = pressure_plan(&rt_watch, level, &mem, policy.floor_mib).await;
+                        plan.erase_slot &= !remote_main;
                     }
                     if level == PressureLevel::None
                         && std::mem::take(&mut rewarm_after_pressure)

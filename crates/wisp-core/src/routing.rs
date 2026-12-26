@@ -34,8 +34,8 @@ pub struct ResolvedRole {
     pub provider: Arc<dyn InferenceProvider>,
     /// Model identifier sent with each request.
     pub model: String,
-    /// CPU threads hint for the request.
-    pub threads: usize,
+    /// CPU threads hint for the request (`None` = the server decides).
+    pub threads: Option<usize>,
     /// KV cache slot to pin.
     pub id_slot: i32,
     /// Role default reasoning effort.
@@ -71,8 +71,8 @@ pub struct TurnAssignment {
     pub provider: Arc<dyn InferenceProvider>,
     /// Model identifier.
     pub model: String,
-    /// CPU threads hint.
-    pub num_thread: usize,
+    /// CPU threads hint (`None` = the server decides).
+    pub num_thread: Option<usize>,
     /// KV cache slot.
     pub id_slot: Option<i32>,
     /// Send thinking back with later steps (`preserve_thinking`); `false` keeps it out of history.
@@ -114,7 +114,7 @@ impl RoleRegistry {
             name: MAIN_ROLE.to_string(),
             provider: Arc::clone(&main_provider),
             model: main_model.clone(),
-            threads: profile.inference_threads.max(1),
+            threads: main_threads(config, profile),
             id_slot: config.models.primary_slot,
             reasoning_effort: config.roles.main_reasoning_effort,
             max_tokens: config.roles.main_max_tokens,
@@ -139,7 +139,7 @@ impl RoleRegistry {
             let (provider, threads, id_slot, on_demand, gate) = match own {
                 None => (
                     Arc::clone(&main_provider),
-                    profile.inference_threads.max(1),
+                    main_threads(config, profile),
                     config.models.primary_slot,
                     None,
                     Some(main_gate.in_line()),
@@ -256,13 +256,25 @@ impl RoleRegistry {
 }
 
 /// CPU threads hint for a model on its own endpoint (side placement gets the side cores).
-pub(crate) fn threads_for(ep: &BackendConfig, profile: &AdaptiveProfile) -> usize {
+/// This machine's cores say nothing about another one: there only a `threads` setting counts.
+pub(crate) fn threads_for(ep: &BackendConfig, profile: &AdaptiveProfile) -> Option<usize> {
+    if ep.is_remote() {
+        return ep.llama.threads;
+    }
     let threads = if ep.llama.side {
         profile.side_threads
     } else {
         ep.llama.threads.unwrap_or(profile.inference_threads)
     };
-    threads.max(1)
+    Some(threads.max(1))
+}
+
+/// [`threads_for`] main's server.
+pub(crate) fn main_threads(config: &WispConfig, profile: &AdaptiveProfile) -> Option<usize> {
+    if config.backend.is_remote() {
+        return config.models.threads;
+    }
+    Some(profile.inference_threads.max(1))
 }
 
 /// Default reasoning effort: explicit override, then the role's setting, then `high` once
@@ -321,13 +333,13 @@ mod tests {
 
         ep.llama.side = true;
         let side = gates.for_endpoint(&ep).ok_or("side gate")?;
-        assert_eq!(threads_for(&ep, &profile()), 2);
+        assert_eq!(threads_for(&ep, &profile()), Some(2));
 
         ep.llama.side = false;
         ep.llama.threads = Some(4);
         let main = gates.for_endpoint(&ep).ok_or("main gate")?;
         assert!(!main.shares_hardware(&side));
-        assert_eq!(threads_for(&ep, &profile()), 4);
+        assert_eq!(threads_for(&ep, &profile()), Some(4));
 
         // A server wisp does not run (another machine, an OpenAI-compatible API) needs no permit.
         let mut remote = BackendConfig::primary_default();
@@ -338,6 +350,15 @@ mod tests {
             gates.for_endpoint(&remote).is_none(),
             "remote servers use no local cores"
         );
+        assert_eq!(threads_for(&remote, &profile()), None);
+        let mut cfg = WispConfig::default();
+        assert!(main_threads(&cfg, &profile()).is_some());
+        cfg.backend = remote.clone();
+        assert_eq!(main_threads(&cfg, &profile()), None);
+        cfg.models.threads = Some(12);
+        remote.llama.threads = Some(12);
+        assert_eq!(main_threads(&cfg, &profile()), Some(12));
+        assert_eq!(threads_for(&remote, &profile()), Some(12));
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use wisp_proto::{ChildLifelinePolicy, InferenceStats, SamplingParams, WorksAs};
 
-use super::step::reclaim_history;
+use super::step::{index_after_compaction, reclaim_history};
 use crate::config::{AssistantConfig, BackendConfig};
 use crate::context::budget::{DEFAULT_CHARS_PER_TOKEN, truncate_tool_output};
 use crate::error::CoreError;
@@ -125,7 +125,7 @@ pub(super) struct Assistant {
     provider: Arc<dyn InferenceProvider>,
     model: String,
     id_slot: Option<i32>,
-    num_thread: usize,
+    num_thread: Option<usize>,
     /// Local hardware this model's server runs on (`None` = remote, nothing to wait for).
     gate: Option<Gate>,
     /// End an answer that only repeats itself (`agent.stop_repeats`).
@@ -142,7 +142,7 @@ impl Assistant {
         cfg: AssistantConfig,
         provider: Arc<dyn InferenceProvider>,
         shares_main_server: bool,
-        num_thread: usize,
+        num_thread: Option<usize>,
         gate: Option<Gate>,
         stop_repeats: bool,
     ) -> Self {
@@ -156,7 +156,7 @@ impl Assistant {
             provider,
             model,
             id_slot: (!shares_main_server).then_some(0),
-            num_thread: num_thread.max(1),
+            num_thread,
             gate,
             stop_repeats,
             history: Vec::new(),
@@ -259,7 +259,7 @@ impl Assistant {
             model: self.model.clone(),
             messages,
             num_ctx,
-            num_thread: Some(self.num_thread),
+            num_thread: self.num_thread,
             keep_alive: None,
             id_slot: self.id_slot,
             cache_prompt: true,
@@ -301,6 +301,12 @@ impl Assistant {
     /// What the assistant is told to do: `roles.assistant.system_prompt`, else `built_in`.
     fn brief<'a>(&'a self, built_in: &'a str) -> &'a str {
         self.cfg.system_prompt.as_deref().unwrap_or(built_in)
+    }
+
+    /// Main's history was compacted: `dropped` messages after the system prompt became one
+    /// summary. Keeps `seen` on the same message, or on the summary when it covers unseen ones.
+    pub(super) fn transcript_compacted(&mut self, dropped: usize) {
+        self.seen = index_after_compaction(self.seen, dropped);
     }
 
     /// Append the next thinker turn (append-only so the thinker's KV prefix stays valid).
@@ -527,7 +533,7 @@ mod tests {
             c.backend.llama.model = file.map(str::to_string);
             c.backend.llama.auto_start = preload;
             let provider = Arc::new(MockProvider::new(Vec::new(), Vec::new()));
-            Assistant::new(c, provider, shared, 1, None, true)
+            Assistant::new(c, provider, shared, Some(1), None, true)
                 .on_demand()
                 .map(|(p, _)| p)
         };
@@ -549,7 +555,7 @@ mod tests {
             "run cargo test".to_string(),
         ]));
         let gate = InferenceGates::default().for_main(&WispConfig::baseline());
-        let mut adv = Assistant::new(cfg(2), provider, false, 4, Some(gate), true);
+        let mut adv = Assistant::new(cfg(2), provider, false, Some(4), Some(gate), true);
         let mut transcript = vec![
             ChatMessage::system("main system"),
             ChatMessage::user("fix the bug"),
@@ -579,10 +585,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_thinker_still_sees_new_messages_after_a_compaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::context::budget::apply_compaction;
+        // (messages added after the first consultation, kept by the compaction, summary is new)
+        for (added, keep, summary_is_new) in [(0, 2, false), (4, 2, true)] {
+            let provider = Arc::new(MockProvider::sample(vec!["a".into(), "b".into()]));
+            let mut adv = Assistant::new(cfg(2), provider, false, Some(1), None, true);
+            let note = |i: usize| ChatMessage::assistant(format!("note {i}."), None, Vec::new());
+            let mut transcript = vec![ChatMessage::system("main"), ChatMessage::user("fix it")];
+            transcript.extend((0..8).map(note));
+            adv.advise("first?", &transcript).await?;
+
+            transcript.extend((8..8 + added).map(note));
+            let dropped = apply_compaction(&mut transcript, "SUMMARY", keep);
+            adv.transcript_compacted(dropped);
+            transcript.push(note(99));
+            adv.advise("second?", &transcript).await?;
+
+            let asked = &adv.history[3].content;
+            assert!(asked.contains("note 99."), "{asked}");
+            assert_eq!(asked.contains("SUMMARY"), summary_is_new, "{asked}");
+            assert!(!asked.contains("note 7."), "already seen: {asked}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn advice_waits_on_its_own_gate_only() -> Result<(), Box<dyn std::error::Error>> {
         let provider = Arc::new(MockProvider::sample(vec!["a".to_string(), "b".to_string()]));
         let gate = InferenceGates::default().for_main(&WispConfig::baseline());
-        let mut adv = Assistant::new(cfg(4), provider, false, 4, Some(gate.clone()), true);
+        let mut adv = Assistant::new(cfg(4), provider, false, Some(4), Some(gate.clone()), true);
         let transcript = vec![ChatMessage::user("fix the bug")];
 
         // Its cores are busy: the call waits.
@@ -598,7 +631,7 @@ mod tests {
 
         // A remote assistant (no gate) never waits on local cores.
         let provider = Arc::new(MockProvider::sample(vec!["c".to_string()]));
-        let mut remote = Assistant::new(cfg(4), provider, false, 4, None, true);
+        let mut remote = Assistant::new(cfg(4), provider, false, None, None, true);
         let _busy = gate.acquire().await;
         remote.advise("where?", &transcript).await?;
         Ok(())
@@ -612,12 +645,12 @@ mod tests {
         let msgs = Arc::new(vec![ChatMessage::user("do it")]);
         let tools = Arc::new(Vec::new());
 
-        let main_ctx = Assistant::new(c.clone(), provider.clone(), false, 2, None, true);
+        let main_ctx = Assistant::new(c.clone(), provider.clone(), false, Some(2), None, true);
         let req = main_ctx.worker_request(Arc::clone(&msgs), Arc::clone(&tools), 16384);
         assert_eq!(req.num_ctx, 16384, "no own ctx: main's");
 
         c.backend.llama.ctx_size = Some(4096);
-        let own_ctx = Assistant::new(c, provider, false, 2, None, true);
+        let own_ctx = Assistant::new(c, provider, false, Some(2), None, true);
         let req = own_ctx.worker_request(msgs, tools, 16384);
         assert_eq!(req.num_ctx, 4096);
     }
@@ -627,13 +660,13 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let provider = Arc::new(MockProvider::sample(vec!["ok".to_string()]));
         let mut c = cfg(1);
-        let built_in = Assistant::new(c.clone(), provider.clone(), false, 1, None, true);
+        let built_in = Assistant::new(c.clone(), provider.clone(), false, Some(1), None, true);
         assert_eq!(
             built_in.worker_system_prompt("MAIN"),
             format!("MAIN\n\n{WORKER_SYSTEM_PROMPT}")
         );
         c.system_prompt = Some("MY BRIEF".to_string());
-        let mut own = Assistant::new(c, provider.clone(), false, 1, None, true);
+        let mut own = Assistant::new(c, provider.clone(), false, Some(1), None, true);
         assert_eq!(own.worker_system_prompt("MAIN"), "MAIN\n\nMY BRIEF");
         own.advise("where?", &[]).await?;
         assert_eq!(

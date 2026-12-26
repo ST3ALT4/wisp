@@ -13,7 +13,7 @@ use wisp_proto::{
 };
 
 use super::assistant::{Assistant, assistant_tool_schema};
-use super::verify::{SdkDrain, build_suffix, call_hook_draining};
+use super::verify::{SdkDrain, build_suffix, call_hook_draining, has_errors};
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::WispConfig;
 use crate::context::budget::ContextBudgeter;
@@ -25,7 +25,7 @@ use crate::error::CoreError;
 use crate::gates::InferenceGates;
 use crate::inference::{ChatMessage, InferenceProvider};
 use crate::lua_bridge::{CoreSdkBridge, PrefixParts, PrefixTarget, apply_prefix_hook};
-use crate::routing::{RoleRegistry, threads_for};
+use crate::routing::{RoleRegistry, main_threads, threads_for};
 use crate::store::ChatTurn;
 use crate::tools::{ToolExecutor, build_tool_executor, tool_schemas_filtered};
 
@@ -62,6 +62,11 @@ pub(super) struct PreparedSession {
     pub(super) mem_latch: crate::sysprobe::PressureLatch,
     /// Diagnostics last written into history, so an identical set is not repeated.
     pub(super) last_diagnostics: Option<String>,
+    /// Where this run's messages start in `messages`: at its prompt, or at the summary that
+    /// took it in.
+    pub(super) run_start: usize,
+    /// A compaction changed `messages` and the chat was not reported since.
+    pub(super) compacted: bool,
     /// The "summarizer shares main's server" notice was already shown this session.
     pub(super) summarizer_skip_noticed: bool,
     /// Tool calls the model repeats without getting anywhere.
@@ -123,7 +128,7 @@ where
             // On main's server it waits on main's hardware; otherwise on its own.
             let (threads, gate) = if shares_main {
                 (
-                    profile.inference_threads,
+                    main_threads(config, profile),
                     Some(gates.for_main(config).in_line()),
                 )
             } else {
@@ -144,7 +149,7 @@ where
         _ => None,
     };
 
-    let has_lsp_diagnostics = initial_snap.is_some_and(|s| !s.diagnostics.is_empty());
+    let has_lsp_diagnostics = initial_snap.is_some_and(has_errors);
     let initial_language_id = initial_snap.and_then(|s| s.language_id.clone());
     let nice_level = config.effective_nice_level();
     let mut suffix = build_suffix(&req.cwd, initial_snap, config.ide.max_diagnostics);
@@ -203,6 +208,7 @@ where
         child_manager,
         event_tx: sdk_tx,
         nice_level,
+        read_only: req.read_only,
     });
 
     let mut log_events = Vec::new();
@@ -318,7 +324,11 @@ where
 
     let max_steps = effective_max_steps(req, config);
 
+    let run_start = messages.len().saturating_sub(1);
+
     Ok(PreparedSession {
+        run_start,
+        compacted: false,
         has_lsp_diagnostics,
         nice_level,
         executor,

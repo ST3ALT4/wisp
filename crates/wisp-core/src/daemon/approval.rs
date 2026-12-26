@@ -12,6 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use wisp_proto::{AgentEvent, ApprovalDecision};
 
+use super::client::Happened;
+use super::runs::ActiveRuns;
 use crate::tools::approval::Approver;
 
 /// Approvals waiting for the client's reply on one connection.
@@ -48,23 +50,27 @@ impl PendingApprovals {
 /// the rest of the session, per kind.
 pub struct RpcApprover {
     session_id: String,
-    events: mpsc::Sender<AgentEvent>,
+    events: mpsc::Sender<Happened>,
     pending: PendingApprovals,
+    runs: ActiveRuns,
     always: Mutex<HashSet<String>>,
 }
 
 impl RpcApprover {
     /// Create an approver that sends requests on `events` and waits on `pending`.
+    /// `runs` learns when this session waits for its user.
     #[must_use]
-    pub fn new(
+    pub(super) fn new(
         session_id: impl Into<String>,
-        events: mpsc::Sender<AgentEvent>,
+        events: mpsc::Sender<Happened>,
         pending: PendingApprovals,
+        runs: ActiveRuns,
     ) -> Self {
         Self {
             session_id: session_id.into(),
             events,
             pending,
+            runs,
             always: Mutex::new(HashSet::new()),
         }
     }
@@ -87,7 +93,9 @@ impl Approver for RpcApprover {
             summary: summary.to_string(),
             detail: detail.to_string(),
         };
-        if self.events.send(ev).await.is_err() {
+        // A model switch must not wait for the user of this run.
+        let _waiting = self.runs.wait_for_approval(&self.session_id);
+        if self.events.send(Happened::Event(ev)).await.is_err() {
             return false;
         }
         // No timeout: the user may take their time. If the client disconnects, the run is
@@ -113,11 +121,18 @@ mod tests {
     async fn reply_resolves_request_and_always_sticks() -> Result<(), Box<dyn std::error::Error>> {
         let (tx, mut rx) = mpsc::channel(8);
         let pending = PendingApprovals::default();
-        let approver = Arc::new(RpcApprover::new("s", tx, pending.clone()));
+        let approver = Arc::new(RpcApprover::new(
+            "s",
+            tx,
+            pending.clone(),
+            ActiveRuns::default(),
+        ));
 
         let a = Arc::clone(&approver);
         let first = tokio::spawn(async move { a.approve("edit", "a.rs", "diff").await });
-        let Some(AgentEvent::ApprovalRequested { approval_id, .. }) = rx.recv().await else {
+        let Some(Happened::Event(AgentEvent::ApprovalRequested { approval_id, .. })) =
+            rx.recv().await
+        else {
             return Err("expected an approval request".into());
         };
         assert!(pending.resolve(&approval_id, ApprovalDecision::Deny));
@@ -125,7 +140,9 @@ mod tests {
 
         let a = Arc::clone(&approver);
         let second = tokio::spawn(async move { a.approve("edit", "a.rs", "diff").await });
-        let Some(AgentEvent::ApprovalRequested { approval_id, .. }) = rx.recv().await else {
+        let Some(Happened::Event(AgentEvent::ApprovalRequested { approval_id, .. })) =
+            rx.recv().await
+        else {
             return Err("expected an approval request".into());
         };
         assert!(pending.resolve(&approval_id, ApprovalDecision::AllowAlways));

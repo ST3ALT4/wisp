@@ -149,6 +149,7 @@ where
         child_manager,
         event_tx: tx,
         nice_level,
+        read_only: run_req.read_only,
     };
 
     let ev_del = AgentEvent::Delegated {

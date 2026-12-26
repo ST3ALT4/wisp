@@ -289,6 +289,12 @@ fn backend_from_spec(name: &str, spec: &LuaBackendSpec) -> Result<BackendConfig,
     if let Some(u) = spec.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         dst.url = Some(normalize_http_url(u));
     }
+    if spec.remote == Some(true) && dst.url.is_none() && dst.kind == BackendKind::LlamaCpp {
+        return Err(cfg_err(format!(
+            "backends.{name}.remote: wisp runs this backend's servers itself; add the `url` of the other machine's server"
+        )));
+    }
+    dst.remote = spec.remote;
     dst.api_key = non_empty(spec.api_key.as_deref());
     dst.api_key_env = non_empty(spec.api_key_env.as_deref());
     dst.headers.clone_from(&spec.headers);
@@ -911,6 +917,29 @@ mod tests {
             let err = with(model).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(err.contains(want), "{want}: {err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_backend_says_whether_it_is_remote() -> Result<(), Box<dyn std::error::Error>> {
+        let main = |backend: Value| {
+            resolve(json!({
+                "backends": { "b": backend },
+                "models": { "m": { "backend": "b", "name": "x" } },
+                "roles": { "main": "m" }
+            }))
+        };
+        let tower = json!({ "kind": "ollama", "url": "http://192.0.2.1:11434" });
+        assert!(main(tower)?.backend.is_remote());
+        let tunnel = json!({ "kind": "ollama", "url": "http://localhost:11434", "remote": true });
+        assert!(main(tunnel)?.backend.is_remote());
+
+        let e = resolve_err(json!({
+            "backends": { "b": { "remote": true } },
+            "models": { "m": { "backend": "b", "file": "/m/a.gguf" } },
+            "roles": { "main": "m" }
+        }))?;
+        assert!(e.contains("backends.b.remote"), "{e}");
         Ok(())
     }
 

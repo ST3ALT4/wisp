@@ -307,6 +307,8 @@ mod tests {
             rtt_ms: Some(1.23),
             children,
             daemon: Some(DaemonStatus {
+                build: String::new(),
+                active_runs: 0,
                 pid: 999,
                 rss_mib: 14.5,
                 socket_path: "/run/user/1000/wisp.sock".to_string(),

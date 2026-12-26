@@ -6,7 +6,7 @@ pub mod policy;
 pub mod rpc;
 
 /// Current wire protocol version spoken between `wisp` clients and `wispd`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum NDJSON line size accepted over the daemon socket (1 MiB).
 pub const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;

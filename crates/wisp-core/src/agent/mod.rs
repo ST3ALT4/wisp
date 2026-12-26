@@ -17,9 +17,9 @@ use tokio::sync::Mutex;
 use wisp_ide::DynIdeBridge;
 use wisp_lua::HookEvent;
 use wisp_lua::runtime::LuaWorker;
-use wisp_proto::{AdaptiveProfile, AgentEvent, InferenceStats, RunRequest};
+use wisp_proto::{AdaptiveProfile, AgentEvent, InferenceStats, MessageOrigin, RunRequest};
 
-use self::setup::{PrepareSessionParams, prepare_agent_session};
+use self::setup::{PrepareSessionParams, PreparedSession, prepare_agent_session};
 use self::step::{
     TurnExecutionInput, apply_response_hook, compact_history, execute_routed_turn,
     mitigate_memory_and_compact,
@@ -28,11 +28,11 @@ use self::tools_dispatch::{ToolDispatchInput, dispatch_tool_calls};
 use self::verify::{SdkDrain, call_hook_draining};
 use crate::child_manager::ChildLifecycleManager;
 use crate::config::{ContinueWith, WispConfig};
-use crate::context::budget::CONTINUE_PROMPT;
+use crate::context::budget::{CONTINUE_PROMPT, origin_of_older_text};
 use crate::context::prefix::PrefixManager;
 use crate::error::CoreError;
 use crate::gates::InferenceGates;
-use crate::ide_adapters::connect_ide_bridge;
+use crate::ide_adapters::{UserWait, WatchedIde, connect_ide_bridge};
 use crate::inference::sampling::strip_reasoning_from_history;
 use crate::inference::{ChatMessage, InferenceProvider, ToolCall};
 use crate::lua_bridge::{CustomHarnessRequest, run_custom_lua_harness};
@@ -71,6 +71,14 @@ pub struct AgentLoopContext<'a> {
     pub approver: Option<crate::tools::approval::SharedApprover>,
     /// Journal of this session's file writes, for `wisp undo` (`None` = not recorded).
     pub edit_journal: Option<crate::store::journal::EditJournal>,
+    /// Called after every completed step with the chat so far, in the form
+    /// [`AgentRunResult::chat`] would have, so an interrupted run can be saved. The first call
+    /// comes before the first step, with this run's prompt; a compaction also causes one. Every
+    /// tool call in the chat has its result.
+    pub on_step: Option<&'a (dyn Fn(Vec<ChatTurn>) + Send + Sync)>,
+    /// Called when the editor starts asking the user something; what it returns is dropped once
+    /// they answered.
+    pub on_user_wait: Option<UserWait>,
 }
 
 /// Execution result returned once an agent run finishes.
@@ -104,6 +112,10 @@ where
     F: FnMut(AgentEvent) -> Result<(), CoreError>,
 {
     let ide_conn: Option<DynIdeBridge> = connect_ide_bridge(ctx.config, ctx.req).await;
+    let ide_conn = match &ctx.on_user_wait {
+        Some(on_wait) => ide_conn.map(|ide| WatchedIde::boxed(ide, Arc::clone(on_wait))),
+        None => ide_conn,
+    };
     let wants_events = ide_conn.as_ref().is_some_and(|b| b.capabilities().events);
     let ide = Arc::new(Mutex::new(ide_conn));
     if !wants_events {
@@ -170,6 +182,8 @@ where
         prior_chat,
         approver,
         edit_journal,
+        on_step,
+        on_user_wait: _,
     } = ctx;
 
     let host = probe_host_for_config(config);
@@ -217,6 +231,9 @@ where
         });
         if let Some(ref ev) = hook_problem {
             emit(ev.clone())?;
+        }
+        if let Some(save) = on_step {
+            save(chat_after(prior_chat.clone(), req.prompt.trim(), None));
         }
         let mut out = run_custom_lua_harness(
             CustomHarnessRequest {
@@ -292,14 +309,34 @@ where
             .get(1..sess.messages.len().saturating_sub(1))
             .unwrap_or_default(),
     );
-    let first_new = sess.messages.len().saturating_sub(1);
+    sess.run_start = sess.messages.len().saturating_sub(1);
     // History keeps this prompt exactly as sent (with its `<context>` suffix), so the next
     // `--continue` request matches the tokens already in main's KV slot instead of diverging
     // at this message and re-prefilling everything after it.
     let sent_prompt = sess
         .messages
-        .get(first_new)
+        .get(sess.run_start)
         .map_or_else(|| req.prompt.trim().to_string(), |m| m.content.clone());
+
+    let chat_so_far = |sess: &PreparedSession| match config.agent.continue_with {
+        ContinueWith::Answers => {
+            let run = sess.messages.get(sess.run_start..).unwrap_or_default();
+            chat_after(chat_before.clone(), &sent_prompt, Some(final_answer(run)))
+        }
+        ContinueWith::Full => sess
+            .messages
+            .iter()
+            .skip(1)
+            .map(turn_from_message)
+            .collect(),
+    };
+    let report = |sess: &PreparedSession| {
+        if let Some(save) = on_step {
+            save(chat_so_far(sess));
+        }
+    };
+    sess.compacted = false;
+    report(&sess);
 
     let mut final_stats: Option<InferenceStats> = None;
     let mut repair_attempt = 0u32;
@@ -322,6 +359,9 @@ where
             &mut emit,
         )
         .await?;
+        if std::mem::take(&mut sess.compacted) {
+            report(&sess);
+        }
 
         // A server whose context is smaller than the session budget rejects the prompt; shrink
         // to its real size, compact, and retry once instead of losing the turn.
@@ -344,8 +384,8 @@ where
             .await;
             match res {
                 Err(e) if !overflow_retried => {
-                    let Some(n_ctx) = crate::context::budget::parse_ctx_overflow(&e.to_string())
-                    else {
+                    let error = e.to_string();
+                    let Some(n_ctx) = crate::context::budget::parse_ctx_overflow(&error) else {
                         return Err(e);
                     };
                     overflow_retried = true;
@@ -358,6 +398,11 @@ where
                     emit(notice.clone())?;
                     sess.log_events.push(notice);
                     sess.budgeter.clamp_max_ctx(n_ctx);
+                    // Dense text has fewer characters per token than assumed; without the real
+                    // count the prompt could look small enough and go out unchanged.
+                    if let Some(tokens) = overflow_prompt_tokens(&error) {
+                        sess.budgeter.record_backend_usage(tokens, &sess.messages);
+                    }
                     compact_history(
                         session_id,
                         lua_worker.as_ref(),
@@ -369,6 +414,9 @@ where
                     )
                     .await?;
                     sess.budgeter.fit_to_window(&mut sess.messages);
+                    if std::mem::take(&mut sess.compacted) {
+                        report(&sess);
+                    }
                 }
                 other => break other?,
             }
@@ -439,7 +487,9 @@ where
                 );
             }
             sess.messages
-                .push(ChatMessage::user(CONTINUE_PROMPT.to_string()));
+                .push(ChatMessage::user(CONTINUE_PROMPT).with_origin(MessageOrigin::Note));
+            sess.compacted = false;
+            report(&sess);
             continue;
         }
         if collected.tool_calls.is_empty() {
@@ -461,6 +511,7 @@ where
             if config.agent.continue_with == ContinueWith::Answers {
                 let _ = strip_reasoning_from_history(&mut sess.messages);
             }
+            report(&sess);
             break;
         }
         was_cut_off = false;
@@ -497,6 +548,7 @@ where
             &mut emit,
         )
         .await?;
+        report(&sess);
         for text in take_sandbox_notices(std::path::Path::new(&req.cwd)) {
             let notice = AgentEvent::Notice {
                 session_id: session_id.to_string(),
@@ -574,23 +626,7 @@ where
         .await;
     }
 
-    // A compaction during the run can shift indices; then look at the whole history.
-    let run_part = sess
-        .messages
-        .get(first_new..)
-        .filter(|m| !m.is_empty())
-        .unwrap_or(&sess.messages);
-    let chat = match config.agent.continue_with {
-        ContinueWith::Answers => {
-            chat_after(chat_before, &sent_prompt, Some(final_answer(run_part)))
-        }
-        ContinueWith::Full => sess
-            .messages
-            .iter()
-            .skip(1)
-            .map(turn_from_message)
-            .collect(),
-    };
+    let chat = chat_so_far(&sess);
 
     Ok(AgentRunResult {
         steps: steps_taken,
@@ -603,10 +639,19 @@ where
     })
 }
 
+/// The prompt size a server gives in its context overflow error (`"n_prompt_tokens":4695`).
+fn overflow_prompt_tokens(error: &str) -> Option<u32> {
+    let (_, rest) = error.split_once("\"n_prompt_tokens\"")?;
+    let rest = rest.trim_start_matches([':', ' ']);
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
 /// A message as a stored chat turn, with nothing left out.
 fn turn_from_message(m: &ChatMessage) -> ChatTurn {
     ChatTurn {
-        origin: m.origin,
         role: m.role.clone(),
         content: m.content.clone(),
         reasoning: m.reasoning_content.clone(),
@@ -620,13 +665,13 @@ fn turn_from_message(m: &ChatMessage) -> ChatTurn {
             })
             .collect(),
         tool_call_id: m.tool_call_id.clone(),
+        origin: m.origin,
     }
 }
 
 /// The message a stored chat turn came from.
 fn message_from_turn(t: &ChatTurn) -> ChatMessage {
     ChatMessage {
-        origin: t.origin,
         role: t.role.clone(),
         content: t.content.clone(),
         reasoning_content: t.reasoning.clone(),
@@ -640,6 +685,11 @@ fn message_from_turn(t: &ChatTurn) -> ChatMessage {
                 arguments: c.arguments.clone(),
             })
             .collect(),
+        origin: if t.role == "user" && t.origin.is_plain() {
+            origin_of_older_text(&t.content)
+        } else {
+            t.origin
+        },
     }
 }
 
@@ -652,6 +702,7 @@ fn chat_turns(messages: &[ChatMessage]) -> Vec<ChatTurn> {
         .map(|m| ChatTurn {
             role: m.role.clone(),
             content: m.content.clone(),
+            origin: m.origin,
             ..ChatTurn::default()
         })
         .collect()
@@ -692,6 +743,8 @@ fn final_answer(run_messages: &[ChatMessage]) -> String {
         })
         .collect();
     format!("{text}\n\n[tools used: {}]", used.join(", "))
+        .trim_start()
+        .to_string()
 }
 
 /// `before` + this prompt (stored byte for byte) + (when the run produced one) its answer.
@@ -804,6 +857,8 @@ mod tests {
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -895,6 +950,8 @@ mod tests {
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |_| Ok(()),
         )
@@ -978,6 +1035,8 @@ mod tests {
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |_| Ok(()),
         )
@@ -1083,6 +1142,8 @@ mod tests {
                     prior_chat: Vec::new(),
                     approver: None,
                     edit_journal: None,
+                    on_step: None,
+                    on_user_wait: None,
                 },
                 |_| Ok(()),
             )
@@ -1166,6 +1227,8 @@ mod tests {
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -1242,6 +1305,11 @@ wisp.register_harness("lua_editor", {
 
         let mut cfg = WispConfig::default();
         cfg.prompt.append = Some("APPENDED".to_string());
+        cfg.sandbox.capabilities = Some(
+            ["fs_read", "fs_write", "ide_rpc", "infer"]
+                .map(String::from)
+                .to_vec(),
+        );
         cfg.sandbox.init_path = Some(init_lua);
         let lua_cfg = crate::lua_bridge::build_lua_runtime_config(&cfg, None);
         let worker = Arc::new(LuaWorker::new(lua_cfg));
@@ -1276,6 +1344,8 @@ wisp.register_harness("lua_editor", {
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -1334,11 +1404,38 @@ wisp.register_harness("lua_editor", {
     /// `on_response`, and history stays plain text (no `tool` roles, no structured calls).
     #[tokio::test]
     async fn text_tool_calls_via_on_response_example() -> Result<(), Box<dyn std::error::Error>> {
+        let reply = text_tools_reply("").await?;
+        assert!(
+            reply
+                .content
+                .contains("<tool_response name=\"write_file\">")
+        );
+        // With a template of the user's own, results are still told apart from prompts, also in
+        // a saved chat.
+        let reply = text_tools_reply(
+            "wisp.on('on_response', function() return { result_template = 'GOT {name}: {output}' } end)",
+        )
+        .await?;
+        assert!(reply.content.starts_with("GOT write_file: "), "{reply:?}");
+        assert_eq!(reply.origin, MessageOrigin::ToolResults);
+        assert_eq!(message_from_turn(&turn_from_message(&reply)), reply);
+        // A chat saved by an older wisp has no origin.
+        let old: ChatTurn = serde_json::from_str(
+            r#"{"role":"user","content":"<tool_response name=\"x\">\nok\n</tool_response>"}"#,
+        )?;
+        assert_eq!(message_from_turn(&old).origin, MessageOrigin::ToolResults);
+        Ok(())
+    }
+
+    /// Run `extra_lua` and `docs/examples/text_tools.lua` on a model that writes a file with a
+    /// text call, and return the message with the result.
+    async fn text_tools_reply(extra_lua: &str) -> Result<ChatMessage, Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
         let init_lua = dir.path().join("init.lua");
         let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../docs/examples/text_tools.lua");
-        fs::copy(&example, &init_lua)?;
+        let script = fs::read_to_string(&example)?;
+        fs::write(&init_lua, format!("{extra_lua}\n{script}"))?;
 
         let mut cfg = WispConfig::default();
         cfg.sandbox.init_path = Some(init_lua);
@@ -1399,6 +1496,8 @@ wisp.register_harness("lua_editor", {
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |_| Ok(()),
         )
@@ -1423,12 +1522,7 @@ wisp.register_harness("lua_editor", {
         assert!(second[asst].content.contains("<tool_call>"));
         let reply = second.get(asst + 1).ok_or("no tool response")?;
         assert_eq!(reply.role, "user");
-        assert!(
-            reply
-                .content
-                .contains("<tool_response name=\"write_file\">")
-        );
-        Ok(())
+        Ok(reply.clone())
     }
 
     /// Approver that answers every request the same way and counts the requests.
@@ -1464,6 +1558,11 @@ wisp.register_harness("writer", {
 "#,
         )?;
         let mut cfg = WispConfig::default();
+        cfg.sandbox.capabilities = Some(
+            ["fs_read", "fs_write", "ide_rpc", "infer"]
+                .map(String::from)
+                .to_vec(),
+        );
         cfg.sandbox.init_path = Some(init_lua);
 
         for allow in [false, true] {
@@ -1500,6 +1599,8 @@ wisp.register_harness("writer", {
                     prior_chat: Vec::new(),
                     approver: Some(crate::tools::approval::SharedApprover(approver.clone())),
                     edit_journal: Some(journal.clone()),
+                    on_step: None,
+                    on_user_wait: None,
                 },
                 |_| Ok(()),
             )
@@ -1576,6 +1677,8 @@ end)
                     prior_chat: Vec::new(),
                     approver: None,
                     edit_journal: None,
+                    on_step: None,
+                    on_user_wait: None,
                 },
                 |_| Ok(()),
             )
@@ -1662,6 +1765,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -1939,6 +2044,8 @@ wisp.register_tool("save", { description = "writes a file",
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |_| Ok(()),
         );
@@ -2002,6 +2109,8 @@ wisp.on("on_route", function(ev) return { role = "nobody", after = "forever" } e
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -2113,6 +2222,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -2206,6 +2317,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -2438,6 +2551,8 @@ wisp.setup({
                     prior_chat: prior,
                     approver: None,
                     edit_journal: None,
+                    on_step: None,
+                    on_user_wait: None,
                 },
                 |_| Ok(()),
             )
@@ -2505,6 +2620,8 @@ wisp.setup({
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |_| Ok(()),
         )
@@ -2666,6 +2783,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -2724,6 +2843,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 calls += usize::from(matches!(ev, AgentEvent::ToolCallObserved { .. }));
@@ -2795,6 +2916,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -2880,6 +3003,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |_| Ok(()),
         )
@@ -2950,6 +3075,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |_| Ok(()),
         )
@@ -2970,6 +3097,1021 @@ end)
             "{}",
             tools[1]
         );
+        Ok(())
+    }
+
+    /// Run `turns` in `dir` with an editor and Lua, both optional; returns the events and what
+    /// main was sent.
+    async fn run_in(
+        dir: &std::path::Path,
+        cfg: &WispConfig,
+        worker: Option<Arc<LuaWorker>>,
+        ide: Option<DynIdeBridge>,
+        prompt: &str,
+        turns: Vec<MockTurn>,
+    ) -> Result<(Vec<AgentEvent>, Vec<crate::inference::ChatRequest>), Box<dyn std::error::Error>>
+    {
+        let mut cfg = cfg.clone();
+        // The host's own memory state must not start compactions.
+        cfg.resources.keep_free_ram_mib = Some(0);
+        cfg.resources.max_swap_used_mib = 0;
+        cfg.resources.max_mem_stall_pct = 0;
+        let provider = Arc::new(MockProvider::scripted(Vec::new(), turns));
+        let req = RunRequest {
+            prompt: prompt.to_string(),
+            cwd: dir.display().to_string(),
+            auto_approve: true,
+            max_steps: 6,
+            ..RunRequest::default()
+        };
+        let mut events = Vec::new();
+        run_agent_loop_inner(
+            AgentLoopContext {
+                session_id: "sess-run-in",
+                req: &req,
+                config: &cfg,
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: provider.clone(),
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                assistant_provider: None,
+                lua_worker: worker,
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
+            },
+            Arc::new(Mutex::new(ide)),
+            |ev| {
+                events.push(ev);
+                Ok(())
+            },
+        )
+        .await?;
+        Ok((events, provider.recorded_requests()?))
+    }
+
+    fn call_turn(id: &str, name: &str, arguments: &str) -> MockTurn {
+        MockTurn {
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            }],
+            ..MockTurn::default()
+        }
+    }
+
+    fn write_turn(id: &str, content: &str) -> MockTurn {
+        call_turn(
+            id,
+            "write_file",
+            &serde_json::json!({ "path": "a.txt", "content": content }).to_string(),
+        )
+    }
+
+    fn answer_turn() -> MockTurn {
+        MockTurn {
+            chunks: vec!["done".to_string()],
+            ..MockTurn::default()
+        }
+    }
+
+    /// The newest tool result in the last request.
+    fn last_tool_result(
+        requests: &[crate::inference::ChatRequest],
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let messages = &requests.last().ok_or("no request")?.messages;
+        let result = messages.iter().rev().find(|m| m.role == "tool");
+        Ok(result.ok_or("no tool result")?.content.clone())
+    }
+
+    #[tokio::test]
+    async fn an_on_verify_failure_without_a_message_or_answer_is_a_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (body, want) in [
+            ("return { ok = false }", Some("without a message")),
+            (
+                "return { ok = false, message = 'too long' }",
+                Some("too long"),
+            ),
+            ("error('boom')", Some("did not complete")),
+            ("return { ok = true }", None),
+            ("return nil", None),
+        ] {
+            let dir = TempDir::new()?;
+            let init_lua = dir.path().join("init.lua");
+            fs::write(
+                &init_lua,
+                format!("wisp.on('on_verify', function() {body} end)\n"),
+            )?;
+            let mut cfg = WispConfig::default();
+            let worker = load_lua(&mut cfg, init_lua).await?;
+            let turns = vec![write_turn("c1", "x\n"), answer_turn()];
+            let (_, sent) = run_in(dir.path(), &cfg, Some(worker), None, "go", turns).await?;
+            let result = last_tool_result(&sent)?;
+            match want {
+                Some(text) => assert!(result.contains(text), "{body}: {result}"),
+                None => assert!(!result.contains("on_verify"), "{body}: {result}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// An editor that reports one error in its first `snapshots` snapshots and then fails.
+    struct FakeIde {
+        snapshots: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl wisp_ide::IdeBridge for FakeIde {
+        fn ide_name(&self) -> &str {
+            "fake"
+        }
+
+        fn capabilities(&self) -> wisp_proto::IdeCapabilities {
+            wisp_proto::IdeCapabilities {
+                diagnostics: true,
+                ..Default::default()
+            }
+        }
+
+        async fn fetch_snapshot(
+            &mut self,
+        ) -> Result<wisp_proto::EditorSnapshot, wisp_ide::IdeError> {
+            self.snapshots = self
+                .snapshots
+                .checked_sub(1)
+                .ok_or_else(|| wisp_ide::IdeError::Connection("editor hangs".to_string()))?;
+            Ok(wisp_proto::EditorSnapshot {
+                diagnostics: vec![wisp_proto::EditorDiagnostic {
+                    file: "a.txt".to_string(),
+                    line: 1,
+                    col: 1,
+                    severity: wisp_proto::EditorDiagnosticSeverity::Error,
+                    message: "old error".to_string(),
+                    source: None,
+                }],
+                ..Default::default()
+            })
+        }
+
+        async fn propose_diff(
+            &mut self,
+            _file: &str,
+            _hunks: &[wisp_proto::DiffHunk],
+            _auto_approve: bool,
+        ) -> Result<wisp_ide::DiffDecision, wisp_ide::IdeError> {
+            Ok(wisp_ide::DiffDecision::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnostics_from_before_the_run_do_not_fail_later_checks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for lsp in [false, true] {
+            let dir = TempDir::new()?;
+            let mut cfg = WispConfig::default();
+            cfg.verify.lsp_diagnostics = lsp;
+            let turns = vec![
+                write_turn("c1", "1\n"),
+                write_turn("c2", "2\n"),
+                answer_turn(),
+            ];
+            // Only the snapshot at the start of the run works.
+            let ide: DynIdeBridge = Box::new(FakeIde { snapshots: 1 });
+            let (events, sent) = run_in(dir.path(), &cfg, None, Some(ide), "go", turns).await?;
+            assert_eq!(
+                sent.last().ok_or("no request")?.reasoning_effort,
+                Some(wisp_proto::ReasoningEffort::Low),
+                "two clean checks must not count as two failed repairs"
+            );
+            let told = events.iter().any(
+                |e| matches!(e, AgentEvent::Notice { text, .. } if text.contains("editor hangs")),
+            );
+            assert_eq!(told, lsp, "a check that could not run is reported");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn diagnostics_are_repeated_in_full_after_a_compaction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut cfg = WispConfig::default();
+        cfg.verify.command = Some("echo 'error: same failure'; exit 1".to_string());
+        cfg.agent.compaction_trigger_tokens = Some(1);
+        cfg.agent.compaction_keep_recent = 1;
+        let turns = vec![
+            write_turn("c1", "1\n"),
+            write_turn("c2", "2\n"),
+            write_turn("c3", "3\n"),
+            answer_turn(),
+        ];
+        let (events, sent) = run_in(dir.path(), &cfg, None, None, "go", turns).await?;
+        assert!(!compacted_by(&events).is_empty());
+        // The third request follows the first compaction; the edit it asks for fails again.
+        let result = last_tool_result(&sent)?;
+        assert!(result.contains("error: same failure"), "{result}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_overflow_of_dense_text_is_shrunk_before_the_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let overflow = r#"backend returned HTTP 400: {"error":{"code":400,"message":"request (4695 tokens) exceeds the available context size (4096 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":4695,"n_ctx":4096}}"#;
+        let turns = vec![
+            MockTurn {
+                error: Some(overflow.to_string()),
+                ..MockTurn::default()
+            },
+            answer_turn(),
+        ];
+        let prompt = "0123456789abcdef".repeat(500);
+        let (_, sent) = run_in(
+            dir.path(),
+            &WispConfig::default(),
+            None,
+            None,
+            &prompt,
+            turns,
+        )
+        .await?;
+        let size = |i: usize| sent[i].messages.last().map_or(0, |m| m.content.len());
+        assert_eq!(sent.len(), 2);
+        assert!(size(0) > prompt.len(), "the first request is whole");
+        assert!(size(1) < size(0), "{} -> {}", size(0), size(1));
+        Ok(())
+    }
+
+    #[test]
+    fn the_prompt_size_is_read_from_an_overflow_error() {
+        let read = overflow_prompt_tokens;
+        assert_eq!(read(r#"{"n_prompt_tokens":4695,"n_ctx":4096}"#), Some(4695));
+        assert_eq!(read(r#"{"n_prompt_tokens": 7}"#), Some(7));
+        assert_eq!(read(r#"{"n_ctx":4096}"#), None);
+        assert_eq!(read(r#"{"n_prompt_tokens":null}"#), None);
+    }
+
+    #[tokio::test]
+    async fn edits_by_a_lua_tool_are_verified_and_bad_arguments_do_not_reach_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            r#"
+wisp.on("on_edit", function(ev) wisp.notify("edited " .. ev.file) end)
+wisp.register_tool("save", { description = "writes a file",
+  execute = function()
+    wisp.tool("write_file", { path = "a.txt", content = "x" })
+    return { output = "saved" }
+  end,
+})
+"#,
+        )?;
+        let mut cfg = WispConfig::default();
+        cfg.verify.command = Some("echo 'error: check ran'; exit 1".to_string());
+        cfg.sandbox.capabilities = Some(vec!["fs_read".to_string(), "fs_write".to_string()]);
+        let worker = load_lua(&mut cfg, init_lua).await?;
+
+        let turns = vec![call_turn("c1", "save", r#"{"path": "a.t"#), answer_turn()];
+        let run = run_in(
+            dir.path(),
+            &cfg,
+            Some(Arc::clone(&worker)),
+            None,
+            "go",
+            turns,
+        );
+        let result = last_tool_result(&run.await?.1)?;
+        assert!(result.contains("not valid JSON"), "{result}");
+        assert!(!dir.path().join("a.txt").exists());
+
+        // No arguments at all is fine.
+        let turns = vec![call_turn("c2", "save", ""), answer_turn()];
+        let (events, sent) = run_in(dir.path(), &cfg, Some(worker), None, "go", turns).await?;
+        let result = last_tool_result(&sent)?;
+        assert!(result.starts_with("saved"), "{result}");
+        assert!(result.contains("error: check ran"), "{result}");
+        let seen = events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Notice { text, .. } if text.starts_with("edited ")));
+        assert!(seen, "on_edit must see the edit");
+        Ok(())
+    }
+
+    /// An editor that reviews diffs: it writes `a.txt` when it accepts, and records what it got.
+    struct ReviewIde {
+        accept: Option<std::path::PathBuf>,
+        seen: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl wisp_ide::IdeBridge for ReviewIde {
+        fn ide_name(&self) -> &str {
+            "review"
+        }
+
+        fn capabilities(&self) -> wisp_proto::IdeCapabilities {
+            wisp_proto::IdeCapabilities {
+                diff_review: true,
+                ..Default::default()
+            }
+        }
+
+        async fn fetch_snapshot(
+            &mut self,
+        ) -> Result<wisp_proto::EditorSnapshot, wisp_ide::IdeError> {
+            Ok(wisp_proto::EditorSnapshot::default())
+        }
+
+        async fn propose_diff(
+            &mut self,
+            file: &str,
+            _hunks: &[wisp_proto::DiffHunk],
+            auto_approve: bool,
+        ) -> Result<wisp_ide::DiffDecision, wisp_ide::IdeError> {
+            if let Ok(mut seen) = self.seen.lock() {
+                seen.push((file.to_string(), auto_approve));
+            }
+            if let Some(path) = &self.accept {
+                fs::write(path, "new\n")
+                    .map_err(|e| wisp_ide::IdeError::Connection(e.to_string()))?;
+            }
+            Ok(wisp_ide::DiffDecision {
+                applied: self.accept.is_some(),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// Run the Lua harness `probe` with every capability; returns its text and the events.
+    async fn run_probe(
+        dir: &std::path::Path,
+        mut cfg: WispConfig,
+        lua: &str,
+        req: RunRequest,
+        ide: Option<DynIdeBridge>,
+        approver: Option<Arc<FixedApprover>>,
+        main_provider: Arc<dyn InferenceProvider>,
+    ) -> Result<(String, Vec<AgentEvent>), Box<dyn std::error::Error>> {
+        cfg.sandbox.capabilities = Some(
+            ["fs_read", "fs_write", "shell", "ide_rpc", "infer"]
+                .map(String::from)
+                .to_vec(),
+        );
+        let init_lua = dir.join("init.lua");
+        fs::write(
+            &init_lua,
+            format!(
+                "wisp.register_harness('probe', {{ run = function(ctx)\n{lua}\nend }})\n\
+                 wisp.on('on_approval', function() return nil end)\n"
+            ),
+        )?;
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        let req = RunRequest {
+            prompt: "go".to_string(),
+            cwd: dir.display().to_string(),
+            harness: Some("probe".to_string()),
+            max_steps: 2,
+            ..req
+        };
+        let profile = sample_profile();
+        let mut events = Vec::new();
+        let run = run_agent_loop_inner(
+            AgentLoopContext {
+                session_id: "sess-probe",
+                req: &req,
+                config: &cfg,
+                profile: &profile,
+                harness_cpus: &[],
+                main_provider,
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                assistant_provider: None,
+                lua_worker: Some(worker),
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: approver.map(|a| crate::tools::approval::SharedApprover(a as _)),
+                edit_journal: Some(crate::store::journal::EditJournal::new(
+                    dir.join("j.undo.jsonl"),
+                )),
+                on_step: None,
+                on_user_wait: None,
+            },
+            Arc::new(Mutex::new(ide)),
+            |ev| {
+                events.push(ev);
+                Ok(())
+            },
+        );
+        // A call that waits for the Lua state it came from would hang forever.
+        tokio::time::timeout(std::time::Duration::from_secs(60), run).await??;
+        let text = events
+            .iter()
+            .filter_map(|ev| match ev {
+                AgentEvent::TokenDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        Ok((text, events))
+    }
+
+    fn mock_main() -> Arc<dyn InferenceProvider> {
+        Arc::new(MockProvider::sample(vec!["x".to_string()]))
+    }
+
+    /// Tries every SDK call that writes files or runs a command.
+    const WRITES: &str = r#"
+local function try(fn, ...)
+  local ok, res = pcall(fn, ...)
+  if not ok then return tostring(res) end
+  return res.output or res.reason or "applied"
+end
+local out = table.concat({
+  try(wisp.verify.run, { command = "touch made1" }),
+  try(wisp.verify.run),
+  try(wisp.tool, "run_command", { command = "touch made3" }),
+  try(wisp.tool, "write_file", { path = "made4", content = "x" }),
+  try(wisp.ide.propose_diff, "a.txt", { { file = "a.txt", start_line = 1,
+    old_lines = { "old" }, new_lines = { "new" }, rationale = "" } }, true),
+  "allowed=" .. try(wisp.verify.run, { command = "echo fine" }),
+}, "\n")
+"#;
+
+    #[tokio::test]
+    async fn plan_mode_refuses_every_lua_call_that_writes_or_runs_a_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = WispConfig::default();
+        cfg.tools.allow_commands = vec!["echo *".to_string()];
+        cfg.verify.command = Some("touch made2".to_string());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let check = |dir: &std::path::Path, text: &str| -> Result<(), Box<dyn std::error::Error>> {
+            assert_eq!(text.matches("plan mode").count(), 5, "{text}");
+            assert!(text.contains("allowed="), "{text}");
+            assert!(text.contains("fine"), "{text}");
+            for made in ["made1", "made2", "made3", "made4"] {
+                assert!(!dir.join(made).exists(), "{made}");
+            }
+            assert_eq!(fs::read_to_string(dir.join("a.txt"))?, "old\n");
+            assert!(seen.lock().map_err(|e| e.to_string())?.is_empty());
+            Ok(())
+        };
+        let ide = || -> Option<DynIdeBridge> {
+            Some(Box::new(ReviewIde {
+                accept: None,
+                seen: Arc::clone(&seen),
+            }))
+        };
+        let plan = || RunRequest {
+            read_only: true,
+            auto_approve: true,
+            ..RunRequest::default()
+        };
+
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("a.txt"), "old\n")?;
+        let lua = format!("{WRITES} return {{ text = out }}");
+        let (text, _) = run_probe(
+            dir.path(),
+            cfg.clone(),
+            &lua,
+            plan(),
+            ide(),
+            None,
+            mock_main(),
+        )
+        .await?;
+        check(dir.path(), &text)?;
+
+        // The same from a hook in an ordinary plan-mode run.
+        let dir = TempDir::new()?;
+        fs::write(dir.path().join("a.txt"), "old\n")?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            format!("wisp.on('on_prompt', function()\n{WRITES}\nwisp.notify(out)\nend)\n"),
+        )?;
+        cfg.sandbox.capabilities = Some(
+            ["fs_read", "fs_write", "shell", "ide_rpc", "infer"]
+                .map(String::from)
+                .to_vec(),
+        );
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        let req = RunRequest {
+            prompt: "go".to_string(),
+            cwd: dir.path().display().to_string(),
+            max_steps: 1,
+            ..plan()
+        };
+        let mut notices = Vec::new();
+        run_agent_loop_inner(
+            AgentLoopContext {
+                session_id: "sess-plan-hook",
+                req: &req,
+                config: &cfg,
+                profile: &sample_profile(),
+                harness_cpus: &[],
+                main_provider: mock_main(),
+                main_model: "mock".to_string(),
+                gates: InferenceGates::default(),
+                assistant_provider: None,
+                lua_worker: Some(worker),
+                child_manager: None,
+                prior_chat: Vec::new(),
+                approver: None,
+                edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
+            },
+            Arc::new(Mutex::new(ide())),
+            |ev| {
+                if let AgentEvent::Notice { text, .. } = ev {
+                    notices.push(text);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        check(dir.path(), &notices.join("\n"))
+    }
+
+    #[tokio::test]
+    async fn a_command_given_to_verify_run_is_checked_like_run_command()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = WispConfig::default();
+        cfg.tools.deny_commands = vec!["touch denied*".to_string()];
+        cfg.verify.command = Some("echo configured; exit 3".to_string());
+        let lua = r#"
+local ok, err = pcall(wisp.verify.run, { command = "touch denied" })
+local ok2, res = pcall(wisp.verify.run, { command = "touch asked; exit 4" })
+local own = wisp.verify.run()
+return { text = table.concat({ tostring(ok), tostring(err), tostring(ok2),
+  ok2 and tostring(res.exit_code) or tostring(res),
+  own.exit_code .. (own.output:find("configured") and " configured" or "") }, "|") }
+"#;
+        for allow in [false, true] {
+            let dir = TempDir::new()?;
+            let approver = Arc::new(FixedApprover {
+                allow,
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let (text, _) = run_probe(
+                dir.path(),
+                cfg.clone(),
+                lua,
+                RunRequest::default(),
+                None,
+                Some(Arc::clone(&approver)),
+                mock_main(),
+            )
+            .await?;
+            assert!(text.contains("denied pattern"), "{text}");
+            assert!(text.ends_with("|3 configured"), "{text}");
+            assert_eq!(text.contains("declined"), !allow, "{text}");
+            assert_eq!(text.contains("|true|4|"), allow, "{text}");
+            assert_eq!(dir.path().join("asked").exists(), allow);
+            assert!(!dir.path().join("denied").exists());
+            assert_eq!(approver.asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_edit_proposed_from_lua_is_held_to_the_rules_of_the_edit_tools()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lua = r#"
+local hunk = { file = "", start_line = 1, old_lines = { "old" }, new_lines = { "new" }, rationale = "" }
+local ok, err = pcall(wisp.ide.propose_diff, "../outside.txt", { hunk }, true)
+local res = wisp.ide.propose_diff("a.txt", { hunk }, true)
+return { text = tostring(ok) .. "|" .. tostring(res.applied) .. "|" .. tostring(err) }
+"#;
+        for session_approves in [false, true] {
+            let outer = TempDir::new()?;
+            fs::write(outer.path().join("outside.txt"), "old\n")?;
+            let dir = outer.path().join("work");
+            fs::create_dir(&dir)?;
+            let target = dir.join("a.txt");
+            fs::write(&target, "old\n")?;
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let ide: DynIdeBridge = Box::new(ReviewIde {
+                accept: Some(target.clone()),
+                seen: Arc::clone(&seen),
+            });
+            let req = RunRequest {
+                auto_approve: session_approves,
+                ..RunRequest::default()
+            };
+            let (text, events) = run_probe(
+                &dir,
+                WispConfig::default(),
+                lua,
+                req,
+                Some(ide),
+                None,
+                mock_main(),
+            )
+            .await?;
+            assert!(text.starts_with("false|true|"), "{text}");
+            let seen = seen.lock().map_err(|e| e.to_string())?;
+            assert_eq!(seen.len(), 1, "only the edit in the workspace: {seen:?}");
+            assert!(seen[0].0.ends_with("a.txt"));
+            assert_eq!(seen[0].1, session_approves, "Lua cannot skip the review");
+            assert_eq!(fs::read_to_string(&target)?, "new\n");
+            assert!(events.iter().any(|ev| matches!(
+                ev,
+                AgentEvent::EditProposed { file, applied: true, .. } if file == "a.txt"
+            )));
+            let journal = crate::store::journal::read_journal(&dir.join("j.undo.jsonl"))?;
+            assert_eq!(journal.len(), 1, "`wisp undo` can revert it");
+        }
+        Ok(())
+    }
+
+    /// A server that refuses to erase slots, like llama-server without `--slot-save-path`.
+    struct NoErase(MockProvider);
+
+    #[async_trait::async_trait]
+    impl InferenceProvider for NoErase {
+        fn kind(&self) -> BackendKind {
+            self.0.kind()
+        }
+
+        fn base_url(&self) -> &str {
+            self.0.base_url()
+        }
+
+        async fn discover_models(
+            &self,
+        ) -> Result<Vec<ModelProfile>, crate::inference::InferenceError> {
+            self.0.discover_models().await
+        }
+
+        async fn stream_chat(
+            &self,
+            req: crate::inference::ChatRequest,
+        ) -> Result<
+            tokio::sync::mpsc::Receiver<
+                Result<crate::inference::StreamEvent, crate::inference::InferenceError>,
+            >,
+            crate::inference::InferenceError,
+        > {
+            self.0.stream_chat(req).await
+        }
+
+        async fn erase_slot(&self, _slot_id: i32) -> Result<(), crate::inference::InferenceError> {
+            Err(crate::inference::InferenceError::Backend(
+                "slots are off".to_string(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_slot_erase_is_not_reported_as_done() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let lua = "local ok, err = pcall(wisp.llama.erase_slot, 0)\n\
+                   return { text = tostring(ok) .. '|' .. tostring(err) }";
+        for refuses in [true, false] {
+            let main = || -> Arc<dyn InferenceProvider> {
+                let mock = MockProvider::sample(vec!["x".to_string()]);
+                if refuses {
+                    Arc::new(NoErase(mock))
+                } else {
+                    Arc::new(mock)
+                }
+            };
+            let dir = TempDir::new()?;
+            let (text, _) = run_probe(
+                dir.path(),
+                WispConfig::default(),
+                lua,
+                RunRequest::default(),
+                None,
+                None,
+                main(),
+            )
+            .await?;
+            assert_eq!(text.starts_with("false|"), refuses, "{text}");
+            assert_eq!(text.contains("slots are off"), refuses, "{text}");
+
+            // The same when memory runs short.
+            let init_lua = dir.path().join("init.lua");
+            fs::write(
+                &init_lua,
+                "wisp.on('on_memory_pressure', function()\n\
+                 return { erase_slot = true, compact = false, max_ctx = 4096 }\nend)\n",
+            )?;
+            let mut cfg = WispConfig::default();
+            cfg.resources.keep_free_ram_mib = Some(u64::from(u32::MAX));
+            let worker = load_lua(&mut cfg, init_lua).await?;
+            let req = RunRequest {
+                prompt: "go".to_string(),
+                cwd: dir.path().display().to_string(),
+                max_steps: 1,
+                ..RunRequest::default()
+            };
+            let mut actions = Vec::new();
+            run_agent_loop(
+                AgentLoopContext {
+                    session_id: "sess-erase",
+                    req: &req,
+                    config: &cfg,
+                    profile: &sample_profile(),
+                    harness_cpus: &[],
+                    main_provider: main(),
+                    main_model: "mock".to_string(),
+                    gates: InferenceGates::default(),
+                    assistant_provider: None,
+                    lua_worker: Some(worker),
+                    child_manager: None,
+                    prior_chat: Vec::new(),
+                    approver: None,
+                    edit_journal: None,
+                    on_step: None,
+                    on_user_wait: None,
+                },
+                |ev| {
+                    if matches!(ev, AgentEvent::MemoryPressure { .. }) {
+                        actions.push(format!("{ev:?}"));
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+            assert_eq!(actions.len(), 1, "{actions:?}");
+            assert_eq!(actions[0].contains("erase_slot"), !refuses, "{actions:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn low_memory_here_leaves_a_remote_main_alone() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for remote in [true, false] {
+            let dir = TempDir::new()?;
+            let init_lua = dir.path().join("init.lua");
+            // Asks for everything, like the default policy.
+            fs::write(
+                &init_lua,
+                "wisp.on('on_memory_pressure', function()\n\
+                 return { erase_slot = true, compact = true, unload_idle = true, max_ctx = 4096 }\n\
+                 end)\n",
+            )?;
+            for with_hook in [false, true] {
+                let mut cfg = WispConfig::default();
+                cfg.resources.keep_free_ram_mib = Some(u64::from(u32::MAX));
+                cfg.backend.remote = Some(remote);
+                let worker = if with_hook {
+                    Some(load_lua(&mut cfg, init_lua.clone()).await?)
+                } else {
+                    None
+                };
+                let req = RunRequest {
+                    prompt: "go".to_string(),
+                    cwd: dir.path().display().to_string(),
+                    max_steps: 1,
+                    ..RunRequest::default()
+                };
+                let mut actions = Vec::new();
+                run_agent_loop(
+                    AgentLoopContext {
+                        session_id: "sess-remote",
+                        req: &req,
+                        config: &cfg,
+                        profile: &sample_profile(),
+                        harness_cpus: &[],
+                        main_provider: mock_main(),
+                        main_model: "mock".to_string(),
+                        gates: InferenceGates::default(),
+                        assistant_provider: None,
+                        lua_worker: worker,
+                        child_manager: None,
+                        prior_chat: Vec::new(),
+                        approver: None,
+                        edit_journal: None,
+                        on_step: None,
+                        on_user_wait: None,
+                    },
+                    |ev| {
+                        if matches!(ev, AgentEvent::MemoryPressure { .. }) {
+                            actions.push(format!("{ev:?}"));
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
+                let seen = actions.join("\n");
+                for action in ["clamp_ctx", "compact", "erase_slot"] {
+                    assert_eq!(seen.contains(action), !remote, "{action}: {seen}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// An Ollama server that answers every chat with "ok" and reports the `num_ctx` it was sent.
+    async fn fake_ollama()
+    -> std::io::Result<(String, tokio::sync::mpsc::UnboundedReceiver<Option<u64>>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => raw.extend_from_slice(&buf[..n]),
+                        _ => break None,
+                    }
+                    let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    if raw.starts_with(b"GET ") {
+                        break None;
+                    }
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw[at + 4..]) {
+                        break Some(v);
+                    }
+                };
+                let Some(body) = body else { continue };
+                // The test may be over already.
+                let _ = tx.send(body["options"]["num_ctx"].as_u64());
+                let reply =
+                    "{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true}\n";
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        Ok((url, rx))
+    }
+
+    /// What [`fake_ollama`] was sent next; an error instead of waiting forever for nothing.
+    async fn next(
+        sent: &mut tokio::sync::mpsc::UnboundedReceiver<Option<u64>>,
+    ) -> Result<Option<Option<u64>>, tokio::time::error::Elapsed> {
+        tokio::time::timeout(std::time::Duration::from_secs(20), sent.recv()).await
+    }
+
+    #[tokio::test]
+    async fn a_role_on_its_own_server_is_sent_its_own_context_size()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let main_ctx = u64::from(sample_profile().max_num_ctx);
+        // Too long for the role's own context, with room for main's.
+        let long = "word ".repeat(usize::try_from(main_ctx)? / 3);
+        let own = u32::try_from(main_ctx / 4)?;
+        let (url, mut sent) = fake_ollama().await?;
+        // A plugin beside `init.lua`, so both runs below get the role.
+        let far = |dir: &std::path::Path| {
+            fs::create_dir(dir.join("plugin"))?;
+            fs::write(
+                dir.join("plugin").join("far.lua"),
+                format!(
+                    "wisp.setup({{ backends = {{ far = {{ kind = 'ollama', url = '{url}' }},\n\
+                     here = {{ kind = 'mock', url = 'http://127.0.0.1:1' }} }},\n\
+                     models = {{ m = {{ backend = 'far', name = 'm', ctx = {own} }},\n\
+                     x = {{ backend = 'here', name = 'x' }} }},\n\
+                     roles = {{ main = 'x', far = 'm' }} }})\n"
+                ),
+            )
+        };
+
+        let dir = TempDir::new()?;
+        far(dir.path())?;
+        let lua = format!(
+            "wisp.infer({{ role = 'far', prompt = 'hi' }})\n\
+             wisp.infer({{ role = 'far', prompt = '{long}' }})\n\
+             return {{ text = 'done' }}"
+        );
+        run_probe(
+            dir.path(),
+            WispConfig::default(),
+            &lua,
+            RunRequest::default(),
+            None,
+            None,
+            mock_main(),
+        )
+        .await?;
+        assert_eq!(next(&mut sent).await?, Some(Some(u64::from(own))));
+        assert_eq!(next(&mut sent).await?, Some(Some(main_ctx)));
+
+        // The same for a turn that `on_route` gives to the role.
+        let dir = TempDir::new()?;
+        far(dir.path())?;
+        let init_lua = dir.path().join("init.lua");
+        fs::write(
+            &init_lua,
+            "wisp.on('on_route', function() return { role = 'far' } end)\n",
+        )?;
+        let mut cfg = WispConfig::default();
+        let worker = load_lua(&mut cfg, init_lua).await?;
+        run_in(dir.path(), &cfg, Some(worker), None, &long, Vec::new()).await?;
+        assert_eq!(next(&mut sent).await?, Some(Some(main_ctx)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_step_reports_a_chat_that_can_be_continued()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let turn = |role: &str, content: &str| ChatTurn {
+            role: role.to_string(),
+            content: content.to_string(),
+            ..ChatTurn::default()
+        };
+        for mode in [ContinueWith::Answers, ContinueWith::Full] {
+            for compacting in [false, true] {
+                let dir = TempDir::new()?;
+                let mut cfg = WispConfig::default();
+                cfg.resources.keep_free_ram_mib = Some(0);
+                cfg.resources.max_swap_used_mib = 0;
+                cfg.resources.max_mem_stall_pct = 0;
+                cfg.verify.auto_verify = false;
+                cfg.agent.continue_with = mode;
+                if compacting {
+                    cfg.agent.compaction_trigger_tokens = Some(1);
+                    cfg.agent.compaction_keep_recent = 2;
+                }
+                let provider = Arc::new(MockProvider::scripted(
+                    Vec::new(),
+                    vec![
+                        write_turn("c1", "1\n"),
+                        write_turn("c2", "2\n"),
+                        answer_turn(),
+                    ],
+                ));
+                let req = RunRequest {
+                    prompt: "new task".to_string(),
+                    cwd: dir.path().display().to_string(),
+                    auto_approve: true,
+                    max_steps: 5,
+                    ..RunRequest::default()
+                };
+                let saved = std::sync::Mutex::new(Vec::new());
+                let save = |chat: Vec<ChatTurn>| {
+                    if let Ok(mut all) = saved.lock() {
+                        all.push(chat);
+                    }
+                };
+                let result = run_agent_loop(
+                    AgentLoopContext {
+                        session_id: "sess-on-step",
+                        req: &req,
+                        config: &cfg,
+                        profile: &sample_profile(),
+                        harness_cpus: &[],
+                        main_provider: provider,
+                        main_model: "mock".to_string(),
+                        gates: InferenceGates::default(),
+                        assistant_provider: None,
+                        lua_worker: None,
+                        child_manager: None,
+                        prior_chat: vec![
+                            turn("user", "q1"),
+                            turn("assistant", "a1"),
+                            turn("user", "q2"),
+                            turn("assistant", "old answer"),
+                        ],
+                        approver: None,
+                        edit_journal: None,
+                        on_step: Some(&save),
+                        on_user_wait: None,
+                    },
+                    |_| Ok(()),
+                )
+                .await?;
+
+                let saved = saved.into_inner()?;
+                assert!(saved.len() >= 4, "the prompt and three steps");
+                let first = saved[0].last().ok_or("empty chat")?;
+                assert_eq!(first.role, "user");
+                assert!(first.content.starts_with("new task"));
+                assert_eq!(saved.last(), Some(&result.chat));
+                for chat in &saved {
+                    let calls = chat.iter().flat_map(|t| &t.tool_calls).map(|c| &c.id);
+                    let results = chat.iter().filter_map(|t| t.tool_call_id.as_ref());
+                    assert!(calls.eq(results), "a call without its result: {chat:?}");
+                    let old = chat.iter().filter(|t| t.content.contains("old answer"));
+                    assert!(
+                        old.count() <= 1,
+                        "an earlier answer is not this run's: {chat:?}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3003,6 +4145,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 if let AgentEvent::Notice { text, .. } = ev {
@@ -3106,6 +4250,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |_| Ok(()),
         )
@@ -3197,6 +4343,8 @@ end)
                     prior_chat: Vec::new(),
                     approver: None,
                     edit_journal: None,
+                    on_step: None,
+                    on_user_wait: None,
                 },
                 |ev| {
                     events.push(ev);
@@ -3296,6 +4444,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -3393,6 +4543,8 @@ end)
                         prior_chat: prior,
                         approver: None,
                         edit_journal: None,
+                        on_step: None,
+                        on_user_wait: None,
                     },
                     |ev| {
                         events.push(ev);
@@ -3521,6 +4673,8 @@ end)
                 prior_chat: Vec::new(),
                 approver: None,
                 edit_journal: None,
+                on_step: None,
+                on_user_wait: None,
             },
             |ev| {
                 events.push(ev);
@@ -3611,6 +4765,8 @@ end)
                     prior_chat: Vec::new(),
                     approver: None,
                     edit_journal: None,
+                    on_step: None,
+                    on_user_wait: None,
                 },
                 |ev| {
                     deltas += usize::from(matches!(ev, AgentEvent::TokenDelta { .. }));

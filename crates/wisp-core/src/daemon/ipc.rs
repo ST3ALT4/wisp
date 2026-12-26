@@ -66,9 +66,7 @@ where
                 }
             }
             RpcResponse::Result { payload, .. } => return Ok(payload),
-            RpcResponse::Error { message, .. } => {
-                return Err(CoreError::Remote(message));
-            }
+            RpcResponse::Error { code, message, .. } => return Err(remote_error(&code, message)),
         }
     }
 
@@ -76,6 +74,30 @@ where
         "daemon closed connection before sending terminal result".to_string(),
     ))
 }
+
+/// The error a daemon answered with. The ones a client may act on keep their type.
+fn remote_error(code: &str, message: String) -> CoreError {
+    match code {
+        "busy" => CoreError::Busy(message),
+        "daemon_unavailable" => {
+            let prefix = CoreError::DaemonUnavailable(String::new()).to_string();
+            let why = message.strip_prefix(&prefix).unwrap_or(&message);
+            CoreError::DaemonUnavailable(why.to_string())
+        }
+        // A daemon from before `wisp daemon stop` was part of its message.
+        VERSION_MISMATCH if !message.contains(RESTART_ADVICE) => CoreError::Remote(format!(
+            "{message}: the running daemon is of another wisp version; {RESTART_ADVICE}"
+        )),
+        _ => CoreError::Remote(message),
+    }
+}
+
+/// Error code for a request of another protocol version.
+pub(super) const VERSION_MISMATCH: &str = "version_mismatch";
+
+/// What to do about [`VERSION_MISMATCH`].
+pub(super) const RESTART_ADVICE: &str =
+    "run `wisp daemon stop`; the next command starts the right one";
 
 fn write_line_sync(stream: &mut StdUnixStream, line: &str) -> Result<(), CoreError> {
     let io = |e: std::io::Error| CoreError::DaemonUnavailable(e.to_string());
@@ -128,30 +150,13 @@ where
                 }
             }
             RpcResponse::Result { payload, .. } => return Ok(payload),
-            RpcResponse::Error { message, .. } => {
-                return Err(CoreError::Remote(message));
-            }
+            RpcResponse::Error { code, message, .. } => return Err(remote_error(&code, message)),
         }
     }
 
     Err(CoreError::DaemonUnavailable(
         "daemon closed connection before sending terminal result".to_string(),
     ))
-}
-
-pub(super) async fn send_event(
-    framed: &mut Framed<UnixStream, LinesCodec>,
-    req_id: &str,
-    event: &AgentEvent,
-) -> Result<(), CoreError> {
-    send_frame(
-        framed,
-        &RpcResponse::Event {
-            id: req_id.to_string(),
-            event: event.clone(),
-        },
-    )
-    .await
 }
 
 pub(super) async fn send_error(
@@ -179,4 +184,23 @@ pub(super) async fn send_frame(
         .send(line)
         .await
         .map_err(|e| CoreError::Io(std::io::Error::other(e.to_string())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_error_keeps_its_meaning() {
+        let sent = CoreError::DaemonUnavailable("stopping".to_string());
+        let got = remote_error(sent.code(), sent.to_string());
+        assert!(matches!(got, CoreError::DaemonUnavailable(why) if why == "stopping"));
+        let got = remote_error("busy", "in use".to_string());
+        assert_eq!((got.code(), got.to_string().as_str()), ("busy", "in use"));
+
+        let old = "expected protocol version 1, got 2".to_string();
+        let got = remote_error(VERSION_MISMATCH, old).to_string();
+        assert!(got.contains("wisp daemon stop"), "{got}");
+        assert_eq!(remote_error(VERSION_MISMATCH, got.clone()).to_string(), got);
+    }
 }
