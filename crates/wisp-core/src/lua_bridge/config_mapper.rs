@@ -22,41 +22,24 @@ use crate::tools::{MAX_COMMAND_TIMEOUT_SECS, tool_schemas_filtered};
 
 /// Build a [`LuaRuntimeConfig`] from [`WispConfig`] and an optional `cwd`.
 #[must_use]
-pub fn build_lua_runtime_config(
-    config: &WispConfig,
-    cwd: Option<&Path>,
-    allow_all_tools: bool,
-) -> LuaRuntimeConfig {
-    let user_init_path = config.sandbox.init_path.clone().or_else(|| {
-        let p = default_lua_init_path();
-        p.is_file().then_some(p)
-    });
-    let workspace_init_path = cwd.and_then(|dir| {
-        let candidate = dir.join(".wisp").join("init.lua");
-        candidate.is_file().then_some(candidate)
-    });
+pub fn build_lua_runtime_config(config: &WispConfig, cwd: Option<&Path>) -> LuaRuntimeConfig {
+    // Passed even when missing: the folder may hold only plugins, or get an init.lua later.
+    let named = config.sandbox.init_path.clone();
+    let user_init_optional = named.is_none();
+    let user_init_path = Some(named.unwrap_or_else(default_lua_init_path));
+    let workspace_init_path = cwd.map(|dir| dir.join(".wisp").join("init.lua"));
 
-    let raw_caps = config.sandbox.capabilities.as_deref();
-    let capabilities = if let Some(list) = raw_caps {
-        let caps: Vec<Capability> = list
-            .iter()
-            .filter_map(|s| Capability::from_name(s))
-            .collect();
-        CapabilitySet::from_iter_caps(caps)
-    } else if allow_all_tools {
-        CapabilitySet::from_iter_caps([
-            Capability::FsRead,
-            Capability::FsWrite,
-            Capability::Shell,
-            Capability::IdeRpc,
-            Capability::Infer,
-        ])
-    } else {
-        default_worker_capabilities()
+    let capabilities = match config.sandbox.capabilities.as_deref() {
+        // `apply_lua_state` refuses a config with an unknown name.
+        Some(list) => {
+            CapabilitySet::from_iter_caps(list.iter().filter_map(|s| Capability::from_name(s)))
+        }
+        None => default_worker_capabilities(),
     };
 
     LuaRuntimeConfig {
         user_init_path,
+        user_init_optional,
         workspace_init_path,
         trust_path: Some(default_trust_path()),
         max_instructions_per_hook: config.sandbox.max_instructions_per_hook,
@@ -304,8 +287,9 @@ fn apply_tools_overrides(
     if let Some(ref en) = tools.enabled {
         cfg.tools.enabled = Some(en.clone());
     }
-    if !tools.disabled.is_empty() {
-        cfg.tools.disabled = tools.disabled.clone();
+    // An empty list counts: a project may turn on what the user's own config turns off.
+    if let Some(ref off) = tools.disabled {
+        cfg.tools.disabled = off.clone();
     }
     if let Some(secs) = in_range(
         "tools.command_timeout_secs",
@@ -487,6 +471,71 @@ mod tests {
     use wisp_lua::runtime::LoadedLuaState;
     use wisp_lua::{LuaAgentOverrides, LuaConfigOverrides, LuaModeSpec, LuaPromptOverrides};
     use wisp_proto::BackendKind;
+
+    #[test]
+    fn scripts_get_the_documented_capabilities_and_optional_files() {
+        let mut cfg = WispConfig::baseline();
+        let lua = build_lua_runtime_config(&cfg, Some(Path::new("/project")));
+        assert_eq!(lua.capabilities, default_worker_capabilities());
+        assert!(lua.user_init_optional);
+        assert_eq!(
+            lua.workspace_init_path.as_deref(),
+            Some(Path::new("/project/.wisp/init.lua"))
+        );
+        // A path that was named must exist.
+        cfg.sandbox.init_path = Some("/named/init.lua".into());
+        assert!(!build_lua_runtime_config(&cfg, None).user_init_optional);
+    }
+
+    /// The shipped router example asks a model from its hook.
+    #[tokio::test]
+    async fn the_router_example_works_with_the_default_capabilities()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Leaf;
+        #[async_trait::async_trait]
+        impl wisp_lua::runtime::HostSdkHandler for Leaf {
+            async fn handle_sdk_call(
+                &self,
+                method: &str,
+                _: serde_json::Value,
+            ) -> Result<serde_json::Value, wisp_lua::LuaRuntimeError> {
+                assert_eq!(method, "infer");
+                Ok(serde_json::json!({ "text": "leaf" }))
+            }
+        }
+        let dir = tempfile::TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        std::fs::write(&init, include_str!("../../../../docs/examples/router.lua"))?;
+        let mut cfg = WispConfig::baseline();
+        cfg.sandbox.init_path = Some(init);
+        let worker = wisp_lua::runtime::LuaWorker::new(build_lua_runtime_config(&cfg, None));
+        worker.load_configured_scripts().await?;
+        let event = serde_json::json!({ "step": 1, "prompt": "x", "roles": ["main", "fast"] });
+        let route = worker
+            .call_hook(wisp_lua::HookEvent::OnRoute, event, &Leaf)
+            .await?;
+        assert_eq!(route.ok_or("not routed")?["role"], "fast");
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_disabled_list_turns_tools_back_on() -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = WispConfig::baseline();
+        // Lua sends an empty table as `{}`.
+        for (tools, want) in [
+            (serde_json::json!({ "disabled": ["run_command"] }), 1),
+            (serde_json::json!({}), 1),
+            (serde_json::json!({ "disabled": {} }), 0),
+        ] {
+            let state = LoadedLuaState {
+                config: serde_json::from_value(serde_json::json!({ "tools": tools }))?,
+                ..LoadedLuaState::default()
+            };
+            apply_lua_state(&mut cfg, &state)?;
+            assert_eq!(cfg.tools.disabled.len(), want, "{tools}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn apply_lua_state_maps_sections_modes_and_roles() -> Result<(), Box<dyn std::error::Error>> {

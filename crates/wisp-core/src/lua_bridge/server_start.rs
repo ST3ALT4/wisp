@@ -30,7 +30,7 @@ impl LuaServerTuner {
     #[must_use]
     pub fn new(config: &WispConfig) -> Self {
         Self {
-            runtime: super::build_lua_runtime_config(config, None, false),
+            runtime: super::build_lua_runtime_config(config, None),
         }
     }
 

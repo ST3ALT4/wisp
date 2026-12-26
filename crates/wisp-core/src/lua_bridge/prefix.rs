@@ -131,7 +131,7 @@ mod tests {
         std::fs::write(&init, lua)?;
         let mut cfg = WispConfig::baseline();
         cfg.sandbox.init_path = Some(init);
-        let worker = LuaWorker::new(super::super::build_lua_runtime_config(&cfg, None, true));
+        let worker = LuaWorker::new(super::super::build_lua_runtime_config(&cfg, None));
         worker.load_configured_scripts_with_sys(None).await?;
         let tool = |name: &str| {
             serde_json::json!({

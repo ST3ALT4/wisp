@@ -65,7 +65,7 @@ async fn try_user_lua_setup(config: &mut WispConfig) -> Result<()> {
 
 /// Like [`try_user_lua_setup`], plus the trusted `.wisp/init.lua` of `project` on top.
 async fn try_lua_setup_in(config: &mut WispConfig, project: Option<&Path>) -> Result<()> {
-    let worker = LuaWorker::new(build_lua_runtime_config(config, project, false));
+    let worker = LuaWorker::new(build_lua_runtime_config(config, project));
     let state = worker
         .load_configured_scripts_with_sys(Some(wisp_core::sysprobe::collect_lua_sys_info()))
         .await?;

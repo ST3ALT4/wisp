@@ -18,6 +18,8 @@ pub const DEFAULT_MAX_MEMORY_KIB: usize = 16 * 1024;
 pub struct LuaRuntimeConfig {
     /// Global user configuration script path (`~/.config/wisp/init.lua`).
     pub user_init_path: Option<PathBuf>,
+    /// `user_init_path` is the default place, so a missing file is no error.
+    pub user_init_optional: bool,
     /// Project-local configuration script path (`.wisp/init.lua`, trust-gated).
     pub workspace_init_path: Option<PathBuf>,
     /// Path to trusted workspace script SHA-256 registry TSV.
@@ -34,6 +36,7 @@ impl Default for LuaRuntimeConfig {
     fn default() -> Self {
         Self {
             user_init_path: None,
+            user_init_optional: false,
             workspace_init_path: None,
             trust_path: None,
             max_instructions_per_hook: DEFAULT_MAX_INSTRUCTIONS_PER_HOOK,
@@ -128,6 +131,8 @@ pub struct LuaBackendSpec {
     pub kind: Option<String>,
     /// Endpoint URL (`unix:///...`, `http://...`, `https://...`); omit for wisp-managed `llama_cpp`.
     pub url: Option<String>,
+    /// Whether the server runs on another machine (default: told by the host in `url`).
+    pub remote: Option<bool>,
     /// Optional literal Bearer API key (prefer `api_key_env`).
     pub api_key: Option<String>,
     /// Environment variable name holding the Bearer API key.
@@ -317,8 +322,8 @@ pub struct LuaToolsOverrides {
     #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
     pub enabled: Option<Vec<String>>,
     /// Built-in tool names excluded from schemas and execution.
-    #[serde(default, deserialize_with = "deserialize_lua_list")]
-    pub disabled: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_lua_list")]
+    pub disabled: Option<Vec<String>>,
     /// Default shell command timeout in seconds.
     pub command_timeout_secs: Option<u64>,
     /// Directory/file names ignored by `find_files`.
@@ -777,7 +782,7 @@ mod tests {
             small.speculative.and_then(|s| s.kind).as_deref(),
             Some("ngram-mod")
         );
-        assert_eq!(parsed.tools.as_ref().map(|t| t.disabled.len()), Some(0));
+        assert_eq!(parsed.tools.and_then(|t| t.disabled), Some(Vec::new()));
 
         for old in [
             serde_json::json!({ "backend": { "kind": "ollama" } }),

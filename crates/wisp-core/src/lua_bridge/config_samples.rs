@@ -18,7 +18,7 @@ mod tests {
         let mut cfg = WispConfig::baseline();
         cfg.sandbox.init_path = Some(init_path.to_path_buf());
         let worker = wisp_lua::runtime::LuaWorker::new(
-            crate::lua_bridge::build_lua_runtime_config(&cfg, None, false),
+            crate::lua_bridge::build_lua_runtime_config(&cfg, None),
         );
         let state = worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
@@ -127,9 +127,7 @@ mod tests {
             (20.0, 8)
         );
 
-        let worker = LuaWorker::new(crate::lua_bridge::build_lua_runtime_config(
-            &cfg, None, false,
-        ));
+        let worker = LuaWorker::new(crate::lua_bridge::build_lua_runtime_config(&cfg, None));
         worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))
             .await?;

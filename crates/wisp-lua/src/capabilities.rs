@@ -196,19 +196,37 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Every capability.
+    pub const ALL: [Self; 6] = [
+        Self::FsRead,
+        Self::FsWrite,
+        Self::Shell,
+        Self::Net,
+        Self::IdeRpc,
+        Self::Infer,
+    ];
+
+    /// Name used in `lua.capabilities`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FsRead => "fs_read",
+            Self::FsWrite => "fs_write",
+            Self::Shell => "shell",
+            Self::Net => "net",
+            Self::IdeRpc => "ide_rpc",
+            Self::Infer => "infer",
+        }
+    }
+
     /// Parse a capability name as written in `lua.capabilities` or `WISP_LUA_CAPS`
     /// (`fs_read`, `fs_write`, `shell`, `net`, `ide_rpc`, `infer`).
     #[must_use]
     pub fn from_name(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "fs_read" => Some(Self::FsRead),
-            "fs_write" => Some(Self::FsWrite),
-            "shell" => Some(Self::Shell),
-            "net" => Some(Self::Net),
-            "ide_rpc" => Some(Self::IdeRpc),
-            "infer" => Some(Self::Infer),
-            _ => None,
-        }
+        let raw = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|cap| cap.as_str().eq_ignore_ascii_case(raw))
     }
 }
 
@@ -231,6 +249,25 @@ impl CapabilitySet {
     #[must_use]
     pub fn allows(&self, cap: Capability) -> bool {
         self.granted.contains(&cap)
+    }
+
+    /// This set plus `cap`.
+    #[must_use]
+    pub fn with(&self, cap: Capability) -> Self {
+        let mut set = self.clone();
+        set.granted.insert(cap);
+        set
+    }
+
+    /// The set as a Lua table, `{ "fs_read", "infer" }`.
+    #[must_use]
+    pub fn to_lua_list(&self) -> String {
+        let names: Vec<String> = self
+            .granted
+            .iter()
+            .map(|cap| format!("\"{}\"", cap.as_str()))
+            .collect();
+        format!("{{ {} }}", names.join(", "))
     }
 
     /// Return the number of granted capabilities.

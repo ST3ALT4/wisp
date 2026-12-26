@@ -85,7 +85,7 @@ impl DaemonRuntime {
         store: EventStore,
         socket_path: PathBuf,
     ) -> Self {
-        let lua_cfg = build_lua_runtime_config(&config, None, true);
+        let lua_cfg = build_lua_runtime_config(&config, None);
         let lua_worker = Arc::new(LuaWorker::new(lua_cfg));
         let server_tuner = Arc::new(LuaServerTuner::new(&config));
         Self {
@@ -482,7 +482,7 @@ impl DaemonRuntime {
             }
         }
 
-        let lua_cfg = build_lua_runtime_config(cfg, Some(cwd), true);
+        let lua_cfg = build_lua_runtime_config(cfg, Some(cwd));
         let worker = Arc::new(LuaWorker::new(lua_cfg));
         let state = worker
             .load_configured_scripts_with_sys(Some(crate::sysprobe::collect_lua_sys_info()))

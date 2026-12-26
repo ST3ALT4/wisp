@@ -1,12 +1,13 @@
 ---@diagnostic disable: duplicate-set-field, inject-field
 -- wisp_runtime.lua: Host SDK, sandbox and request handler for the in-process LuaJIT runtime (mlua).
--- Host SDK & registry state
-local base_package_path = package.path
-local base_loaded = {}
-for k, _ in pairs(package.loaded) do
-  base_loaded[k] = true
-end
+-- Each load gets a Lua state of its own, so nothing a script did survives a reload.
 
+-- Scripts reach the real `string` table through the metatable of every string, and could swap
+-- the functions this file relies on. `("x"):upper()` still works.
+getmetatable("").__metatable = false
+local string_byte = string.byte
+
+-- Host SDK & registry state
 local state = {
   config_overrides = {},
   -- From `wisp.defaults`: used where `wisp.setup` sets nothing, whichever file loads first.
@@ -25,6 +26,8 @@ local state = {
   -- Trust-verified workspace sources (path -> text) and the dirs they must come from.
   sources = {},
   locked_dirs = {},
+  -- `?` templates `require` searches: only wisp's own folders, never the current directory.
+  package_paths = {},
 }
 
 -- Native host functions from Rust (engine.rs). Kept in a local and removed from `_G`, so
@@ -54,12 +57,13 @@ local function host_rpc(method, params)
   return host.rpc(method, params or {})
 end
 
-local function run_with_quota(use_quota, fn, ...)
-  if use_quota and state.max_instructions > 0 then
-    host.set_quota(state.max_instructions)
+-- `what` names the callback when it runs over the instruction quota; nil = no quota.
+local function run_with_quota(what, fn, ...)
+  if what and state.max_instructions > 0 then
+    host.set_quota(state.max_instructions, what)
   end
   local ok, res = pcall(fn, ...)
-  if use_quota then
+  if what then
     host.clear_quota()
   end
   if state.max_memory_kib > 0 and collectgarbage("count") > state.max_memory_kib then
@@ -318,7 +322,7 @@ setmetatable(wisp.sys, gone("wisp.sys", { ram_mib = "wisp.sys.info().available_r
 -- in the runtime's globals. There is no `io`, `debug`, `package`, `ffi`, `dofile`,
 -- `loadfile`, `getfenv`/`setfenv`, and only a harmless subset of `os`. File, shell and
 -- network access go through the capability-gated Host SDK (`wisp.*`) instead.
-local real_io, real_setfenv, real_loadstring, real_load = io, setfenv, loadstring, load
+local real_io, real_load = io, load
 
 -- LuaJIT never runs count hooks inside compiled traces, so with the JIT on a hot loop in a
 -- hook would escape the instruction quota and hang the worker. Scripts here are small and
@@ -343,17 +347,10 @@ local function compile_sandboxed(src, chunkname)
   if type(src) ~= "string" then
     error("expected Lua source text", 0)
   end
-  if src:byte(1) == 27 then
+  if string_byte(src, 1) == 27 then
     error("precompiled Lua bytecode is not allowed: " .. tostring(chunkname), 0)
   end
-  local fn, err
-  if real_setfenv then
-    fn, err = real_loadstring(src, chunkname)
-    if fn then real_setfenv(fn, sandbox) end
-  else
-    fn, err = real_load(src, chunkname, "t", sandbox)
-  end
-  return fn, err
+  return real_load(src, chunkname, "t", sandbox)
 end
 
 -- Under a trusted workspace dir, a file may only run from the bytes the host verified.
@@ -389,7 +386,7 @@ local function sandbox_require(name)
   local cached = sandbox_loaded[name]
   if cached ~= nil then return cached end
   local rel = name:gsub("%.", "/")
-  for template in package.path:gmatch("[^;]+") do
+  for _, template in ipairs(state.package_paths) do
     local candidate = template:gsub("%?", rel)
     if read_source(candidate) then
       local ret = load_file_sandboxed(candidate)(name)
@@ -415,11 +412,21 @@ local function sandbox_load(chunk, chunkname)
 end
 
 for _, name in ipairs({
-  "assert", "error", "ipairs", "next", "pairs", "pcall", "xpcall", "select", "tonumber",
+  "assert", "error", "ipairs", "next", "pairs", "pcall", "select", "tonumber",
   "tostring", "type", "unpack", "rawequal", "rawget", "rawset", "rawlen", "setmetatable",
   "getmetatable",
 }) do
   sandbox[name] = _G[name]
+end
+-- LuaJIT runs an xpcall handler before it leaves the instruction hook that raised the error, and
+-- hooks do not fire there: a loop in the handler could never be stopped. Run it afterwards.
+sandbox.xpcall = function(fn, handler, ...)
+  local function finish(ok, ...)
+    if ok then return true, ... end
+    local _, res = pcall(handler, (...))
+    return false, res
+  end
+  return finish(pcall(fn, ...))
 end
 sandbox.string = copy_table(string)
 sandbox.table = copy_table(table)
@@ -558,43 +565,56 @@ local function list_metadata(plugins)
   }
 end
 
+-- Load a standalone harness file: `return { run = fn }`, or one that registers a harness itself.
+-- What else it registers is dropped again, or it would pile up with every run.
+local function load_harness_file(target, path)
+  local kept = {}
+  for _, key in ipairs({
+    "hooks", "tools", "harnesses", "modes", "config_overrides", "config_defaults",
+  }) do
+    kept[key] = state[key]
+    state[key] = copy_table(state[key])
+  end
+  for event, list in pairs(state.hooks) do state.hooks[event] = copy_table(list) end
+  state.modes = deep_copy(state.modes)
+  state.config_overrides = deep_copy(state.config_overrides)
+  state.config_defaults = deep_copy(state.config_defaults)
+
+  local ok, ret = pcall(function() return load_file_sandboxed(path)() end)
+  local harness
+  if ok and type(ret) == "table" and type(ret.run) == "function" then
+    harness = ret
+  elseif ok then
+    for name, h in pairs(state.harnesses) do
+      if kept.harnesses[name] ~= h then harness = h; break end
+    end
+  end
+  for key, value in pairs(kept) do state[key] = value end
+  if not ok then error(ret, 0) end
+  if not harness then
+    error(target .. " must return { run = function(ctx) ... end } or call wisp.register_harness", 0)
+  end
+  return harness
+end
+
 local function handle_request(req)
   local op = req.op
   if op == "load" then
-    state.config_overrides = {}
-    state.config_defaults = {}
-    state.hooks = {}
-    state.tools = {}
-    state.harnesses = {}
-    state.modes = {}
-    state.warned = {}
     state.sys_info = req.sys_info or {}
     state.in_load = true
     state.max_instructions = tonumber(req.max_instructions) or 0
     state.max_memory_kib = tonumber(req.max_memory_kib) or 0
-    for k, _ in pairs(package.loaded) do
-      if not base_loaded[k] then
-        package.loaded[k] = nil
-      end
-    end
-    for k, _ in pairs(sandbox_loaded) do
-      sandbox_loaded[k] = nil
-    end
     state.sources = type(req.sources) == "table" and req.sources or {}
     state.locked_dirs = type(req.locked_dirs) == "table" and req.locked_dirs or {}
-    if type(req.package_paths) == "table" and #req.package_paths > 0 then
-      package.path = table.concat(req.package_paths, ";") .. ";" .. base_package_path
-    else
-      package.path = base_package_path
-    end
+    state.package_paths = type(req.package_paths) == "table" and req.package_paths or {}
     local ok, err = pcall(function()
       for _, path in ipairs(req.scripts or {}) do
-        run_with_quota(true, load_script_file, path)
+        run_with_quota(path, load_script_file, path)
       end
       -- Plugins run after every init.lua, so their on/off switch is already set.
       for _, plugin in ipairs(req.plugins or {}) do
         if plugin_enabled(plugin.name) then
-          run_with_quota(true, load_script_file, plugin.path)
+          run_with_quota(plugin.path, load_script_file, plugin.path)
         end
       end
     end)
@@ -611,11 +631,13 @@ local function handle_request(req)
     -- that only observe may return anything.
     local event, answer = req.payload, nil
     for _, fn in ipairs(list) do
-      local out = run_with_quota(true, fn, event)
+      local out = run_with_quota("the " .. req.event .. " hook", fn, event)
       if out ~= nil and req.fields then
         check_answer(req, event, out)
         answer = answer or {}
-        for k, v in pairs(out) do
+        -- "allow" only means "no objection": it does not undo what an earlier hook modified.
+        local keep = out.action == "allow" and answer.action == "modify"
+        for k, v in pairs(keep and {} or out) do
           for _, m in ipairs(req.merged or {}) do
             if m == k and type(v) == "table" and type(event[k]) == "table" then
               local sum = deep_copy(event[k])
@@ -624,7 +646,8 @@ local function handle_request(req)
             end
           end
           answer[k] = v
-          if type(event) == "table" then event[k] = v end
+          -- A copy, so a later hook that edits the event in place does not edit the answer.
+          if type(event) == "table" then event[k] = deep_copy(v) end
         end
         if out.action == "deny" then break end
       end
@@ -635,34 +658,23 @@ local function handle_request(req)
     if not spec then
       error("unknown Lua tool: " .. tostring(req.name), 0)
     end
-    local res = run_with_quota(true, spec.execute, req.arguments or {}, req.ctx or {})
+    local what = "the Lua tool " .. req.name
+    local res = run_with_quota(what, spec.execute, req.arguments or {}, req.ctx or {})
     return res
   elseif op == "run_harness" then
     local target = req.harness
     local harness = state.harnesses[target]
     if not harness and req.script_path then
-      -- Standalone script file returning { run = fn } or registering one harness itself.
       -- `req.source` is the text the host trust-checked, so the file is not read again.
       if req.source then state.sources[req.script_path] = req.source end
-      local before = copy_table(state.harnesses)
-      local ret = load_file_sandboxed(req.script_path)()
-      if type(ret) == "table" and type(ret.run) == "function" then
-        harness = ret
-      else
-        for name, h in pairs(state.harnesses) do
-          if before[name] ~= h then harness = h; break end
-        end
-      end
-      state.harnesses = before
-      if not harness then
-        error(target .. " must return { run = function(ctx) ... end } or call wisp.register_harness", 0)
-      end
+      harness = load_harness_file(target, req.script_path)
     end
     if not harness then
       error("unknown Lua harness: " .. tostring(target), 0)
     end
-    -- Custom harnesses invoke long-lived SDK calls, so skip instruction sethook here.
-    local out = run_with_quota(false, harness.run, req.ctx or {})
+    -- A harness is a whole agent loop, so it has no instruction quota. It still stops when its
+    -- run is cancelled (engine.rs).
+    local out = run_with_quota(nil, harness.run, req.ctx or {})
     return out or {}
   else
     error("unknown worker op: " .. tostring(op), 0)

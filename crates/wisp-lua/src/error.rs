@@ -8,8 +8,18 @@ use crate::capabilities::Capability;
 #[derive(Debug, Error)]
 pub enum LuaRuntimeError {
     /// A hook or tool attempted to use an ungranted host capability.
-    #[error("permission denied: capability '{0:?}' not granted to Lua extension")]
-    PermissionDenied(Capability),
+    #[error(
+        "{what} needs the \"{}\" capability; allow it in your own init.lua: wisp.setup({{ lua = {{ capabilities = {list} }} }})",
+        .needed.as_str()
+    )]
+    PermissionDenied {
+        /// What was refused.
+        what: String,
+        /// The missing capability.
+        needed: Capability,
+        /// `lua.capabilities` that would allow it: what is granted now, plus all it needs.
+        list: String,
+    },
 
     /// Workspace Lua script has not been explicitly trusted by the user.
     #[error("untrusted workspace script at {0} (run `wisp trust {0}` to allow)")]

@@ -43,6 +43,19 @@ fn plugin_files(dir: &Path) -> Vec<PluginFile> {
         .collect()
 }
 
+/// Plugins of the wisp folder that `init_path` is, or would be, in.
+pub(super) fn plugins_next_to(init_path: &Path) -> Vec<PluginFile> {
+    init_path
+        .parent()
+        .map(|dir| plugin_files(&dir.join("plugin")))
+        .unwrap_or_default()
+}
+
+/// Where `require` looks for modules of the wisp folder `dir`.
+fn module_templates(dir: &Path) -> [String; 3] {
+    ["?.lua", "lua/?.lua", "lua/?/init.lua"].map(|t| dir.join(t).display().to_string())
+}
+
 pub(super) fn resolve_script_paths(
     cfg: &LuaRuntimeConfig,
 ) -> Result<ResolvedLuaPaths, LuaRuntimeError> {
@@ -54,9 +67,9 @@ pub(super) fn resolve_script_paths(
     let mut plugins = Vec::new();
 
     if let Some(user_path) = &cfg.user_init_path {
-        // The default `init.lua` is only passed when it exists, so a missing file here was
-        // named explicitly (`WISP_LUA_INIT`): running on defaults would hide the typo.
-        if !user_path.is_file() {
+        // Running on defaults would hide a typo in a path that was named explicitly.
+        let found = user_path.is_file();
+        if !found && !cfg.user_init_optional {
             return Err(LuaRuntimeError::Io(format!(
                 "init.lua not found at {} (set by WISP_LUA_INIT)",
                 user_path.display()
@@ -64,26 +77,25 @@ pub(super) fn resolve_script_paths(
         }
         if let Some(user_dir) = user_path.parent() {
             let lua_dir = user_dir.join("lua");
-            for plugin in plugin_files(&user_dir.join("plugin")) {
+            for plugin in plugins_next_to(user_path) {
                 watched_paths.push(plugin.path.clone());
                 plugins.push(plugin);
             }
-            package_paths.push(format!("{}/?.lua", user_dir.display()));
-            package_paths.push(format!("{}/?.lua", lua_dir.display()));
-            package_paths.push(format!("{}/?/init.lua", lua_dir.display()));
+            package_paths.extend(module_templates(user_dir));
             collect_lua_files_recursive(&lua_dir, &mut watched_paths);
         }
-        let s = user_path.display().to_string();
-        scripts.push(s.clone());
-        watched_paths.push(s);
+        if found {
+            let s = user_path.display().to_string();
+            scripts.push(s.clone());
+            watched_paths.push(s);
+        }
     }
 
     // `.wisp/init.lua` and/or `.wisp/plugin/**/*.lua`: every file runs only from trusted bytes.
     let ws_plugins = cfg
         .workspace_init_path
         .as_deref()
-        .and_then(Path::parent)
-        .map(|d| plugin_files(&d.join("plugin")))
+        .map(plugins_next_to)
         .unwrap_or_default();
     if let Some(ws_path) = &cfg.workspace_init_path
         && let Some(ws_dir) = ws_path.parent()
@@ -132,9 +144,7 @@ pub(super) fn resolve_script_paths(
             sources.insert(s.clone(), trusted_source(&registry, m)?);
             watched_paths.push(s);
         }
-        package_paths.push(format!("{}/?.lua", ws_dir.display()));
-        package_paths.push(format!("{}/?.lua", ws_lua_dir.display()));
-        package_paths.push(format!("{}/?/init.lua", ws_lua_dir.display()));
+        package_paths.extend(module_templates(ws_dir));
         locked_dirs.push(ws_dir.display().to_string());
     }
 

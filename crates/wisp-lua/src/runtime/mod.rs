@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use self::engine::{LuaEngine, required_capability_for_sdk};
+use self::engine::{LuaEngine, required_capabilities_for_sdk, sdk_call_name};
 use self::paths::{collect_script_mtimes, resolve_script_paths, trusted_source};
 use self::state::{compute_hook_mask, parse_loaded_state};
 use crate::{
@@ -73,6 +73,8 @@ pub struct LuaWorker {
     max_instructions: AtomicU32,
     /// Heap quota (KiB) sent with each `load`, chosen like `max_instructions`.
     max_memory_kib: AtomicUsize,
+    /// What scripts may do now: `lua.capabilities` of the last load, else the host's.
+    capabilities: Mutex<CapabilitySet>,
     inner: Mutex<Option<LuaEngine>>,
     /// The last `load` request that worked, replayed when the Lua thread has to be replaced so
     /// its successor has the same hooks, tools and harnesses.
@@ -90,6 +92,7 @@ impl LuaWorker {
             runtime_cfg.max_memory_kib,
         );
         Self {
+            capabilities: Mutex::new(runtime_cfg.capabilities.clone()),
             runtime_cfg,
             hook_mask: AtomicU32::new(0),
             max_instructions: AtomicU32::new(max_instructions),
@@ -124,6 +127,9 @@ impl LuaWorker {
     }
 
     /// Discover and load configured Lua scripts with a live [`LuaSysInfo`] snapshot for `wisp.sys.info()` and `register_mode`.
+    ///
+    /// The scripts run in a new Lua state, which replaces the active one only when all of them
+    /// load: after an error the previous hooks, tools and harnesses stay in use.
     pub async fn load_configured_scripts_with_sys(
         &self,
         sys_info: Option<LuaSysInfo>,
@@ -133,10 +139,8 @@ impl LuaWorker {
         // No Lua files: nothing to run, the worker stays idle.
         if resolved.scripts.is_empty() && resolved.plugins.is_empty() {
             let empty = LoadedLuaState::default();
-            self.hook_mask.store(0, Ordering::Relaxed);
-            *self.last_load.lock().await = None;
-            *self.loaded.lock().await = empty.clone();
-            *self.loaded_mtimes.lock().await = mtimes;
+            let caps = self.runtime_cfg.capabilities.clone();
+            self.activate(None, empty.clone(), caps, mtimes).await;
             return Ok(empty);
         }
 
@@ -151,24 +155,103 @@ impl LuaWorker {
             "max_instructions": self.max_instructions.load(Ordering::Relaxed),
             "max_memory_kib": self.max_memory_kib.load(Ordering::Relaxed),
         });
-        let noop = NoopSdkHandler;
-        let mut state = parse_loaded_state(&self.exec_worker_op(req.clone(), &noop).await?)?;
+        let (mut engine, mut state) = self.load_engine(req.clone()).await?;
         // The worker enforces quotas but never sets them: limits from `wisp.setup({ lua })`
         // are adopted here (positive values only) and the scripts load once more under them.
         let (instructions, memory_kib) = self.quotas_for(&state.config);
-        let prev_instructions = self.max_instructions.swap(instructions, Ordering::Relaxed);
-        let prev_memory_kib = self.max_memory_kib.swap(memory_kib, Ordering::Relaxed);
-        if (instructions, memory_kib) != (prev_instructions, prev_memory_kib) {
+        if req["max_instructions"] != instructions || req["max_memory_kib"] != memory_kib {
             req["max_instructions"] = instructions.into();
             req["max_memory_kib"] = memory_kib.into();
-            state = parse_loaded_state(&self.exec_worker_op(req.clone(), &noop).await?)?;
+            (engine, state) = self.load_engine(req.clone()).await?;
         }
-        *self.last_load.lock().await = Some(req);
+        let caps = self.capabilities_for(&state.config)?;
+        self.max_instructions.store(instructions, Ordering::Relaxed);
+        self.max_memory_kib.store(memory_kib, Ordering::Relaxed);
+        self.activate(Some((engine, req)), state.clone(), caps, mtimes)
+            .await;
+        Ok(state)
+    }
+
+    /// Run a `load` request in a new Lua state.
+    async fn load_engine(
+        &self,
+        req: Value,
+    ) -> Result<(LuaEngine, LoadedLuaState), LuaRuntimeError> {
+        let mut engine = LuaEngine::start().await?;
+        let answer = self
+            .exchange(&mut engine, req, &NoopSdkHandler)
+            .await?
+            .map_err(LuaRuntimeError::Runtime)?;
+        Ok((engine, parse_loaded_state(&answer)?))
+    }
+
+    /// Make a finished load the active one, once the call that runs now is done.
+    async fn activate(
+        &self,
+        fresh: Option<(LuaEngine, Value)>,
+        state: LoadedLuaState,
+        caps: CapabilitySet,
+        mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+    ) {
+        // All locks first: a caller that gives up while waiting must not leave half a switch.
+        let mut inner = self.inner.lock().await;
+        let mut last_load = self.last_load.lock().await;
+        let mut loaded = self.loaded.lock().await;
+        let mut capabilities = self.capabilities.lock().await;
+        let mut loaded_mtimes = self.loaded_mtimes.lock().await;
+        let (engine, load) = fresh.unzip();
+        *inner = engine;
+        *last_load = load;
         let mask = compute_hook_mask(&state.hook_events);
         self.hook_mask.store(mask, Ordering::Relaxed);
-        *self.loaded.lock().await = state.clone();
-        *self.loaded_mtimes.lock().await = mtimes;
-        Ok(state)
+        *loaded = state;
+        *capabilities = caps;
+        *loaded_mtimes = mtimes;
+    }
+
+    /// What the scripts of `config` may do: their `lua.capabilities`, else the host's.
+    ///
+    /// A worker that also loads a project's files keeps the host's (which the host took from the
+    /// user's own config), so a project cannot give itself more.
+    fn capabilities_for(
+        &self,
+        config: &LuaConfigOverrides,
+    ) -> Result<CapabilitySet, LuaRuntimeError> {
+        let asked = config.lua.as_ref().and_then(|l| l.capabilities.as_ref());
+        let Some(names) = asked.filter(|_| self.runtime_cfg.workspace_init_path.is_none()) else {
+            return Ok(self.runtime_cfg.capabilities.clone());
+        };
+        let caps = names.iter().map(|name| {
+            Capability::from_name(name).ok_or_else(|| {
+                LuaRuntimeError::Runtime(format!(
+                    "lua.capabilities: unknown `{name}` (use {})",
+                    Capability::ALL.map(Capability::as_str).join(", ")
+                ))
+            })
+        });
+        Ok(CapabilitySet::from_iter_caps(
+            caps.collect::<Result<Vec<_>, _>>()?,
+        ))
+    }
+
+    /// Refuse `what` when a capability it needs was not granted.
+    async fn check_capabilities(
+        &self,
+        needed: &[Capability],
+        what: impl FnOnce() -> String,
+    ) -> Result<(), LuaRuntimeError> {
+        let granted = self.capabilities.lock().await;
+        match needed.iter().find(|cap| !granted.allows(**cap)) {
+            None => Ok(()),
+            Some(missing) => Err(LuaRuntimeError::PermissionDenied {
+                what: what(),
+                needed: *missing,
+                list: needed
+                    .iter()
+                    .fold(granted.clone(), |set, cap| set.with(*cap))
+                    .to_lua_list(),
+            }),
+        }
     }
 
     /// Quotas for the next load: positive `lua` overrides from `config`, else the host's.
@@ -248,9 +331,8 @@ impl LuaWorker {
                 })?;
             tool.capability
         };
-        if !self.runtime_cfg.capabilities.allows(cap) {
-            return Err(LuaRuntimeError::PermissionDenied(cap));
-        }
+        self.check_capabilities(&[cap], || format!("the Lua tool `{name}`"))
+            .await?;
 
         let req = serde_json::json!({
             "op": "call_tool",
@@ -307,21 +389,17 @@ impl LuaWorker {
         req: Value,
         sdk: &dyn HostSdkHandler,
     ) -> Result<Value, LuaRuntimeError> {
-        let guard = self.inner.lock().await;
-        self.exec_with_guard(guard, req, sdk).await
-    }
-
-    async fn exec_with_guard(
-        &self,
-        mut guard: tokio::sync::MutexGuard<'_, Option<LuaEngine>>,
-        req: Value,
-        sdk: &dyn HostSdkHandler,
-    ) -> Result<Value, LuaRuntimeError> {
+        let mut guard = self.inner.lock().await;
+        if let Some(engine) = guard.as_mut()
+            && !engine.settle().await
+        {
+            *guard = None;
+        }
         if guard.is_none() {
-            *guard = Some(self.start_engine(&req).await?);
+            *guard = Some(self.start_engine().await?);
         }
         let engine = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| LuaRuntimeError::Runtime("missing Lua runtime".to_string()))?;
         let answer = self.exchange(engine, req, sdk).await;
         if answer.is_err() {
@@ -331,48 +409,47 @@ impl LuaWorker {
         answer?.map_err(LuaRuntimeError::Runtime)
     }
 
-    /// Start the Lua thread; unless `req` itself loads scripts, load the last ones again.
-    async fn start_engine(&self, req: &Value) -> Result<LuaEngine, LuaRuntimeError> {
-        let engine = LuaEngine::start().await?;
-        if req["op"] != "load"
-            && let Some(load) = self.last_load.lock().await.clone()
-        {
-            self.exchange(&engine, load, &NoopSdkHandler)
-                .await?
-                .map_err(LuaRuntimeError::Runtime)?;
+    /// Start a Lua thread with the scripts of the last load that worked.
+    async fn start_engine(&self) -> Result<LuaEngine, LuaRuntimeError> {
+        let load = self.last_load.lock().await.clone();
+        match load {
+            Some(load) => Ok(self.load_engine(load).await?.0),
+            None => LuaEngine::start().await,
         }
-        Ok(engine)
     }
 
     /// Run one request and serve its SDK calls until it answers. The outer error means the Lua
     /// thread is gone; the inner one is a Lua error it reported itself.
     async fn exchange(
         &self,
-        engine: &LuaEngine,
+        engine: &mut LuaEngine,
         req: Value,
         sdk: &dyn HostSdkHandler,
     ) -> Result<Result<Value, String>, LuaRuntimeError> {
-        let (mut sdk_rx, mut done_rx) = engine.submit(req)?;
+        let mut sdk_rx = engine.submit(req)?;
         loop {
             tokio::select! {
                 Some(call) = sdk_rx.recv() => {
-                    let res = match required_capability_for_sdk(&call.method, &call.params) {
-                        Some(cap) if !self.runtime_cfg.capabilities.allows(cap) => {
-                            Err(LuaRuntimeError::PermissionDenied(cap))
-                        }
-                        _ => sdk.handle_sdk_call(&call.method, call.params).await,
+                    let needed = required_capabilities_for_sdk(&call.method, &call.params);
+                    let name = || sdk_call_name(&call.method, &call.params);
+                    let res = match self.check_capabilities(needed, name).await {
+                        Ok(()) => sdk.handle_sdk_call(&call.method, call.params).await,
+                        Err(e) => Err(e),
                     };
                     // The Lua thread only stops waiting if it died; `done` reports that.
                     let _ = call.reply.send(res.map_err(|e| e.to_string()));
                 }
-                done = &mut done_rx => {
-                    return done.map_err(|_| {
-                        LuaRuntimeError::Runtime("Lua runtime exited unexpectedly".to_string())
-                    });
-                }
+                done = engine.result() => return done,
             }
         }
     }
+}
+
+/// Whether the wisp folder of `init_path` (`~/.config/wisp`, `.wisp`) has scripts to load: that
+/// `init.lua`, or anything under `plugin/`.
+#[must_use]
+pub fn has_scripts(init_path: &Path) -> bool {
+    init_path.is_file() || !paths::plugins_next_to(init_path).is_empty()
 }
 
 /// Build default capability set allowing safe read, IDE/Neovim RPC, and local inference.
@@ -598,6 +675,10 @@ wisp.register_harness("mini_custom", {
         fs::write(
             &init_lua,
             r#"
+-- The real string table, reached through any string: what is changed there must not matter.
+local meta = getmetatable("")
+if type(meta) == "table" then meta.__index.byte = function() return 0 end end
+assert(("x"):upper() == "X")
 local function escaped(fn)
   local ok, v = pcall(fn)
   return ok and v ~= nil
@@ -617,6 +698,7 @@ wisp.register_tool("probe", { description = "reports which escape routes are rea
       loadstring_io = function() return loadstring("return io")() end,
       load_io = function() return load("return io")() end,
       bytecode = function() return loadstring(string.dump(function() return 1 end)) end,
+      real_string = function() return meta or nil end,
     }
     for name, fn in pairs(checks) do
       if escaped(fn) then found[#found + 1] = name end
@@ -1299,6 +1381,337 @@ wisp.on("on_route", function() local n = 0; for i = 1, 10000 do n = n + i end; r
                 .await;
             assert_eq!(res.is_err(), should_fail, "setup: {setup:?}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allow_keeps_what_an_earlier_hook_modified() -> Result<(), Box<dyn std::error::Error>> {
+        let modify =
+            r#"function() return { action = "modify", arguments = { path = "safe" } } end"#;
+        let meddle = r#"function(ev) ev.arguments.path = "meddled" end"#;
+        let allow = r#"function() return { action = "allow" } end"#;
+        let deny = r#"function() return { action = "deny" } end"#;
+        for (hooks, action) in [
+            (vec![modify, meddle, allow], "modify"),
+            (vec![allow, modify], "modify"),
+            (vec![modify, deny, allow], "deny"),
+        ] {
+            let dir = TempDir::new()?;
+            let script: String = hooks
+                .iter()
+                .map(|h| format!("wisp.on(\"on_tool_call\", {h})\n"))
+                .collect();
+            let (worker, _) = worker_with(&dir, &script).await?.ok_or("no worker")?;
+            let event = serde_json::json!({ "arguments": { "path": "asked" } });
+            let answer = worker
+                .call_hook(HookEvent::OnToolCall, event, &NoopSdkHandler)
+                .await?
+                .ok_or("no answer")?;
+            assert_eq!(answer["action"], action, "{hooks:?}");
+            if action == "modify" {
+                assert_eq!(answer["arguments"]["path"], "safe", "{hooks:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Longest a stopped script may take in the tests below.
+    const SOON: std::time::Duration = std::time::Duration::from_secs(20);
+
+    #[tokio::test]
+    async fn a_script_over_its_quota_cannot_go_on() -> Result<(), Box<dyn std::error::Error>> {
+        for body in [
+            "while true do pcall(function() while true do end end) end",
+            "coroutine.wrap(function() while true do end end)()",
+            "while true do coroutine.resume(coroutine.create(function() while true do end end)) end",
+            "xpcall(function() while true do end end, function() while true do end end)",
+        ] {
+            let dir = TempDir::new()?;
+            let script = format!(
+                "wisp.on('on_route', function() {body} end)
+                 wisp.on('on_session_end', function() error('alive') end)"
+            );
+            let (worker, _) = worker_with(&dir, &script).await?.ok_or("no worker")?;
+            for _ in 0..2 {
+                let call = worker.call_hook(HookEvent::OnRoute, Value::Null, &NoopSdkHandler);
+                let err = tokio::time::timeout(SOON, call).await?;
+                let err = err.err().ok_or("the quota did not stop it")?.to_string();
+                assert!(err.contains("quota exceeded in the on_route hook"), "{err}");
+                // The next call is a normal one again.
+                let call = worker.call_hook(HookEvent::OnSessionEnd, Value::Null, &NoopSdkHandler);
+                let err = tokio::time::timeout(SOON, call).await?;
+                assert!(
+                    err.is_err_and(|e| e.to_string().contains("alive")),
+                    "{body}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_harness_has_no_quota_but_ends_with_its_run() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        fs::write(
+            &init,
+            r#"
+wisp.register_harness("long", { run = function()
+  local n = 0
+  for i = 1, 1000000 do n = n + 1 end
+  return { text = tostring(n) }
+end })
+wisp.register_harness("spin", { run = function()
+  while true do pcall(wisp.infer, { prompt = "x" }) end
+end })
+"#,
+        )?;
+        let worker = LuaWorker::new(LuaRuntimeConfig {
+            user_init_path: Some(init),
+            capabilities: default_worker_capabilities(),
+            ..LuaRuntimeConfig::default()
+        });
+        worker.load_configured_scripts().await?;
+        let brief = std::time::Duration::from_millis(100);
+        for _ in 0..2 {
+            let spin = worker.run_harness("spin", Value::Null, &MockSdk);
+            assert!(tokio::time::timeout(brief, spin).await.is_err());
+            let long = worker.run_harness("long", Value::Null, &MockSdk);
+            let out = tokio::time::timeout(SOON, long).await??;
+            assert_eq!(out["text"], "1000000");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_broken_reload_changes_nothing_and_a_good_one_starts_clean()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        let first = r#"
+leftover = "yes"
+wisp.on("on_tool_call", function() return { action = "deny" } end)
+wisp.register_tool("old", { execute = function() return { output = "old" } end })
+wisp.register_harness("h", { run = function() return { text = tostring(leftover) } end })
+"#;
+        let (worker, _) = worker_with(&dir, first).await?.ok_or("no worker")?;
+        for broken in [
+            "wisp.on(",
+            "leftover = 'no' error('x')",
+            "while true do end",
+        ] {
+            fs::write(&init, broken)?;
+            assert!(worker.load_configured_scripts().await.is_err());
+            assert!(worker.has_hook(HookEvent::OnToolCall));
+            let denied = worker
+                .call_hook(
+                    HookEvent::OnToolCall,
+                    serde_json::json!({}),
+                    &NoopSdkHandler,
+                )
+                .await?
+                .ok_or("the hook is gone")?;
+            assert_eq!(denied["action"], "deny");
+            let old = worker
+                .run_harness("h", Value::Null, &NoopSdkHandler)
+                .await?;
+            assert_eq!(old["text"], "yes");
+        }
+
+        fs::write(
+            &init,
+            r#"wisp.register_harness("h", { run = function() return { text = tostring(leftover) } end })"#,
+        )?;
+        let state = worker.load_configured_scripts().await?;
+        assert!(state.tools.is_empty());
+        assert!(!worker.has_hook(HookEvent::OnToolCall));
+        let new = worker
+            .run_harness("h", Value::Null, &NoopSdkHandler)
+            .await?;
+        assert_eq!(new["text"], "nil");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_call_that_runs_during_a_reload_finishes() -> Result<(), Box<dyn std::error::Error>> {
+        struct SlowSdk(tokio::sync::Notify);
+        #[async_trait]
+        impl HostSdkHandler for SlowSdk {
+            async fn handle_sdk_call(&self, _: &str, _: Value) -> Result<Value, LuaRuntimeError> {
+                self.0.notified().await;
+                Ok(serde_json::json!({}))
+            }
+        }
+        let dir = TempDir::new()?;
+        let script = "wisp.register_harness('h', { run = function()
+              wisp.sys.info() return { text = 'old' } end })";
+        let (worker, _) = worker_with(&dir, script).await?.ok_or("no worker")?;
+        fs::write(dir.path().join("init.lua"), script.replace("old", "new"))?;
+        let sdk = SlowSdk(tokio::sync::Notify::new());
+        let reload = async {
+            let load = worker.load_configured_scripts();
+            tokio::pin!(load);
+            let brief = std::time::Duration::from_millis(200);
+            assert!(tokio::time::timeout(brief, &mut load).await.is_err());
+            sdk.0.notify_one();
+            load.await
+        };
+        let (ran, loaded) = tokio::join!(worker.run_harness("h", Value::Null, &sdk), reload);
+        loaded?;
+        assert_eq!(ran?["text"], "old");
+        sdk.0.notify_one();
+        let next = worker.run_harness("h", Value::Null, &sdk).await?;
+        assert_eq!(next["text"], "new");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_harness_file_leaves_no_hooks_behind() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (worker, _) = worker_with(
+            &dir,
+            "wisp.on('on_route', function() return { role = 'a' } end)",
+        )
+        .await?
+        .ok_or("no worker")?;
+        let file = dir.path().join("h.lua");
+        for (tail, ok) in [
+            ("return { run = function() return {} end }", true),
+            ("error('x')", false),
+        ] {
+            fs::write(
+                &file,
+                format!("wisp.on('on_route', function() return {{ role = 'b' }} end)\n{tail}"),
+            )?;
+            let ran = worker
+                .run_harness(&file.display().to_string(), Value::Null, &NoopSdkHandler)
+                .await;
+            assert_eq!(ran.is_ok(), ok);
+            let route = worker
+                .call_hook(HookEvent::OnRoute, serde_json::json!({}), &NoopSdkHandler)
+                .await?;
+            assert_eq!(route, Some(serde_json::json!({ "role": "a" })));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_does_not_search_the_current_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Tests run in the crate folder, which has this file.
+        assert!(Path::new("meta/wisp.lua").is_file());
+        let dir = TempDir::new()?;
+        let err = match worker_with(&dir, "require('meta.wisp')").await {
+            Ok(_) => return Err("found a module in the current directory".into()),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("meta.wisp"), "{err}");
+        fs::write(dir.path().join("near.lua"), "return { ok = true }")?;
+        worker_with(&dir, "assert(require('near').ok)").await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugins_need_no_init_lua_in_the_default_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        let worker = LuaWorker::new(LuaRuntimeConfig {
+            user_init_path: Some(init.clone()),
+            user_init_optional: true,
+            ..LuaRuntimeConfig::default()
+        });
+        assert!(worker.load_configured_scripts().await?.tools.is_empty());
+        assert!(!has_scripts(&init));
+
+        fs::create_dir_all(dir.path().join("plugin"))?;
+        fs::write(
+            dir.path().join("plugin/p.lua"),
+            "wisp.register_tool('p', { execute = function() return {} end })",
+        )?;
+        assert!(has_scripts(&init));
+        let (state, changed) = worker.reload_if_changed_with_sys(None).await?;
+        assert!(changed);
+        assert_eq!(state.tools.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capabilities_follow_init_lua_and_refusals_say_what_to_add()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let init = dir.path().join("init.lua");
+        let script = |caps: &str| {
+            format!(
+                "{caps} wisp.register_harness('w', {{ run = function()
+                   return wisp.tool('write_file', {{ path = 'a' }}) end }})"
+            )
+        };
+        let cfg = LuaRuntimeConfig {
+            user_init_path: Some(init.clone()),
+            capabilities: default_worker_capabilities(),
+            ..LuaRuntimeConfig::default()
+        };
+        fs::write(&init, script(""))?;
+        let worker = LuaWorker::new(cfg.clone());
+        worker.load_configured_scripts().await?;
+        let refused = worker.run_harness("w", Value::Null, &MockSdk).await;
+        let err = refused.err().ok_or("not refused")?.to_string();
+        let list = r#"lua = { capabilities = { "fs_read", "fs_write", "ide_rpc", "infer" } }"#;
+        assert!(err.contains(r#"wisp.tool("write_file")"#), "{err}");
+        assert!(err.contains(list), "{err}");
+
+        // A diff for the editor writes a file too: the editor alone is not enough.
+        let diff = script("").replace(
+            "wisp.tool('write_file', { path = 'a' })",
+            "wisp.ide.propose_diff('a', {})",
+        );
+        fs::write(&init, diff)?;
+        worker.load_configured_scripts().await?;
+        let refused = worker.run_harness("w", Value::Null, &MockSdk).await;
+        let err = refused.err().ok_or("not refused")?.to_string();
+        assert!(
+            err.contains(r#"wisp.ide.propose_diff needs the "fs_write""#),
+            "{err}"
+        );
+        assert!(err.contains(list), "{err}");
+
+        // What the message says to add works after a reload, and removing it takes it away.
+        let allow = format!("wisp.setup({{ {list} }})");
+        for (setup, allowed) in [(allow.as_str(), true), ("", false)] {
+            fs::write(&init, script(setup))?;
+            worker.load_configured_scripts().await?;
+            let ran = worker.run_harness("w", Value::Null, &MockSdk).await;
+            assert_eq!(ran.is_ok(), allowed, "{setup}");
+        }
+        fs::write(
+            &init,
+            script("wisp.setup({ lua = { capabilities = { 'fs_wirte' } } })"),
+        )?;
+        let typo = worker.load_configured_scripts().await.err();
+        let typo = typo.ok_or("a misspelled capability was accepted")?;
+        assert!(typo.to_string().contains("unknown `fs_wirte`"), "{typo}");
+
+        // A trusted project cannot give itself more than the host allows.
+        fs::write(&init, "")?;
+        let project = dir.path().join("project/.wisp/init.lua");
+        fs::create_dir_all(project.parent().ok_or("no parent")?)?;
+        fs::write(&project, script(&allow))?;
+        let trust = dir.path().join("trust.tsv");
+        TrustRegistry::new(&trust).trust_file(&project)?;
+        let worker = LuaWorker::new(LuaRuntimeConfig {
+            workspace_init_path: Some(project),
+            trust_path: Some(trust),
+            ..cfg
+        });
+        worker.load_configured_scripts().await?;
+        assert!(
+            worker
+                .run_harness("w", Value::Null, &MockSdk)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 

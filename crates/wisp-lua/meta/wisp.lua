@@ -39,10 +39,10 @@
 
 ---@alias WispCapability
 ---| "fs_read" # Allow reading workspace files via `wisp.tool`.
----| "fs_write" # Allow editing/writing workspace files via `wisp.tool`.
----| "shell" # Allow spawning bounded shell commands (`run_command`, `wisp.verify.run`).
+---| "fs_write" # Allow editing/writing workspace files via `wisp.tool` and `wisp.ide.propose_diff`. Not granted by default.
+---| "shell" # Allow spawning bounded shell commands (`run_command`, `wisp.verify.run`). Not granted by default.
 ---| "net" # Allow `wisp.http.get` (outbound HTTP/HTTPS). Not granted by default; list it in `lua.capabilities`.
----| "ide_rpc" # Allow `wisp.ide.*` RPC calls.
+---| "ide_rpc" # Allow `wisp.ide.*` RPC calls (`propose_diff` also needs `fs_write`).
 ---| "infer" # Allow `wisp.infer`, `wisp.child`, `wisp.models`, and `wisp.llama.erase_slot`.
 
 ---@alias WispHookEvent
@@ -55,7 +55,7 @@
 ---| "on_child_done" # After that turn: `{ child_id, model, duration_ms, after, keep_warm_secs?, output }`; return `{ after = WispAfter, keep_warm_secs? }` to change what happens to it.
 ---| "on_tool_call" # Before each tool call: `{ id, name, arguments }`; return `{ action = "deny", reason }`, `{ action = "modify", arguments = {...} }`, or `nil` / `{ action = "allow" }` to go on to the usual approval. Anything else refuses the call.
 ---| "on_edit" # After an applied edit: `{ file, hunks }`. Observes only.
----| "on_verify" # After the built-in checks: `{ cwd, edited_files, diagnostics }`; return `{ ok = false, message = "..." }` to report a failure.
+---| "on_verify" # After the built-in checks: `{ cwd, edited_files, diagnostics }`; return `{ ok = false, message? }` to report a failure. An error in the hook counts as a failure too.
 ---| "on_verify_fail" # After a failed verification: `{ diagnostics, failures, fail_streak }`; return `{ consult = true|false, question? }` to force or skip asking the thinker assistant (default: ask after 2 failures in a row when `roles.assistant.when` has `"stuck"`).
 ---| "on_approval" # Before an edit or command prompt: gets `{ kind = "edit"|"shell", summary, detail }`; return `{ action = "allow" }` or `{ action = "deny", reason }`; `nil` asks the user as usual, and anything else refuses the action. Runs with `agent.auto_approve` too: a denial counts, anything else goes ahead (edits inside `.git` still ask the user). SDK calls are unavailable here.
 ---| "on_compact" # When history is folded: `{ messages, digest, before_tokens, forced }`; return `{ summary? = "...", skip? = true, keep_recent? }`: replace the deterministic digest, leave the history alone this time, or keep another number of newest messages. When `forced` it cannot be skipped or keep more.
@@ -101,6 +101,7 @@
 ---@class WispBackendSpec
 ---@field kind? WispBackendKind Protocol kind (default `"llama_cpp"`).
 ---@field url? string Endpoint URL (`unix:///...`, `http://...`, `https://...`). Omit for a wisp-managed `llama_cpp` backend (wisp starts one `llama-server` per model).
+---@field remote? boolean The server runs on another machine, so this machine's cores and memory do not size its requests. Default: told by the host in `url` (loopback, `0.0.0.0`, a Unix socket and this machine's host name are local). Set it for an SSH tunnel (`true`) or this machine's own network address (`false`).
 ---@field api_key? string Literal Bearer token (prefer `api_key_env`).
 ---@field api_key_env? string Environment variable holding the Bearer token (e.g. `"OPENAI_API_KEY"`).
 ---@field headers? table<string, string> Custom HTTP headers sent on every request.
@@ -396,14 +397,14 @@
 ---@field unload fun(model?: string): { unloaded: string } Unload a model from main's server. Raises an error when the server cannot (OpenAI-compatible, or a plain `llama-server`).
 
 ---@class WispVerifyApi
----@field run fun(opts?: { command?: string, timeout_secs?: integer }): { ok: boolean, exit_code: integer, output: string } Run bounded verification shell command.
+---@field run fun(opts?: { command?: string, timeout_secs?: integer }): { ok: boolean, exit_code: integer, output: string } Run `verify.command`, or `command` under the rules of `run_command` (`tools.deny_commands`, approval). In plan mode both run only when `tools.allow_commands` lists them. A command that was not run raises an error.
 
 ---@class WispHttpApi
 ---@field get fun(url: string, opts?: { timeout_secs?: integer, max_bytes?: integer }): { body: string, bytes: integer, truncated: boolean } GET an http(s) URL (needs the `net` capability). Non-2xx answers raise an error; `max_bytes` defaults to 256 KiB (max 2 MiB), `timeout_secs` to 30 (max 120).
 
 ---@class WispIdeApi
 ---@field snapshot fun(): WispIdeSnapshot Fetch active IDE snapshot and LSP diagnostics.
----@field propose_diff fun(file: string, hunks: table[], auto_approve?: boolean): { applied: boolean } Propose file hunks via IDE diff UI.
+---@field propose_diff fun(file: string, hunks: table[], auto_approve?: boolean): { applied: boolean, edited?: boolean, reason?: string } Propose file hunks via IDE diff UI, under the rules of the edit tools (workspace, plan mode, approval, undo journal). Each hunk's `old_lines` must be the file's text at `start_line`. `auto_approve = true` cannot skip an approval the session asks for. Needs `ide_rpc` and `fs_write`.
 ---@field approve fun(kind: string, summary: string, detail?: string): { approved: boolean } Request interactive confirmation from IDE.
 ---@field reload fun(files: string[]): { ok: boolean } Trigger buffer reload in connected IDE.
 
@@ -436,7 +437,7 @@
 ---@field ide WispIdeApi
 ---@field context WispContextApi
 ---@field sys WispSysApi
----@field llama { erase_slot: fun(slot_id?: integer): { erased: integer } }
+---@field llama { erase_slot: fun(slot_id?: integer): { erased: integer } } Raises an error when the server refuses.
 ---@field emit fun(ev: { text?: string }): { ok: boolean } Emit streaming progress/text event.
 ---@field notify fun(text: string): { ok: boolean } Print a user-facing notice line on the CLI's stderr (never mixed into stdout answer tokens).
 ---@field json WispJsonApi
