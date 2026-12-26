@@ -481,7 +481,7 @@ where
         model: assignment.model.clone(),
         messages: Arc::clone(&history),
         num_ctx: sess.budgeter.max_num_ctx(),
-        num_thread: assignment.num_thread,
+        num_thread: Some(assignment.num_thread),
         keep_alive: None,
         id_slot: assignment.id_slot,
         cache_prompt: true,

@@ -6,7 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
@@ -147,7 +147,8 @@ pub struct StreamPolicy {
     pub retries: u32,
     /// Delay before the first retry; doubles each time (capped at 30 s). `Retry-After` wins.
     pub initial_backoff: Duration,
-    /// Longest wait for the first body chunk. CPU prompt processing can take minutes.
+    /// Longest wait for the response headers and the first body chunk together. CPU prompt
+    /// processing can take minutes.
     pub first_chunk_timeout: Duration,
     /// Longest gap between later chunks before the stream counts as stalled.
     pub idle_timeout: Duration,
@@ -324,9 +325,20 @@ impl LocalHttpClient {
     ) -> Result<mpsc::Receiver<Result<Bytes, InferenceError>>, InferenceError> {
         let policy = self.stream_policy;
         let mut attempt = 0u32;
-        let resp = loop {
-            match self.send_classified(Method::POST, path, Some(body)).await {
-                Ok(resp) => break resp,
+        let (resp, first_wait) = loop {
+            let sent = Instant::now();
+            let send = self.send_classified(Method::POST, path, Some(body));
+            // Some servers send no headers until the prompt is processed.
+            let Ok(result) = timeout(policy.first_chunk_timeout, send).await else {
+                return Err(stalled(policy.first_chunk_timeout));
+            };
+            match result {
+                Ok(resp) => {
+                    break (
+                        resp,
+                        policy.first_chunk_timeout.saturating_sub(sent.elapsed()),
+                    );
+                }
                 Err(f) if f.retryable && attempt < policy.retries => {
                     // Nothing has streamed yet, so resending cannot duplicate output.
                     let backoff = f.retry_after.unwrap_or_else(|| {
@@ -351,21 +363,22 @@ impl LocalHttpClient {
 
         tokio::spawn(async move {
             let mut body_stream = std::pin::pin!(resp.into_body());
-            let mut wait = policy.first_chunk_timeout;
+            let (mut wait, mut limit) = (first_wait, policy.first_chunk_timeout);
             loop {
-                let Ok(next) = timeout(wait, body_stream.frame()).await else {
-                    let _ = tx
-                        .send(Err(InferenceError::Http(format!(
-                            "inference stream stalled: no data for {}s",
-                            wait.as_secs()
-                        ))))
-                        .await;
+                let next = tokio::select! {
+                    // Nobody reads any more: dropping the body closes the connection, which tells
+                    // the server to stop, also in the middle of a long prompt.
+                    () = tx.closed() => return,
+                    next = timeout(wait, body_stream.frame()) => next,
+                };
+                let Ok(next) = next else {
+                    let _ = tx.send(Err(stalled(limit))).await;
                     return;
                 };
                 let Some(frame_res) = next else {
                     return;
                 };
-                wait = policy.idle_timeout;
+                (wait, limit) = (policy.idle_timeout, policy.idle_timeout);
                 match frame_res {
                     Ok(frame) => {
                         if let Ok(chunk) = frame.into_data()
@@ -376,7 +389,7 @@ impl LocalHttpClient {
                         }
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(InferenceError::Http(err.to_string()))).await;
+                        let _ = tx.send(Err(transport_error(&err))).await;
                         return;
                     }
                 }
@@ -446,7 +459,7 @@ impl LocalHttpClient {
             PoolClient::Unix(client) => client.request(req).await,
         }
         .map_err(|e| SendFailure {
-            err: InferenceError::Http(e.to_string()),
+            err: transport_error(&e),
             retryable: true,
             retry_after: None,
         })?;
@@ -459,9 +472,7 @@ impl LocalHttpClient {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(Duration::from_secs);
-            let err_bytes = collect_bounded_body(resp.into_body(), MAX_ERROR_BODY_BYTES)
-                .await
-                .unwrap_or_default();
+            let err_bytes = body_start(resp.into_body(), MAX_ERROR_BODY_BYTES).await;
             let preview = String::from_utf8_lossy(&err_bytes);
             return Err(SendFailure {
                 err: InferenceError::Backend(format!(
@@ -513,11 +524,47 @@ fn compile_headers(
     Ok(out)
 }
 
+fn stalled(limit: Duration) -> InferenceError {
+    InferenceError::Http(format!(
+        "inference stream stalled: no data for {}s",
+        limit.as_secs()
+    ))
+}
+
+/// The error with its causes: `hyper` itself says only `client error (Connect)`.
+fn transport_error(err: &dyn std::error::Error) -> InferenceError {
+    let mut text = err.to_string();
+    let mut cause = err.source();
+    while let Some(inner) = cause {
+        let part = inner.to_string();
+        if !text.contains(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        cause = inner.source();
+    }
+    InferenceError::Http(text)
+}
+
+/// Up to `max_bytes` from the start of an error page; what cannot be read is left out.
+async fn body_start(body: Incoming, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut stream = std::pin::pin!(body);
+    while out.len() < max_bytes
+        && let Some(Ok(frame)) = stream.frame().await
+    {
+        if let Ok(chunk) = frame.into_data() {
+            out.extend_from_slice(&chunk[..chunk.len().min(max_bytes - out.len())]);
+        }
+    }
+    out
+}
+
 async fn collect_bounded_body(body: Incoming, max_bytes: usize) -> Result<Vec<u8>, InferenceError> {
     let mut out = Vec::new();
     let mut stream = std::pin::pin!(body);
     while let Some(frame_res) = stream.frame().await {
-        let frame = frame_res.map_err(|e| InferenceError::Http(e.to_string()))?;
+        let frame = frame_res.map_err(|e| transport_error(&e))?;
         if let Ok(chunk) = frame.into_data() {
             if out.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(InferenceError::Http(format!(
@@ -787,6 +834,88 @@ mod tests {
         // Only one connection was served; a retry would have hung on accept.
         server.await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_a_stall() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = [0u8; 4096];
+            // Reads the request, then nothing until the client gives up.
+            while sock.read(&mut buf).await? > 0 {}
+            Ok::<_, std::io::Error>(())
+        });
+        let client = LocalHttpClient::new(&format!("http://{addr}"), Duration::from_secs(2))?
+            .with_stream_policy(fast_policy());
+        let sent = client.post_json_stream("/v1/chat/completions", b"{}");
+        let err = timeout(Duration::from_secs(10), sent).await?.err();
+        assert!(err.is_some_and(|e| e.to_string().contains("stalled")));
+        timeout(Duration::from_secs(10), server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_the_stream_before_any_data_closes_the_connection() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await?;
+            // Headers at once, then a long prompt.
+            sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await?;
+            while sock.read(&mut buf).await? > 0 {}
+            Ok::<_, std::io::Error>(())
+        });
+        let client = LocalHttpClient::new(&format!("http://{addr}"), Duration::from_secs(2))?;
+        let raw = client
+            .post_json_stream("/v1/chat/completions", b"{}")
+            .await?;
+        // Through the parser as well, as a cancelled run drops it.
+        let events = crate::openai_sse::spawn_openai_sse_stream(
+            raw,
+            "m".to_string(),
+            wisp_proto::BackendKind::OpenAi,
+        );
+        drop(events);
+        timeout(Duration::from_secs(10), server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn errors_name_the_cause_and_keep_the_start_of_a_long_page() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let client = LocalHttpClient::new(&format!("http://{addr}"), Duration::from_secs(2))?;
+        let server = tokio::spawn(async move {
+            let page = format!("bad model name {}", "x".repeat(3 * MAX_ERROR_BODY_BYTES));
+            let head = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                page.len()
+            );
+            // The client may hang up before the whole page is sent.
+            let _ = serve_once(&listener, format!("{head}{page}").as_bytes()).await;
+        });
+        let get = || client.get_bytes("/v1/models", Duration::from_secs(5));
+        let err = get().await.err().ok_or("expected a 400")?.to_string();
+        assert!(err.contains("bad model name"), "{err}");
+        assert!(err.len() < MAX_ERROR_BODY_BYTES + 200, "{}", err.len());
+        server.await?;
+
+        // Nobody listens any more, unless a program that another test starts right now holds a
+        // copy of the listener for a moment.
+        let mut err = String::new();
+        for _ in 0..20 {
+            err = get().await.err().ok_or("expected a refusal")?.to_string();
+            if err.to_lowercase().contains("refused") {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(format!("the cause is missing: {err}").into())
     }
 
     #[tokio::test]

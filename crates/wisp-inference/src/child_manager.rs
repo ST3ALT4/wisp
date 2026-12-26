@@ -3,7 +3,8 @@
 //! When a turn (or `wisp.infer`) lands on a role whose model wisp manages but is not running,
 //! the server is started here. Afterwards the role's [`ChildLifelinePolicy`] (unload,
 //! keep warm, or keep) decides whether it stays warm; KV slots, Ollama weights, and the
-//! process are freed on release or under memory pressure.
+//! process are freed on release or under memory pressure. Roles on one endpoint share its server,
+//! which runs as long as any of them keeps it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -97,7 +98,17 @@ struct ChildEntry {
     dirty: bool,
     /// Endpoint settings this child was acquired with, to notice a changed model.
     backend: Option<BackendConfig>,
+    /// This child's hold on the server. Children on one endpoint share the process, which stops
+    /// when the last of them lets go.
     managed: Option<ManagedServer>,
+}
+
+impl ChildEntry {
+    /// Whether `self` and `other` use one server process, or one model of a shared server.
+    fn same_server(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint
+            && (self.model == other.model || (self.managed.is_some() && other.managed.is_some()))
+    }
 }
 
 /// Thread-safe governor managing child model lifelines and optional managed child servers.
@@ -142,14 +153,15 @@ impl ChildLifecycleManager {
             return Ok(ready);
         }
         let child_id = req.child_id;
+        self.replace_other_settings(&req).await?;
         let managed = match req.backend {
-            Some(b) if b.is_wisp_managed() && !backend_healthy(b).await => {
+            Some(b) if b.is_wisp_managed() => {
                 Some(start_managed_server(req.config, b, self.tuner.as_deref()).await?)
             }
             _ => None,
         };
         let managed_pid = managed.as_ref().and_then(|m| m.pid);
-        let newly_spawned = managed.is_some();
+        let newly_spawned = managed.as_ref().is_some_and(ManagedServer::newly_started);
 
         let entry = ChildEntry {
             child_id: child_id.to_string(),
@@ -166,10 +178,11 @@ impl ChildLifecycleManager {
             backend: req.backend.cloned(),
             managed,
         };
-        self.entries
-            .lock()
-            .await
-            .insert(child_id.to_string(), entry);
+        let mut entries = self.entries.lock().await;
+        // Joining a server that waits for its restart must not put that off.
+        let dirty = !newly_spawned && entries.values().any(|e| e.dirty && e.same_server(&entry));
+        entries.insert(child_id.to_string(), ChildEntry { dirty, ..entry });
+        drop(entries);
         Ok(AcquiredChild {
             child_id: child_id.to_string(),
             role: req.role.to_string(),
@@ -186,14 +199,28 @@ impl ChildLifecycleManager {
         &self,
         req: &ChildAcquireRequest<'_>,
     ) -> Result<Option<AcquiredChild>, InferenceError> {
+        // Nobody tells this wisp when a server that another program runs is gone.
+        let external = self
+            .entries
+            .lock()
+            .await
+            .get(req.child_id)
+            .is_some_and(|e| {
+                e.backend.as_ref() == req.backend
+                    && e.managed.as_ref().is_some_and(ManagedServer::is_external)
+            });
+        let answers = match req.backend {
+            Some(b) if external => backend_healthy(b).await,
+            _ => true,
+        };
         let mut guard = self.entries.lock().await;
         let Some(existing) = guard.get_mut(req.child_id) else {
             return Ok(None);
         };
-        let alive = existing
-            .managed
-            .as_mut()
-            .is_none_or(ManagedServer::is_running);
+        let alive = match existing.managed.as_mut() {
+            Some(server) if !server.is_external() => server.is_running(),
+            _ => answers,
+        };
         let same = existing.backend.as_ref() == req.backend
             && existing.endpoint == req.provider.base_url();
         if alive && same {
@@ -219,12 +246,52 @@ impl ChildLifecycleManager {
                 req.child_id, existing.model
             )));
         }
-        let old = guard.remove(req.child_id);
+        let old = detach(&mut guard, req.child_id);
         drop(guard);
         if let Some(old) = old.filter(|_| alive) {
-            cleanup_child_entry(old).await;
+            old.release().await;
         }
         Ok(None)
+    }
+
+    /// Let go of the server at `req`'s endpoint when other children keep it with other settings,
+    /// so that it is started again with the new ones.
+    async fn replace_other_settings(
+        &self,
+        req: &ChildAcquireRequest<'_>,
+    ) -> Result<(), InferenceError> {
+        let Some(wanted) = req.backend.filter(|b| b.is_wisp_managed()) else {
+            return Ok(());
+        };
+        let mut guard = self.entries.lock().await;
+        let mut outdated = Vec::new();
+        for (id, entry) in guard.iter_mut() {
+            let differs = entry
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.llama != wanted.llama || b.exec != wanted.exec);
+            let runs = entry
+                .managed
+                .as_mut()
+                .is_some_and(ManagedServer::is_running);
+            if !differs || !runs || entry.endpoint != req.provider.base_url() {
+                continue;
+            }
+            if !entry.owners.is_empty() {
+                return Err(InferenceError::Config(format!(
+                    "the server for `{}` is busy with {} for `{id}`; try again when that run \
+                     finishes",
+                    req.child_id, entry.model
+                )));
+            }
+            outdated.push(id.clone());
+        }
+        let outdated = detach_all(&mut guard, outdated);
+        drop(guard);
+        for child in outdated {
+            child.release().await;
+        }
+        Ok(())
     }
 
     /// Complete one lease for `child_id` and apply `effective_lifeline` (`free_immediately`, `idle_ttl`, `wait_for_user`).
@@ -241,6 +308,7 @@ impl ChildLifecycleManager {
     /// Like [`Self::finish_child`], for the lease held by `owner`. With `failed`, the child is
     /// freed whatever its lifeline says (once its last lease ends) so the next task starts on a
     /// fresh server and an empty KV slot instead of reusing state a failed turn may have left.
+    /// `None` when there is no such child or `owner` holds no lease on it; nothing changes then.
     pub async fn finish_child_as(
         &self,
         owner: Option<&str>,
@@ -248,59 +316,57 @@ impl ChildLifecycleManager {
         effective_lifeline: ChildLifelinePolicy,
         failed: bool,
     ) -> Option<ChildFinishOutcome> {
-        let removed = {
+        let mut spoiled = Vec::new();
+        let outcome = {
             let mut guard = self.entries.lock().await;
             let entry = guard.get_mut(child_id)?;
-            let pos = owner
-                .and_then(|o| entry.owners.iter().position(|x| x == o))
-                .or_else(|| entry.owners.len().checked_sub(1));
+            let pos = match owner {
+                // Its child died and was replaced: the leases here are those of other runs.
+                Some(o) => Some(entry.owners.iter().position(|x| x == o)?),
+                None => entry.owners.len().checked_sub(1),
+            };
             if let Some(pos) = pos {
                 entry.owners.remove(pos);
             }
             entry.dirty |= failed;
-            if !entry.owners.is_empty() {
-                return Some(ChildFinishOutcome::StillInUse);
-            }
-            let effective_lifeline = if entry.dirty {
-                ChildLifelinePolicy::FreeImmediately
-            } else {
-                effective_lifeline
-            };
-            entry.lifeline = effective_lifeline;
             entry.last_used = Instant::now();
-            match effective_lifeline {
-                ChildLifelinePolicy::FreeImmediately => guard.remove(child_id),
-                ChildLifelinePolicy::IdleTtl { .. } => {
-                    entry.waiting_for_user = false;
-                    return Some(ChildFinishOutcome::Waiting {
+            if failed {
+                spoiled = spoil_server(&mut guard, child_id, &[]);
+            }
+            let entry = guard.get_mut(child_id)?;
+            if entry.owners.is_empty() {
+                let lifeline = if entry.dirty {
+                    ChildLifelinePolicy::FreeImmediately
+                } else {
+                    effective_lifeline
+                };
+                entry.lifeline = lifeline;
+                if lifeline == ChildLifelinePolicy::FreeImmediately {
+                    Err(detach(&mut guard, child_id)?)
+                } else {
+                    entry.waiting_for_user = lifeline == ChildLifelinePolicy::WaitForUser;
+                    Ok(ChildFinishOutcome::Waiting {
                         model: entry.model.clone(),
-                        lifeline: effective_lifeline,
-                    });
+                        lifeline,
+                    })
                 }
-                ChildLifelinePolicy::WaitForUser => {
-                    entry.waiting_for_user = true;
-                    return Some(ChildFinishOutcome::Waiting {
-                        model: entry.model.clone(),
-                        lifeline: ChildLifelinePolicy::WaitForUser,
-                    });
-                }
+            } else {
+                Ok(ChildFinishOutcome::StillInUse)
             }
         };
 
-        if let Some(entry) = removed {
-            let model = entry.model.clone();
-            let reason = if entry.dirty {
-                "error"
-            } else {
-                "free_immediately"
-            };
-            cleanup_child_entry(entry).await;
-            return Some(ChildFinishOutcome::Released {
-                model,
-                reason: reason.to_string(),
-            });
-        }
-        None
+        release_spoiled(spoiled).await;
+        Some(match outcome {
+            Ok(kept) => kept,
+            Err(done) => {
+                let (model, reason) = (done.entry.model.clone(), done.reason());
+                done.release().await;
+                ChildFinishOutcome::Released {
+                    model,
+                    reason: reason.to_string(),
+                }
+            }
+        })
     }
 
     /// End every lease `owner` still holds (the run finished, failed or was interrupted without
@@ -308,9 +374,9 @@ impl ChildLifecycleManager {
     /// otherwise each child follows its own lifeline. Returns `(child_id, model, reason)` for
     /// every child freed.
     pub async fn end_session(&self, owner: &str, failed: bool) -> Vec<(String, String, String)> {
-        let doomed: Vec<(ChildEntry, &'static str)> = {
+        let (doomed, spoiled) = {
             let mut guard = self.entries.lock().await;
-            let mut ids = Vec::new();
+            let mut left = Vec::new();
             for (id, entry) in guard.iter_mut() {
                 let before = entry.owners.len();
                 entry.owners.retain(|o| o != owner);
@@ -319,27 +385,29 @@ impl ChildLifecycleManager {
                 }
                 entry.dirty |= failed;
                 entry.last_used = Instant::now();
-                if entry.owners.is_empty()
-                    && (entry.dirty || entry.lifeline == ChildLifelinePolicy::FreeImmediately)
-                {
-                    ids.push((
-                        id.clone(),
-                        if entry.dirty {
-                            "error"
-                        } else {
-                            "free_immediately"
-                        },
-                    ));
+                left.push(id.clone());
+            }
+            let mut spoiled = Vec::new();
+            if failed {
+                for id in &left {
+                    spoiled.extend(spoil_server(&mut guard, id, &left));
                 }
             }
-            ids.into_iter()
-                .filter_map(|(id, why)| guard.remove(&id).map(|e| (e, why)))
-                .collect()
+            // After that, since a failure also marks the others on its server.
+            left.retain(|id| {
+                guard.get(id).is_some_and(|e| {
+                    let unload = e.lifeline == ChildLifelinePolicy::FreeImmediately;
+                    e.owners.is_empty() && (e.dirty || unload)
+                })
+            });
+            (detach_all(&mut guard, left), spoiled)
         };
+        release_spoiled(spoiled).await;
         let mut released = Vec::with_capacity(doomed.len());
-        for (entry, why) in doomed {
-            let (id, model) = (entry.child_id.clone(), entry.model.clone());
-            cleanup_child_entry(entry).await;
+        for child in doomed {
+            let (id, model) = (child.entry.child_id.clone(), child.entry.model.clone());
+            let why = child.reason();
+            child.release().await;
             released.push((id, model, why.to_string()));
         }
         released
@@ -350,7 +418,7 @@ impl ChildLifecycleManager {
         &self,
         under_pressure: bool,
     ) -> Vec<(String, String, String)> {
-        let to_reap: Vec<(ChildEntry, &'static str)> = {
+        let to_reap: Vec<(Detached, &'static str)> = {
             let mut guard = self.entries.lock().await;
             let mut doomed: Vec<(String, &'static str)> = Vec::new();
             for (id, entry) in guard.iter() {
@@ -367,18 +435,18 @@ impl ChildLifecycleManager {
             }
             let mut out = Vec::with_capacity(doomed.len());
             for (id, reason) in doomed {
-                if let Some(entry) = guard.remove(&id) {
-                    out.push((entry, reason));
+                if let Some(child) = detach(&mut guard, &id) {
+                    out.push((child, reason));
                 }
             }
             out
         };
 
         let mut released = Vec::with_capacity(to_reap.len());
-        for (entry, reason) in to_reap {
-            let id = entry.child_id.clone();
-            let model = entry.model.clone();
-            cleanup_child_entry(entry).await;
+        for (child, reason) in to_reap {
+            let id = child.entry.child_id.clone();
+            let model = child.entry.model.clone();
+            child.release().await;
             released.push((id, model, reason.to_string()));
         }
         released
@@ -390,7 +458,7 @@ impl ChildLifecycleManager {
         target: Option<&str>,
         reason: &str,
     ) -> Vec<(String, String, String)> {
-        let to_release: Vec<ChildEntry> = {
+        let to_release: Vec<Detached> = {
             let mut guard = self.entries.lock().await;
             let keys: Vec<String> = match target {
                 Some(id) => guard
@@ -404,14 +472,14 @@ impl ChildLifecycleManager {
                     .map(|(k, _)| k.clone())
                     .collect(),
             };
-            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+            detach_all(&mut guard, keys)
         };
 
         let mut released = Vec::with_capacity(to_release.len());
-        for entry in to_release {
-            let id = entry.child_id.clone();
-            let model = entry.model.clone();
-            cleanup_child_entry(entry).await;
+        for child in to_release {
+            let id = child.entry.child_id.clone();
+            let model = child.entry.model.clone();
+            child.release().await;
             released.push((id, model, reason.to_string()));
         }
         released
@@ -437,26 +505,95 @@ impl ChildLifecycleManager {
 
     /// Release all tracked children cleanly during daemon shutdown.
     pub async fn shutdown_all(&self) {
-        let entries: Vec<ChildEntry> = {
+        let entries: Vec<Detached> = {
             let mut guard = self.entries.lock().await;
             let keys: Vec<String> = guard.keys().cloned().collect();
-            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+            detach_all(&mut guard, keys)
         };
-        for entry in entries {
-            cleanup_child_entry(entry).await;
+        for child in entries {
+            child.release().await;
         }
     }
 }
 
-async fn cleanup_child_entry(mut entry: ChildEntry) {
-    // A server wisp started dies with its process: asking it to erase and unload first only
-    // adds round trips (each up to 5 s on a swapped-out server) before the kill.
-    if let Some(server) = entry.managed.take() {
-        server.stop().await;
-        return;
+/// A child taken out of the manager, whose resources are still to be freed.
+struct Detached {
+    entry: ChildEntry,
+    /// Another child still uses its model on the same endpoint.
+    model_in_use: bool,
+}
+
+impl Detached {
+    /// Why a child goes after its last lease.
+    const fn reason(&self) -> &'static str {
+        if self.entry.dirty {
+            "error"
+        } else {
+            "free_immediately"
+        }
     }
-    let _ = entry.provider.erase_slot(entry.slot_id).await;
-    let _ = entry.provider.unload_model(&entry.model).await;
+
+    async fn release(self) {
+        // A server wisp holds needs no farewell: asking it to erase and unload first only adds
+        // round trips (each up to 5 s on a swapped-out server). It stops with its last hold.
+        if let Some(server) = self.entry.managed {
+            server.stop().await;
+            return;
+        }
+        if self.model_in_use {
+            return;
+        }
+        // Best effort: not every backend can do these.
+        let _ = self.entry.provider.erase_slot(self.entry.slot_id).await;
+        let _ = self.entry.provider.unload_model(&self.entry.model).await;
+    }
+}
+
+fn detach(entries: &mut BTreeMap<String, ChildEntry>, id: &str) -> Option<Detached> {
+    let entry = entries.remove(id)?;
+    let model_in_use = entries.values().any(|e| e.same_server(&entry));
+    Some(Detached {
+        entry,
+        model_in_use,
+    })
+}
+
+fn detach_all(entries: &mut BTreeMap<String, ChildEntry>, ids: Vec<String>) -> Vec<Detached> {
+    ids.iter().filter_map(|id| detach(entries, id)).collect()
+}
+
+/// After a failed turn of `id`: its server must start again before it is trusted. Takes out the
+/// idle children on it, except those in `keep`; the others go after their last lease.
+fn spoil_server(
+    entries: &mut BTreeMap<String, ChildEntry>,
+    id: &str,
+    keep: &[String],
+) -> Vec<Detached> {
+    let Some(failed) = entries.get(id) else {
+        return Vec::new();
+    };
+    let others: Vec<String> = entries
+        .iter()
+        .filter(|(other, e)| *other != id && e.same_server(failed))
+        .map(|(other, _)| other.clone())
+        .collect();
+    let mut idle = Vec::new();
+    for other in others {
+        if let Some(entry) = entries.get_mut(&other) {
+            entry.dirty = true;
+            if entry.owners.is_empty() && !keep.contains(&other) {
+                idle.push(other);
+            }
+        }
+    }
+    detach_all(entries, idle)
+}
+
+async fn release_spoiled(children: Vec<Detached>) {
+    for child in children {
+        tracing::info!(child = %child.entry.child_id, "released: a turn failed on its server");
+        child.release().await;
+    }
 }
 
 #[cfg(test)]
@@ -468,6 +605,7 @@ mod tests {
     use wisp_proto::{BackendKind, ModelClass, ModelProfile};
 
     use super::*;
+    use crate::llamacpp::ownership::tests::FakeServer;
     use crate::{ChatRequest, StreamEvent};
 
     type SlotLog = Arc<StdMutex<Vec<i32>>>;
@@ -693,6 +831,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_late_finish_leaves_the_lease_of_another_run_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mgr = ChildLifecycleManager::new();
+        let (rec, _slots, models) = RecordingProvider::new();
+        let prov: Arc<dyn InferenceProvider> = Arc::new(rec);
+        acquire(&mgr, "a", ChildLifelinePolicy::WaitForUser, &prov).await?;
+        // The server of `a` dies, so `b` gets a new child under the same id.
+        let dead = tokio::process::Command::new("true").spawn()?;
+        let mut dead = ManagedServer::from_child(dead);
+        while dead.is_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if let Some(entry) = mgr.entries.lock().await.get_mut("role:w") {
+            entry.managed = Some(dead);
+        }
+        acquire(&mgr, "b", ChildLifelinePolicy::WaitForUser, &prov).await?;
+
+        let keep = ChildLifelinePolicy::WaitForUser;
+        let late = mgr.finish_child_as(Some("a"), "role:w", keep, true).await;
+        assert_eq!(late, None);
+        assert!(mgr.reap_idle_and_pressure(true).await.is_empty(), "in use");
+        // Nor did the failure of `a` mark the new child.
+        let done = mgr.finish_child_as(Some("b"), "role:w", keep, false).await;
+        assert!(matches!(done, Some(ChildFinishOutcome::Waiting { .. })));
+        assert!(models.lock().map_err(|e| e.to_string())?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ending_a_session_frees_leases_it_never_finished()
     -> Result<(), Box<dyn std::error::Error>> {
         let mgr = ChildLifecycleManager::new();
@@ -765,6 +932,117 @@ mod tests {
         assert_eq!(pressured.len(), 1);
         assert_eq!(pressured[0].2, "memory_pressure");
         assert_eq!(models.lock().map_err(|e| e.to_string())?.len(), 2);
+        Ok(())
+    }
+
+    /// Lease a child for `role` on the server of `fake`, as run `role`.
+    async fn lease(
+        mgr: &ChildLifecycleManager,
+        fake: &FakeServer,
+        role: &str,
+        backend: &BackendConfig,
+    ) -> Result<AcquiredChild, InferenceError> {
+        let (mut rec, _slots, _models) = RecordingProvider::new();
+        rec.base_url = fake.backend.effective_url();
+        mgr.acquire_child(ChildAcquireRequest {
+            owner: role,
+            child_id: role,
+            role,
+            model: role,
+            slot_id: 0,
+            lifeline: ChildLifelinePolicy::FreeImmediately,
+            config: &WispConfig::baseline(),
+            backend: Some(backend),
+            provider: Arc::new(rec),
+        })
+        .await
+    }
+
+    const UNLOAD: ChildLifelinePolicy = ChildLifelinePolicy::FreeImmediately;
+    const KEEP: ChildLifelinePolicy = ChildLifelinePolicy::WaitForUser;
+
+    #[tokio::test]
+    async fn roles_on_one_endpoint_share_a_server_until_the_last_lets_go()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mgr, fake) = (ChildLifecycleManager::new(), FakeServer::new().await?);
+        let first = lease(&mgr, &fake, "a", &fake.backend).await?;
+        let second = lease(&mgr, &fake, "b", &fake.backend).await?;
+        assert!(first.newly_spawned && !second.newly_spawned);
+        assert_eq!(first.managed_pid, second.managed_pid);
+
+        // The one that started it is done; memory runs short meanwhile.
+        mgr.finish_child_as(Some("a"), "a", UNLOAD, false).await;
+        assert!(mgr.reap_idle_and_pressure(true).await.is_empty());
+        assert!(fake.is_up().await, "`b` still streams");
+
+        // The longest lifeline wins.
+        lease(&mgr, &fake, "a", &fake.backend).await?;
+        mgr.finish_child_as(Some("b"), "b", KEEP, false).await;
+        mgr.finish_child_as(Some("a"), "a", UNLOAD, false).await;
+        assert!(fake.is_up().await, "`b` keeps it");
+        assert_eq!(mgr.release_child(None, "config_reloaded").await.len(), 1);
+        assert!(!fake.is_up().await);
+        assert_eq!(fake.starts(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_restarts_the_server_only_after_the_others_are_done()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mgr, fake) = (ChildLifecycleManager::new(), FakeServer::new().await?);
+        for role in ["a", "b", "idle"] {
+            lease(&mgr, &fake, role, &fake.backend).await?;
+        }
+        mgr.finish_child_as(Some("idle"), "idle", KEEP, false).await;
+        mgr.finish_child_as(Some("a"), "a", KEEP, true).await;
+        assert!(fake.is_up().await, "`b` still streams");
+        assert_eq!(mgr.list_children().await.len(), 1, "idle ones let go");
+
+        // Joining it does not put the restart off, whatever the lifelines say.
+        lease(&mgr, &fake, "c", &fake.backend).await?;
+        mgr.finish_child_as(Some("b"), "b", KEEP, false).await;
+        assert!(fake.is_up().await, "`c` still streams");
+        mgr.finish_child_as(Some("c"), "c", KEEP, false).await;
+        assert!(!fake.is_up().await);
+        assert!(lease(&mgr, &fake, "a", &fake.backend).await?.newly_spawned);
+        assert_eq!(fake.starts(), 2);
+
+        // The same when a run ends without finishing its turn.
+        lease(&mgr, &fake, "b", &fake.backend).await?;
+        assert_eq!(mgr.end_session("a", true).await.len(), 1);
+        assert!(fake.is_up().await);
+        mgr.finish_child_as(Some("b"), "b", KEEP, false).await;
+        assert!(!fake.is_up().await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dead_or_changed_server_is_started_again() -> Result<(), Box<dyn std::error::Error>> {
+        let (mgr, fake) = (ChildLifecycleManager::new(), FakeServer::new().await?);
+        // Started outside the manager, so its child only uses it.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(&fake.backend.exec.args);
+        cmd.current_dir(fake.backend.exec.cwd.as_deref().ok_or("cwd")?);
+        let other = ManagedServer::spawn(cmd)?;
+        while !fake.is_up().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let used = lease(&mgr, &fake, "a", &fake.backend).await?;
+        assert!(!used.newly_spawned && used.managed_pid.is_none());
+        mgr.finish_child_as(Some("a"), "a", KEEP, false).await;
+        other.stop().await;
+        assert!(lease(&mgr, &fake, "a", &fake.backend).await?.newly_spawned);
+
+        // Other settings for the same address: not under a run, then with a new process.
+        let mut changed = fake.backend.clone();
+        changed.exec.env.insert("X".to_string(), "1".to_string());
+        let busy = lease(&mgr, &fake, "b", &changed).await;
+        assert!(busy.is_err_and(|e| e.to_string().contains("busy")));
+        mgr.finish_child_as(Some("a"), "a", KEEP, false).await;
+        assert!(lease(&mgr, &fake, "b", &changed).await?.newly_spawned);
+        assert_eq!(fake.starts(), 3);
+        mgr.shutdown_all().await;
+        assert!(!fake.is_up().await);
         Ok(())
     }
 

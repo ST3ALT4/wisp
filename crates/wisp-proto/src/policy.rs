@@ -4,6 +4,30 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Who a chat message with the role `user` really comes from. Kept beside the text, which a user
+/// can write too, and never sent to a model server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageOrigin {
+    /// What the role says: a prompt by the user. Also the value for all other roles.
+    #[default]
+    Plain,
+    /// Tool results given back as text, for a model without native tool calls.
+    ToolResults,
+    /// A note from wisp: advice by the assistant, or a request to go on.
+    Note,
+    /// The summary that replaced older messages.
+    Summary,
+}
+
+impl MessageOrigin {
+    /// Whether this is [`MessageOrigin::Plain`].
+    #[must_use]
+    pub fn is_plain(&self) -> bool {
+        *self == Self::Plain
+    }
+}
+
 /// Model capability bucket derived from parameter count and footprint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

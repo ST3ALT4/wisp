@@ -2,6 +2,7 @@
 
 mod devices;
 pub(crate) mod gguf;
+pub(crate) mod ownership;
 mod running;
 mod server;
 mod wire;
@@ -13,15 +14,17 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 use wisp_proto::{BackendKind, ModelProfile};
 
+pub use crate::leftovers::process_start_time;
 pub use devices::{
     ComputeUse, DevicePlan, GpuDevice, GpuOffload, draft_trial_device, known_devices,
     parse_list_devices, plan_devices, probe_devices, refresh_devices,
 };
+pub use ownership::{ManagedServer, backend_healthy};
 pub use running::{RunsOn, runs_on, take_start_notices};
 pub use server::{
-    LlamaLaunchSpec, ManagedServer, SPEC_TYPES, ServerPlacement, ServerStart, ServerTarget,
-    ServerTuner, backend_healthy, build_llama_server_argv, cpu_mask_hex, describe_placement,
-    format_launch_command, launch_spec_for, mlock_limit_warning, resolve_backend_launch_spec,
+    LlamaLaunchSpec, SPEC_TYPES, ServerPlacement, ServerStart, ServerTarget, ServerTuner,
+    build_llama_server_argv, cpu_mask_hex, describe_placement, format_launch_command,
+    launch_spec_for, mlock_limit_warning, remove_dead_socket, resolve_backend_launch_spec,
     resolve_placement, server_log_path_for, server_log_stdio, start_managed_server,
     tuned_launch_spec,
 };
@@ -331,7 +334,7 @@ mod tests {
             model: "qwen4-35b-a3b".to_string(),
             messages: Arc::new(vec![ChatMessage::system("sys"), ChatMessage::user("hi")]),
             num_ctx: 12288,
-            num_thread: 5,
+            num_thread: Some(5),
             keep_alive: None,
             id_slot: Some(0),
             cache_prompt: true,

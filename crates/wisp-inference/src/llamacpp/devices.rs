@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -20,6 +22,12 @@ use crate::InferenceError;
 
 /// How long `llama-server --list-devices` may take (GPU backends initialize first).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A probe that found no GPU is repeated after this long at the earliest, and after
+/// [`RETRY_FACTOR`] times what it took: the driver may load later, but a probe that hangs must not
+/// slow down every request.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+const RETRY_FACTOR: u32 = 20;
 
 /// Headroom on top of the draft GGUF size: KV cache and compute buffers.
 const DRAFT_OVERHEAD_MIB: u64 = 256;
@@ -124,51 +132,108 @@ pub fn parse_list_devices(out: &str) -> Vec<GpuDevice> {
     devices
 }
 
-type DeviceCache = Mutex<HashMap<String, Vec<GpuDevice>>>;
+/// Tells a replaced program from the one asked before: its path, inode, size and change time.
+type ProgramId = (PathBuf, u64, u64, i64, i64);
+
+/// The program `bin` starts now; `None` when there is none.
+fn program_id(bin: &str) -> Option<ProgramId> {
+    let identify = |path: PathBuf| {
+        let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+        let id = (meta.ino(), meta.size(), meta.ctime(), meta.ctime_nsec());
+        Some((path, id.0, id.1, id.2, id.3))
+    };
+    if bin.contains('/') {
+        return identify(Path::new(bin).to_path_buf());
+    }
+    let dirs = std::env::var_os("PATH")?;
+    std::env::split_paths(&dirs).find_map(|dir| identify(dir.join(bin)))
+}
+
+/// The last answer to `--list-devices`.
+#[derive(Clone)]
+struct Probe {
+    program: Option<ProgramId>,
+    /// `None` = it failed.
+    devices: Option<Vec<GpuDevice>>,
+    at: Instant,
+    took: Duration,
+}
+
+impl Probe {
+    /// Whether it is too early to ask again after no GPU was found.
+    fn is_recent(&self) -> bool {
+        self.at.elapsed() < RETRY_AFTER.max(self.took.saturating_mul(RETRY_FACTOR))
+    }
+}
+
+type DeviceCache = Mutex<HashMap<String, Probe>>;
 
 fn device_cache() -> &'static DeviceCache {
     static CACHE: OnceLock<DeviceCache> = OnceLock::new();
     CACHE.get_or_init(DeviceCache::default)
 }
 
-/// What [`probe_devices`] found for `bin`, without asking (`None` = not asked yet).
+/// The last probe of `bin`, unless the program was replaced since.
+fn last_probe(bin: &str) -> Option<Probe> {
+    let probe = device_cache().lock().ok()?.get(bin).cloned()?;
+    (probe.program == program_id(bin)).then_some(probe)
+}
+
+/// What [`probe_devices`] found for `bin`, without asking (`None` = not asked yet, or it failed).
 #[must_use]
 pub fn known_devices(bin: &str) -> Option<Vec<GpuDevice>> {
-    device_cache().lock().ok()?.get(bin).cloned()
+    last_probe(bin)?.devices
 }
 
-/// Devices of the `llama-server` at `bin`, asked once per binary and cached for the process.
-/// A failing or missing binary means "no devices" (everything then stays on the CPU).
+/// Devices of the `llama-server` at `bin`, asked once per program and cached for the process.
+/// A failing or missing binary means "no devices" for now (everything then stays on the CPU); it
+/// is asked again later.
 #[must_use]
 pub fn probe_devices(bin: &str) -> Vec<GpuDevice> {
-    known_devices(bin).unwrap_or_else(|| ask_devices(bin))
+    match last_probe(bin) {
+        Some(probe) if probe.devices.is_some() || probe.is_recent() => {
+            probe.devices.unwrap_or_default()
+        }
+        _ => ask_devices(bin),
+    }
 }
 
-/// Like [`probe_devices`], but with the memory that is free now. A binary known to list no GPU
-/// is not asked again.
+/// Like [`probe_devices`], but with the memory that is free now. A binary that just listed no GPU
+/// is not asked again at once.
 #[must_use]
 pub fn refresh_devices(bin: &str) -> Vec<GpuDevice> {
-    match known_devices(bin) {
-        Some(known) if known.is_empty() => known,
+    match last_probe(bin) {
+        Some(probe) if probe.devices.as_ref().is_none_or(Vec::is_empty) && probe.is_recent() => {
+            Vec::new()
+        }
         _ => ask_devices(bin),
     }
 }
 
 fn ask_devices(bin: &str) -> Vec<GpuDevice> {
+    // Taken first: a program replaced meanwhile is then asked again.
+    let program = program_id(bin);
+    let started = Instant::now();
     // Verbose: the log on stderr tells integrated GPUs apart. Builds that refuse `-lv` still list.
     let listed = run_list_devices(bin, &["-lv", "5", "--list-devices"])
         .or_else(|_| run_list_devices(bin, &["--list-devices"]));
     let devices = match listed {
-        Ok(out) => parse_list_devices(&out),
+        Ok(out) => Some(parse_list_devices(&out)),
         Err(e) => {
-            tracing::debug!("`{bin} --list-devices` failed, assuming no GPU: {e}");
-            Vec::new()
+            tracing::debug!("`{bin} --list-devices` failed, assuming no GPU for now: {e}");
+            None
         }
     };
     if let Ok(mut guard) = device_cache().lock() {
-        guard.insert(bin.to_string(), devices.clone());
+        let probe = Probe {
+            program,
+            devices: devices.clone(),
+            at: Instant::now(),
+            took: started.elapsed(),
+        };
+        guard.insert(bin.to_string(), probe);
     }
-    devices
+    devices.unwrap_or_default()
 }
 
 fn run_list_devices(bin: &str, args: &[&str]) -> Result<String, String> {
@@ -663,6 +728,7 @@ fn file_mib(path: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ownership::tests::install_script;
     use super::*;
 
     const BLAS_ONLY: &str = "Available devices:\n  BLAS: BLAS (0 MiB, 0 MiB free)\n";
@@ -923,17 +989,58 @@ mod tests {
 
     #[test]
     fn a_build_without_verbose_listing_still_lists() -> TestResult {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new()?;
-        let (tmp, bin) = (dir.path().join("tmp"), dir.path().join("llama-server"));
-        std::fs::write(
-            &tmp,
+        let bin = dir.path().join("llama-server");
+        install_script(
+            &bin,
             "#!/bin/sh\n[ \"$1\" = -lv ] && exit 1\necho '  CUDA0: RTX (8000 MiB, 7000 MiB free)'\n",
         )?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&tmp, &bin)?;
         assert_eq!(probe_devices(&bin.display().to_string()).len(), 1);
         assert!(probe_devices("/no/such/llama-server").is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_probe_is_repeated_but_not_at_once() -> TestResult {
+        let dir = tempfile::TempDir::new()?;
+        let bin = dir.path().join("llama-server");
+        let asked = dir.path().join("asked");
+        let install = |body: &str| -> std::io::Result<()> {
+            let script = format!("#!/bin/sh\necho >> {}\n{body}\n", asked.display());
+            install_script(&bin, &script)
+        };
+        let times = || std::fs::read_to_string(&asked).map(|s| s.lines().count());
+        let name = bin.display().to_string();
+        let wait_is_over = |took: Duration| -> TestResult {
+            let mut cache = device_cache().lock().map_err(|e| e.to_string())?;
+            let probe = cache.get_mut(&name).ok_or("not cached")?;
+            probe.at = Instant::now().checked_sub(RETRY_AFTER).ok_or("uptime")?;
+            probe.took = took;
+            Ok(())
+        };
+        const LISTS_ONE: &str = "echo '  CUDA0: RTX (8000 MiB, 7000 MiB free)'";
+
+        // With and without `-lv`, then not again.
+        install("exit 1")?;
+        assert!(probe_devices(&name).is_empty() && refresh_devices(&name).is_empty());
+        assert_eq!((times()?, known_devices(&name)), (2, None));
+        // A slow probe waits longer.
+        wait_is_over(PROBE_TIMEOUT)?;
+        assert!(probe_devices(&name).is_empty());
+        assert_eq!(times()?, 2);
+        wait_is_over(Duration::ZERO)?;
+        assert!(probe_devices(&name).is_empty());
+        assert_eq!(times()?, 4);
+
+        // A replaced program is asked at once, also after it listed nothing.
+        install("true")?;
+        assert!(refresh_devices(&name).is_empty() && refresh_devices(&name).is_empty());
+        assert_eq!((times()?, known_devices(&name)), (5, Some(Vec::new())));
+        install(LISTS_ONE)?;
+        assert_eq!(known_devices(&name), None);
+        assert_eq!(probe_devices(&name).len(), 1);
+        assert_eq!(probe_devices(&name).len(), 1);
+        assert_eq!(times()?, 6);
         Ok(())
     }
 }

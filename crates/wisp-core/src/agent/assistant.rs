@@ -259,7 +259,7 @@ impl Assistant {
             model: self.model.clone(),
             messages,
             num_ctx,
-            num_thread: self.num_thread,
+            num_thread: Some(self.num_thread),
             keep_alive: None,
             id_slot: self.id_slot,
             cache_prompt: true,

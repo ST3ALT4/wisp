@@ -8,7 +8,6 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tokio::process::Child;
 use wisp_proto::{BackendKind, HostCapabilities, ModelProfile};
 
 use super::devices::{
@@ -16,14 +15,14 @@ use super::devices::{
     parse_offload_report, plan_devices, refresh_devices,
 };
 use super::gguf::{context_mib_per_1k, read_numbers};
+use super::ownership::{ManagedServer, StartLock, backend_healthy, ready_after_loading, turn};
 use super::running::{Registration, RunsOn, notice, register, runs_on};
-use crate::leftovers::{Guard, Note, note};
-use crate::local_http::LocalHttpClient;
+use crate::leftovers::state_dir;
 use crate::{InferenceError, class_of, estimate_params_billions};
 use wisp_config::paths::model_stem;
 use wisp_config::{
-    BackendConfig, LlamaServerConfig, WispConfig, format_cpu_list, model_bytes, model_files,
-    server_log_path,
+    BackendConfig, LlamaServerConfig, WispConfig, default_state_dir, format_cpu_list, model_bytes,
+    model_files, server_log_path,
 };
 use wisp_sysprobe::{
     bounded_context, can_pin, compute_adaptive_profile, context_ceiling, context_steps,
@@ -59,7 +58,11 @@ pub fn server_log_path_for(backend: &BackendConfig) -> PathBuf {
         .and_then(|m| model_stem(Path::new(m)))
         .or_else(|| backend.model.clone())
         .unwrap_or_default();
-    server_log_path(&name)
+    let path = server_log_path(&name);
+    match path.strip_prefix(default_state_dir()) {
+        Ok(inside) => state_dir().join(inside),
+        Err(_) => path,
+    }
 }
 
 /// Last lines of a server log, to explain why the server stopped.
@@ -229,6 +232,8 @@ struct Retry {
     no_tuning: bool,
     /// The build does not know `-ngl auto`.
     count_layers: bool,
+    /// The build takes `-fa` without a value.
+    bare_flash_attn: bool,
     /// How to read the weights for a GPU.
     load: Load,
 }
@@ -457,6 +462,10 @@ fn launch_spec_with(
             Load::UnmappedOldFlag => server_cfg.extra_args.push("--no-mmap".to_string()),
         }
     }
+    if retry.bare_flash_attn && server_cfg.flash_attn {
+        server_cfg.flash_attn = false;
+        server_cfg.extra_args.insert(0, "-fa".to_string());
+    }
     let placement = resolve_placement(config, &server_cfg, &plan, !devices.is_empty());
     let host = probe_host_for_config(config);
     let ram_warning = ram_warning(
@@ -521,90 +530,6 @@ pub fn describe_placement(
 
 /// More layers than any model has.
 const ALL_LAYERS: u32 = 999;
-
-/// A model server process wisp started; killed when dropped.
-pub struct ManagedServer {
-    child: Child,
-    /// Where it runs, known to the rest of wisp while this lives.
-    registration: Option<Registration>,
-    /// Stops it when this wisp crashes.
-    guard: Option<Guard>,
-    /// Lets the next wisp stop it if the guard is killed too.
-    _note: Option<Note>,
-    /// OS process ID.
-    pub pid: Option<u32>,
-}
-
-impl ManagedServer {
-    /// Start `cmd` as a server that ends with this wisp, even when wisp crashes.
-    ///
-    /// # Errors
-    /// Returns the error of starting the program.
-    pub fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<Self> {
-        // Its own group, so stopping it also stops what it started (`exec` launchers).
-        let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
-        let pid = child.id();
-        Ok(Self {
-            child,
-            registration: None,
-            guard: pid.and_then(Guard::new),
-            _note: pid.and_then(note),
-            pid,
-        })
-    }
-
-    /// How the process ended, if it did.
-    pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
-        self.child.try_wait().ok().flatten()
-    }
-
-    /// Track an already spawned process (tests of the daemon's server lifecycle).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn from_child(child: Child) -> Self {
-        let pid = child.id();
-        Self {
-            child,
-            registration: None,
-            guard: None,
-            _note: None,
-            pid,
-        }
-    }
-
-    /// Whether the process is still running.
-    pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-
-    /// Kill the process and wait for it to exit.
-    pub async fn stop(mut self) {
-        if let Some(guard) = self.guard.take() {
-            guard.stop_server().await;
-        }
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
-    }
-}
-
-impl Drop for ManagedServer {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
-}
-
-/// Whether `backend` answers its health probe within 2 s.
-pub async fn backend_healthy(backend: &BackendConfig) -> bool {
-    let headers = backend.resolved_headers().unwrap_or_default();
-    let Ok(http) =
-        LocalHttpClient::with_headers(&backend.effective_url(), Duration::from_secs(2), &headers)
-    else {
-        return false;
-    };
-    http.get_bytes(&backend.effective_health_path(), Duration::from_secs(2))
-        .await
-        .is_ok()
-}
 
 /// What `on_server_start` learns about a server wisp is about to start.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -729,7 +654,11 @@ pub async fn tuned_launch_spec(
     Ok((launch.spec, launch.problem))
 }
 
-/// Start `backend`'s server and wait until it is healthy (see [`ready_timeout`]).
+/// Get hold of `backend`'s server, starting it unless it is up, and wait until it is healthy (see
+/// [`ready_timeout`]).
+///
+/// There is one server per endpoint: one this wisp runs already is shared, and one that another
+/// program runs, or is loading, is used ([`ManagedServer::is_external`]).
 ///
 /// A start that hangs with a GPU is tried again without memory-mapping the weights, which some
 /// drivers cannot copy from. One that fails is tried with less: without the draft model on its
@@ -744,6 +673,32 @@ pub async fn start_managed_server(
     backend: &BackendConfig,
     tuner: Option<&dyn ServerTuner>,
 ) -> Result<ManagedServer, InferenceError> {
+    let endpoint = backend.effective_url();
+    let turn = turn(&endpoint);
+    let _turn = turn.lock().await;
+    if let Some(server) = ManagedServer::shared(&endpoint) {
+        return Ok(server);
+    }
+    let limit = ready_timeout(backend, true);
+    if backend_healthy(backend).await {
+        return Ok(ManagedServer::external());
+    }
+    let _lock = StartLock::acquire(&endpoint, limit).await?;
+    // Another wisp may have started it meanwhile, or somebody else without a lock.
+    if ready_after_loading(backend, limit).await? {
+        return Ok(ManagedServer::external());
+    }
+    let (mut server, registration) = start_new_server(config, backend, tuner).await?;
+    server.share(&endpoint, registration);
+    Ok(server)
+}
+
+/// Start `backend`'s server, whose address must be free.
+async fn start_new_server(
+    config: &WispConfig,
+    backend: &BackendConfig,
+    tuner: Option<&dyn ServerTuner>,
+) -> Result<(ManagedServer, Option<Registration>), InferenceError> {
     /// One start at a time: each sees the GPU memory the one before it took.
     static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -757,6 +712,7 @@ pub async fn start_managed_server(
         let spec = launch_spec_with(config, backend, &[], &Retry::default())?;
         return spawn_until_healthy(backend, &spec)
             .await
+            .map(|server| (server, None))
             .map_err(|failed| failed.error);
     }
     let configured = backend;
@@ -782,7 +738,7 @@ pub async fn start_managed_server(
         }
         let backend = &tuned;
         match spawn_until_healthy(backend, &spec).await {
-            Ok(mut server) => {
+            Ok(server) => {
                 let report = offload_report(&spec, !retry.no_draft && has_draft(&backend.llama));
                 let expected_whole = spec.plan.gpu.as_ref().is_some_and(|g| g.whole);
                 if expected_whole && report.is_some_and(|r| !r.whole) && !retry.split {
@@ -813,7 +769,7 @@ pub async fn start_managed_server(
                         r.on_gpu, r.total
                     ));
                 }
-                server.registration = Some(register(backend.effective_url(), on));
+                let registration = register(backend.effective_url(), on);
                 if retry.load != Load::Default
                     && spec.plan.uses_gpu()
                     && let Some(model) = backend.llama.model.clone()
@@ -828,7 +784,7 @@ pub async fn start_managed_server(
                 }
                 fallbacks.extend(spec.ram_warning);
                 fallbacks.into_iter().for_each(notice);
-                return Ok(server);
+                return Ok((server, Some(registration)));
             }
             Err(StartFailure { error: e, hung }) => {
                 let auto_layers = spec.plan.gpu.as_ref().is_some_and(|g| g.layers.is_none());
@@ -836,6 +792,11 @@ pub async fn start_managed_server(
                     retry.count_layers = true;
                 } else if retry.load == Load::Unmapped && refuses_load_mode(&e.to_string()) {
                     retry.load = Load::UnmappedOldFlag;
+                } else if backend.llama.flash_attn
+                    && !retry.bare_flash_attn
+                    && refuses_flash_attn_value(&e.to_string())
+                {
+                    retry.bare_flash_attn = true;
                 } else if hung
                     && retry.load == Load::Default
                     && spec.plan.uses_gpu()
@@ -879,6 +840,14 @@ fn refuses_auto_layers(error: &str) -> bool {
 /// Whether a start failed because an older `llama-server` has no `-lm`.
 fn refuses_load_mode(error: &str) -> bool {
     error.contains("argument: -lm") || error.contains("argument \"-lm\"")
+}
+
+/// Whether a start failed because an older `llama-server` takes `-fa` alone and then stumbles over
+/// the `on` after it.
+fn refuses_flash_attn_value(error: &str) -> bool {
+    error
+        .lines()
+        .any(|l| l.trim_end().ends_with("invalid argument: on"))
 }
 
 fn has_draft(cfg: &LlamaServerConfig) -> bool {
@@ -998,14 +967,14 @@ async fn spawn_until_healthy(
         .map_err(|e| InferenceError::Backend(format!("cannot start `{}`: {e}", spec.program)))?;
 
     let on_gpu = spec.plan.uses_gpu();
-    let deadline = Instant::now() + ready_timeout(backend, on_gpu);
+    let (started, timeout) = (Instant::now(), ready_timeout(backend, on_gpu));
     let mut watch = LoadWatch {
         log: spec.log_path.as_deref().filter(|_| on_gpu),
         limit: load_time(backend),
         size: 0,
         since: Instant::now(),
     };
-    while Instant::now() < deadline {
+    while started.elapsed() < timeout {
         if let Some(status) = server.exit_status() {
             return Err(InferenceError::Backend(format!(
                 "`{}` exited early with {status}{}",
@@ -1084,30 +1053,39 @@ pub fn mlock_limit_warning(backend: &BackendConfig, memlock_bytes: Option<u64>) 
 
 /// A server killed without cleanup (e.g. by a daemon restart) leaves its unix socket file
 /// behind, and `llama-server` refuses to bind an existing path. Remove it when it is a socket
-/// that nothing answers on.
-async fn remove_dead_socket(backend: &BackendConfig) {
+/// that nobody listens on. A server that is busy or still loads its model keeps its socket.
+pub async fn remove_dead_socket(backend: &BackendConfig) {
     use std::os::unix::fs::FileTypeExt;
-    let host = backend.llama.host.trim_start_matches("unix://");
+    let host = backend.llama.host.trim();
+    let host = host.strip_prefix("http+").unwrap_or(host);
+    let host = host.strip_prefix("unix://").unwrap_or(host);
     if !host.starts_with('/') {
         return;
     }
     let is_socket = std::fs::symlink_metadata(host).is_ok_and(|m| m.file_type().is_socket());
-    if is_socket && !backend_healthy(backend).await {
+    if !is_socket {
+        return;
+    }
+    let refused = tokio::net::UnixStream::connect(host)
+        .await
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
+    if refused {
         tracing::info!(socket = %host, "removing stale model server socket");
-        let _ = std::fs::remove_file(host);
+        if let Err(e) = std::fs::remove_file(host) {
+            tracing::warn!(socket = %host, "cannot remove the stale socket: {e}");
+        }
     }
 }
 
 /// How long a starting server may take: `exec.ready_timeout_secs`, but at least what loading
-/// its GGUF needs (about 15 s plus 6 s per GiB, e.g. ~2 min for a 20 GiB model with `mlock`),
-/// at most 5 minutes. A GPU gets two minutes more: the driver compiles its shaders at the first
+/// its GGUF needs (about 15 s plus 6 s per GiB, e.g. ~2 min for a 20 GiB model with `mlock`).
+/// Only a longer `exec.ready_timeout_secs` makes that more than 5 minutes. A GPU gets two minutes more: the driver compiles its shaders at the first
 /// start (20 s measured on a laptop, 1 s once they are cached), and giving up would leave the
 /// model on the CPU. A server that crashes is noticed at once either way.
 fn ready_timeout(backend: &BackendConfig, on_gpu: bool) -> Duration {
     const SHADERS_SECS: u64 = 120;
     let shaders = if on_gpu { SHADERS_SECS } else { 0 };
-    let secs = expected_load_secs(backend) + shaders;
-    Duration::from_secs(secs.clamp(1, 300))
+    start_limit(backend, shaders)
 }
 
 /// How long a server may load weights without any sign of progress.
@@ -1115,7 +1093,17 @@ fn load_time(backend: &BackendConfig) -> Duration {
     if cfg!(test) {
         return Duration::from_millis(1500);
     }
-    Duration::from_secs(expected_load_secs(backend).clamp(1, 300))
+    start_limit(backend, 0)
+}
+
+/// The expected load time plus `extra_secs`, at most 5 minutes unless the config allows more.
+fn start_limit(backend: &BackendConfig, extra_secs: u64) -> Duration {
+    const MAX_ESTIMATE_SECS: u64 = 300;
+    let secs = expected_load_secs(backend).saturating_add(extra_secs);
+    Duration::from_secs(
+        secs.min(MAX_ESTIMATE_SECS)
+            .max(backend.exec.ready_timeout_secs),
+    )
 }
 
 fn expected_load_secs(backend: &BackendConfig) -> u64 {
@@ -1206,10 +1194,20 @@ fn cpu_placement(config: &WispConfig, server_cfg: &LlamaServerConfig) -> ServerP
     // Size the server for the GGUF it loads: without it the profile falls back to the
     // smallest model class and its context cap.
     let gguf = gguf_model_profile(server_cfg);
+    // The profile is about `config.backend`: this server, on this machine, not main's.
+    let placed = WispConfig {
+        backend: BackendConfig {
+            kind: BackendKind::LlamaCpp,
+            llama: server_cfg.clone(),
+            remote: Some(false),
+            ..BackendConfig::primary_default()
+        },
+        ..config.clone()
+    };
     let profile = compute_adaptive_profile(
         &host,
         gguf.as_slice(),
-        config,
+        &placed,
         gguf.as_ref().map(|m| m.name.as_str()),
     );
 
@@ -1327,7 +1325,11 @@ pub fn build_llama_server_argv(
         )
     })?;
 
-    let threads = place.threads.max(1);
+    // More threads than pinned CPUs only wait for each other.
+    let threads = match place.cpus.len() {
+        0 => place.threads.max(1),
+        n => place.threads.clamp(1, n),
+    };
     let ctx_size = place.ctx.max(256);
 
     let raw_host = cfg.host.trim();
@@ -1507,6 +1509,7 @@ fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ownership::tests::install_script;
     use super::*;
     use wisp_config::SpeculativeConfig;
     use wisp_proto::ModelClass;
@@ -1522,6 +1525,8 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_exits_early_says_why() -> Result<(), Box<dyn std::error::Error>> {
         let mut backend = BackendConfig::primary_default();
+        // Names its log, which no other test may write to.
+        backend.model = Some("wisp-test-exits-early".to_string());
         backend.exec.cmd = Some("sh".to_string());
         backend.exec.args = vec![
             "-c".to_string(),
@@ -1545,7 +1550,14 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&sock)?);
         let mut backend = BackendConfig::primary_default();
         backend.llama.host = sock.display().to_string();
-        remove_dead_socket(&backend).await;
+        // Programs that other tests start hold a copy of the listener for a moment.
+        for _ in 0..100 {
+            remove_dead_socket(&backend).await;
+            if !sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(!sock.exists(), "stale socket removed");
 
         let plain = dir.path().join("not-a-socket");
@@ -1553,6 +1565,13 @@ mod tests {
         backend.llama.host = plain.display().to_string();
         remove_dead_socket(&backend).await;
         assert!(plain.exists(), "regular files are never removed");
+
+        // Listening but not answering, as while a model loads.
+        let busy = dir.path().join("busy.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&busy)?;
+        backend.llama.host = busy.display().to_string();
+        remove_dead_socket(&backend).await;
+        assert!(busy.exists(), "the socket of a live server stays");
         Ok(())
     }
 
@@ -1579,6 +1598,15 @@ mod tests {
             ready_timeout(&backend, false),
             Duration::from_secs(backend.exec.ready_timeout_secs.max(15))
         );
+
+        // The estimate has a limit, the user's own number has none.
+        std::fs::File::create(&gguf)?.set_len(200 * 1024 * 1024 * 1024)?;
+        backend.llama.model = Some(gguf.display().to_string());
+        assert_eq!(ready_timeout(&backend, true), Duration::from_secs(300));
+        for secs in [900, u64::MAX] {
+            backend.exec.ready_timeout_secs = secs;
+            assert_eq!(ready_timeout(&backend, true), Duration::from_secs(secs));
+        }
         Ok(())
     }
 
@@ -1745,6 +1773,32 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_main_does_not_size_a_local_model() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let gguf = dir.path().join("3b.gguf");
+        // No header to read the cost of the context from.
+        std::fs::write(&gguf, "GGUF")?;
+        let mut cfg = base_cfg();
+        cfg.model = Some(gguf.display().to_string());
+        let mut config = WispConfig::baseline();
+        config.models.num_ctx = None;
+        let mode = wisp_config::ModeSpec {
+            max_ctx: Some(6000),
+            ..Default::default()
+        };
+        config.mode = Some("t".to_string());
+        config.modes.insert("t".to_string(), mode);
+        let local_main = cpu_placement(&config, &cfg).ctx;
+        config.backend.kind = BackendKind::LlamaCpp;
+        config.backend.url = Some("http://192.0.2.1:8080".to_string());
+        assert!(config.backend.is_remote());
+        assert_eq!(cpu_placement(&config, &cfg).ctx, local_main);
+        // The limits of this machine do not hold for a server elsewhere.
+        assert!(local_main <= 6000, "{local_main}");
+        Ok(())
+    }
+
+    #[test]
     fn launch_profile_classes_the_gguf_it_loads() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::TempDir::new()?;
         let gguf = dir.path().join("Qwen3.5-35B-A3B-Q4_K_M.gguf");
@@ -1856,6 +1910,24 @@ mod tests {
     }
 
     #[test]
+    fn threads_are_capped_at_pinned_cpus() -> Result<(), InferenceError> {
+        for (cpus, threads, expected) in
+            [(vec![0, 2], 8, "2"), (vec![0, 2], 1, "1"), (vec![], 8, "8")]
+        {
+            let place = ServerPlacement {
+                batch_cpus: cpus.clone(),
+                cpus,
+                threads,
+                threads_batch: None,
+                ..hybrid_placement()
+            };
+            let (_, args) = build_llama_server_argv(&base_cfg(), &place)?;
+            assert_eq!(flag(&args, "-t"), Some(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn speculative_flags_follow_type() -> Result<(), InferenceError> {
         let mut cfg = base_cfg();
         cfg.load_mode = Some("mlock".to_string());
@@ -1961,20 +2033,16 @@ mod tests {
     /// A stand-in `llama-server` that lists a GPU but cannot start with one.
     #[tokio::test]
     async fn a_failed_gpu_start_falls_back_to_the_cpu() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new()?;
         let (bin, tried) = (dir.path().join("llama-server"), dir.path().join("tried"));
-        let draft = dir.path().join("draft");
-        std::fs::write(
-            &draft,
-            format!(
+        install_script(
+            &bin,
+            &format!(
                 "#!/bin/sh\ncase \"$*\" in *--list-devices*) echo '  CUDA0: Big GPU (9000 MiB, 8000 MiB free)'; exit ;; esac\n\
                  echo \"$*\" >> {}\necho 'out of memory' >&2\nexit 1\n",
                 tried.display()
             ),
         )?;
-        std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&draft, &bin)?;
         let mut backend = BackendConfig::primary_default();
         backend.kind = BackendKind::LlamaCpp;
         backend.llama = base_cfg();
@@ -2036,13 +2104,11 @@ mod tests {
             let mut buf = [0u8; 1024];
             // A client that goes away is simply not answered.
             let _ = conn.read(&mut buf).await;
-            let status = if std::fs::remove_file(&ready).is_ok() {
-                "200 OK"
-            } else {
-                "503 Service Unavailable"
-            };
-            let reply =
-                format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            // Nothing before: the address must look free.
+            if std::fs::remove_file(&ready).is_err() {
+                continue;
+            }
+            let reply = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
             let _ = conn.write_all(reply.as_bytes()).await;
         }
     }
@@ -2055,20 +2121,17 @@ mod tests {
         body: &str,
         edit: impl FnOnce(&mut BackendConfig),
     ) -> Result<(Vec<String>, RunsOn, Vec<String>), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new()?;
         let at = |f: &str| dir.path().join(f);
-        std::fs::write(
-            at("tmp"),
-            format!(
+        install_script(
+            &at("llama-server"),
+            &format!(
                 "#!/bin/sh\ncase \"$*\" in *--list-devices*) echo '{gpus}'; exit ;; esac\n\
                  echo \"$*\" >> {tried}\n{body}\ntouch {ready}\nexec sleep 30\n",
                 tried = at("tried").display(),
                 ready = at("ready").display(),
             ),
         )?;
-        std::fs::set_permissions(at("tmp"), std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(at("tmp"), at("llama-server"))?;
         std::fs::write(at(name), "GGUF")?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let mut backend = BackendConfig::primary_default();
@@ -2083,8 +2146,6 @@ mod tests {
         let answers = tokio::spawn(answer_when_ready(listener, at("ready")));
         let started = start_managed_server(&WispConfig::baseline(), &backend, None).await;
         answers.abort();
-        // Named after the stand-in model; best effort.
-        let _ = std::fs::remove_file(server_log_path_for(&backend));
         let server = started?;
         let on = runs_on(&backend.effective_url()).ok_or("not registered")?;
         server.stop().await;
@@ -2215,6 +2276,15 @@ mod tests {
                     echo 'error while handling argument \"-ngl\": stoi' >&2; exit 1 ;; esac";
         let (tried, on, notices) = start_fake("old-build.gguf", TWO_GPUS, body, |_| {}).await?;
         assert!(tried[1].contains("-ngl 999"), "{tried:?}");
+        assert!(!on.hardware.cpu && notices.is_empty(), "{on:?} {notices:?}");
+
+        // Even older: `-fa` takes no value.
+        let body = "case \"$*\" in \
+                    *'-ngl auto'*) echo 'error while handling argument \"-ngl\": stoi' >&2; exit 1 ;; \
+                    *'-fa on'*) echo 'error: invalid argument: on' >&2; exit 1 ;; esac";
+        let (tried, on, notices) = start_fake("older-build.gguf", TWO_GPUS, body, |_| {}).await?;
+        assert_eq!(tried.len(), 3, "{tried:?}");
+        assert!(tried[2].contains(" -fa"), "{tried:?}");
         assert!(!on.hardware.cpu && notices.is_empty(), "{on:?} {notices:?}");
         Ok(())
     }

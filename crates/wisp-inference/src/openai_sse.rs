@@ -1,15 +1,20 @@
 //! Shared OpenAI-compatible SSE stream parser and streaming event bridge.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use wisp_proto::{BackendKind, InferenceStats};
 
-use super::{MAX_STREAM_LINE_BYTES, StreamEvent, ToolCall, for_each_complete_line};
+use super::{
+    MAX_STREAM_LINE_BYTES, StreamEvent, ToolCall, ended_early, for_each_complete_line, new_call_id,
+};
 use crate::InferenceError;
+
+/// How long the end of a response may lag behind `[DONE]`.
+const END_OF_BODY_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 struct PartialToolCall {
@@ -39,8 +44,10 @@ impl ToolCallAccumulator {
         {
             entry.id = Some(id_val.to_string());
         }
+        // Some servers repeat the whole name with every piece of the arguments.
         if let Some(name_val) = name
             && !name_val.is_empty()
+            && entry.name != name_val
         {
             entry.name.push_str(name_val);
         }
@@ -49,14 +56,33 @@ impl ToolCallAccumulator {
         }
     }
 
+    /// The call a delta without `index` belongs to: a new one, or the last one continued.
+    fn index_for(&self, id: Option<&str>, name: Option<&str>, args: Option<&str>) -> usize {
+        let Some((&last, call)) = self.calls.last_key_value() else {
+            return 0;
+        };
+        let given = |v: Option<&str>| v.is_some_and(|v| !v.is_empty());
+        if given(id) {
+            let known = self.calls.iter().find(|(_, c)| c.id.as_deref() == id);
+            return known.map_or(last + 1, |(index, _)| *index);
+        }
+        let complete = || {
+            serde_json::from_str::<serde::de::IgnoredAny>(&call.arguments).is_ok() && given(args)
+        };
+        if given(name) && (name != Some(call.name.as_str()) || complete()) {
+            return last + 1;
+        }
+        last
+    }
+
     /// Drain all assembled tool calls ordered by index.
     pub fn take_all(&mut self) -> Vec<ToolCall> {
         let taken = std::mem::take(&mut self.calls);
         taken
             .into_iter()
             .filter(|(_, p)| !p.name.is_empty())
-            .map(|(idx, p)| ToolCall {
-                id: p.id.unwrap_or_else(|| format!("call_{idx}")),
+            .map(|(_, p)| ToolCall {
+                id: p.id.unwrap_or_else(new_call_id),
                 name: p.name,
                 arguments: p.arguments,
             })
@@ -64,9 +90,18 @@ impl ToolCallAccumulator {
     }
 }
 
+/// Some servers write `null` for a list that is empty.
+fn null_as_empty<'de, D, T>(de: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::deserialize(de)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 struct OpenAiSseChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     choices: Vec<OpenAiSseChoice>,
     #[serde(default)]
     usage: Option<OpenAiUsage>,
@@ -93,14 +128,14 @@ struct OpenAiSseDelta {
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     tool_calls: Vec<OpenAiSseToolCallDelta>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenAiSseToolCallDelta {
     #[serde(default)]
-    index: usize,
+    index: Option<usize>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -219,12 +254,15 @@ pub fn parse_sse_line(
         for tc in &delta.tool_calls {
             let fn_name = tc.function.as_ref().and_then(|f| f.name.as_deref());
             let fn_args = tc.function.as_ref().and_then(|f| f.arguments.as_deref());
-            tool_acc.push(tc.index, tc.id.as_deref(), fn_name, fn_args);
+            let index = tc
+                .index
+                .unwrap_or_else(|| tool_acc.index_for(tc.id.as_deref(), fn_name, fn_args));
+            tool_acc.push(index, tc.id.as_deref(), fn_name, fn_args);
             if ttft_ms.is_none() {
                 *ttft_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
             }
             outcomes.push(SseOutcome::ToolCallDelta {
-                index: tc.index,
+                index,
                 id: tc.id.clone(),
                 name: fn_name.map(ToString::to_string),
                 arguments_delta: fn_args.unwrap_or_default().to_string(),
@@ -291,7 +329,13 @@ pub fn spawn_openai_sse_stream(
         let mut done = false;
         let mut finished = false;
 
-        while let Some(chunk_res) = stream.recv().await {
+        loop {
+            let next = tokio::select! {
+                // The reader is gone: dropping `stream` ends the request.
+                () = tx.closed() => return,
+                next = stream.recv() => next,
+            };
+            let Some(chunk_res) = next else { break };
             let bytes = match chunk_res {
                 Ok(b) => b,
                 Err(e) => {
@@ -380,17 +424,17 @@ pub fn spawn_openai_sse_stream(
                     cache_hit_tokens: None,
                 });
                 let _ = tx.send(Ok(StreamEvent::Done(stats))).await;
+                drop(tx);
+                // Only a response read to its end leaves a connection to use again.
+                let rest = async { while let Some(Ok(_)) = stream.recv().await {} };
+                let _ = tokio::time::timeout(END_OF_BODY_WAIT, rest).await;
                 return;
             }
         }
 
         if !finished {
             // The server died or dropped the connection: half an answer is not an answer.
-            let _ = tx
-                .send(Err(InferenceError::Backend(
-                    "the model server's reply ended early".to_string(),
-                )))
-                .await;
+            let _ = tx.send(Err(ended_early())).await;
             return;
         }
         let assembled = tool_acc.take_all();
@@ -447,6 +491,59 @@ mod tests {
             assert!(turn.cut_off && turn.tool_calls.is_empty(), "{turn:?}");
             assert!(turn.answer().contains("cut off"), "{}", turn.answer());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_calls_of_looser_servers_are_assembled() -> Result<(), InferenceError> {
+        let line = |calls: &str| {
+            format!("data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":{calls}}}}}]}}\n\n")
+        };
+        let end = "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+        let run = async |lines: &[&str]| -> Result<Vec<ToolCall>, InferenceError> {
+            let mut lines: Vec<String> = lines.iter().map(|l| line(l)).collect();
+            lines.push(end.to_string());
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            Ok(collect(&lines).await?.tool_calls)
+        };
+        let short = |calls: &[ToolCall]| -> Vec<(String, String)> {
+            let pair = |c: &ToolCall| (c.name.clone(), c.arguments.clone());
+            calls.iter().map(pair).collect()
+        };
+        let call = |name: &str, args: &str| (name.to_string(), args.to_string());
+
+        // `null` lists.
+        let null = "data: {\"choices\":null}\n\n";
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":null}}]}\n\n";
+        assert_eq!(collect(&[null, text, end]).await?.text, "hi");
+
+        // Two whole calls without `index`, with and without an id.
+        let got = run(&[
+            r#"[{"id":"a","function":{"name":"read","arguments":"{\"p\":1}"}}]"#,
+            r#"[{"id":"b","function":{"name":"read","arguments":"{\"p\":2}"}}]"#,
+        ])
+        .await?;
+        let two = [call("read", r#"{"p":1}"#), call("read", r#"{"p":2}"#)];
+        assert_eq!(short(&got), two);
+        let got = run(&[
+            r#"[{"function":{"name":"read","arguments":"{\"p\":1}"}}]"#,
+            r#"[{"function":{"name":"read","arguments":"{\"p\":2}"}}]"#,
+        ])
+        .await?;
+        assert_eq!(short(&got), two);
+        assert_ne!(got[0].id, got[1].id);
+
+        // One call in pieces: no `index`, and the name every time.
+        let got = run(&[
+            r#"[{"function":{"name":"read","arguments":"{\"p\""}}]"#,
+            r#"[{"function":{"name":"read","arguments":":1}"}}]"#,
+        ])
+        .await?;
+        assert_eq!(short(&got), two[..1]);
+
+        // Made-up ids differ between answers.
+        let lone = [r#"[{"index":0,"function":{"name":"read","arguments":"{}"}}]"#];
+        assert_ne!(run(&lone).await?[0].id, run(&lone).await?[0].id);
         Ok(())
     }
 }

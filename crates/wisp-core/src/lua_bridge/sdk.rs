@@ -311,7 +311,7 @@ impl CoreSdkBridge {
             model,
             messages: Arc::from(messages),
             num_ctx: self.profile.max_num_ctx,
-            num_thread: lease.threads,
+            num_thread: Some(lease.threads),
             keep_alive: None,
             id_slot,
             cache_prompt,
@@ -766,6 +766,7 @@ fn parse_lua_messages(val: Option<&Value>) -> Result<Vec<ChatMessage>, LuaRuntim
             reasoning_content,
             tool_call_id,
             tool_calls: Vec::new(),
+            origin: wisp_proto::MessageOrigin::default(),
         });
     }
     Ok(out)

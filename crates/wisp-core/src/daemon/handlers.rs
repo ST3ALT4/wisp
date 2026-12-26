@@ -313,7 +313,7 @@ async fn handle_ask(
             ChatMessage::user(formatted_user),
         ]),
         num_ctx: profile.max_num_ctx,
-        num_thread: profile.inference_threads,
+        num_thread: Some(profile.inference_threads),
         keep_alive: None,
         id_slot: Some(cfg.models.primary_slot),
         cache_prompt: true,

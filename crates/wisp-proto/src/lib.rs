@@ -19,7 +19,8 @@ pub use ide::{
     IdeCapabilities,
 };
 pub use policy::{
-    BackendKind, ChildLifelinePolicy, ModelClass, ReasoningEffort, SamplingParams, WorksAs,
+    BackendKind, ChildLifelinePolicy, MessageOrigin, ModelClass, ReasoningEffort, SamplingParams,
+    WorksAs,
 };
 pub use rpc::{
     AgentEvent, ApprovalDecision, AskRequest, ChildStatus, DaemonStatus, DoctorReport,

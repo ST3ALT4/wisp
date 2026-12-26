@@ -11,13 +11,35 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use wisp_config::default_state_dir;
-
 /// How long a stopped server may take to give its memory back.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Folder for logs, locks and notes about servers.
+#[cfg(not(test))]
+pub(crate) fn state_dir() -> PathBuf {
+    wisp_config::default_state_dir()
+}
+
+/// The same for tests: next to the test program, never the user's own.
+#[cfg(test)]
+pub(crate) fn state_dir() -> PathBuf {
+    static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let program = std::env::current_exe().unwrap_or_default();
+        let all = program.with_file_name("wisp-inference-test-state");
+        // Those of earlier test runs are of no use.
+        for old in fs::read_dir(&all).into_iter().flatten().flatten() {
+            let pid = old.file_name().to_str().and_then(|n| n.parse().ok());
+            if pid.is_none_or(|pid| Process::running(pid).is_none()) {
+                let _ = fs::remove_dir_all(old.path());
+            }
+        }
+        all.join(std::process::id().to_string())
+    });
+    DIR.clone()
+}
+
 fn default_dir() -> PathBuf {
-    default_state_dir().join("servers")
+    state_dir().join("servers")
 }
 
 /// A process, told apart from a later one that got the same number.
@@ -44,6 +66,13 @@ impl Process {
     fn is_running(&self) -> bool {
         Self::running(self.pid).as_ref() == Some(self)
     }
+}
+
+/// Start time of the running process `pid` in clock ticks since boot, to tell it apart from a later
+/// process with the same number. `None` when it does not run, or without `/proc`.
+#[must_use]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    Process::running(pid).map(|p| p.started)
 }
 
 fn boot_id() -> String {

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::mpsc;
@@ -12,7 +13,8 @@ use wisp_proto::{BackendKind, InferenceStats, ModelProfile, ReasoningEffort};
 use super::local_http::LocalHttpClient;
 use super::{
     ChatMessage, ChatRequest, InferenceProvider, MAX_STREAM_LINE_BYTES, StreamEvent, ToolCall,
-    class_of, estimate_params_billions, for_each_complete_line, parse_param_billions,
+    class_of, ended_early, estimate_params_billions, for_each_complete_line, new_call_id,
+    parse_param_billions,
 };
 use crate::InferenceError;
 use crate::llamacpp::gguf::{Numbers, context_mib_per_1k};
@@ -140,6 +142,14 @@ impl InferenceProvider for OllamaProvider {
     ) -> Result<mpsc::Receiver<Result<StreamEvent, InferenceError>>, InferenceError> {
         let body = {
             let send_tools = self.opts.supports_tools_override != Some(false);
+            let ignored = unsupported_fields(&req);
+            if !ignored.is_empty() {
+                tracing::warn!(
+                    model = %req.model,
+                    fields = %ignored.join(", "),
+                    "Ollama has no such request fields; they are not sent"
+                );
+            }
             let payload = OllamaChatRequest {
                 model: &req.model,
                 messages: ollama_messages(&req.messages, req.preserve_thinking),
@@ -151,84 +161,34 @@ impl InferenceProvider for OllamaProvider {
                     None
                 },
                 think: req.reasoning_effort.map(|e| e != ReasoningEffort::Off),
+                format: req
+                    .response_format
+                    .as_ref()
+                    .map(ollama_format)
+                    .transpose()?
+                    .flatten(),
                 options: OllamaChatOptions {
                     num_ctx: req.num_ctx,
                     num_thread: req.num_thread,
                     temperature: req.sampling.temperature,
                     top_p: req.sampling.top_p,
                     top_k: req.sampling.top_k,
+                    presence_penalty: (req.sampling.presence_penalty != 0.0)
+                        .then_some(req.sampling.presence_penalty),
+                    min_p: req.sampling.min_p,
+                    repeat_penalty: req.sampling.repeat_penalty,
+                    num_predict: req.sampling.max_tokens,
+                    stop: &req.stop,
                 },
             };
             serde_json::to_vec(&payload)?
         };
 
-        let mut stream = self
+        let stream = self
             .client
             .post_json_stream(&self.opts.chat_path, &body)
             .await?;
-        let (tx, rx) = mpsc::channel(64);
-        let model_name = req.model;
-        tokio::spawn(async move {
-            let started = Instant::now();
-            let mut ttft_ms: Option<u64> = None;
-            let mut buf = Vec::with_capacity(4096);
-            let mut calls: Vec<ToolCall> = Vec::new();
-
-            while let Some(chunk_res) = stream.recv().await {
-                let bytes = match chunk_res {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                };
-                buf.extend_from_slice(&bytes);
-
-                let mut pending = Vec::new();
-                let res = for_each_complete_line(&mut buf, MAX_STREAM_LINE_BYTES, |line| {
-                    if line.trim().is_empty() {
-                        return Ok(());
-                    }
-                    let events = parse_ollama_chat_line(
-                        line,
-                        &model_name,
-                        started,
-                        &mut ttft_ms,
-                        &mut calls,
-                    )?;
-                    pending.extend(events);
-                    Ok(())
-                });
-
-                if let Err(e) = res {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-                for ev in pending {
-                    if tx.send(Ok(ev)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-
-            if !buf.is_empty()
-                && let Ok(tail) = std::str::from_utf8(&buf)
-                && !tail.trim().is_empty()
-                && let Ok(events) = parse_ollama_chat_line(
-                    tail.trim(),
-                    &model_name,
-                    started,
-                    &mut ttft_ms,
-                    &mut calls,
-                )
-            {
-                for ev in events {
-                    let _ = tx.send(Ok(ev)).await;
-                }
-            }
-        });
-
-        Ok(rx)
+        Ok(spawn_ollama_stream(stream, req.model))
     }
 
     async fn unload_model(&self, model: &str) -> Result<(), InferenceError> {
@@ -243,6 +203,71 @@ impl InferenceProvider for OllamaProvider {
             .await
             .map(drop)
     }
+}
+
+/// Decode raw NDJSON chunks into [`StreamEvent`]s in a bounded background task.
+fn spawn_ollama_stream(
+    mut stream: mpsc::Receiver<Result<Bytes, InferenceError>>,
+    model_name: String,
+) -> mpsc::Receiver<Result<StreamEvent, InferenceError>> {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let mut ttft_ms: Option<u64> = None;
+        let mut buf = Vec::with_capacity(4096);
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut done = false;
+
+        loop {
+            let next = tokio::select! {
+                // The reader is gone: dropping `stream` ends the request.
+                () = tx.closed() => return,
+                next = stream.recv() => next,
+            };
+            let last = next.is_none();
+            match next {
+                Some(Ok(bytes)) => buf.extend_from_slice(&bytes),
+                // After `done` the answer is complete, however the connection ends.
+                Some(Err(_)) if done => return,
+                Some(Err(e)) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+                // The last line may come without its newline.
+                None if buf.is_empty() => {}
+                None => buf.push(b'\n'),
+            }
+
+            let mut pending = Vec::new();
+            let res = for_each_complete_line(&mut buf, MAX_STREAM_LINE_BYTES, |line| {
+                if done || line.trim().is_empty() {
+                    return Ok(());
+                }
+                let events =
+                    parse_ollama_chat_line(line, &model_name, started, &mut ttft_ms, &mut calls)?;
+                done = matches!(events.last(), Some(StreamEvent::Done(_)));
+                pending.extend(events);
+                Ok(())
+            });
+
+            for ev in pending {
+                if tx.send(Ok(ev)).await.is_err() {
+                    return;
+                }
+            }
+            if let Err(e) = res {
+                let _ = tx.send(Err(e)).await;
+                return;
+            }
+            if last {
+                if !done {
+                    let _ = tx.send(Err(ended_early())).await;
+                }
+                return;
+            }
+        }
+    });
+    rx
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,7 +325,10 @@ struct OllamaChatRequest<'a> {
     tools: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     think: Option<bool>,
-    options: OllamaChatOptions,
+    /// `"json"`, or the JSON schema the answer must follow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<serde_json::Value>,
+    options: OllamaChatOptions<'a>,
 }
 
 #[derive(Debug, Serialize)]
@@ -336,10 +364,13 @@ fn ollama_messages(
 ) -> Vec<OllamaChatMessage<'_>> {
     messages
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(at, m)| {
+            // The nearest call before it: saved sessions may hold the same id more than once.
             let tool_name = m.tool_call_id.as_deref().and_then(|id| {
-                messages
+                messages[..at]
                     .iter()
+                    .rev()
                     .flat_map(|prev| prev.tool_calls.iter())
                     .find(|tc| tc.id == id)
                     .map(|tc| tc.name.as_str())
@@ -370,12 +401,58 @@ fn ollama_messages(
 }
 
 #[derive(Debug, Serialize)]
-struct OllamaChatOptions {
+struct OllamaChatOptions<'a> {
     num_ctx: u32,
-    num_thread: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_thread: Option<usize>,
     temperature: f32,
     top_p: f32,
     top_k: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat_penalty: Option<f32>,
+    /// Most tokens to generate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_predict: Option<u32>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    stop: &'a [String],
+}
+
+/// Fields of `req` that Ollama's `/api/chat` has no counterpart for.
+fn unsupported_fields(req: &ChatRequest) -> Vec<&'static str> {
+    [
+        ("grammar", req.grammar.is_some()),
+        ("tool_choice", req.tool_choice.is_some()),
+        ("chat_template_kwargs", !req.chat_template_kwargs.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
+/// Ollama's `format` for an OpenAI `response_format` (`None` = free text).
+fn ollama_format(
+    response_format: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, InferenceError> {
+    // `llama-server` also takes a `schema` next to `json_object`.
+    let schema = response_format
+        .pointer("/json_schema/schema")
+        .or_else(|| response_format.get("schema"));
+    let kind = response_format
+        .get("type")
+        .and_then(serde_json::Value::as_str);
+    match (kind, schema) {
+        (Some("text"), _) => Ok(None),
+        (Some("json_schema" | "json_object"), Some(schema)) => Ok(Some(schema.clone())),
+        (Some("json_object"), None) => Ok(Some("json".into())),
+        _ => Err(InferenceError::Config(format!(
+            "response_format {response_format} has no counterpart in Ollama (use `json_object`, \
+             or `json_schema` with a `schema`)"
+        ))),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,7 +569,7 @@ fn parse_ollama_chat_line(
                 other => other.to_string(),
             };
             calls.push(ToolCall {
-                id: format!("call_{}", calls.len()),
+                id: new_call_id(),
                 name: tc.function.name,
                 arguments,
             });
@@ -617,6 +694,156 @@ mod tests {
             other => return Err(format!("expected ToolCallsReady, got {other:?}").into()),
         }
         assert!(matches!(ev3[1], StreamEvent::Done(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_done_fails_the_turn() -> Result<(), InferenceError> {
+        let collect = async |chunks: &[&str]| {
+            let (tx, rx) = mpsc::channel(8);
+            for c in chunks {
+                let _ = tx.send(Ok(Bytes::from((*c).to_string()))).await;
+            }
+            drop(tx);
+            let events = spawn_ollama_stream(rx, "m".to_string());
+            crate::collect_stream_events(events, true, |_| Ok::<(), InferenceError>(())).await
+        };
+        let text = "{\"message\":{\"content\":\"hi\"},\"done\":false}\n";
+        let end = "{\"message\":{\"content\":\"\"},\"done\":true}";
+        // The last line may come in pieces and without a newline.
+        assert_eq!(collect(&[text, &end[..9], &end[9..]]).await?.text, "hi");
+        for cut in [&[text][..], &[text, &end[..9]], &[]] {
+            assert!(collect(cut).await.is_err(), "{cut:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sends_the_limits_and_the_format() -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await?;
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                // The body is one JSON object, so the request ends when it parses.
+                let body: serde_json::Value = loop {
+                    let n = sock.read(&mut buf).await?;
+                    seen.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&seen);
+                    let body = text.split_once("\r\n\r\n").map(|(_, body)| body);
+                    if let Some(body) = body.and_then(|b| serde_json::from_str(b).ok()) {
+                        break body;
+                    }
+                    if n == 0 {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                };
+                bodies.push(body);
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"done\":true}\n",
+                )
+                .await?;
+            }
+            Ok::<_, std::io::Error>(bodies)
+        });
+        let schema = serde_json::json!({ "type": "object" });
+        let mut req = ChatRequest {
+            model: "m".to_string(),
+            messages: std::sync::Arc::new(vec![ChatMessage::user("hi")]),
+            num_ctx: 4096,
+            num_thread: Some(2),
+            keep_alive: None,
+            id_slot: None,
+            cache_prompt: true,
+            reasoning_effort: None,
+            preserve_thinking: false,
+            sampling: wisp_proto::SamplingParams {
+                presence_penalty: 0.5,
+                min_p: Some(0.25),
+                repeat_penalty: Some(1.5),
+                max_tokens: Some(64),
+                ..Default::default()
+            },
+            tools: std::sync::Arc::new(Vec::new()),
+            tools_raw_json: None,
+            tool_choice: None,
+            response_format: Some(serde_json::json!({
+                "type": "json_schema", "json_schema": { "name": "x", "schema": schema.clone() }
+            })),
+            grammar: Some("root ::= \"a\"".to_string()),
+            stop: vec!["END".to_string()],
+            chat_template_kwargs: BTreeMap::new(),
+        };
+        assert_eq!(unsupported_fields(&req), ["grammar"]);
+        let provider = OllamaProvider::new(url)?;
+        drop(provider.stream_chat(req.clone()).await?);
+        req.sampling = wisp_proto::SamplingParams {
+            presence_penalty: 0.0,
+            ..Default::default()
+        };
+        (req.response_format, req.stop) = (None, Vec::new());
+        req.num_thread = None;
+        drop(provider.stream_chat(req.clone()).await?);
+
+        let bodies = server.await??;
+        let options = &bodies[0]["options"];
+        assert_eq!(options["num_predict"], 64);
+        assert_eq!(options["num_thread"], 2);
+        assert_eq!(options["min_p"], 0.25);
+        assert_eq!(options["repeat_penalty"], 1.5);
+        assert_eq!(options["presence_penalty"], 0.5);
+        assert_eq!(options["stop"], serde_json::json!(["END"]));
+        assert_eq!(bodies[0]["format"], schema);
+        // What is not set is left to the model's own defaults.
+        assert!(bodies[1].get("format").is_none());
+        for name in [
+            "num_thread",
+            "num_predict",
+            "min_p",
+            "repeat_penalty",
+            "presence_penalty",
+            "stop",
+        ] {
+            assert!(bodies[1]["options"].get(name).is_none(), "{name}");
+        }
+
+        assert_eq!(
+            ollama_format(&serde_json::json!({ "type": "json_object" }))?,
+            Some("json".into())
+        );
+        req.response_format = Some(serde_json::json!({ "type": "regex" }));
+        assert!(provider.stream_chat(req).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_result_belongs_to_the_nearest_call() -> Result<(), Box<dyn std::error::Error>> {
+        // Sessions saved by older versions hold `call_0` once per answer.
+        let call = |name: &str| {
+            let call = ToolCall {
+                id: "call_0".to_string(),
+                name: name.to_string(),
+                arguments: "{}".to_string(),
+            };
+            ChatMessage::assistant("", None, vec![call])
+        };
+        let result = || ChatMessage::tool("call_0", "ok");
+        let history = [call("read_file"), result(), call("search"), result()];
+        let json = serde_json::to_value(ollama_messages(&history, false))?;
+        assert_eq!(json[1]["tool_name"], "read_file");
+        assert_eq!(json[3]["tool_name"], "search");
+
+        let line = r#"{"message":{"tool_calls":[{"function":{"name":"a"}},{"function":{"name":"b"}}]},"done":false}"#;
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            parse_ollama_chat_line(line, "m", Instant::now(), &mut None, &mut calls)?;
+        }
+        let ids: std::collections::BTreeSet<_> = calls.iter().map(|c| &c.id).collect();
+        assert_eq!(ids.len(), 4);
         Ok(())
     }
 

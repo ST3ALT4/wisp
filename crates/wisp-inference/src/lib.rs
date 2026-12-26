@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 use wisp_proto::{
-    BackendKind, InferenceStats, ModelClass, ModelProfile, ReasoningEffort, SamplingParams,
+    BackendKind, InferenceStats, MessageOrigin, ModelClass, ModelProfile, ReasoningEffort,
+    SamplingParams,
 };
 
 pub use error::InferenceError;
@@ -43,6 +44,18 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// An id for a tool call the server gave none. Unique across answers, since the history of a run
+/// links each result to its call by id.
+fn new_call_id() -> String {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    format!("call_{:016x}", RandomState::new().build_hasher().finish())
+}
+
+/// The server died or dropped the connection: half an answer is not an answer.
+fn ended_early() -> InferenceError {
+    InferenceError::Backend("the model server's reply ended early".to_string())
+}
+
 /// Single chat message passed to an inference backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -56,6 +69,8 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     /// Assistant tool calls requested in this message.
     pub tool_calls: Vec<ToolCall>,
+    /// Who a `user` message really comes from. For wisp only: no backend is sent this.
+    pub origin: MessageOrigin,
 }
 
 impl ChatMessage {
@@ -68,6 +83,7 @@ impl ChatMessage {
             reasoning_content: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            origin: MessageOrigin::Plain,
         }
     }
 
@@ -80,6 +96,7 @@ impl ChatMessage {
             reasoning_content: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            origin: MessageOrigin::Plain,
         }
     }
 
@@ -96,7 +113,15 @@ impl ChatMessage {
             reasoning_content,
             tool_call_id: None,
             tool_calls,
+            origin: MessageOrigin::Plain,
         }
+    }
+
+    /// Mark a `user` message that is not a prompt by the user.
+    #[must_use]
+    pub fn with_origin(mut self, origin: MessageOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 
     /// Construct a `tool` result message linked to `tool_call_id`.
@@ -108,6 +133,7 @@ impl ChatMessage {
             reasoning_content: None,
             tool_call_id: Some(tool_call_id.into()),
             tool_calls: Vec::new(),
+            origin: MessageOrigin::Plain,
         }
     }
 }
@@ -121,8 +147,8 @@ pub struct ChatRequest {
     pub messages: Arc<Vec<ChatMessage>>,
     /// Context window (`num_ctx`) computed by the adaptive governor.
     pub num_ctx: u32,
-    /// CPU inference thread count computed by the adaptive governor.
-    pub num_thread: usize,
+    /// CPU inference threads, for servers that take them per request (`None` = the server decides).
+    pub num_thread: Option<usize>,
     /// Optional keep-alive duration (e.g., `"5m"` or `"0"` to unload).
     pub keep_alive: Option<String>,
     /// Optional `llama-server` KV slot ID (e.g., `Some(0)` to pin Slot 0).
