@@ -1,6 +1,6 @@
 //! Runs the agent on tasks in throwaway workspaces and grades what it left behind.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -49,9 +49,12 @@ pub async fn run_all(tasks: &[Task], opts: &Options) -> Result<Report> {
         );
     }
     let home = TempDir::new()?;
-    private_config(&opts.user_init, &home.path().join("config"))?;
     let logs = opts.out.with_extension("logs");
     fs::create_dir_all(&logs).with_context(|| format!("cannot create {}", logs.display()))?;
+    let mut hide = secrets(tasks, &opts.out)?;
+    // Transcripts of earlier attempts.
+    hide.push(home.path().canonicalize()?);
+    private_config(&opts.user_init, &home.path().join("config"), &hide)?;
     let mut report = Report {
         label: opts.label.clone(),
         started_at: SystemTime::now()
@@ -122,39 +125,77 @@ pub async fn run_all(tasks: &[Task], opts: &Options) -> Result<Report> {
     result.map(|()| report)
 }
 
-/// Make `to` a config folder like the user's that also approves everything: nobody is there to
-/// answer, and the sandbox and the throwaway workspace contain what the agent does.
-fn private_config(user_init: &Path, to: &Path) -> Result<()> {
+/// What would give the solutions away: the task folders, and the results and logs of this and
+/// earlier evaluations next to `out`.
+fn secrets(tasks: &[Task], out: &Path) -> Result<Vec<PathBuf>> {
+    let mut hide = BTreeSet::new();
+    for task in tasks {
+        let dir = task.dir.canonicalize()?;
+        // The whole folder of tasks, so a filtered run does not leave the others readable.
+        hide.insert(dir.parent().map_or(dir.clone(), Path::to_path_buf));
+    }
+    // The result file is hidden from its first save on; until then there is nothing in it.
+    let results = match out.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+    .canonicalize()?;
+    for entry in fs::read_dir(&results)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "logs") {
+            hide.insert(path.with_extension("json"));
+            hide.insert(path);
+        }
+    }
+    if let Some(name) = out.file_name() {
+        hide.insert(results.join(name));
+    }
+    Ok(hide.into_iter().collect())
+}
+
+/// `path` as a Lua string literal.
+fn lua_string(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes().iter();
+    format!(
+        "\"{}\"",
+        bytes.map(|b| format!("\\{b:03}")).collect::<String>()
+    )
+}
+
+/// Runs before the user's `init.lua`. After every `wisp.setup` it sets again what an evaluation
+/// depends on: everything is approved, since nobody is there to answer, so commands must run in
+/// the sandbox and edits stay in the throwaway workspace, whatever the user's config says. Paths
+/// the user hides stay hidden.
+const LIMITS: &str = include_str!("limits.lua");
+
+/// Make `to` a config folder like the user's, with [`LIMITS`] and the paths `hide` hidden.
+fn private_config(user_init: &Path, to: &Path, hide: &[PathBuf]) -> Result<()> {
     if !user_init.is_file() {
         bail!("no wisp config at {}", user_init.display());
     }
-    fs::create_dir_all(to.join("plugin"))?;
-    let init = user_init.canonicalize()?;
-    std::os::unix::fs::symlink(&init, to.join("init.lua"))?;
-    // Linked, so `require` finds the same modules; only the plugin folder gets a file more.
+    fs::create_dir_all(to)?;
+    let hide: Vec<String> = hide.iter().map(|p| lua_string(p)).collect();
+    // On one line, so that errors in the user's file keep their line numbers.
+    let mut init: Vec<u8> = LIMITS
+        .replace("{{HIDE}}", &hide.join(", "))
+        .lines()
+        .flat_map(|l| [l.trim(), " "])
+        .collect::<String>()
+        .into_bytes();
+    init.extend(fs::read(user_init)?);
+    fs::write(to.join("init.lua"), init)?;
+    // Linked, so `require` and the plugins find the same files.
     let from = user_init
         .parent()
         .unwrap_or(Path::new("."))
         .canonicalize()?;
     for entry in fs::read_dir(&from)? {
         let name = entry?.file_name();
-        if name != "plugin" && !to.join(&name).exists() {
+        if Some(name.as_os_str()) != user_init.file_name() && !to.join(&name).exists() {
             std::os::unix::fs::symlink(from.join(&name), to.join(&name))?;
         }
     }
-    if let Ok(plugins) = fs::read_dir(from.join("plugin")) {
-        for entry in plugins {
-            let name = entry?.file_name();
-            std::os::unix::fs::symlink(
-                from.join("plugin").join(&name),
-                to.join("plugin").join(&name),
-            )?;
-        }
-    }
-    fs::write(
-        to.join("plugin/wisp_eval_auto_approve.lua"),
-        "wisp.setup({ agent = { auto_approve = true } })\n",
-    )?;
     Ok(())
 }
 
@@ -224,7 +265,8 @@ async fn attempt(
     let seen = Seen::read(log)?;
     let (outcome, detail) = match status {
         None => (Outcome::Timeout, String::new()),
-        Some(status) if !status.success() => {
+        // `wisp run` also exits 2 when a limit stopped it: what it did still counts.
+        Some(status) if !status.success() && !(status.code() == Some(2) && seen.finished) => {
             let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
             let last = stderr.lines().rev().find(|l| !l.trim().is_empty());
             (Outcome::Error, last.unwrap_or("no message").to_string())
@@ -255,6 +297,8 @@ struct Seen {
     model: String,
     tool_calls: u32,
     tool_errors: u32,
+    /// The run ended in order, complete or not. Bad arguments exit 2 as well, but never get here.
+    finished: bool,
 }
 
 impl Seen {
@@ -264,6 +308,7 @@ impl Seen {
             // A killed run can end in the middle of a line.
             match serde_json::from_str::<AgentEvent>(line) {
                 Ok(AgentEvent::SessionStarted { model, .. }) => seen.model = model,
+                Ok(AgentEvent::SessionFinished { .. }) => seen.finished = true,
                 Ok(AgentEvent::ToolCallObserved { .. }) => seen.tool_calls += 1,
                 Ok(AgentEvent::ToolResult { summary, .. }) if summary.contains(" failed: ") => {
                     seen.tool_errors += 1;
@@ -462,8 +507,82 @@ echo '{{"type":"session_started","session_id":"s","role":"main","model":"fake","
         );
         let r = outcomes("echo wrong > a.txt", 1, 20).await?;
         assert_eq!(r.attempts[0].outcome, Outcome::Fail);
+        // A run that a limit stopped is graded; bad arguments exit 2 without one.
+        let stopped = r#"echo '{"type":"session_finished","session_id":"s","complete":false}'"#;
+        let r = outcomes(&format!("echo new > a.txt; {stopped}; exit 2"), 1, 20).await?;
+        assert_eq!(r.attempts[0].outcome, Outcome::Pass, "{r:?}");
+        let r = outcomes("echo new > a.txt; exit 2", 1, 20).await?;
+        assert_eq!(r.attempts[0].outcome, Outcome::Error);
         let r = outcomes("exec sleep 30", 1, 1).await?;
         assert_eq!(r.attempts[0].outcome, Outcome::Timeout);
+        Ok(())
+    }
+
+    #[test]
+    fn the_private_config_hides_what_gives_solutions_away() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path().canonicalize()?;
+        let task = root.join("tasks/one");
+        fs::create_dir_all(&task)?;
+        fs::create_dir_all(root.join("evals/before.logs"))?;
+        fs::create_dir_all(root.join("evals/now.logs"))?;
+        fs::create_dir_all(root.join("user/plugin"))?;
+        fs::write(
+            task.join("task.json"),
+            r#"{"category":"c","prompt":"p","check":"true"}"#,
+        )?;
+        let hide = secrets(
+            &load(&root.join("tasks"), None)?,
+            &root.join("evals/now.json"),
+        )?;
+        for secret in [
+            "tasks",
+            "evals/before.logs",
+            "evals/before.json",
+            "evals/now.logs",
+            "evals/now.json",
+        ] {
+            assert!(hide.contains(&root.join(secret)), "{secret}: {hide:?}");
+        }
+
+        fs::write(root.join("user/init.lua"), "wisp.setup({})\n")?;
+        fs::write(root.join("user/plugin/p.lua"), "")?;
+        let to = root.join("private");
+        private_config(&root.join("user/init.lua"), &to, &hide)?;
+        let init = fs::read_to_string(to.join("init.lua"))?;
+        assert_eq!(init.lines().count(), 1, "line numbers must stay: {init}");
+        assert!(init.contains(&lua_string(&root.join("tasks"))));
+        assert!(init.ends_with("wisp.setup({})\n"));
+        assert!(to.join("plugin/p.lua").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("user/init.lua"))?,
+            "wisp.setup({})\n"
+        );
+        Ok(())
+    }
+
+    /// The sandbox hides the folders from the agent; the grader copies its files in from outside.
+    #[tokio::test]
+    async fn a_sandboxed_command_cannot_read_hidden_tasks() -> Result<()> {
+        if !can_run() {
+            return Ok(());
+        }
+        // Not in `/tmp`, which the sandbox replaces anyway.
+        let ws = TempDir::new()?;
+        let tasks = tasks_dir().canonicalize()?;
+        let policy = ShellPolicy {
+            sandbox_hide: secrets(&load(&tasks, None)?, &ws.path().join("r.json"))?
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            ..ShellPolicy::default()
+        };
+        let look = format!("ls '{}'", tasks.join("bug-median/solution").display());
+        for (policy, found) in [(ShellPolicy::default(), true), (policy, false)] {
+            let (code, out) =
+                run_bounded_shell(ws.path(), &look, &[], None, 1, 20, &policy).await?;
+            assert_eq!(code == 0, found, "{out}");
+        }
         Ok(())
     }
 
