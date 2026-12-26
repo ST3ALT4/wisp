@@ -3,11 +3,10 @@
 use anyhow::{Result, bail};
 use uuid::Uuid;
 use wisp_core::config::WispConfig;
-use wisp_core::daemon::call_unix_stream_sync;
 use wisp_proto::{DoctorReport, RpcMethod, RpcPayload, RpcRequest};
 
 use crate::client::{
-    build_inprocess_runtime, build_tokio_runtime, connect_or_spawn_sync, require_user_config,
+    build_inprocess_runtime, build_tokio_runtime, call_daemon, require_user_config,
 };
 use crate::output::{CliOutput, DoctorView};
 
@@ -30,9 +29,8 @@ pub(crate) fn cmd_doctor(config: &WispConfig, no_daemon: bool, out: &CliOutput) 
             Ok::<DoctorReport, anyhow::Error>(runtime.build_doctor_report().await)
         })?
     } else {
-        let stream = connect_or_spawn_sync(config)?;
         let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::Doctor);
-        match call_unix_stream_sync(stream, &req, |_| Ok(()))? {
+        match call_daemon(config, &req, |_| Ok(()), |_| Ok(None))? {
             RpcPayload::Doctor(report) => *report,
             other => bail!("unexpected doctor payload: {other:?}"),
         }

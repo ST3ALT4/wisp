@@ -15,6 +15,7 @@ pub(crate) mod undo;
 pub(crate) mod warm;
 
 use std::io::{self, IsTerminal};
+use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::CommandFactory;
@@ -25,17 +26,18 @@ use crate::client::require_user_config;
 use crate::output::CliOutput;
 use crate::ui::{BootstrapOutcome, run_interactive_bootstrap};
 
-/// Dispatch parsed CLI arguments to the matching subcommand handler.
-pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<()> {
+/// Dispatch parsed CLI arguments to the matching subcommand handler. Returns the exit status of a
+/// command that did not fail; `main` turns an error into status 1.
+pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<ExitCode> {
     if cli.tui {
         if cli.command.is_some() {
             bail!("-t opens the terminal UI on its own; run it without a command");
         }
         tui::require_terminal(out)?;
         if ensure_first_run_init_lua(&config, out)? == FirstRun::Stop {
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
-        return tui::cmd_tui(&config, cli.tui_args);
+        return tui::cmd_tui(&config, cli.tui_args).map(|()| ExitCode::SUCCESS);
     }
     let Some(command) = cli.command else {
         let init_path = config
@@ -45,11 +47,11 @@ pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<
             .unwrap_or_else(default_lua_init_path);
         if !init_path.exists() && is_interactive_tty(out) {
             ensure_first_run_init_lua(&config, out)?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Cli::command().print_help()?;
-        println!();
-        return Ok(());
+        sayln!()?;
+        return Ok(ExitCode::SUCCESS);
     };
 
     if matches!(
@@ -63,10 +65,10 @@ pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<
             | Commands::Server { .. }
     ) && ensure_first_run_init_lua(&config, out)? == FirstRun::Stop
     {
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
-    match command {
+    let done = match command {
         Commands::Ask { exec } => exec::cmd_ask(&config, exec, out),
         Commands::Run {
             exec,
@@ -78,21 +80,23 @@ pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<
             roles,
             assistant,
             plan,
-        } => exec::cmd_run(
-            &config,
-            exec::RunArgs {
-                exec,
-                harness,
-                ide_socket,
-                max_steps,
-                continue_session,
-                compact,
-                roles,
-                assistant,
-                plan,
-            },
-            out,
-        ),
+        } => {
+            return exec::cmd_run(
+                &config,
+                exec::RunArgs {
+                    exec,
+                    harness,
+                    ide_socket,
+                    max_steps,
+                    continue_session,
+                    compact,
+                    roles,
+                    assistant,
+                    plan,
+                },
+                out,
+            );
+        }
         Commands::Status { release } => status::cmd_status(&config, release, out),
         Commands::Doctor { no_daemon } => doctor::cmd_doctor(&config, no_daemon, out),
         Commands::Warm {
@@ -125,13 +129,14 @@ pub(crate) fn dispatch(cli: Cli, config: WispConfig, out: &CliOutput) -> Result<
             session_id,
             force,
             dry_run,
-        } => undo::cmd_undo(&config, session_id, force, dry_run, out),
+        } => return undo::cmd_undo(&config, session_id, force, dry_run, out),
         Commands::Daemon { action } => match action {
             DaemonAction::Start { detach } => daemon::cmd_daemon_start(config, detach, out),
             DaemonAction::Stop => daemon::cmd_daemon_stop(&config, out),
             DaemonAction::Reload => daemon::cmd_reload(&config, out),
         },
-    }
+    };
+    done.map(|()| ExitCode::SUCCESS)
 }
 
 /// Whether the command should go on after first-run setup.

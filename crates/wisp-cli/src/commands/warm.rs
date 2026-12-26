@@ -8,10 +8,9 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use uuid::Uuid;
 use wisp_core::config::WispConfig;
-use wisp_core::daemon::call_unix_stream_sync;
 use wisp_proto::{KvPrefixStatus, RpcMethod, RpcPayload, RpcRequest, WarmRequest};
 
-use crate::client::{connect_or_spawn_sync, current_cwd_string};
+use crate::client::{call_daemon, current_cwd_string};
 use crate::output::{CliOutput, Renderable};
 use crate::ui::UiContext;
 
@@ -22,7 +21,6 @@ pub(crate) fn request_warm(
     read_only: bool,
     roles: BTreeMap<String, String>,
 ) -> Result<KvPrefixStatus> {
-    let stream = connect_or_spawn_sync(config)?;
     let req = RpcRequest::new(
         Uuid::new_v4().to_string(),
         RpcMethod::Warm(WarmRequest {
@@ -32,7 +30,7 @@ pub(crate) fn request_warm(
             start,
         }),
     );
-    match call_unix_stream_sync(stream, &req, |_| Ok(()))? {
+    match call_daemon(config, &req, |_| Ok(()), |_| Ok(None))? {
         RpcPayload::KvPrefix(status) => Ok(status),
         other => bail!("unexpected warm payload: {other:?}"),
     }

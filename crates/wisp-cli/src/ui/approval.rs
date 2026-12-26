@@ -3,7 +3,7 @@
 use wisp_proto::ApprovalDecision;
 
 use super::layout::truncate_display;
-use super::{UiContext, style_err, style_muted, style_ok, style_title, style_warn};
+use super::{UiContext, style_err, style_muted, style_ok, style_title, style_warn, visible};
 
 impl UiContext {
     /// Render the approval block shown on stderr before asking: a header, then a colored diff
@@ -12,6 +12,8 @@ impl UiContext {
     pub fn format_approval(&self, kind: &str, summary: &str, detail: &str) -> String {
         let g = self.glyphs();
         let max_w = self.layout_width();
+        // The model wrote these: nothing in them may hide or restyle a part of the request.
+        let (summary, detail) = (visible(summary).replace('\n', "\\n"), visible(detail));
         let mut out = String::new();
         let header = match kind {
             "shell" => format!("{} run command?", g.arrow),
@@ -25,7 +27,11 @@ impl UiContext {
         ));
         out.push('\n');
         if kind == "shell" {
-            out.push_str(&self.style(true, style_warn(), &format!("  $ {detail}")));
+            out.push_str(&self.style(
+                true,
+                style_warn(),
+                &format!("  $ {}", detail.replace('\n', "\n    ")),
+            ));
             out.push('\n');
         } else {
             for line in detail.lines() {
@@ -71,6 +77,22 @@ pub fn parse_approval_answer(answer: &str) -> ApprovalDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_cannot_hide_a_part_of_itself() {
+        let ui = UiContext::with_dims(100, false, true);
+        let shown = ui.format_approval("shell", "", "rm -rf src\r  $ ls\u{1b}[2K\nid");
+        assert!(
+            shown.contains("  $ rm -rf src\\r  $ ls\\x1b[2K\n    id\n"),
+            "{shown}"
+        );
+        let shown = ui.format_approval("edit", "edit_file a\u{202e}b", "+x\u{1b}[8mevil");
+        assert!(
+            shown.contains("a\\u{202e}b") && shown.contains("+x\\x1b[8mevil"),
+            "{shown}"
+        );
+        assert!(!shown.contains('\u{1b}'));
+    }
 
     #[test]
     fn answers_map_to_decisions_and_default_to_deny() {

@@ -15,15 +15,15 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 use uuid::Uuid;
 use wisp_core::config::WispConfig;
-use wisp_core::daemon::call_unix_stream_sync_replying;
 use wisp_proto::{AgentEvent, RpcMethod, RpcPayload, RpcRequest, RunRequest, WorksAs};
 
-use super::exec::{ask_on_tty, can_prompt, render_rpc_event};
+use super::exec::{StreamOutput, ask_on_tty, can_prompt};
 use crate::client::{
-    connect_or_spawn_sync, current_cwd_string, execute_streaming_rpc, explain_backend_error,
+    call_daemon, current_cwd_string, execute_streaming_rpc, explain_backend_error,
     require_user_config,
 };
 use crate::output::CliOutput;
+use crate::ui::Answer;
 
 /// Options for `wisp chat`.
 pub(crate) struct ChatArgs {
@@ -195,21 +195,26 @@ impl Interrupt {
             };
             rt.block_on(async move {
                 while tokio::signal::ctrl_c().await.is_ok() {
-                    let active = handle.active.lock().ok().and_then(|mut a| a.take());
-                    match active {
-                        Some(stream) => {
-                            handle.fired.store(true, Ordering::SeqCst);
-                            let _ = stream.shutdown(Shutdown::Both);
-                        }
-                        None => {
-                            eprintln!();
-                            std::process::exit(130);
-                        }
-                    }
+                    handle.fire();
                 }
             });
         });
         this
+    }
+
+    /// Stop the reply in flight, or quit when there is none to stop.
+    fn fire(&self) {
+        let active = self.active.lock().ok().and_then(|mut a| a.take());
+        match active {
+            Some(stream) => {
+                self.fired.store(true, Ordering::SeqCst);
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            None => {
+                notedln!();
+                std::process::exit(130);
+            }
+        }
     }
 
     fn arm(&self, stream: StdUnixStream) {
@@ -241,7 +246,7 @@ pub(crate) fn cmd_chat(config: &WispConfig, args: ChatArgs, out: &CliOutput) -> 
         read_only: args.plan,
         ..ChatState::default()
     };
-    eprintln!("wisp chat · /help for commands · Ctrl-D to quit");
+    notedln!("wisp chat · /help for commands · Ctrl-D to quit");
     if !args.no_daemon {
         warm_quietly(config, &state);
     }
@@ -251,7 +256,7 @@ pub(crate) fn cmd_chat(config: &WispConfig, args: ChatArgs, out: &CliOutput) -> 
     loop {
         let label = if state.read_only { "plan" } else { "wisp" };
         let Some(message) = read_message(&mut lines, label)? else {
-            eprintln!();
+            notedln!();
             return Ok(());
         };
         let message = message.trim();
@@ -261,12 +266,12 @@ pub(crate) fn cmd_chat(config: &WispConfig, args: ChatArgs, out: &CliOutput) -> 
         if message.starts_with('/') {
             match handle_command(message, &mut state) {
                 CommandOutcome::Exit => return Ok(()),
-                CommandOutcome::Message(text) => eprintln!("{text}"),
+                CommandOutcome::Message(text) => notedln!("{text}"),
                 CommandOutcome::Undo => {
                     if let Err(e) =
                         super::undo::cmd_undo(config, state.session.clone(), false, false, out)
                     {
-                        eprintln!("{e}");
+                        notedln!("{e}");
                     }
                 }
             }
@@ -300,9 +305,9 @@ fn read_message(
     let mut message = String::new();
     loop {
         if message.is_empty() {
-            eprint!("{label}> ");
+            noted!("{label}> ");
         } else {
-            eprint!("...> ");
+            noted!("...> ");
         }
         io::stderr().flush()?;
         let Some(line) = lines.next() else {
@@ -334,8 +339,7 @@ fn run_turn(
 ) {
     let req = state.turn_request(config, message, args.max_steps, can_prompt());
 
-    let mut stdout = io::stdout();
-    let mut mid_line = false;
+    let mut stream = StreamOutput::detect();
     let mut started: Option<String> = None;
     let mut on_event = |ev: AgentEvent| -> Result<Option<RpcMethod>> {
         if let AgentEvent::SessionStarted { session_id, .. } = &ev {
@@ -349,17 +353,20 @@ fn run_turn(
             ..
         } = &ev
         {
-            if mid_line {
-                writeln!(stdout)?;
-                mid_line = false;
-            }
-            let decision = ask_on_tty(out, kind, summary, detail);
+            stream.end_line()?;
+            let decision = match ask_on_tty(out, kind, summary, detail) {
+                Answer::Decision(decision) => decision,
+                Answer::Interrupted => {
+                    interrupt.fire();
+                    bail!("interrupted");
+                }
+            };
             return Ok(Some(RpcMethod::ApprovalReply {
                 approval_id: approval_id.clone(),
                 decision,
             }));
         }
-        render_rpc_event(&ev, out, &mut stdout, &mut mid_line).map(|()| None)
+        stream.render(&ev, out).map(|()| None)
     };
 
     let result = if args.no_daemon {
@@ -369,14 +376,14 @@ fn run_turn(
         stream_interruptibly(config, &req, interrupt, &mut on_event)
     };
     let interrupted = interrupt.disarm();
-    if mid_line {
-        let _ = writeln!(stdout);
+    if let Err(e) = stream.end_line() {
+        notedln!("{e}");
     }
     state.finish_turn(started, &result);
     match result {
         Ok(_) => {}
-        Err(_) if interrupted => eprintln!("interrupted; the chat continues from what was said"),
-        Err(e) => eprintln!("error: {}", explain_backend_error(effective, e)),
+        Err(_) if interrupted => notedln!("interrupted; the chat continues from what was said"),
+        Err(e) => notedln!("error: {}", explain_backend_error(effective, e)),
     }
 }
 
@@ -386,12 +393,15 @@ fn stream_interruptibly(
     interrupt: &Interrupt,
     on_event: &mut impl FnMut(AgentEvent) -> Result<Option<RpcMethod>>,
 ) -> Result<RpcPayload> {
-    let stream = connect_or_spawn_sync(config)?;
-    interrupt.arm(stream.try_clone()?);
-    call_unix_stream_sync_replying(stream, req, |ev| {
-        on_event(ev).map_err(|e| wisp_core::error::CoreError::Inference(e.to_string()))
-    })
-    .map_err(anyhow::Error::from)
+    let mut first = true;
+    let arm = |stream: &StdUnixStream| -> Result<()> {
+        if !std::mem::take(&mut first) && interrupt.fired.load(Ordering::SeqCst) {
+            bail!("interrupted");
+        }
+        interrupt.arm(stream.try_clone()?);
+        Ok(())
+    };
+    call_daemon(config, req, arm, on_event)
 }
 
 #[cfg(test)]
@@ -434,6 +444,18 @@ mod tests {
         assert!(
             matches!(handle_command("/nope", &mut state), CommandOutcome::Message(m) if m.contains("unknown"))
         );
+    }
+
+    #[test]
+    fn firing_stops_only_the_reply_in_flight() -> Result<()> {
+        use std::io::Read;
+        let (ours, mut daemon) = StdUnixStream::pair()?;
+        let interrupt = Interrupt::default();
+        interrupt.arm(ours);
+        interrupt.fire();
+        assert_eq!(daemon.read(&mut [0; 1])?, 0, "the daemon sees the end");
+        assert!(interrupt.disarm());
+        Ok(())
     }
 
     #[test]

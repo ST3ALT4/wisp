@@ -1,6 +1,8 @@
 //! Unified JSON and human-readable CLI output pipeline for `wisp`.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{self, Write};
 
 use anyhow::Result;
 use serde::Serialize;
@@ -19,11 +21,22 @@ impl CliOutput {
     /// Emit `item` as pretty JSON (when `--json` is set) or via its human [`Renderable`] view.
     pub(crate) fn emit<T: Serialize + Renderable>(&self, item: &T) -> Result<()> {
         if self.as_json {
-            println!("{}", serde_json::to_string_pretty(item)?);
+            sayln!("{}", serde_json::to_string_pretty(item)?)
         } else {
-            println!("{}", item.render_human(&self.ui));
+            sayln!("{}", item.render_human(&self.ui))
         }
-        Ok(())
+    }
+}
+
+/// Exit status of a program that `SIGPIPE` stopped, as shells report it.
+const SIGPIPE_STATUS: i32 = 128 + 13;
+
+/// Write to stdout and flush. A closed pipe ends the program, as it does for other commands.
+pub(crate) fn write_stdout(text: fmt::Arguments<'_>) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_fmt(text).and_then(|()| stdout.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(SIGPIPE_STATUS),
+        done => Ok(done?),
     }
 }
 
@@ -518,14 +531,20 @@ pub(crate) struct UndoView {
     pub(crate) report: wisp_core::store::journal::UndoReport,
 }
 
+impl UndoView {
+    /// Whether nothing had to be left as it was.
+    pub(crate) fn complete(&self) -> bool {
+        self.report.conflicts.is_empty() && self.report.unrecoverable.is_empty()
+    }
+}
+
 impl Renderable for UndoView {
     fn render_human(&self, ui: &UiContext) -> String {
         let r = &self.report;
-        let blocked = !r.conflicts.is_empty() || !r.unrecoverable.is_empty();
-        let (tone, headline) = match (self.dry_run, blocked) {
+        let (tone, headline) = match (self.dry_run, self.complete()) {
             (true, _) => (StatusTone::Muted, "would undo (dry run)"),
-            (false, false) => (StatusTone::Ok, "undone"),
-            (false, true) => (StatusTone::Warn, "partly undone"),
+            (false, true) => (StatusTone::Ok, "undone"),
+            (false, false) => (StatusTone::Warn, "partly undone"),
         };
         let mut rows = vec![("Session", self.session_id.clone())];
         let list = |v: &[String]| v.join(", ");

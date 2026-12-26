@@ -7,7 +7,7 @@ use super::layout::{
     KvRow, TableCell, TableCol, TableRowSpec, format_u64, push_kv_block, render_table_or_cards,
     section_banner, status_lines, wrap_plain,
 };
-use super::{UiContext, style_err, style_muted, style_ok, style_title, style_warn};
+use super::{UiContext, strip_escapes, style_err, style_muted, style_ok, style_title, style_warn};
 use crate::output::{
     ConfigBackendView, ConfigRoleView, ConfigShowReport, StatusReport, StatusTone,
 };
@@ -260,6 +260,7 @@ impl UiContext {
         let mut out = vec![section_banner(self, &format!("wisp session {short_id}"))];
         let wrap_w = self.layout_width().saturating_sub(2);
         for raw in lines_in {
+            let raw = &strip_escapes(raw);
             if raw.trim().is_empty() {
                 out.push(String::new());
                 continue;

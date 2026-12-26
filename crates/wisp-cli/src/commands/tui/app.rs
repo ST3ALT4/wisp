@@ -11,8 +11,8 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph};
 use wisp_proto::{AgentEvent, ApprovalDecision};
 
-use super::text::{sanitize, wrap, wrap_input};
-use crate::ui::UiContext;
+use super::text::{expand_tabs, sanitize, wrap, wrap_input};
+use crate::ui::{EscapeFilter, UiContext, visible};
 
 /// Oldest transcript entries are dropped beyond this.
 const MAX_ENTRIES: usize = 4000;
@@ -87,6 +87,9 @@ pub(super) struct App {
     model: Option<String>,
     pub(super) plan_mode: bool,
     ui: UiContext,
+    /// They carry a sequence that is cut in two over to the next piece of text.
+    answer_filter: EscapeFilter,
+    thinking_filter: EscapeFilter,
 }
 
 impl App {
@@ -104,6 +107,8 @@ impl App {
             model,
             plan_mode: false,
             ui: UiContext::detect(true),
+            answer_filter: EscapeFilter::default(),
+            thinking_filter: EscapeFilter::default(),
         };
         app.info(
             "/help lists commands. Alt-Enter adds a line. PgUp and PgDn scroll. Ctrl-D quits.",
@@ -123,6 +128,8 @@ impl App {
         self.push(Kind::User, &format!("> {message}"));
         self.running = true;
         self.step = 1;
+        self.answer_filter = EscapeFilter::default();
+        self.thinking_filter = EscapeFilter::default();
         self.scroll = 0;
     }
 
@@ -142,11 +149,11 @@ impl App {
         });
     }
 
-    /// Add streamed text to the entry being written, or start one.
+    /// Add streamed, already cleaned text to the entry being written, or start one.
     fn append(&mut self, kind: Kind, delta: &str) {
         match self.entries.back_mut() {
             Some(last) if last.kind == kind => {
-                last.text.push_str(&sanitize(delta));
+                last.text.push_str(delta);
                 last.rows = None;
             }
             _ => {
@@ -166,8 +173,14 @@ impl App {
                     self.model = Some(sanitize(model));
                 }
             }
-            AgentEvent::TokenDelta { text, .. } => self.append(Kind::Answer, text),
-            AgentEvent::ReasoningDelta { text, .. } => self.append(Kind::Thinking, text),
+            AgentEvent::TokenDelta { text, .. } => {
+                let text = expand_tabs(&self.answer_filter.push(text));
+                self.append(Kind::Answer, &text);
+            }
+            AgentEvent::ReasoningDelta { text, .. } => {
+                let text = expand_tabs(&self.thinking_filter.push(text));
+                self.append(Kind::Thinking, &text);
+            }
             AgentEvent::InferenceCompleted { .. } => self.step += 1,
             AgentEvent::Error { message, .. } => self.error(message),
             AgentEvent::ApprovalRequested {
@@ -191,8 +204,13 @@ impl App {
     }
 
     fn ask(&mut self, kind: &str, summary: &str, detail: &str, now: Instant) {
+        // The user decides on this text, so nothing in it may be dropped or hidden.
+        let (summary, detail) = (visible(summary), visible(detail));
         if kind == "shell" {
-            self.push(Kind::Tool, &format!("  $ {detail}"));
+            self.push(
+                Kind::Tool,
+                &format!("  $ {}", detail.replace('\n', "\n    ")),
+            );
         } else {
             for line in detail.lines() {
                 let kind = if line.starts_with("+++") || line.starts_with("---") {
@@ -210,7 +228,7 @@ impl App {
         self.scroll = 0;
         self.approval = Some(Approval {
             kind: kind.to_string(),
-            summary: sanitize(summary).replace('\n', " "),
+            summary: summary.replace('\n', "\\n"),
             shown: now,
         });
     }
@@ -528,6 +546,23 @@ mod tests {
             app.on_key(key(KeyCode::Esc), later),
             Action::Decide(ApprovalDecision::Deny)
         );
+    }
+
+    #[test]
+    fn approvals_show_hidden_characters_and_cut_escapes_leave_no_trace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut app = App::new(None);
+        app.begin_turn("go");
+        app.on_event(&token("one\u{1b}"), Instant::now());
+        app.on_event(&token("[31mtwo"), Instant::now());
+        assert!(screen(&mut app, 60, 12)?.contains("onetwo"));
+        app.on_event(
+            &approval("shell", "true \u{1b}] ; rm -rf *"),
+            Instant::now(),
+        );
+        let shown = screen(&mut app, 60, 12)?;
+        assert!(shown.contains("$ true \\x1b] ; rm -rf *"), "{shown}");
+        Ok(())
     }
 
     #[test]

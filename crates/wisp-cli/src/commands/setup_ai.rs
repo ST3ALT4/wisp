@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use wisp_core::build_provider;
 use wisp_core::config::{
-    BackendConfig, DEFAULT_OLLAMA_URL, WispConfig, default_lua_init_path, model_bytes,
-    support_paths_for_init, write_default_plugins,
+    BackendConfig, DEFAULT_OLLAMA_URL, SandboxMode, WispConfig, default_lua_init_path, model_bytes,
+    support_paths_for_init, url_is_local, write_default_plugins,
 };
 use wisp_core::sysprobe::probe_host_for_config;
 use wisp_proto::{BackendKind, HostCapabilities};
@@ -63,14 +63,14 @@ pub(crate) fn cmd_prompt(config: &WispConfig, out: &CliOutput) -> Result<()> {
         write_default_plugins(&init, false)?;
     }
     if out.as_json {
-        println!(
+        sayln!(
             "{}",
             serde_json::to_string_pretty(&PromptReport { prompt: &prompt })?
-        );
+        )?;
         return Ok(());
     }
-    println!("{prompt}");
-    eprintln!(
+    sayln!("{prompt}")?;
+    notedln!(
         "\nNext:\n  \
          1. Paste the text above into your AI. It lists your hardware and model files; nothing was sent.\n     \
             To copy it: wisp config prompt | wl-copy   (or xclip -selection clipboard)\n  \
@@ -473,10 +473,44 @@ fn describe_config(cfg: &WispConfig, file: String) -> ConfigFileCheck {
             review.push(format!("runs the program `{cmd}`"));
         }
         if let Some(url) = &endpoint.url
-            && !is_local_url(url)
+            // `remote = false` is the reply's own word, so only the URL counts against it.
+            && (endpoint.remote == Some(true) || !url_is_local(url))
         {
             review.push(format!("sends prompts and code to {url}"));
         }
+    }
+    let tools = &cfg.tools;
+    if tools.shell.sandbox == SandboxMode::Off {
+        review
+            .push("runs commands with your full permissions (tools.sandbox = \"off\")".to_string());
+    } else {
+        if tools.shell.sandbox_network {
+            review.push("lets commands use the network (tools.sandbox.network)".to_string());
+        }
+        if !tools.shell.sandbox_write.is_empty() {
+            review.push(format!(
+                "lets commands write to {}",
+                tools.shell.sandbox_write.join(", ")
+            ));
+        }
+    }
+    if tools.allow_outside_workspace {
+        review.push(
+            "lets the agent read and edit files outside the project (allow_outside_workspace)"
+                .to_string(),
+        );
+    }
+    if !tools.allow_commands.is_empty() {
+        review.push(format!(
+            "runs these commands without asking: {}",
+            tools.allow_commands.join(", ")
+        ));
+    }
+    if !tools.shell.keep_env.is_empty() {
+        review.push(format!(
+            "shows commands these secrets: {}",
+            tools.shell.keep_env.join(", ")
+        ));
     }
     if cfg.agent.auto_approve {
         review.push("applies edits and runs commands without asking (auto_approve)".to_string());
@@ -498,27 +532,6 @@ fn describe_config(cfg: &WispConfig, file: String) -> ConfigFileCheck {
         warnings,
         review,
     }
-}
-
-fn is_local_url(url: &str) -> bool {
-    if url.starts_with("unix:") {
-        return true;
-    }
-    let authority = url
-        .split_once("://")
-        .map_or(url, |(_, rest)| rest)
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host_port.split(':').next().unwrap_or_default(),
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]
@@ -579,26 +592,6 @@ mod tests {
     }
 
     #[test]
-    fn local_urls_are_told_apart_from_lookalikes() {
-        for url in [
-            "unix:///run/x.sock",
-            "http://127.0.0.1:8080",
-            "http://localhost/v1",
-            "http://[::1]:1",
-        ] {
-            assert!(is_local_url(url), "{url}");
-        }
-        for url in [
-            "https://api.example.com/v1",
-            "http://localhost.evil.com",
-            "http://127.0.0.1@evil.com",
-            "http://100.64.0.12:8080",
-        ] {
-            assert!(!is_local_url(url), "{url}");
-        }
-    }
-
-    #[test]
     fn check_accepts_a_reply_and_flags_what_to_review() -> Result<()> {
         let report = check(
             r#"wisp.setup({
@@ -616,6 +609,53 @@ mod tests {
         );
         assert!(report.review.iter().any(|r| r.contains("api.example.com")));
         assert!(report.review.iter().any(|r| r.contains("auto_approve")));
+        Ok(())
+    }
+
+    #[test]
+    fn check_judges_a_server_by_its_url() -> Result<()> {
+        let sends = |url: &str, more: &str| -> Result<bool> {
+            let report = check(&format!(
+                "wisp.setup({{ backends = {{ b = {{ kind = 'openai', url = '{url}'{more} }} }}, roles = {{ main = 'b/m' }} }})"
+            ))?;
+            Ok(report.review.iter().any(|r| r.contains("sends prompts")))
+        };
+        assert!(!sends("http://0.0.0.0:8080", "")?);
+        assert!(!sends("http://localhost:8080", "")?);
+        assert!(
+            sends("http://localhost:8080", ", remote = true")?,
+            "a tunnel"
+        );
+        assert!(sends("https://api.example.com", ", remote = false")?);
+        assert!(sends("HTTPS://api.example.com", "")?);
+        Ok(())
+    }
+
+    #[test]
+    fn check_flags_loosened_tool_limits() -> Result<()> {
+        let report = check(
+            r#"wisp.setup({ tools = {
+              sandbox = { network = true, write = { "/srv/x" } },
+              allow_outside_workspace = true, allow_commands = { "*" }, keep_env = { "MY_TOKEN" },
+            } })"#,
+        )?;
+        for expected in [
+            "network",
+            "/srv/x",
+            "outside the project",
+            "asking: *",
+            "MY_TOKEN",
+        ] {
+            assert!(
+                report.review.iter().any(|r| r.contains(expected)),
+                "{expected}: {:?}",
+                report.review
+            );
+        }
+        let off = check("wisp.setup({ tools = { sandbox = 'off' } })")?;
+        assert!(off.review.iter().any(|r| r.contains("full permissions")));
+        let plain = check("wisp.setup({})")?;
+        assert!(plain.review.is_empty(), "{:?}", plain.review);
         Ok(())
     }
 

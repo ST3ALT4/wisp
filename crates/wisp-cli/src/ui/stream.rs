@@ -6,7 +6,7 @@
 use wisp_proto::AgentEvent;
 
 use super::layout::truncate_display;
-use super::{UiContext, style_muted, style_ok, style_title, style_warn};
+use super::{UiContext, style_muted, style_ok, style_title, style_warn, visible};
 
 impl UiContext {
     /// Format a non-token streamed event for stderr, or `None` if it is not shown by default.
@@ -43,7 +43,8 @@ impl UiContext {
                 Some(self.style(true, style_warn(), &line))
             }
             AgentEvent::ToolCallObserved { name, .. } => {
-                let line = truncate_display(&format!("{} {name}", g.arrow), max_w, g.ellipsis);
+                let line =
+                    truncate_display(&format!("{} {}", g.arrow, visible(name)), max_w, g.ellipsis);
                 Some(self.style(true, style_title(), &line))
             }
             AgentEvent::EditProposed { file, applied, .. } => {
@@ -52,7 +53,8 @@ impl UiContext {
                 } else {
                     ("proposed edit", style_warn())
                 };
-                let line = truncate_display(&format!("  {state} {file}"), max_w, g.ellipsis);
+                let line =
+                    truncate_display(&format!("  {state} {}", visible(file)), max_w, g.ellipsis);
                 Some(self.style(true, st, &line))
             }
             // One muted line so it is clear which project rules the model was given.
@@ -61,7 +63,7 @@ impl UiContext {
             } => {
                 let cut = if *truncated { " (truncated)" } else { "" };
                 let line = truncate_display(
-                    &format!("  instructions {}{cut}", files.join(", ")),
+                    &format!("  instructions {}{cut}", visible(&files.join(", "))),
                     max_w,
                     g.ellipsis,
                 );

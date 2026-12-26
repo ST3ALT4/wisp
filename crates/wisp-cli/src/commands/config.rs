@@ -59,7 +59,7 @@ pub(crate) fn cmd_config(config: &WispConfig, action: ConfigAction, out: &CliOut
                         };
                         entries.extend(ensure_support_files_for_init(&init_path, force)?);
                         for entry in entries {
-                            eprintln!(
+                            notedln!(
                                 "  {} {} ({})",
                                 entry.name,
                                 entry.path.display(),

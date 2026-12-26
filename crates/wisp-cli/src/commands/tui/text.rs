@@ -2,43 +2,17 @@
 
 use unicode_width::UnicodeWidthChar;
 
+use crate::ui::strip_escapes;
+
 /// Drop escape sequences and control characters, so model or tool output cannot drive the
 /// terminal. Tabs become spaces; newlines stay.
 pub(super) fn sanitize(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\u{1b}' => match chars.next() {
-                // CSI: ends at the first byte in `@`..=`~`.
-                Some('[') => {
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                // OSC: ends at BEL or ESC \.
-                Some(']') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\u{7}' {
-                            break;
-                        }
-                        if c == '\u{1b}' {
-                            chars.next_if_eq(&'\\');
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
-            '\t' => out.push_str("    "),
-            '\n' => out.push('\n'),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
+    expand_tabs(&strip_escapes(raw))
+}
+
+/// Tabs as spaces, whose width is known.
+pub(super) fn expand_tabs(text: &str) -> String {
+    text.replace('\t', "    ")
 }
 
 fn width_of(text: &str) -> usize {

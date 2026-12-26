@@ -19,15 +19,15 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use wisp_core::config::WispConfig;
-use wisp_core::daemon::call_unix_stream_sync_replying;
-use wisp_core::error::CoreError;
 use wisp_proto::{AgentEvent, ApprovalDecision, RpcMethod, RpcPayload, RpcRequest};
 
 use self::app::{Action, App};
 use super::chat::{ChatState, CommandOutcome, handle_command};
 use super::undo::undo_session;
 use crate::cli::TuiArgs;
-use crate::client::{connect_or_spawn_sync, explain_backend_error, require_user_config};
+use crate::client::{
+    call_daemon, connect_or_spawn_sync, explain_backend_error, require_user_config,
+};
 use crate::output::{CliOutput, Renderable};
 use crate::ui::UiContext;
 
@@ -83,27 +83,26 @@ fn run_turn(
     decisions: &Receiver<ApprovalDecision>,
 ) {
     let mut started = None;
-    let closed = || CoreError::Internal("terminal UI closed".to_string());
-    let result = connect_or_spawn_sync(config).and_then(|stream| {
+    let closed = || anyhow::anyhow!("terminal UI closed");
+    let connected = |stream: &UnixStream| {
         events
             .send(WorkerMsg::Connected(stream.try_clone()?))
-            .map_err(|_| closed())?;
-        call_unix_stream_sync_replying(stream, req, |ev| {
-            if let AgentEvent::SessionStarted { session_id, .. } = &ev {
-                started = Some(session_id.clone());
-            }
-            let approval = match &ev {
-                AgentEvent::ApprovalRequested { approval_id, .. } => Some(approval_id.clone()),
-                _ => None,
-            };
-            events.send(WorkerMsg::Event(ev)).map_err(|_| closed())?;
-            // An unanswered request must never turn into an allowed action.
-            Ok(approval.map(|approval_id| RpcMethod::ApprovalReply {
-                approval_id,
-                decision: decisions.recv().unwrap_or(ApprovalDecision::Deny),
-            }))
-        })
-        .map_err(anyhow::Error::from)
+            .map_err(|_| closed())
+    };
+    let result = call_daemon(config, req, connected, |ev| {
+        if let AgentEvent::SessionStarted { session_id, .. } = &ev {
+            started = Some(session_id.clone());
+        }
+        let approval = match &ev {
+            AgentEvent::ApprovalRequested { approval_id, .. } => Some(approval_id.clone()),
+            _ => None,
+        };
+        events.send(WorkerMsg::Event(ev)).map_err(|_| closed())?;
+        // An unanswered request must never turn into an allowed action.
+        Ok(approval.map(|approval_id| RpcMethod::ApprovalReply {
+            approval_id,
+            decision: decisions.recv().unwrap_or(ApprovalDecision::Deny),
+        }))
     });
     let _ = events.send(WorkerMsg::Done { started, result });
 }

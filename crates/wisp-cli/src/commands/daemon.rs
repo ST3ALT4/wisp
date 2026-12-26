@@ -1,6 +1,6 @@
 //! `wisp daemon start|stop|reload` command handlers.
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -16,10 +16,10 @@ use wisp_core::store::EventStore;
 use wisp_core::sysprobe::{
     build_pinned_command, current_cpu_affinity_matches, probe_host_for_config, resolve_harness_cpus,
 };
-use wisp_proto::{RpcMethod, RpcPayload, RpcRequest};
+use wisp_proto::{AgentEvent, RpcMethod, RpcPayload, RpcRequest};
 
 use crate::client::{
-    apply_user_lua_setup_for_cli, build_tokio_runtime, connect_existing_sync, spawn_detached_daemon,
+    apply_user_lua_setup_for_cli, build_tokio_runtime, connect_existing_sync, connect_or_spawn_sync,
 };
 use crate::output::{CliOutput, DaemonDetachedReport, DaemonStopReport, ReloadReport};
 
@@ -29,7 +29,7 @@ pub(crate) fn cmd_daemon_start(
     out: &CliOutput,
 ) -> Result<()> {
     if detach {
-        spawn_detached_daemon(&config)?;
+        drop(connect_or_spawn_sync(&config)?);
         return out.emit(&DaemonDetachedReport {
             status: "listening",
             socket: config.socket_path.display().to_string(),
@@ -67,7 +67,13 @@ pub(crate) fn cmd_reload(config: &WispConfig, out: &CliOutput) -> Result<()> {
         );
     };
     let req = RpcRequest::new(Uuid::new_v4().to_string(), RpcMethod::ReloadLua);
-    match call_unix_stream_sync(stream, &req, |_| Ok(()))? {
+    let on_event = |ev| {
+        if let AgentEvent::Notice { text, .. } = ev {
+            notedln!("{text}");
+        }
+        Ok(())
+    };
+    match call_unix_stream_sync(stream, &req, on_event)? {
         RpcPayload::Reloaded {
             hooks,
             tools,
@@ -86,6 +92,7 @@ fn init_daemon_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
         .try_init();
 }
 

@@ -1,16 +1,20 @@
 //! Responsive, terminal-width-aware CLI formatting helpers for `wisp`.
 
+mod answer;
 mod approval;
 mod bootstrap;
 mod layout;
 pub use approval::{approval_noun, parse_approval_answer};
+mod sanitize;
 mod stream;
 mod views;
 
 use anstyle::{AnsiColor, Effects, Style};
 
+pub(crate) use self::answer::{Answer, read_answer};
 pub(crate) use self::bootstrap::{BootstrapOutcome, run_interactive_bootstrap};
 use self::layout::{detect_terminal_width, detect_unicode_support, resolve_stdout_stderr_color};
+pub(crate) use self::sanitize::{EscapeFilter, strip_escapes, visible};
 
 #[cfg(test)]
 pub(crate) use self::layout::{display_width, truncate_display};
@@ -307,8 +311,6 @@ mod tests {
             rtt_ms: Some(1.23),
             children,
             daemon: Some(DaemonStatus {
-                build: String::new(),
-                active_runs: 0,
                 pid: 999,
                 rss_mib: 14.5,
                 socket_path: "/run/user/1000/wisp.sock".to_string(),
@@ -317,6 +319,8 @@ mod tests {
                 host: report.host.clone(),
                 profile: report.profile.clone(),
                 kv_prefix: None,
+                build: "0.2.0-abc".to_string(),
+                active_runs: 0,
             }),
         };
         let reload = ReloadReport {
