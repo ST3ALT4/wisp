@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -88,7 +88,8 @@ impl EditJournal {
             after_sha256: sha256_hex(after),
             ts: unix_epoch_secs(),
         };
-        let line = serde_json::to_string(&entry)?;
+        let mut line = serde_json::to_string(&entry)?;
+        line.push('\n');
         let _guard = self
             .lock
             .lock()
@@ -100,19 +101,27 @@ impl EditJournal {
             .create(true)
             .append(true)
             .open(&self.path)?;
-        writeln!(f, "{line}")?;
+        // One write, so a crash leaves the whole entry or a torn last line.
+        f.write_all(line.as_bytes())?;
         Ok(())
     }
 }
 
 /// Read every entry of a journal file, oldest first.
+///
+/// An incomplete last line is skipped: wisp stopped while adding it, before it changed the file
+/// that the entry is about.
 pub fn read_journal(path: &Path) -> Result<Vec<JournalEntry>, StoreError> {
-    let reader = BufReader::new(fs::File::open(path)?);
+    let bytes = fs::read(path)?;
     let mut out = Vec::new();
-    for line in reader.lines() {
-        let line = line?;
-        if !line.trim().is_empty() {
-            out.push(serde_json::from_str(&line)?);
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        match serde_json::from_slice(line) {
+            Ok(entry) => out.push(entry),
+            Err(_) if !line.ends_with(b"\n") => {}
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(out)
@@ -238,6 +247,26 @@ mod tests {
         assert_eq!(done, dry);
         assert_eq!(fs::read_to_string(&a)?, "v0");
         assert!(!b.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_last_entry_does_not_block_undo() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let a = dir.path().join("a.rs");
+        fs::write(&a, "v0")?;
+        let journal = EditJournal::new(dir.path().join("s.undo.jsonl"));
+        write(&journal, &a, "a.rs", "v1")?;
+        let mut bytes = fs::read(journal.path())?;
+        let whole = bytes.clone();
+        bytes.extend_from_slice("{\"file\":\"/ws/ä".as_bytes());
+        bytes.pop();
+        fs::write(journal.path(), &bytes)?;
+        assert_eq!(read_journal(journal.path())?.len(), 1);
+
+        // Damage anywhere else is still an error.
+        fs::write(journal.path(), [b"{oops\n".as_slice(), &whole].concat())?;
+        assert!(read_journal(journal.path()).is_err());
         Ok(())
     }
 

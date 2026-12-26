@@ -606,6 +606,7 @@ where
 /// A message as a stored chat turn, with nothing left out.
 fn turn_from_message(m: &ChatMessage) -> ChatTurn {
     ChatTurn {
+        origin: m.origin,
         role: m.role.clone(),
         content: m.content.clone(),
         reasoning: m.reasoning_content.clone(),
@@ -625,7 +626,7 @@ fn turn_from_message(m: &ChatMessage) -> ChatTurn {
 /// The message a stored chat turn came from.
 fn message_from_turn(t: &ChatTurn) -> ChatMessage {
     ChatMessage {
-        origin: wisp_proto::MessageOrigin::default(),
+        origin: t.origin,
         role: t.role.clone(),
         content: t.content.clone(),
         reasoning_content: t.reasoning.clone(),

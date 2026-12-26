@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wisp_proto::{AgentEvent, SessionSummary};
+use wisp_proto::{AgentEvent, MessageOrigin, SessionSummary};
 
 /// Maximum characters stored in the single-line plain-text prompt preview for search.
 const MAX_PROMPT_PREVIEW_CHARS: usize = 256;
@@ -238,19 +238,23 @@ impl EventStore {
             .with_extension("chat.jsonl")
     }
 
-    /// Save the whole chat as it stands after this session (earlier turns included).
+    /// Save the whole chat as it stands now (earlier turns included). The chat saved before is
+    /// replaced in one step, so a crash leaves one of the two.
     pub fn save_chat(&self, session_id: &str, turns: &[ChatTurn]) -> Result<(), StoreError> {
         let _guard = self
             .write_lock
             .lock()
             .map_err(|_| StoreError::Internal("store mutex poisoned".to_string()))?;
-        let mut writer = BufWriter::new(fs::File::create(self.chat_path(session_id))?);
+        let path = self.chat_path(session_id);
+        let unfinished = path.with_extension("jsonl.tmp");
+        let mut writer = BufWriter::new(fs::File::create(&unfinished)?);
         for turn in turns {
             let line = serde_json::to_string(turn)
                 .map_err(|e| StoreError::Internal(format!("encode chat turn: {e}")))?;
             writeln!(writer, "{line}")?;
         }
         writer.flush()?;
+        fs::rename(unfinished, path)?;
         Ok(())
     }
 
@@ -299,6 +303,9 @@ pub struct ChatTurn {
     /// The call a `tool` turn answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Who a `user` turn comes from; left out for a prompt, and missing in older chats.
+    #[serde(default, skip_serializing_if = "MessageOrigin::is_plain")]
+    pub origin: MessageOrigin,
 }
 
 /// One tool call of a [`ChatTurn`].
@@ -631,6 +638,45 @@ mod tests {
             store.load_chat("nope"),
             Err(StoreError::Invalid(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_chat_before_it() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let store = EventStore::open(dir.path())?;
+        let turn = |content: &str| ChatTurn {
+            role: "user".to_string(),
+            content: content.to_string(),
+            ..ChatTurn::default()
+        };
+        store.save_chat("s1", &[turn("first")])?;
+        // Nothing can be written: the place for the new chat is taken.
+        let unfinished = store.chat_path("s1").with_extension("jsonl.tmp");
+        fs::create_dir(&unfinished)?;
+        assert!(store.save_chat("s1", &[turn("second")]).is_err());
+        assert_eq!(store.load_chat("s1")?, [turn("first")]);
+        fs::remove_dir(&unfinished)?;
+        store.save_chat("s1", &[turn("second")])?;
+        assert_eq!(store.load_chat("s1")?, [turn("second")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_turn_keeps_its_origin_and_older_chats_load() -> Result<(), Box<dyn std::error::Error>> {
+        let old = r#"{"role":"user","content":"hi"}"#;
+        let prompt: ChatTurn = serde_json::from_str(old)?;
+        assert_eq!(prompt.origin, MessageOrigin::Plain);
+        assert_eq!(serde_json::to_string(&prompt)?, old);
+
+        let results = ChatTurn {
+            origin: MessageOrigin::ToolResults,
+            ..prompt
+        };
+        let dir = TempDir::new()?;
+        let store = EventStore::open(dir.path())?;
+        store.save_chat("s1", std::slice::from_ref(&results))?;
+        assert_eq!(store.load_chat("s1")?, [results]);
         Ok(())
     }
 
